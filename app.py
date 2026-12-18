@@ -60,6 +60,7 @@ from core.live_util import (
     generate_live_push_url,
 )
 from core.registry import registry
+from core.service_registry import is_openapi_protocol, is_rest_protocol
 from core.agent.risk import (
     get_configured_high_risk_keywords,
     is_high_risk_api,
@@ -786,6 +787,15 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
     if credentials_redacted:
         preview_data = _redact_preview_credentials(preview_data)
 
+    resolved_protocol = (
+        "openapi"
+        if is_openapi_protocol(api_meta)
+        else ("rest" if is_rest_protocol(getattr(api_meta, "service_type", "im")) else "api3")
+    )
+    resolved_http_method = (
+        str(getattr(api_meta, "http_method", "") or "POST").strip().upper() or "POST"
+    )
+
     # 预览模式：执行入参校验与请求报文结构生成，不发网络请求
     if req.dry_run:
         _write_audit(
@@ -795,12 +805,27 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
             resource_id=api_id,
             metadata={"dry_run": True},
         )
+        dry_run_msg = (
+            (
+                "【预览模式】未向目标服务端发起真实网络请求。请求入参校验通过，报文结构与鉴权配置已成功生成。"
+                if not credentials_redacted
+                else "【预览模式】未向目标服务端发起真实网络请求。入参校验通过；鉴权凭证已脱敏，完整凭证预览需管理员权限。"
+            )
+            if resolved_protocol == "openapi"
+            else (
+                "【预览模式】未向腾讯云发起真实网络请求。请求入参校验通过，报文结构与签名凭据已成功生成。"
+                if not credentials_redacted
+                else "【预览模式】未向腾讯云发起真实网络请求。入参校验通过；签名凭证已脱敏，完整签名预览需管理员权限。"
+            )
+        )
         return {
             "status": "success",
             "dry_run": True,
             "api_id": api_id,
             "service_name": api_meta.service_name,
             "service_type": getattr(api_meta, "service_type", "im"),
+            "protocol": resolved_protocol,
+            "http_method": resolved_http_method,
             "command": api_meta.command,
             "sent_payload": payload,
             "preview_url": preview_data.get("preview_url", ""),
@@ -812,11 +837,7 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
                 "ErrorCode": 0,
                 "ErrorInfo": "",
                 "_dry_run": True,
-                "_message": (
-                    "【预览模式】未向腾讯云发起真实网络请求。请求入参校验通过，报文结构与签名凭据已成功生成。"
-                    if not credentials_redacted
-                    else "【预览模式】未向腾讯云发起真实网络请求。入参校验通过；签名凭证已脱敏，完整签名预览需管理员权限。"
-                ),
+                "_message": dry_run_msg,
             },
             "cost_ms": 1
         }
@@ -842,6 +863,8 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
         "api_id": api_id,
         "service_name": api_meta.service_name,
         "service_type": getattr(api_meta, "service_type", "im"),
+        "protocol": resolved_protocol,
+        "http_method": resolved_http_method,
         "command": api_meta.command,
         "sent_payload": payload,
         "preview_url": preview_data.get("preview_url", ""),

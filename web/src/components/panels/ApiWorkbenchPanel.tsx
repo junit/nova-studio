@@ -46,6 +46,23 @@ import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { DEFAULT_SDK_APP_ID, DEFAULT_TC_REGION, DEFAULT_TIM_DOMAIN } from '@/lib/defaults'
 import { copyText } from '@/lib/clipboard'
+import {
+  buildOpenApiAuthHeaders,
+  buildOpenApiCurl,
+  buildOpenApiUrlPreview,
+  classifyInvokeResponse,
+  getActiveOpenApiEnv,
+  getApiHttpMethod,
+  getDefaultRequestTab,
+  getMethodBadgeClasses,
+  getOpenApiAuthQueryParam,
+  hasRealCurlCredentials,
+  maskCurlCredentials,
+  partitionOpenApiFields,
+  resolveApiProtocol,
+  resolveOpenApiBaseUrl,
+  resolveOpenApiPathTemplate,
+} from '@/lib/workbench-protocol'
 
 export type FieldTypeCategory = 'string' | 'number' | 'boolean' | 'list' | 'json'
 
@@ -1626,6 +1643,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     tabs,
     activeTabId,
     activeServiceId,
+    cloudServices,
     loadingServiceApis,
     attemptedServices,
     openTab,
@@ -1791,7 +1809,9 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   // Postman/Apifox 请求与响应 Tab 状态
   const [requestTab, setRequestTab] = useState<'params' | 'body' | 'headers' | 'docs'>('body')
   const [bodyMode, setBodyMode] = useState<'form' | 'json'>('form')
-  const [responseTab, setResponseTab] = useState<'pretty' | 'sent' | 'curl' | 'raw'>('pretty')
+  const [responseTab, setResponseTab] = useState<'pretty' | 'headers' | 'sent' | 'curl' | 'raw'>('pretty')
+  const [newQueryKey, setNewQueryKey] = useState<string>('')
+  const [newQueryValue, setNewQueryValue] = useState<string>('')
 
   const [formData, setFormData] = useState<Record<string, any>>({})
   const [jsonText, setJsonText] = useState<string>('{}')
@@ -1889,11 +1909,18 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       if (currentTab.requestTab) setRequestTab(currentTab.requestTab)
       if (currentTab.bodyMode) setBodyMode(currentTab.bodyMode)
       if (currentTab.responseTab) setResponseTab(currentTab.responseTab)
+      setNewQueryKey('')
+      setNewQueryValue('')
     }
   }, [currentTab?.id, currentTab?.dataVersion])
 
   const handleFieldChange = (fieldName: string, value: any) => {
-    const next = { ...formData, [fieldName]: value }
+    const next = { ...formData }
+    if (value === undefined) {
+      delete next[fieldName]
+    } else {
+      next[fieldName] = value
+    }
     const nextJson = JSON.stringify(next, null, 2)
     setFormData(next)
     setJsonText(nextJson)
@@ -1915,7 +1942,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     try {
       parsed = JSON.parse(text)
       const normalizedForm = { ...(typeof parsed === 'object' && parsed !== null ? parsed : {}) }
-      if (!normalizedForm.Text && parsed?.MsgBody?.[0]?.MsgContent?.Text) {
+      if (isImRest && !normalizedForm.Text && parsed?.MsgBody?.[0]?.MsgContent?.Text) {
         normalizedForm.Text = parsed.MsgBody[0].MsgContent.Text
       }
       setFormData(normalizedForm)
@@ -1973,20 +2000,21 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
   const handleApplyDocExample = (example: any) => {
     const raw = example.clean_json || example.content
+    const targetReqTab = activeApi && isOpenApi ? getDefaultRequestTab(activeApi) : 'body'
     try {
       const parsed = JSON.parse(raw)
       const normalizedForm = { ...parsed }
-      if (!normalizedForm.Text && parsed.MsgBody?.[0]?.MsgContent?.Text) {
+      if (isImRest && !normalizedForm.Text && parsed.MsgBody?.[0]?.MsgContent?.Text) {
         normalizedForm.Text = parsed.MsgBody[0].MsgContent.Text
       }
-      if (!normalizedForm.Tags && parsed.UserTags?.[0]?.Tags) {
+      if (isImRest && !normalizedForm.Tags && parsed.UserTags?.[0]?.Tags) {
         normalizedForm.Tags = parsed.UserTags[0].Tags
       }
       const prettyJson = JSON.stringify(parsed, null, 2)
       setFormData(normalizedForm)
       setJsonText(prettyJson)
       setJsonError(null)
-      setRequestTab('body')
+      setRequestTab(targetReqTab)
       setBodyMode('form')
       if (currentTab) {
         updateTab(currentTab.id, {
@@ -1994,14 +2022,14 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           jsonText: prettyJson,
           jsonError: null,
           isModified: true,
-          requestTab: 'body',
+          requestTab: targetReqTab,
           bodyMode: 'form',
           dataVersion: Date.now(),
         })
       }
       showToast({
         type: 'success',
-        message: `已载入示例「${example.title}」至请求体，表单与 JSON 均已同步`,
+        message: `已载入示例「${example.title}」至请求参数，表单与 JSON 均已同步`,
       })
     } catch {
       setJsonText(raw)
@@ -2038,7 +2066,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       try {
         const parsed = JSON.parse(jsonText)
         const normalizedForm = { ...parsed }
-        if (!normalizedForm.Text && parsed.MsgBody?.[0]?.MsgContent?.Text) {
+        if (isImRest && !normalizedForm.Text && parsed.MsgBody?.[0]?.MsgContent?.Text) {
           normalizedForm.Text = parsed.MsgBody[0].MsgContent.Text
         }
         setFormData(normalizedForm)
@@ -2061,7 +2089,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     }
   }
 
-  const handleSetResponseTab = (tab: 'pretty' | 'sent' | 'curl' | 'raw') => {
+  const handleSetResponseTab = (tab: 'pretty' | 'headers' | 'sent' | 'curl' | 'raw') => {
     setResponseTab(tab)
     if (currentTab) {
       updateTab(currentTab.id, { responseTab: tab })
@@ -2128,38 +2156,113 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     }
   }
 
-  const isApi3 = Boolean(activeApi?.service_type && activeApi.service_type !== 'im')
+  const activeService = useMemo(() => {
+    if (!activeApi) return cloudServices.find((s) => s.id === activeServiceId) || null
+    return cloudServices.find((s) => s.id === (activeApi.service_type || activeServiceId)) || null
+  }, [activeApi, cloudServices, activeServiceId])
+
+  const apiProtocol = resolveApiProtocol(activeApi, activeService)
+  const isOpenApi = apiProtocol === 'openapi'
+  const isApi3 = apiProtocol === 'api3'
+  const isImRest = apiProtocol === 'rest'
+  const httpMethod = getApiHttpMethod(activeApi)
+  const activeOpenApiEnv = useMemo(
+    () => (isOpenApi ? getActiveOpenApiEnv(activeService) : null),
+    [isOpenApi, activeService]
+  )
+
   const endpointHost = isApi3
     ? (config.tc_endpoint || activeApi?.endpoint || `${activeApi?.service_name || activeApi?.service_type || 'live'}.tencentcloudapi.com`)
     : (config.domain || DEFAULT_TIM_DOMAIN)
 
+  const openApiPartitions = useMemo(() => {
+    if (!isOpenApi || !activeApi) return null
+    return partitionOpenApiFields(activeApi, effectiveFields)
+  }, [isOpenApi, activeApi, effectiveFields])
+
+  const openApiBaseUrl = useMemo(() => {
+    if (!isOpenApi) return ''
+    return resolveOpenApiBaseUrl(activeApi, activeService)
+  }, [isOpenApi, activeApi, activeService])
+
+  const openApiPathTemplate = useMemo(() => {
+    if (!isOpenApi) return ''
+    return resolveOpenApiPathTemplate(activeApi)
+  }, [isOpenApi, activeApi])
+
+  const openApiUrlInfo = useMemo(() => {
+    if (!isOpenApi || !activeApi) return null
+    return buildOpenApiUrlPreview({
+      baseUrl: openApiBaseUrl,
+      pathTemplate: openApiPathTemplate,
+      paramLocations: activeApi.param_locations,
+      payload: formData,
+      httpMethod,
+    })
+  }, [isOpenApi, activeApi, openApiBaseUrl, openApiPathTemplate, formData, httpMethod])
+
+  const openApiAuthQueryParam = useMemo(() => {
+    if (!isOpenApi) return null
+    return getOpenApiAuthQueryParam(activeService)
+  }, [isOpenApi, activeService])
+
   // 拼接完整的 URL
   const fullCommand = useMemo(() => {
     if (!activeApi) return ''
+    if (isOpenApi) {
+      return openApiPathTemplate
+    }
     if (isApi3) {
       return activeApi.command
     }
     if (activeApi.command?.startsWith('v4/')) return activeApi.command
     const svc = activeApi.service_name ? `${activeApi.service_name}/` : ''
     return `v4/${svc}${activeApi.command}`
-  }, [activeApi, isApi3])
+  }, [activeApi, isOpenApi, isApi3, openApiPathTemplate])
 
   const fullUrl = useMemo(() => {
     if (!activeApi) return ''
+    if (isOpenApi) {
+      return openApiUrlInfo?.fullUrl || ''
+    }
     if (isApi3) {
       // 腾讯云 API 3.0 POST 规范中，URL 路径统一为根路径 /，Action 通过 Header (X-TC-Action) 传递
       return `https://${endpointHost}/`
     }
     return `https://${endpointHost}/${fullCommand}`
-  }, [activeApi, isApi3, endpointHost, fullCommand])
+  }, [activeApi, isOpenApi, isApi3, openApiUrlInfo, endpointHost, fullCommand])
 
   // 生成标准的 cURL 调用命令
   const curlCommand = useMemo(() => {
     if (!activeApi) return ''
+    let payloadObj: Record<string, any> = formData
+    if (bodyMode === 'json') {
+      try {
+        const parsed = JSON.parse(jsonText)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payloadObj = parsed
+        }
+      } catch {}
+    } else {
+      payloadObj = sanitizePayloadTypes(formData, activeApi?.fields)
+    }
+
+    if (isOpenApi) {
+      return buildOpenApiCurl({
+        baseUrl: openApiBaseUrl,
+        pathTemplate: openApiPathTemplate,
+        paramLocations: activeApi.param_locations,
+        payload: payloadObj,
+        httpMethod,
+        authType: activeOpenApiEnv?.auth_type,
+        authConfig: activeOpenApiEnv?.auth_config,
+      })
+    }
+
     const currentPayload =
       bodyMode === 'json'
         ? jsonText
-        : JSON.stringify(sanitizePayloadTypes(formData, activeApi?.fields), null, 2)
+        : JSON.stringify(payloadObj, null, 2)
 
     if (isApi3) {
       const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || activeApi.service_type || 'live'}.tencentcloudapi.com`
@@ -2174,7 +2277,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     const admin = config.admin_user || 'administrator'
     const queryUrl = `${fullUrl}?sdkappid=${sdkappid}&identifier=${admin}&usersig=USER_SIG_HERE&random=99999999&contenttype=json`
     return `curl -X POST "${queryUrl}" \\\n  -H "Content-Type: application/json;charset=utf-8" \\\n  -d '${currentPayload}'`
-  }, [fullUrl, activeApi, isApi3, bodyMode, jsonText, formData, config])
+  }, [
+    fullUrl,
+    activeApi,
+    isOpenApi,
+    isApi3,
+    openApiBaseUrl,
+    openApiPathTemplate,
+    httpMethod,
+    activeOpenApiEnv,
+    bodyMode,
+    jsonText,
+    formData,
+    config,
+  ])
 
   const [showPlainCurl, setShowPlainCurl] = useState<boolean>(false)
 
@@ -2182,53 +2298,14 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     return invokeResponse?.curl_command || curlCommand
   }, [invokeResponse?.curl_command, curlCommand])
 
-  // 判断当前 cURL 命令是否包含已生成的真实有效签名凭据（UserSig 或 TC3 Authorization）
+  // 判断当前 cURL 命令是否包含已生成的真实有效签名或认证凭据
   const hasRealCredentials = useMemo(() => {
-    if (!effectiveCurlCommand) return false
-    const usersigMatch = effectiveCurlCommand.match(/[?&]usersig=([^&"'\s\\]+)/)
-    if (
-      usersigMatch &&
-      usersigMatch[1] !== 'USER_SIG_HERE' &&
-      usersigMatch[1] !== '<redacted>' &&
-      !usersigMatch[1].includes('***')
-    ) {
-      return true
-    }
-    const tc3Match = effectiveCurlCommand.match(/Authorization:\s*TC3-HMAC-SHA256\s+Credential=([^/\s"']+)/i)
-    if (
-      tc3Match &&
-      tc3Match[1] !== 'YOUR_SECRET_ID' &&
-      tc3Match[1] !== '<redacted>' &&
-      !effectiveCurlCommand.includes('Credential=YOUR_SECRET_ID') &&
-      !effectiveCurlCommand.includes('<redacted>') &&
-      !effectiveCurlCommand.includes('Signature=***')
-    ) {
-      return true
-    }
-    return false
+    return hasRealCurlCredentials(effectiveCurlCommand)
   }, [effectiveCurlCommand])
 
   // 脱敏后的 cURL 命令（用于屏幕默认安全展示与安全分享模板）
   const maskedCurlCommand = useMemo(() => {
-    if (!effectiveCurlCommand) return ''
-    let masked = effectiveCurlCommand
-    // 脱敏 IM UserSig: 保留前 10 位与后 6 位，中间使用国际通用的星号掩码
-    masked = masked.replace(/([?&]usersig=)([^&"'\s\\]+)/g, (fullMatch, prefix, sig) => {
-      if (sig === 'USER_SIG_HERE' || sig === '<redacted>') return fullMatch
-      if (sig.length > 24) {
-        return `${prefix}${sig.slice(0, 10)}...******...${sig.slice(-6)}`
-      }
-      return `${prefix}******`
-    })
-    // 脱敏 TC3 Authorization 签名与 SecretId
-    masked = masked.replace(
-      /(-H\s*["']Authorization:\s*TC3-HMAC-SHA256\s+Credential=)([^/]+)(\/[^"']*)(["'])/g,
-      (_match, p1, secId, rest, p4) => {
-        const maskedSecId = secId.length > 8 ? `${secId.slice(0, 4)}...${secId.slice(-4)}` : '****'
-        return `${p1}${maskedSecId}${rest.replace(/Signature=[^"',\s]+/, 'Signature=******')}${p4}`
-      }
-    )
-    return masked
+    return maskCurlCredentials(effectiveCurlCommand)
   }, [effectiveCurlCommand])
 
   // 复制可执行的真实命令（含实时签名，用于终端脱机运行）
@@ -2244,12 +2321,16 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     if (hasRealCredentials) {
       showToast({
         type: 'warning',
-        message: '⚠️ 已复制包含管理员实时有效签名（UserSig）的可执行命令，可直接在终端脱机运行。凭据具备最高权限，请妥善保管勿外泄！',
+        message: isImRest
+          ? '⚠️ 已复制包含管理员实时有效签名（UserSig）的可执行命令，可直接在终端脱机运行。凭据具备最高权限，请妥善保管勿外泄！'
+          : '⚠️ 已复制包含实时有效鉴权凭据的可执行命令，请妥善保管勿外泄！',
       })
-    } else if (effectiveCurlCommand.includes('USER_SIG_HERE')) {
+    } else if (effectiveCurlCommand.includes('USER_SIG_HERE') || effectiveCurlCommand.includes('<redacted>')) {
       showToast({
         type: 'info',
-        message: '已复制 cURL 模板。提示：点击「预览执行」或「发送」可自动注入实时签名。',
+        message: isOpenApi
+          ? '已复制 cURL 命令（鉴权凭据已作安全脱敏保护，实际发包时由服务端 Vault 自动注入）。'
+          : '已复制 cURL 模板。提示：点击「预览执行」或「发送」可自动注入实时签名。',
       })
     } else {
       showToast({
@@ -2289,8 +2370,21 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     }
   }, [invokeResponse])
 
-  // 根据当前 API 服务协议类型（腾讯云 API 3.0 vs 即时通信 IM REST）动态生成请求头表 (Headers)
+  const responseInfo = useMemo(() => {
+    return classifyInvokeResponse(invokeResponse, apiProtocol)
+  }, [invokeResponse, apiProtocol])
+
+  // 根据当前 API 服务协议类型（OpenAPI / 腾讯云 API 3.0 / 即时通信 IM REST）动态生成请求头表 (Headers)
   const effectiveHeaders = useMemo(() => {
+    if (isOpenApi) {
+      const hasBody = Boolean(
+        openApiPartitions &&
+          openApiPartitions.bodyFields.length > 0 &&
+          !['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(httpMethod)
+      )
+      return buildOpenApiAuthHeaders(activeService, hasBody)
+    }
+
     if (isApi3 && activeApi) {
       const endpoint = config.tc_endpoint || activeApi.endpoint || `${activeApi.service_name || activeApi.service_type || 'live'}.tencentcloudapi.com`
       const action = activeApi.action || activeApi.command
@@ -2367,12 +2461,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         required: true,
       },
     ]
-  }, [isApi3, activeApi, config])
+  }, [isOpenApi, isApi3, activeApi, activeService, openApiPartitions, httpMethod, config])
 
   // 根据当前 API 服务协议类型动态生成 URL Query 参数表 (Params)
   const effectiveQueryParams = useMemo(() => {
-    if (isApi3 && activeApi) {
-      // 腾讯云 API 3.0 v3 规范：POST application/json 请求无 URL Query 参数，系统公共参数全部通过 Headers 传递
+    if (isOpenApi || (isApi3 && activeApi)) {
+      // OpenAPI 使用独立可编辑 Path/Query 表单；API 3.0 v3 规范无 URL Query 参数
       return []
     }
 
@@ -2409,7 +2503,150 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         required: true,
       },
     ]
-  }, [isApi3, activeApi, config])
+  }, [isOpenApi, isApi3, activeApi, config])
+
+  const openApiParamsCount = useMemo(() => {
+    if (!isOpenApi || !openApiPartitions) return 0
+    return (
+      openApiPartitions.pathFields.length +
+      openApiPartitions.queryFields.length +
+      (openApiAuthQueryParam ? 1 : 0)
+    )
+  }, [isOpenApi, openApiPartitions, openApiAuthQueryParam])
+
+  const openApiHeadersCount = useMemo(() => {
+    if (!isOpenApi) return 0
+    return effectiveHeaders.length + (openApiPartitions?.headerFields.length || 0)
+  }, [isOpenApi, effectiveHeaders, openApiPartitions])
+
+  const bodyFormFields = useMemo(() => {
+    if (isOpenApi && openApiPartitions) return openApiPartitions.bodyFields
+    return effectiveFields
+  }, [isOpenApi, openApiPartitions, effectiveFields])
+
+  const isBodylessOpenApi = useMemo(() => {
+    return (
+      isOpenApi &&
+      (!openApiPartitions || openApiPartitions.bodyFields.length === 0) &&
+      ['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(httpMethod)
+    )
+  }, [isOpenApi, openApiPartitions, httpMethod])
+
+  const canAddCustomQueryParam = isOpenApi && ['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(httpMethod)
+
+  const handleAddCustomQueryParam = () => {
+    const k = newQueryKey.trim()
+    if (!k) return
+    handleFieldChange(k, newQueryValue)
+    setNewQueryKey('')
+    setNewQueryValue('')
+  }
+
+  const renderOpenApiParamInput = (field: ApiField) => {
+    const val = formData[field.name]
+    const category = getFieldTypeCategory(field.type, val)
+    if (category === 'boolean') {
+      return (
+        <div className="flex items-center gap-1.5">
+          {[
+            { label: 'true', v: true },
+            { label: 'false', v: false },
+          ].map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              onClick={() => handleFieldChange(field.name, opt.v)}
+              className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded border transition-colors cursor-pointer ${
+                val === opt.v
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-750'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+          {!field.required && val !== undefined && (
+            <button
+              type="button"
+              onClick={() => handleFieldChange(field.name, undefined)}
+              className="px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            >
+              清除
+            </button>
+          )}
+        </div>
+      )
+    }
+    if (category === 'number') {
+      return (
+        <Input
+          type="number"
+          value={val === undefined || val === null ? '' : String(val)}
+          onChange={(e) => {
+            const raw = e.target.value
+            if (raw === '') {
+              handleFieldChange(field.name, undefined)
+            } else {
+              const num = Number(raw)
+              handleFieldChange(field.name, isNaN(num) ? raw : num)
+            }
+          }}
+          placeholder={field.placeholder || `数值 (${field.type})`}
+          className="h-7 text-xs font-mono bg-white dark:bg-slate-850 border-slate-200 dark:border-slate-750"
+        />
+      )
+    }
+    if (category === 'list') {
+      return (
+        <Input
+          value={
+            Array.isArray(val)
+              ? val.join(', ')
+              : val !== undefined && val !== null
+              ? String(val)
+              : ''
+          }
+          onChange={(e) => {
+            const raw = e.target.value
+            if (!raw.trim()) {
+              handleFieldChange(field.name, undefined)
+            } else {
+              handleFieldChange(
+                field.name,
+                raw
+                  .split(/[,，]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              )
+            }
+          }}
+          placeholder={field.placeholder || '多个值用逗号分隔'}
+          className="h-7 text-xs font-mono bg-white dark:bg-slate-850 border-slate-200 dark:border-slate-750"
+        />
+      )
+    }
+    return (
+      <Input
+        value={
+          val !== undefined && val !== null
+            ? typeof val === 'object'
+              ? JSON.stringify(val)
+              : String(val)
+            : ''
+        }
+        onChange={(e) => {
+          const raw = e.target.value
+          handleFieldChange(field.name, raw === '' ? undefined : raw)
+        }}
+        placeholder={field.placeholder || `请输入 ${field.name}`}
+        className={`h-7 text-xs font-mono bg-white dark:bg-slate-850 ${
+          field.required && (val === undefined || val === null || String(val) === '')
+            ? 'border-amber-300 dark:border-amber-700 focus-visible:ring-amber-500'
+            : 'border-slate-200 dark:border-slate-750'
+        }`}
+      />
+    )
+  }
 
   if (tabs.length === 0 || !activeApi || !currentTab) {
     const currentServiceApisCount = apis.filter((a) => (a.service_type || 'im') === activeServiceId).length
@@ -2516,13 +2753,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                 }`}
               >
                 <span
-                  className={`font-mono text-[9px] font-semibold px-1 py-0.2 rounded shrink-0 transition-colors ${
-                    isActive
-                      ? 'bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800'
-                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300/50 dark:border-slate-700/50'
-                  }`}
+                  className={`font-mono text-[9px] font-semibold px-1 py-0.2 rounded shrink-0 transition-colors border ${getMethodBadgeClasses(
+                    getApiHttpMethod(tab.api),
+                    isActive ? 'active' : 'compact'
+                  )}`}
                 >
-                  POST
+                  {getApiHttpMethod(tab.api)}
                 </span>
 
                 <span className="truncate flex-1 text-[11px] min-w-0" title={cleanTabName}>
@@ -2654,8 +2890,13 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                               }`}
                             >
                               <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                                <span className="font-mono text-[9px] font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-1 py-0.2 rounded shrink-0">
-                                  POST
+                                <span
+                                  className={`font-mono text-[9px] font-semibold border px-1 py-0.2 rounded shrink-0 ${getMethodBadgeClasses(
+                                    getApiHttpMethod(t.api),
+                                    'compact'
+                                  )}`}
+                                >
+                                  {getApiHttpMethod(t.api)}
                                 </span>
                                 <span className="truncate text-xs">{getCleanApiName(t.api.name, t.api.command, t.api.action)}</span>
                                 {t.isModified && (
@@ -2737,7 +2978,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               let parts = (activeApi.path && activeApi.path.length > 0)
                 ? [...activeApi.path]
                 : [activeApi.category, activeApi.subcategory].filter(Boolean) as string[]
-              if (parts.length > 1 && (parts[0].includes('云直播') || parts[0].includes('CSS') || parts[0] === '即时通信 IM')) {
+              if (
+                parts.length > 1 &&
+                activeService &&
+                (parts[0] === activeService.name || parts[0] === activeService.shortName)
+              ) {
                 parts = parts.slice(1)
               }
               const cleanName = getCleanApiName(activeApi.name, activeApi.command, activeApi.action)
@@ -2818,7 +3063,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-750 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shadow-2xs transition-colors shrink-0"
-                title="在新标签页中打开腾讯云官方文档"
+                title="在新标签页中打开接口文档"
               >
                 <span>文档</span>
                 <ExternalLink className="h-3 w-3" />
@@ -2832,26 +3077,76 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           {/* 统一地址输入控件 */}
           <div className="flex-1 flex items-center rounded-xl border border-slate-300/90 dark:border-slate-750 bg-white dark:bg-slate-925 shadow-2xs hover:border-slate-400 dark:hover:border-slate-600 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 transition-all overflow-hidden min-w-0">
             {/* HTTP Method Pill */}
-            <div className="flex items-center gap-1 bg-orange-500/10 dark:bg-orange-500/15 text-orange-600 dark:text-orange-400 font-mono font-bold text-xs px-2.5 sm:px-3 py-1.5 border-r border-slate-200 dark:border-slate-750 select-none shrink-0">
-              <span>POST</span>
-              <ChevronDown className="h-3 w-3 text-orange-400" />
+            <div
+              className={`flex items-center gap-1 font-mono font-bold text-xs px-2.5 sm:px-3 py-1.5 border-r select-none shrink-0 ${getMethodBadgeClasses(
+                httpMethod,
+                'pill'
+              )}`}
+            >
+              <span>{httpMethod}</span>
             </div>
 
             {/* URL Endpoint Display */}
-            <div className="flex-1 flex items-center px-2.5 sm:px-3 py-1.5 font-mono text-xs text-slate-800 dark:text-slate-200 truncate min-w-0">
-              <span className="text-slate-400 dark:text-slate-500 select-none">https://</span>
-              <span className="font-semibold text-slate-700 dark:text-slate-300 truncate">{endpointHost}</span>
-              <span className="text-slate-400 dark:text-slate-500 select-none">/</span>
-              {!isApi3 && (
-                <span className="text-blue-600 dark:text-blue-400 font-semibold truncate">{fullCommand}</span>
-              )}
-              {isApi3 && (
-                <span className="inline-flex items-center gap-1.5 ml-2 font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60 font-semibold shrink-0">
-                  <span className="opacity-75">Action:</span>
-                  <span className="font-bold">{activeApi?.action || activeApi?.command}</span>
-                </span>
+            <div className="flex-1 flex items-center px-2.5 sm:px-3 py-1.5 font-mono text-xs text-slate-800 dark:text-slate-200 truncate min-w-0 gap-0.5">
+              {isOpenApi ? (
+                <>
+                  {openApiUrlInfo?.baseUrl ? (
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 truncate max-w-[45%]">
+                      {openApiUrlInfo.baseUrl}
+                    </span>
+                  ) : (
+                    <span className="text-amber-600 dark:text-amber-400 text-[11px]">
+                      (未配置环境 Base URL)
+                    </span>
+                  )}
+                  <span className="text-blue-600 dark:text-blue-400 font-semibold truncate">
+                    {openApiUrlInfo?.resolvedPath || openApiPathTemplate}
+                  </span>
+                  {openApiUrlInfo?.queryString && (
+                    <span className="text-slate-400 dark:text-slate-500 truncate">
+                      ?{openApiUrlInfo.queryString}
+                    </span>
+                  )}
+                  {openApiUrlInfo && openApiUrlInfo.missingPathParams.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleSetRequestTab('params')}
+                      className="ml-2 inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-sans font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 shrink-0 cursor-pointer hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                      title="点击前往 Params 标签填写必填 Path 参数"
+                    >
+                      待填 Path: {openApiUrlInfo.missingPathParams.join(', ')}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span className="text-slate-400 dark:text-slate-500 select-none">https://</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300 truncate">{endpointHost}</span>
+                  <span className="text-slate-400 dark:text-slate-500 select-none">/</span>
+                  {!isApi3 && (
+                    <span className="text-blue-600 dark:text-blue-400 font-semibold truncate">{fullCommand}</span>
+                  )}
+                  {isApi3 && (
+                    <span className="inline-flex items-center gap-1.5 ml-2 font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60 font-semibold shrink-0">
+                      <span className="opacity-75">Action:</span>
+                      <span className="font-bold">{activeApi?.action || activeApi?.command}</span>
+                    </span>
+                  )}
+                </>
               )}
             </div>
+
+            {isOpenApi && activeOpenApiEnv && (
+              <span
+                className="hidden md:inline-flex items-center gap-1 mr-1.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700 shrink-0"
+                title={`当前 OpenAPI 环境: ${activeOpenApiEnv.name} (${activeOpenApiEnv.base_url})`}
+              >
+                {activeOpenApiEnv.tag && (
+                  <span className="font-bold text-blue-600 dark:text-blue-400">{activeOpenApiEnv.tag}</span>
+                )}
+                <span className="truncate max-w-[90px]">{activeOpenApiEnv.name}</span>
+              </span>
+            )}
 
             {/* 快速复制接口完整 URL */}
             <button
@@ -2873,12 +3168,23 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             <button
               onClick={() => handleSetRequestTab(isApi3 ? 'headers' : 'params')}
               className="mr-2 hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 font-mono text-[11px] border border-slate-200/60 dark:border-slate-750 transition-colors cursor-pointer shrink-0"
-              title={isApi3 ? '查看与配置 API 3.0 标准 Headers' : '查看与配置 Query 参数'}
+              title={
+                isOpenApi
+                  ? '查看与配置 Path / Query 参数'
+                  : isApi3
+                  ? '查看与配置 API 3.0 标准 Headers'
+                  : '查看与配置 Query 参数'
+              }
             >
               {isApi3 ? (
                 <>
                   <span className="text-emerald-600 dark:text-emerald-400 font-bold">H</span>
                   <span>{effectiveHeaders.length} headers</span>
+                </>
+              ) : isOpenApi ? (
+                <>
+                  <span className="text-blue-600 dark:text-blue-400 font-bold">?</span>
+                  <span>{openApiParamsCount} params</span>
                 </>
               ) : (
                 <>
@@ -2931,7 +3237,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               title={
                 isPreviewMode
                   ? '【预览执行】参数校验与报文构建，不向服务端发起真实网络请求 (⌘↵)'
-                  : '【发送请求】向腾讯云服务端发起真实 REST API 调用 (⌘↵)'
+                  : '【发送请求】向目标服务端发起真实 API 调用 (⌘↵)'
               }
             >
               {isPreviewMode ? (
@@ -3000,7 +3306,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                   >
                     <span>Params</span>
                     <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500 bg-slate-200/60 dark:bg-slate-800 px-1 rounded-full">
-                      {effectiveQueryParams.length}
+                      {isOpenApi ? openApiParamsCount : effectiveQueryParams.length}
                     </span>
                   </button>
 
@@ -3013,8 +3319,14 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                     }`}
                   >
                     <span>Body</span>
-                    <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-1 rounded font-semibold">
-                      json
+                    <span
+                      className={`font-mono text-[10px] px-1 rounded font-semibold ${
+                        isBodylessOpenApi
+                          ? 'text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-800'
+                          : 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60'
+                      }`}
+                    >
+                      {isBodylessOpenApi ? 'none' : 'json'}
                     </span>
                   </button>
 
@@ -3029,12 +3341,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                     <span>Headers</span>
                     <span
                       className={`font-mono text-[10px] px-1 rounded-full ${
-                        isApi3
+                        isApi3 || isOpenApi
                           ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 font-semibold'
                           : 'text-slate-400 dark:text-slate-500 bg-slate-200/60 dark:bg-slate-800'
                       }`}
                     >
-                      {effectiveHeaders.length}
+                      {isOpenApi ? openApiHeadersCount : effectiveHeaders.length}
                     </span>
                   </button>
 
@@ -3096,10 +3408,172 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
               {/* Request Tab Contents */}
               <div className="flex-1 overflow-y-auto p-4">
-                {/* 1. Params Tab (URL Query 参数) */}
+                {/* 1. Params Tab (URL Path / Query 参数) */}
                 {requestTab === 'params' && (
                   <div className="space-y-4">
-                    {isApi3 ? (
+                    {isOpenApi ? (
+                      <>
+                        {openApiPartitions && openApiPartitions.pathFields.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                Path 路径参数
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                                自动替换 URL 模板中的 {'{param}'}
+                              </span>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                              <table className="w-full text-left text-xs">
+                                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
+                                  <tr>
+                                    <th className="py-2 px-3 w-44">参数名 (Path)</th>
+                                    <th className="py-2 px-3 w-64">参数值 (Value)</th>
+                                    <th className="py-2 px-3">说明 (Description)</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
+                                  {openApiPartitions.pathFields.map((field) => (
+                                    <tr key={field.name} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
+                                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                        {'{' + field.name + '}'}
+                                        <span className="text-rose-500 ml-1 font-bold">*</span>
+                                      </td>
+                                      <td className="py-1.5 px-3 min-w-[200px]">
+                                        {renderOpenApiParamInput(field)}
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
+                                        {field.help_text || field.label || '-'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-slate-700 dark:text-slate-300">
+                              Query 查询参数
+                            </span>
+                            <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                              修改后实时同步地址栏与 JSON Raw
+                            </span>
+                          </div>
+
+                          {(openApiPartitions && openApiPartitions.queryFields.length > 0) ||
+                          openApiAuthQueryParam ? (
+                            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                              <table className="w-full text-left text-xs">
+                                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
+                                  <tr>
+                                    <th className="py-2 px-3 w-44">参数名 (Key)</th>
+                                    <th className="py-2 px-3 w-64">参数值 (Value)</th>
+                                    <th className="py-2 px-3">说明 (Description)</th>
+                                    <th className="py-2 px-2 w-10"></th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
+                                  {openApiAuthQueryParam && (
+                                    <tr className="bg-slate-50/40 dark:bg-slate-850/40">
+                                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                        {openApiAuthQueryParam.key}
+                                        <span className="ml-1.5 text-[9px] px-1 py-0.2 rounded bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800">
+                                          鉴权
+                                        </span>
+                                      </td>
+                                      <td className="py-2 px-3 font-mono text-blue-600 dark:text-blue-400 truncate max-w-xs">
+                                        {openApiAuthQueryParam.value}
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
+                                        {openApiAuthQueryParam.desc}
+                                      </td>
+                                      <td className="py-2 px-2"></td>
+                                    </tr>
+                                  )}
+                                  {openApiPartitions?.queryFields.map((field) => {
+                                    const isPredefined = (activeApi?.fields || []).some(
+                                      (f) => f.name === field.name
+                                    )
+                                    return (
+                                      <tr
+                                        key={field.name}
+                                        className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60"
+                                      >
+                                        <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                          {field.name}
+                                          {field.required && (
+                                            <span className="text-rose-500 ml-1 font-bold">*</span>
+                                          )}
+                                        </td>
+                                        <td className="py-1.5 px-3 min-w-[200px]">
+                                          {renderOpenApiParamInput(field)}
+                                        </td>
+                                        <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
+                                          {field.help_text || field.label || '-'}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-center">
+                                          {!isPredefined && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleFieldChange(field.name, undefined)}
+                                              title="移除此自定义参数"
+                                              className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    )
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-slate-400 dark:text-slate-500 py-1">
+                              该接口在 OpenAPI 规范中未声明 URL Query 参数。
+                            </p>
+                          )}
+
+                          {canAddCustomQueryParam && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <Input
+                                value={newQueryKey}
+                                onChange={(e) => setNewQueryKey(e.target.value)}
+                                placeholder="新增 Query 参数名"
+                                className="h-7 w-40 text-xs font-mono bg-white dark:bg-slate-850 border-slate-200 dark:border-slate-750"
+                              />
+                              <Input
+                                value={newQueryValue}
+                                onChange={(e) => setNewQueryValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    handleAddCustomQueryParam()
+                                  }
+                                }}
+                                placeholder="参数值"
+                                className="h-7 flex-1 min-w-[160px] text-xs font-mono bg-white dark:bg-slate-850 border-slate-200 dark:border-slate-750"
+                              />
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={handleAddCustomQueryParam}
+                                disabled={!newQueryKey.trim()}
+                                className="h-7 px-2.5 text-xs gap-1 cursor-pointer"
+                              >
+                                <Plus className="h-3 w-3" />
+                                <span>添加 Query 参数</span>
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    ) : isApi3 ? (
                       <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/50 bg-blue-50/40 dark:bg-blue-950/20 p-4 space-y-3">
                         <div className="flex items-start gap-3">
                           <div className="p-1.5 rounded-lg bg-blue-100 dark:bg-blue-900/60 text-blue-600 dark:text-blue-400 mt-0.5 shrink-0">
@@ -3206,8 +3680,8 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                   <div>
                     {bodyMode === 'form' ? (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                        {effectiveFields && effectiveFields.length > 0 ? (
-                          effectiveFields.map((field) => {
+                        {bodyFormFields && bodyFormFields.length > 0 ? (
+                          bodyFormFields.map((field) => {
                             const category = getFieldTypeCategory(
                               field.type,
                               formData[field.name]
@@ -3395,22 +3869,57 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                             )
                           })
                         ) : (
-                          <div className="col-span-2 text-xs text-slate-400 dark:text-slate-500 italic py-2">
-                            当前接口无需独立表单参数，可切换至「JSON (Raw)」模式微调 Payload。
+                          <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 py-2">
+                            <span>
+                              {isOpenApi
+                                ? `当前 ${httpMethod} 接口无独立 JSON Body 参数定义${
+                                    openApiParamsCount > 0 ? '，请在「Params」配置 Path / Query 参数' : ''
+                                  }。`
+                                : '当前接口无需独立表单参数，可切换至「JSON (Raw)」模式微调 Payload。'}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              {isOpenApi && openApiParamsCount > 0 && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => handleSetRequestTab('params')}
+                                  className="h-7 text-xs cursor-pointer"
+                                >
+                                  前往 Params 配置参数 ({openApiParamsCount})
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => handleSetBodyMode('json')}
+                                className="h-7 text-xs cursor-pointer"
+                              >
+                                切换 JSON (Raw)
+                              </Button>
+                            </div>
                           </div>
                         )}
                       </div>
                     ) : (
-                      <JsonCodeEditor
-                        value={jsonText}
-                        onChange={handleJsonChange}
-                        error={jsonError}
-                        height="260px"
-                        minHeight="180px"
-                        placeholder="请输入请求 JSON 报文..."
-                        label="请求包体 (JSON RAW)"
-                        showLineNumbers={true}
-                      />
+                      <div className="space-y-2">
+                        {isOpenApi && (
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                            OpenAPI 模式下，键名匹配 Path / Query / Header 的字段将自动路由至对应 HTTP 位置，其余字段作为 JSON Body 发送。
+                          </p>
+                        )}
+                        <JsonCodeEditor
+                          value={jsonText}
+                          onChange={handleJsonChange}
+                          error={jsonError}
+                          height="260px"
+                          minHeight="180px"
+                          placeholder="请输入请求 JSON 报文..."
+                          label="请求包体 (JSON RAW)"
+                          showLineNumbers={true}
+                        />
+                      </div>
                     )}
                   </div>
                 )}
@@ -3418,62 +3927,140 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                 {/* 3. Headers Tab */}
                 {requestTab === 'headers' && (
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {isApi3
-                          ? '依据官方文档 (20459)，API 3.0 v3 签名的公共参数统一放置在 HTTP Headers 头部中，请求时由 TC3 签名引擎自动组装：'
-                          : '腾讯云 IM 服务端通信标准协议请求头：'}
-                      </p>
-                      {isApi3 && (
-                        <a
-                          href="https://cloud.tencent.com/document/api/267/20459"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 font-medium"
-                        >
-                          <span>官方公共参数文档 (20459)</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                          <tr>
-                            <th className="py-2 px-3 w-12 text-center">状态</th>
-                            <th className="py-2 px-3 w-44">Header 名 (Key)</th>
-                            <th className="py-2 px-3">Header 值 (Value)</th>
-                            <th className="py-2 px-3">说明 (Description)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                          {effectiveHeaders.map((h) => (
-                            <tr key={h.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
-                              <td className="py-2 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  checked={true}
-                                  readOnly
-                                  className={`rounded border-slate-300 dark:border-slate-600 focus:ring-0 cursor-not-allowed opacity-75 ${
-                                    isApi3 ? 'text-emerald-500' : 'text-orange-500'
-                                  }`}
-                                />
-                              </td>
-                              <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200">
-                                {h.key}
-                                {h.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
-                              </td>
-                              <td className="py-2 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs font-medium">
-                                {h.value}
-                              </td>
-                              <td className="py-2 px-3 text-slate-500 dark:text-slate-400 font-sans text-xs">
-                                {h.desc}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    {isOpenApi ? (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            当前环境：{activeOpenApiEnv?.name || '默认环境'}
+                            {activeOpenApiEnv?.auth_type && activeOpenApiEnv.auth_type !== 'none'
+                              ? ` · 鉴权方式：${activeOpenApiEnv.auth_type.toUpperCase()}（凭据由服务端 Vault 自动注入）`
+                              : ' · 无需鉴权'}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
+                              <tr>
+                                <th className="py-2 px-3 w-44">系统 / 鉴权请求头</th>
+                                <th className="py-2 px-3">值 / 来源</th>
+                                <th className="py-2 px-3">说明</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
+                              {effectiveHeaders.map((h) => (
+                                <tr key={h.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
+                                  <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200">
+                                    {h.key}
+                                    {h.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
+                                  </td>
+                                  <td className="py-2 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs font-medium">
+                                    {h.value}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-500 dark:text-slate-400 font-sans text-xs">
+                                    {h.desc}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {openApiPartitions && openApiPartitions.headerFields.length > 0 && (
+                          <div className="space-y-2 pt-1">
+                            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                              接口声明 Header 参数
+                            </span>
+                            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                              <table className="w-full text-left text-xs">
+                                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
+                                  <tr>
+                                    <th className="py-2 px-3 w-44">Header 名 (Key)</th>
+                                    <th className="py-2 px-3 w-64">Header 值 (Value)</th>
+                                    <th className="py-2 px-3">说明</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
+                                  {openApiPartitions.headerFields.map((field) => (
+                                    <tr key={field.name} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
+                                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                        {field.name}
+                                        {field.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
+                                      </td>
+                                      <td className="py-1.5 px-3 min-w-[200px]">
+                                        {renderOpenApiParamInput(field)}
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
+                                        {field.help_text || field.label || '-'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {isApi3
+                              ? '依据官方文档 (20459)，API 3.0 v3 签名的公共参数统一放置在 HTTP Headers 头部中，请求时由 TC3 签名引擎自动组装：'
+                              : '腾讯云 IM 服务端通信标准协议请求头：'}
+                          </p>
+                          {isApi3 && (
+                            <a
+                              href="https://cloud.tencent.com/document/api/267/20459"
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 font-medium"
+                            >
+                              <span>官方公共参数文档 (20459)</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
+                              <tr>
+                                <th className="py-2 px-3 w-12 text-center">状态</th>
+                                <th className="py-2 px-3 w-44">Header 名 (Key)</th>
+                                <th className="py-2 px-3">Header 值 (Value)</th>
+                                <th className="py-2 px-3">说明 (Description)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
+                              {effectiveHeaders.map((h) => (
+                                <tr key={h.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
+                                  <td className="py-2 px-3 text-center">
+                                    <input
+                                      type="checkbox"
+                                      checked={true}
+                                      readOnly
+                                      className={`rounded border-slate-300 dark:border-slate-600 focus:ring-0 cursor-not-allowed opacity-75 ${
+                                        isApi3 ? 'text-emerald-500' : 'text-orange-500'
+                                      }`}
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200">
+                                    {h.key}
+                                    {h.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
+                                  </td>
+                                  <td className="py-2 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs font-medium">
+                                    {h.value}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-500 dark:text-slate-400 font-sans text-xs">
+                                    {h.desc}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -3514,9 +4101,9 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                       </span>
 
                       {invokeResponse && (
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {/* 预览模式徽章 */}
-                          {invokeResponse.dry_run ? (
+                          {responseInfo.isDryRun ? (
                             <Badge className="font-mono text-[10px] px-2 py-0.5 bg-violet-50 text-violet-700 border border-violet-200 dark:bg-violet-600/30 dark:text-violet-300 dark:border-violet-500/50">
                               <Sparkles className="h-3 w-3 mr-1 text-violet-600 dark:text-violet-400" />
                               PREVIEW (DRY-RUN)
@@ -3525,25 +4112,33 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                             <Badge
                               variant="outline"
                               className={`font-mono text-[10px] px-2 py-0.5 font-bold shadow-2xs ${
-                                (invokeResponse.response?.Response && !invokeResponse.response?.Response?.Error) ||
-                                (invokeResponse.response?.ActionStatus === 'OK' && invokeResponse.response?.ErrorCode === 0)
+                                responseInfo.isOk
                                   ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-400'
                                   : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300'
                               }`}
                             >
-                              {(invokeResponse.response?.Response && !invokeResponse.response?.Response?.Error) ||
-                              (invokeResponse.response?.ActionStatus === 'OK' && invokeResponse.response?.ErrorCode === 0) ? (
+                              {responseInfo.isOk ? (
                                 <span className="flex items-center gap-1">
                                   <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                                  200 OK
+                                  {responseInfo.statusLabel}
                                 </span>
                               ) : (
                                 <span className="flex items-center gap-1">
                                   <AlertTriangle className="h-3 w-3 text-rose-600 dark:text-rose-400 shrink-0" />
-                                  FAIL ({invokeResponse.response?.Response?.Error?.Code || (invokeResponse.response?.ErrorCode !== undefined ? `Code: ${invokeResponse.response?.ErrorCode}` : `HTTP ${invokeResponse.status_code || 'ERR'}`)})
+                                  {responseInfo.statusLabel}
                                 </span>
                               )}
                             </Badge>
+                          )}
+
+                          {(responseInfo.envName || responseInfo.envTag) && (
+                            <span
+                              className="font-mono text-[10px] text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-850 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-750"
+                              title={responseInfo.executedUrl ? `请求地址: ${responseInfo.executedUrl}` : undefined}
+                            >
+                              {responseInfo.envTag ? `${responseInfo.envTag} · ` : ''}
+                              {responseInfo.envName || ''}
+                            </span>
                           )}
 
                           {invokeResponse.cost_ms !== undefined && (
@@ -3630,9 +4225,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                                         >
                                           {rec.dryRun
                                             ? 'PREVIEW'
-                                            : rec.isOk
-                                            ? '200 OK'
-                                            : `ERR ${rec.errorCode}`}
+                                            : rec.statusLabel || (rec.isOk ? '200 OK' : `ERR ${rec.errorCode}`)}
                                         </Badge>
                                       </div>
 
@@ -3680,6 +4273,23 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                         >
                           Pretty
                         </button>
+                        {(responseInfo.responseHeaders || responseTab === 'headers') && (
+                          <button
+                            onClick={() => handleSetResponseTab('headers')}
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-all cursor-pointer flex items-center gap-1 ${
+                              responseTab === 'headers'
+                                ? 'bg-white dark:bg-slate-750 text-slate-900 dark:text-white shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>Headers</span>
+                            {responseInfo.responseHeaders && (
+                              <span className="font-mono text-[9px] text-slate-400 dark:text-slate-500">
+                                {Object.keys(responseInfo.responseHeaders).length}
+                              </span>
+                            )}
+                          </button>
+                        )}
                         <button
                           onClick={() => handleSetResponseTab('sent')}
                           className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-all cursor-pointer ${
@@ -3716,11 +4326,21 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() =>
+                          onClick={() => {
+                            const targetData =
+                              responseTab === 'headers'
+                                ? responseInfo.responseHeaders || {}
+                                : responseTab === 'sent'
+                                ? invokeResponse.sent_payload || {}
+                                : responseTab === 'raw'
+                                ? invokeResponse.response || invokeResponse
+                                : responseInfo.prettyPayload ?? invokeResponse
                             handleCopy(
-                              JSON.stringify(invokeResponse.response || invokeResponse, null, 2)
+                              typeof targetData === 'string'
+                                ? targetData
+                                : JSON.stringify(targetData, null, 2)
                             )
-                          }
+                          }}
                           className="h-7 text-xs text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800 gap-1 cursor-pointer"
                         >
                           {copied ? (
@@ -3762,7 +4382,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                     )}
 
                     {/* 腾讯云 API 3.0 官方错误码智能诊断与排查指引 (基于 Doc 30427) */}
-                    {invokeResponse?.response?.Response?.Error && (
+                    {responseInfo.isTencentApi3Error && invokeResponse?.response?.Response?.Error && (
                       <div className="mb-3 shrink-0 rounded-xl bg-rose-50/90 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/70 p-3.5 text-xs text-rose-900 dark:text-rose-200 font-sans shadow-2xs space-y-1.5">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2 font-bold text-rose-900 dark:text-rose-200">
@@ -3787,15 +4407,69 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                       </div>
                     )}
 
+                    {/* OpenAPI 非 2xx/3xx HTTP 异常提示条 */}
+                    {isOpenApi && invokeResponse && !responseInfo.isDryRun && !responseInfo.isOk && (
+                      <div className="mb-3 shrink-0 rounded-xl bg-rose-50/90 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/70 p-3 text-xs text-rose-900 dark:text-rose-200 font-sans shadow-2xs flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-bold">
+                            OpenAPI 调用返回异常：{responseInfo.statusLabel}
+                          </div>
+                          {responseInfo.errorMessage && (
+                            <p className="text-[11px] text-rose-800/90 dark:text-rose-300/90 break-words">
+                              {responseInfo.errorMessage}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
                     {responseTab === 'pretty' && invokeResponse && (
                       <div className="flex-1 min-h-0 flex flex-col h-full">
                         <JsonCodeEditor
-                          value={JSON.stringify(invokeResponse.response || invokeResponse, null, 2)}
+                          value={
+                            typeof responseInfo.prettyPayload === 'string'
+                              ? responseInfo.prettyPayload
+                              : JSON.stringify(responseInfo.prettyPayload ?? invokeResponse, null, 2)
+                          }
                           readOnly={true}
                           showLineNumbers={true}
                           className="flex-1 h-full min-h-[160px]"
                           label="格式化应答 (Response Pretty)"
                         />
+                      </div>
+                    )}
+
+                    {responseTab === 'headers' && invokeResponse && (
+                      <div className="flex-1 min-h-0 overflow-auto">
+                        {responseInfo.responseHeaders ? (
+                          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold font-sans">
+                                <tr>
+                                  <th className="py-2 px-3 w-56">Response Header</th>
+                                  <th className="py-2 px-3">Value</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
+                                {Object.entries(responseInfo.responseHeaders).map(([k, v]) => (
+                                  <tr key={k} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
+                                    <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                      {k}
+                                    </td>
+                                    <td className="py-2 px-3 text-slate-600 dark:text-slate-300 break-all">
+                                      {v}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-400 dark:text-slate-500 py-6 text-center font-sans">
+                            当前响应无 HTTP Headers 数据。
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -3956,19 +4630,19 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
               {invokeResponse && (
                 <div className="flex items-center gap-2">
-                  {invokeResponse.dry_run ? (
+                  {responseInfo.isDryRun ? (
                     <Badge className="font-mono text-[9px] px-1.5 py-0 bg-violet-50 text-violet-700 border border-violet-200 dark:bg-violet-600/30 dark:text-violet-300 dark:border-violet-500/50">
                       PREVIEW
                     </Badge>
-                  ) : invokeResponse.response?.ActionStatus === 'OK' && invokeResponse.response?.ErrorCode === 0 ? (
+                  ) : responseInfo.isOk ? (
                     <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                       <CheckCircle2 className="h-3 w-3" />
-                      200 OK
+                      {responseInfo.statusLabel}
                     </span>
                   ) : (
                     <span className="text-[11px] font-mono font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
                       <AlertTriangle className="h-3 w-3" />
-                      FAIL ({invokeResponse.response?.ErrorCode ?? 'ERR'})
+                      {responseInfo.statusLabel}
                     </span>
                   )}
 

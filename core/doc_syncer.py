@@ -607,6 +607,95 @@ class DocSyncManager:
             })
 
         service_type = api_meta.get("service_type", "im") or "im"
+        if api_meta.get("protocol") == "openapi":
+            import re
+
+            http_method = str(api_meta.get("http_method") or "POST").strip().upper() or "POST"
+            raw_path = str(api_meta.get("path_template") or api_meta.get("command") or "/").strip()
+            if " " in raw_path and not raw_path.startswith("/"):
+                raw_path = raw_path.split(" ", 1)[1].strip()
+            if not raw_path.startswith("/"):
+                raw_path = "/" + raw_path
+            endpoint = str(api_meta.get("endpoint") or "").strip().rstrip("/")
+            param_locations = dict(api_meta.get("param_locations") or {})
+            template_vars = set(re.findall(r"\{([^{}]+)\}", raw_path))
+            bodyless_method = http_method in {"GET", "HEAD", "OPTIONS", "DELETE"}
+
+            url_params = []
+            seen_param_names: set[str] = set()
+            openapi_body_fields = []
+
+            for f in fields:
+                fname = f.get("name") or ""
+                loc = str(param_locations.get(fname) or "").lower()
+                if not loc:
+                    if fname in template_vars:
+                        loc = "path"
+                    elif bodyless_method:
+                        loc = "query"
+                    else:
+                        loc = "body"
+                if loc in {"path", "query", "header"}:
+                    seen_param_names.add(fname)
+                    req_tag = "必填" if (f.get("required") or loc == "path") else "选填"
+                    desc_text = f.get("help_text") or f.get("label") or ""
+                    url_params.append({
+                        "name": fname,
+                        "description": f"[{loc.upper()} · {req_tag}] {desc_text}".strip(),
+                    })
+                else:
+                    openapi_body_fields.append({
+                        "name": fname,
+                        "type": f.get("type", "string"),
+                        "required": "必填" if f.get("required") else "选填",
+                        "description": f.get("help_text") or f.get("label") or "",
+                    })
+
+            for tv in template_vars:
+                if tv not in seen_param_names:
+                    url_params.insert(0, {
+                        "name": tv,
+                        "description": f"[PATH · 必填] URL 路径参数 {{{tv}}}",
+                    })
+
+            openapi_req_examples = []
+            if sample_payload:
+                payload_str = json.dumps(sample_payload, ensure_ascii=False, indent=2)
+                openapi_req_examples.append({
+                    "title": "OpenAPI 请求示例",
+                    "content": payload_str,
+                    "clean_json": payload_str,
+                })
+
+            return {
+                "doc_id": doc_id or 0,
+                "api_id": api_id,
+                "title": name,
+                "doc_url": doc_url,
+                "sync_time": "OpenAPI Schema",
+                "status": "synced",
+                "source_mode": "openapi",
+                "overview": desc,
+                "rate_limit": "",
+                "request_url_sample": f"{http_method} {endpoint}{raw_path}".strip(),
+                "url_params": url_params,
+                "request_body_fields": openapi_body_fields,
+                "request_examples": openapi_req_examples,
+                "response_body_fields": [],
+                "response_examples": [],
+                "error_codes": [
+                    {"code": "200 / 201 / 204", "description": "HTTP 请求成功", "solution": "目标服务已正常返回结果"},
+                    {"code": "400", "description": "Bad Request（请求参数或格式错误）", "solution": "核对 Path / Query 参数与 JSON Body 字段类型"},
+                    {"code": "401 / 403", "description": "Unauthorized / Forbidden（鉴权失败或无权限）", "solution": "检查当前服务环境的鉴权配置（Bearer / API Key / Basic / Headers）"},
+                    {"code": "404", "description": "Not Found（接口路径或资源不存在）", "solution": "核对环境 Base URL、路径模板与 Path 参数取值"},
+                    {"code": "422", "description": "Unprocessable Entity（语义校验未通过）", "solution": "检查目标服务端返回体中的字段校验错误详情"},
+                    {"code": "429", "description": "Too Many Requests（触发目标服务限流）", "solution": "降低并发或稍后重试"},
+                    {"code": "500 / 502 / 504", "description": "服务端内部异常或网关超时", "solution": "查看目标服务日志或确认网络连通性"},
+                ],
+                "callbacks": [],
+                "notes": [],
+            }
+
         if service_type == "im":
             default_url_params = [
                 {"name": "sdkappid", "description": "创建应用时分配的 SDKAppID"},

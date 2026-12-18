@@ -32,6 +32,13 @@ import { Input } from '@/components/ui/input'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { ApiMeta, useApiStore, getCleanApiName } from '@/stores/apiStore'
 import { copyText } from '@/lib/clipboard'
+import {
+  getApiHttpMethod,
+  getMethodBadgeClasses,
+  resolveApiProtocol,
+  resolveOpenApiBaseUrl,
+  resolveOpenApiPathTemplate,
+} from '@/lib/workbench-protocol'
 
 export interface UrlParamItem {
   name: string
@@ -70,7 +77,7 @@ export interface StructuredDoc {
   doc_url: string
   sync_time: string | null
   status: 'synced' | 'not_synced' | 'error'
-  source_mode?: 'html' | 'api'
+  source_mode?: 'html' | 'api' | 'openapi'
   requested_mode?: 'auto' | 'html' | 'api'
   overview: string
   rate_limit?: string
@@ -141,7 +148,17 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
   onToggleExpand,
   isExpanded = false,
 }) => {
-  const { updateActiveTab, showToast } = useApiStore()
+  const { updateActiveTab, showToast, cloudServices } = useApiStore()
+  const currentService = useMemo(
+    () => cloudServices.find((s) => s.id === (api.service_type || 'im')) || null,
+    [cloudServices, api.service_type]
+  )
+  const apiProtocol = resolveApiProtocol(api, currentService)
+  const isOpenApi = apiProtocol === 'openapi'
+  const isApi3 = apiProtocol === 'api3'
+  const httpMethod = getApiHttpMethod(api)
+  const openApiBaseUrl = isOpenApi ? resolveOpenApiBaseUrl(api, currentService) : ''
+  const openApiPathTemplate = isOpenApi ? resolveOpenApiPathTemplate(api) : ''
 
   const [doc, setDoc] = useState<StructuredDoc | null>(null)
   const [isLoading, setIsLoading] = useState(true)
@@ -267,7 +284,9 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     setIsSyncingSingle(false)
     const controller = new AbortController()
     void fetchDoc(true, controller.signal)
-    void fetchSummary(controller.signal)
+    if (!isOpenApi) {
+      void fetchSummary(controller.signal)
+    }
     return () => {
       mountedRef.current = false
       syncEpochRef.current += 1
@@ -555,7 +574,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     return (
       <div className="flex flex-col items-center justify-center p-12 text-slate-400 space-y-3">
         <RefreshCw className="h-6 w-6 animate-spin text-blue-500" />
-        <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">正在载入官方结构化文档...</p>
+        <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">正在载入接口文档...</p>
       </div>
     )
   }
@@ -568,14 +587,27 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
       <div className="rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-2xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="font-mono text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 shrink-0">
-              POST
+            <span
+              className={`font-mono text-[9px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${getMethodBadgeClasses(
+                httpMethod,
+                'compact'
+              )}`}
+            >
+              {httpMethod}
             </span>
             <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 truncate">
               {getCleanApiName(doc?.title || api.name, api.command, api.action)}
             </h3>
 
-            {isSynced ? (
+            {isOpenApi ? (
+              <Badge
+                variant="outline"
+                className="bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800 text-[10px] gap-1 px-1.5 py-0 shrink-0"
+              >
+                <CheckCircle2 className="h-2.5 w-2.5" />
+                <span>OpenAPI 规范</span>
+              </Badge>
+            ) : isSynced ? (
               <div className="flex items-center gap-1.5 shrink-0">
                 <Badge
                   variant="outline"
@@ -587,9 +619,19 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
                 {doc?.source_mode && (
                   <span
                     className="text-[10px] font-mono font-medium px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700"
-                    title={doc.source_mode === 'html' ? '通过解析官方静态 HTML 网页获得' : '通过官方 getDocPageDetail 接口获得'}
+                    title={
+                      doc.source_mode === 'openapi'
+                        ? '通过导入的 OpenAPI 规范自动解析生成'
+                        : doc.source_mode === 'html'
+                        ? '通过解析官方静态 HTML 网页获得'
+                        : '通过官方 getDocPageDetail 接口获得'
+                    }
                   >
-                    {doc.source_mode === 'html' ? '网页 HTML' : '动态 API'}
+                    {doc.source_mode === 'openapi'
+                      ? 'OpenAPI'
+                      : doc.source_mode === 'html'
+                      ? '网页 HTML'
+                      : '动态 API'}
                   </span>
                 )}
               </div>
@@ -612,54 +654,58 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-medium text-xs transition-colors"
-                title="在新窗口打开腾讯云官网原生文档"
+                title={isOpenApi ? '在新窗口打开外部参考文档' : '在新窗口打开腾讯云官网原生文档'}
               >
-                <span>官方文档</span>
+                <span>{isOpenApi ? '外部文档' : '官方文档'}</span>
                 <ExternalLink className="h-3 w-3" />
               </a>
             )}
 
-            {/* 数据源模式选择器 */}
-            <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 h-7 text-xs">
-              <span className="text-slate-400 dark:text-slate-500 text-[10px]">模式:</span>
-              <select
-                value={syncMode}
-                onChange={(e) => setSyncMode(e.target.value as any)}
-                className="bg-transparent text-slate-700 dark:text-slate-200 font-medium text-xs outline-none cursor-pointer"
-                title="切换数据源模式：智能混合 / 静态网页抓取 / 动态接口"
-              >
-                <option value="auto" className="dark:bg-slate-800">智能混合</option>
-                <option value="html" className="dark:bg-slate-800">静态网页抓取</option>
-                <option value="api" className="dark:bg-slate-800">动态接口</option>
-              </select>
-            </div>
+            {!isOpenApi && (
+              <>
+                {/* 数据源模式选择器 */}
+                <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 h-7 text-xs">
+                  <span className="text-slate-400 dark:text-slate-500 text-[10px]">模式:</span>
+                  <select
+                    value={syncMode}
+                    onChange={(e) => setSyncMode(e.target.value as any)}
+                    className="bg-transparent text-slate-700 dark:text-slate-200 font-medium text-xs outline-none cursor-pointer"
+                    title="切换数据源模式：智能混合 / 静态网页抓取 / 动态接口"
+                  >
+                    <option value="auto" className="dark:bg-slate-800">智能混合</option>
+                    <option value="html" className="dark:bg-slate-800">静态网页抓取</option>
+                    <option value="api" className="dark:bg-slate-800">动态接口</option>
+                  </select>
+                </div>
 
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => handleSingleSync(syncMode)}
-              disabled={isSyncingSingle}
-              className="h-7 text-xs border-slate-200 dark:border-slate-750 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-600 dark:text-blue-400 gap-1.5 font-semibold cursor-pointer shadow-2xs"
-              title="根据所选模式重新抓取官方文档并结构化保存"
-            >
-              <RefreshCw className={`h-3 w-3 ${isSyncingSingle ? 'animate-spin' : ''}`} />
-              <span>{isSyncingSingle ? '同步中...' : '同步此文档'}</span>
-            </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleSingleSync(syncMode)}
+                  disabled={isSyncingSingle}
+                  className="h-7 text-xs border-slate-200 dark:border-slate-750 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-600 dark:text-blue-400 gap-1.5 font-semibold cursor-pointer shadow-2xs"
+                  title="根据所选模式重新抓取官方文档并结构化保存"
+                >
+                  <RefreshCw className={`h-3 w-3 ${isSyncingSingle ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingSingle ? '同步中...' : '同步此文档'}</span>
+                </Button>
 
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setShowBatchModal(true)
-                pollStatus()
-                fetchSummary()
-              }}
-              className="h-7 text-xs border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 gap-1.5 font-medium cursor-pointer shadow-2xs"
-              title="打开全量官方 API 文档批量同步面板"
-            >
-              <Layers className="h-3 w-3 text-blue-600 dark:text-blue-400" />
-              <span>批量同步</span>
-            </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setShowBatchModal(true)
+                    pollStatus()
+                    fetchSummary()
+                  }}
+                  className="h-7 text-xs border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 gap-1.5 font-medium cursor-pointer shadow-2xs"
+                  title="打开全量官方 API 文档批量同步面板"
+                >
+                  <Layers className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                  <span>批量同步</span>
+                </Button>
+              </>
+            )}
 
             {/* 放大阅读操作 */}
             <Button
@@ -684,10 +730,26 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
         {/* 基础接口调用说明 */}
         <div className="mt-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-y-1 gap-x-4 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
           <div>
-            接口协议: <span className="font-bold text-slate-700 dark:text-slate-300">HTTPS POST (JSON)</span>
+            接口协议:{' '}
+            <span className="font-bold text-slate-700 dark:text-slate-300">
+              {isOpenApi
+                ? `OpenAPI ${httpMethod}`
+                : isApi3
+                ? 'HTTPS POST (API 3.0 / TC3)'
+                : 'HTTPS POST (JSON)'}
+            </span>
           </div>
           <div>
-            请求路径: <span className="font-bold text-blue-600 dark:text-blue-400">{api.command.startsWith('v4/') ? api.command : `v4/${api.service_name}/${api.command}`}</span>
+            {isApi3 ? 'Action:' : '请求路径:'}{' '}
+            <span className="font-bold text-blue-600 dark:text-blue-400">
+              {isOpenApi
+                ? `${openApiBaseUrl}${openApiPathTemplate}`
+                : isApi3
+                ? api.action || api.command
+                : api.command.startsWith('v4/')
+                ? api.command
+                : `v4/${api.service_name}/${api.command}`}
+            </span>
           </div>
           {parsedRateLimit && (
             <div
@@ -950,7 +1012,9 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
               <Info className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
               <span>
-                {(api.service_type || 'im') === 'im'
+                {isOpenApi
+                  ? 'Path / Query / Header 参数说明'
+                  : apiProtocol === 'rest'
                   ? 'URL 查询参数说明 (URL Query Parameters)'
                   : '公共请求头与公共参数规范 (Common Headers & Params)'}
               </span>

@@ -39,6 +39,7 @@ import { useApiStore, ApiMeta, smartMatchApi, getCleanApiName } from '@/stores/a
 import { useHistoryStore } from '@/stores/historyStore'
 import { HistoryPanel } from '@/components/panels/HistoryPanel'
 import { downloadWithAuth } from '@/lib/auth'
+import { getApiHttpMethod, getMethodBadgeClasses } from '@/lib/workbench-protocol'
 
 const getPresetBadgeColor = (color: string) => {
   switch (color) {
@@ -566,8 +567,13 @@ export const BatchCenter: React.FC = () => {
                         }`}
                         title="点击展开可搜索的目标接口列表 (支持拼音、中文与英文 Action)"
                       >
-                        <span className="font-mono text-[9px] font-semibold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-750 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 shrink-0">
-                          POST
+                        <span
+                          className={`font-mono text-[9px] font-semibold px-1.5 py-0.2 rounded border shrink-0 ${getMethodBadgeClasses(
+                            getApiHttpMethod(selectedApi),
+                            'compact'
+                          )}`}
+                        >
+                          {getApiHttpMethod(selectedApi)}
                         </span>
 
                         {selectedApi && (() => {

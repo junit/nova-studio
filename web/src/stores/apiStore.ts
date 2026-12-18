@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { getServiceMeta } from '@/lib/defaults'
 import { readTcStorage, removeTcStorage, writeTcStorage } from '@/lib/storage'
 import { extractApiError } from '@/lib/http'
+import { classifyInvokeResponse, getDefaultRequestTab, resolveApiProtocol } from '@/lib/workbench-protocol'
 
 export interface ApiField {
   name: string
@@ -40,6 +41,7 @@ export interface ApiMeta {
   protocol?: string
   http_method?: string
   path_template?: string
+  param_locations?: Record<string, string>
   access_level?: string
   fields: ApiField[]
   sample_payload: Record<string, any>
@@ -122,7 +124,9 @@ export interface InvokeHistoryItem {
   timestamp: number
   isOk: boolean
   actionStatus: string
-  errorCode: number
+  errorCode: number | string
+  httpStatus?: number
+  statusLabel?: string
   costMs: number
   dryRun: boolean
   payload: Record<string, any>
@@ -139,7 +143,7 @@ export interface ApiTab {
   isModified: boolean
   requestTab: 'params' | 'body' | 'headers' | 'docs'
   bodyMode: 'form' | 'json'
-  responseTab: 'pretty' | 'sent' | 'curl' | 'raw'
+  responseTab: 'pretty' | 'headers' | 'sent' | 'curl' | 'raw'
   invokeResponse: any
   invokeHistory?: InvokeHistoryItem[]
   isInvoking: boolean
@@ -241,35 +245,57 @@ export function smartMatchApi(api: ApiMeta, query: string): boolean {
   const desc = (api.description || '').toLowerCase()
   const subcat = (api.subcategory || '').toLowerCase()
   const cat = (api.category || '').toLowerCase()
+  const pathTpl = (api.path_template || '').toLowerCase()
+  const method = (api.http_method || '').toLowerCase()
   const docId = String(api.doc_id || '')
 
   // 1. 引号精确子串匹配: 例如 "msgwithdraw"
   if (q.startsWith('"') && q.endsWith('"') && q.length > 2) {
     const raw = q.slice(1, -1)
-    return name.includes(raw) || cmd.includes(raw) || id.includes(raw) || docId === raw
+    return name.includes(raw) || cmd.includes(raw) || id.includes(raw) || pathTpl.includes(raw) || docId === raw
   }
 
   // 2. 精确全词或文档 ID 命中
-  if (cmd === q || id === q || name === q || subcat === q || cat === q || cmd.endsWith('/' + q) || docId === q) {
+  if (
+    cmd === q ||
+    id === q ||
+    name === q ||
+    subcat === q ||
+    cat === q ||
+    pathTpl === q ||
+    method === q ||
+    cmd.endsWith('/' + q) ||
+    docId === q
+  ) {
     return true
   }
 
   // 3. 连续子串匹配
-  if (cmd.includes(q) || name.includes(q) || id.includes(q) || subcat.includes(q) || cat.includes(q) || desc.includes(q) || docId.includes(q)) {
+  if (
+    cmd.includes(q) ||
+    name.includes(q) ||
+    id.includes(q) ||
+    pathTpl.includes(q) ||
+    method.includes(q) ||
+    subcat.includes(q) ||
+    cat.includes(q) ||
+    desc.includes(q) ||
+    docId.includes(q)
+  ) {
     return true
   }
 
   // 4. 多词分词匹配 (空格分隔各词均在语料库中出现)
   const tokens = q.split(/\s+/).filter(Boolean)
   if (tokens.length > 1) {
-    const corpus = `${name} ${cmd} ${id} ${desc} ${subcat} ${cat} ${docId}`
+    const corpus = `${name} ${cmd} ${id} ${pathTpl} ${method} ${desc} ${subcat} ${cat} ${docId}`
     if (tokens.every(token => corpus.includes(token))) {
       return true
     }
   }
 
   // 5. 缩写/模糊子序列匹配 (如 amw 匹配 admin_msgwithdraw, c2c 匹配 c2c_msg_withdraw)
-  if (isSubsequence(q, cmd) || isSubsequence(q, name) || isSubsequence(q, id)) {
+  if (isSubsequence(q, cmd) || isSubsequence(q, name) || isSubsequence(q, id) || isSubsequence(q, pathTpl)) {
     return true
   }
 
@@ -302,8 +328,12 @@ const SAMPLE_FIELD_EXTRACTORS: Record<string, SampleExtractor[]> = {
   Value: [(s) => s?.ExtensionList?.[0]?.Value],
 }
 
-function extractSampleFieldValue(sample: Record<string, any> | undefined, field: ApiField): any {
-  if (sample) {
+function extractSampleFieldValue(
+  sample: Record<string, any> | undefined,
+  field: ApiField,
+  isOpenApi: boolean
+): any {
+  if (!isOpenApi && sample) {
     const extractors = SAMPLE_FIELD_EXTRACTORS[field.name]
     if (extractors) {
       for (const extract of extractors) {
@@ -315,13 +345,14 @@ function extractSampleFieldValue(sample: Record<string, any> | undefined, field:
   return field.default !== undefined && field.default !== null ? field.default : undefined
 }
 
+  const isOpenApi = (api.protocol || '').toLowerCase() === 'openapi'
   // 针对有定义 fields 的接口，根据 fields 进行字段智能补全与映射
   if (api.fields && api.fields.length > 0) {
     for (const f of api.fields) {
       if (result[f.name] !== undefined) {
         continue
       }
-      const extracted = extractSampleFieldValue(api.sample_payload, f)
+      const extracted = extractSampleFieldValue(api.sample_payload, f, isOpenApi)
       if (extracted !== undefined) {
         result[f.name] = extracted
       }
@@ -385,7 +416,7 @@ interface PersistedTabDraft {
   isModified?: boolean
   requestTab?: 'params' | 'body' | 'headers' | 'docs'
   bodyMode?: 'form' | 'json'
-  responseTab?: 'pretty' | 'sent' | 'curl' | 'raw'
+  responseTab?: 'pretty' | 'headers' | 'sent' | 'curl' | 'raw'
 }
 
 interface PersistedTabsState {
@@ -461,7 +492,7 @@ function createTabFromApi(api: ApiMeta): ApiTab {
     jsonText: JSON.stringify(initialData, null, 2),
     jsonError: null,
     isModified: false,
-    requestTab: 'body',
+    requestTab: getDefaultRequestTab(api),
     bodyMode: 'form',
     responseTab: 'pretty',
     invokeResponse: lastHistory ? lastHistory.response : null,
@@ -752,10 +783,10 @@ export const useApiStore = create<ApiState>((set, get) => ({
   },
 
   getRecentApis: () => {
-    const { apis, recentApiIds } = get()
+    const { apis, recentApiIds, activeServiceId } = get()
     const list: ApiMeta[] = []
     for (const rid of recentApiIds) {
-      const a = apis.find((x) => x.api_id === rid)
+      const a = apis.find((x) => x.api_id === rid && (x.service_type || 'im') === activeServiceId)
       if (a && !list.some((item) => item.api_id === a.api_id)) {
         list.push(a)
       }
@@ -764,23 +795,27 @@ export const useApiStore = create<ApiState>((set, get) => ({
   },
 
   getFrequentApis: () => {
-    const { apis } = get()
+    const { apis, activeServiceId } = get()
+    const serviceApis = apis.filter((x) => (x.service_type || 'im') === activeServiceId)
     const counts = getApiCallCounts()
-    // 找出有实际调用记录且频次最高的接口
+    // 找出当前服务有实际调用记录且频次最高的接口
     const sortedByUsage = Object.entries(counts)
       .sort((a, b) => b[1] - a[1])
-      .map(([id]) => apis.find((x) => x.api_id === id))
+      .map(([id]) => serviceApis.find((x) => x.api_id === id))
       .filter((x): x is ApiMeta => Boolean(x))
 
-    // 结合官方核心常用高频接口
-    const coreApis = CORE_FREQUENT_API_IDS.map((id) =>
-      apis.find((x) => x.api_id === id)
-    ).filter((x): x is ApiMeta => Boolean(x))
+    // IM 服务结合官方核心常用高频接口，其余服务从当前服务接口列表补足
+    const fallbackApis =
+      activeServiceId === 'im'
+        ? CORE_FREQUENT_API_IDS.map((id) => serviceApis.find((x) => x.api_id === id)).filter(
+            (x): x is ApiMeta => Boolean(x)
+          )
+        : serviceApis
 
     // 合并去重并截取前 6 个
     const result: ApiMeta[] = []
     const seen = new Set<string>()
-    for (const a of [...sortedByUsage, ...coreApis]) {
+    for (const a of [...sortedByUsage, ...fallbackApis]) {
       if (!seen.has(a.api_id)) {
         seen.add(a.api_id)
         result.push(a)
@@ -1120,19 +1155,27 @@ export const useApiStore = create<ApiState>((set, get) => ({
         now.toTimeString().split(' ')[0] +
         '.' +
         String(now.getMilliseconds()).padStart(3, '0')
-      const isOk =
-        Boolean(data.dry_run) ||
-        (data.response?.ActionStatus === 'OK' &&
-          (data.response?.ErrorCode === 0 || data.response?.ErrorCode === undefined))
+      const { tabs, cloudServices, activeApi } = get()
+      const targetTab = tabs.find((t) => t.id === activeTabId || t.apiId === apiId)
+      const targetApi = targetTab?.api || (activeApi?.api_id === apiId ? activeApi : undefined)
+      const targetService = targetApi
+        ? cloudServices.find((s) => s.id === (targetApi.service_type || 'im'))
+        : undefined
+      const classified = classifyInvokeResponse(
+        data,
+        targetApi ? resolveApiProtocol(targetApi, targetService) : undefined
+      )
       const historyItem: InvokeHistoryItem = {
         id: Math.random().toString(36).substring(2, 9),
         timeStr,
         timestamp: Date.now(),
-        isOk,
+        isOk: classified.isOk,
         actionStatus: data.dry_run
           ? 'PREVIEW'
-          : data.response?.ActionStatus || (isOk ? 'OK' : 'FAIL'),
-        errorCode: data.response?.ErrorCode ?? (isOk ? 0 : -1),
+          : data.response?.ActionStatus || (classified.isOk ? 'OK' : 'FAIL'),
+        errorCode: classified.errorCode,
+        httpStatus: classified.httpStatus,
+        statusLabel: classified.statusLabel,
         costMs: data.cost_ms ?? 0,
         dryRun: Boolean(data.dry_run),
         payload: payload || {},
