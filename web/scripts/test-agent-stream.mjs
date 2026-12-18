@@ -19,8 +19,9 @@ const original = { id: 'original-answer', role: 'assistant', content: 'Original 
 
 async function mount(t, history = [original], network = {}) {
   const hooks = [], effects = [], layouts = [], calls = [], toasts = [], timers = new Map(), updatesAfterUnmount = []
-  const animationFrames = []
-  let cursor = 0, dirty = true, mounted = true, tree, timerId = 0, identity = 'synthetic-identity'
+  const animationFrames = new Map()
+  const resizeObservers = new Set()
+  let cursor = 0, dirty = true, mounted = true, tree, timerId = 0, frameId = 0, identity = 'synthetic-identity'
   function hook(kind, initialize) {
     const index = cursor++
     if (!hooks[index]) hooks[index] = { kind, ...initialize() }
@@ -79,7 +80,13 @@ async function mount(t, history = [original], network = {}) {
   }
   compiled.runInNewContext({
     exports, module: { exports }, AbortController, TextEncoder, TextDecoder, URL, URLSearchParams, FormData, confirm: () => true,
-    requestAnimationFrame: callback => animationFrames.push(callback),
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = new Set() }
+      observe(target) { this.targets.add(target); resizeObservers.add(this) }
+      disconnect() { this.targets.clear(); resizeObservers.delete(this) }
+    },
+    requestAnimationFrame: callback => { const id = ++frameId; animationFrames.set(id, callback); return id },
+    cancelAnimationFrame: id => { animationFrames.delete(id) },
     setTimeout: callback => timer(callback), clearTimeout: id => timers.delete(id),
     setInterval: callback => timer(callback, true), clearInterval: id => timers.delete(id),
     document: { addEventListener() {}, removeEventListener() {}, querySelector: () => null },
@@ -132,7 +139,10 @@ async function mount(t, history = [original], network = {}) {
     for (let iteration = 0; iteration < 3; iteration++) {
       await nextTurn()
       render()
-      for (const callback of animationFrames.splice(0)) callback()
+      for (const [id, callback] of [...animationFrames.entries()]) {
+        animationFrames.delete(id)
+        callback()
+      }
     }
     render()
   }
@@ -166,7 +176,10 @@ async function mount(t, history = [original], network = {}) {
       querySelectorAll: () => [message],
       contains: node => node === message,
     }
-    viewport().props.ref.current = container
+    const vp = viewport()
+    vp.props.ref.current = container
+    const contentNode = [vp.props.children].flat(Infinity).find(c => c && typeof c === 'object' && c.props?.ref)
+    if (contentNode) contentNode.props.ref.current = { nodeType: 1 }
     return {
       container,
       scrollTo(top) { container.scrollTop = top; viewport().props.onScroll(); render() },
@@ -202,9 +215,15 @@ async function mount(t, history = [original], network = {}) {
     for (const slot of hooks) if (slot.kind === 'effect') slot.cleanup?.()
     mounted = false
   }
+  function triggerResize() {
+    for (const observer of [...resizeObservers]) {
+      observer.callback([...observer.targets].map(target => ({ target })))
+    }
+    render()
+  }
   t.after(unmount)
   render(); await flush()
-  return { calls, toasts, flush, render, elements, button, content, messageViewport, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
+  return { calls, toasts, flush, render, elements, button, content, messageViewport, triggerResize, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
     identity: value => { identity = value },
     runs: () => elements().filter(element => element.type === 'AgentExecutionRun').map(element => element.props.run),
   }
@@ -758,6 +777,45 @@ test('the composer cannot answer a question while history deletion is pending', 
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
   panel.send('A reply during history deletion')
   assert.equal(panel.calls.some(call => call.url.includes('/questions/')), false)
+})
+
+test('async content expansion keeps chat pinned to bottom until user scrolls up', async t => {
+  const panel = await mount(t, [original], {
+    defer: url => url.endsWith('/history?limit=30'),
+  })
+  let height = 1000
+  const viewport = panel.messageViewport(() => height)
+  const historyCall = panel.calls.find(call => call.url.endsWith('/history?limit=30'))
+  historyCall.respond({ history: [original], total: 1, has_more: false })
+  await panel.flush()
+
+  assert.equal(viewport.container.scrollTop, 600)
+  const hasJumpBtn = () => panel.elements().some(element => element.type === 'button'
+    && panel.elements(element).some(child => child.props.children === '发现新内容，点击直达最新'))
+  assert.equal(hasJumpBtn(), false)
+
+  // Lazy chart/image expands scrollHeight after initial load: should stay pinned to bottom.
+  height = 2400
+  panel.triggerResize()
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 2000)
+  assert.equal(hasJumpBtn(), false)
+
+  // Once the user scrolls up manually, further expansion must not yank them back down.
+  viewport.wheel(-80)
+  viewport.scrollTo(1200)
+  height = 2800
+  panel.triggerResize()
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 1200)
+  assert.equal(hasJumpBtn(), true)
+
+  const jumpBtn = panel.elements().find(element => element.type === 'button'
+    && panel.elements(element).some(child => child.props.children === '发现新内容，点击直达最新'))
+  jumpBtn.props.onClick()
+  await panel.flush()
+  assert.equal(viewport.container.scrollTop, 2400)
+  assert.equal(hasJumpBtn(), false)
 })
 
 test('scrolling near the top loads one earlier page and preserves the reading position', async t => {
@@ -1362,18 +1420,29 @@ test('top bar quick mode switcher updates service_scope immediately without open
   panel.switchBot('Synthetic Beta')
   await panel.flush()
 
-  const switcher = panel.elements().find(el => el.type === 'select' && el.props['aria-label'] === '即时切换能力模式')
-  assert.ok(switcher, 'Header quick mode switcher must render for editable bots')
-  assert.equal(switcher.props.value, 'all')
+  const findTrigger = () => panel.elements().find(el => el.type === 'button' && el.props['aria-label'] === '即时切换能力模式')
+  const trigger = findTrigger()
+  assert.ok(trigger, 'Header quick mode switcher must render for editable bots')
+  assert.equal(trigger.props['data-service-scope'], 'all')
+  assert.equal(trigger.props['aria-expanded'], false)
+
+  let triggerStopped = false
+  trigger.props.onClick({ stopPropagation: () => { triggerStopped = true } })
+  panel.render()
+  assert.equal(triggerStopped, true, 'Opening mode menu must call stopPropagation')
+  assert.equal(findTrigger().props['aria-expanded'], true)
+
+  const noneOption = panel.elements().find(el => el.type === 'button' && el.props['data-scope-option'] === 'none')
+  assert.ok(noneOption, 'Custom popover must render 轻量对话 option')
 
   let stopped = false
-  const switchPromise = switcher.props.onChange({
-    target: { value: 'none' },
+  noneOption.props.onClick({
     stopPropagation: () => { stopped = true },
   })
   panel.render()
 
   assert.equal(stopped, true, 'Switching mode must call stopPropagation so it does not toggle drawer')
+  assert.equal(findTrigger().props['aria-expanded'], false)
   const putCall = panel.calls.findLast(call => call.url === '/api/agent/bots/beta' && call.method === 'PUT')
   assert.ok(putCall)
   assert.equal(JSON.parse(putCall.options.body).service_scope, 'none')
@@ -1395,11 +1464,10 @@ test('top bar quick mode switcher updates service_scope immediately without open
       },
     },
   })
-  await switchPromise
   await panel.flush()
 
-  const updatedSwitcher = panel.elements().find(el => el.type === 'select' && el.props['aria-label'] === '即时切换能力模式')
-  assert.equal(updatedSwitcher.props.value, 'none')
+  const updatedSwitcher = findTrigger()
+  assert.equal(updatedSwitcher.props['data-service-scope'], 'none')
   assert.ok(!panel.content().some(text => String(text).includes('支持自然语言协同')),
     'Lightweight mode should hide the multi-agent delegation badge in header')
   assert.ok(panel.toasts.some(item => String(item.message).includes('轻量对话模式')))

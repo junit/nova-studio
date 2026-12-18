@@ -49,6 +49,7 @@ def build_openapi_network_policy(
     deduped = list(dict.fromkeys(_normalize_origin_str(item) for item in approved))
     return NetworkPolicy(
         approved_origins=deduped,
+        allow_proxy_fake_ip=bool(deployment_vals.get("allow_proxy_fake_ip", False)),
         scope=active_scope,
         database_path=db_path,
     )

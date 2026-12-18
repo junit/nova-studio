@@ -5,9 +5,16 @@ export const lazyComponent = (loader: () => Promise<{ default: React.ComponentTy
   return (() => null) as React.ComponentType<any>
 }
 
-export const LazyBoundary = ({ children }: { children: React.ReactNode }) => {
-  if (typeof React.Suspense === 'function') {
-    return React.createElement(React.Suspense, { fallback: null }, children)
+export const LazyBoundary = ({
+  children,
+  fallback = null,
+}: {
+  children: React.ReactNode
+  fallback?: React.ReactNode
+}) => {
+  // React.Suspense is a Symbol (Symbol.for('react.suspense')), not a function.
+  if (React.Suspense) {
+    return React.createElement(React.Suspense, { fallback }, children)
   }
-  return <>{children}</>
+  return React.createElement(React.Fragment, null, children)
 }

@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -39,8 +40,10 @@ export function useAgentHistoryScroll({
   setTotalHistoryCount,
 }: UseAgentHistoryScrollOptions) {
   const messagesContainerRef = useRef<HTMLDivElement>(null)
+  const messagesContentRef = useRef<HTMLDivElement>(null)
   const userScrolledUpRef = useRef(false)
   const isProgrammaticScrollRef = useRef(false)
+  const programmaticScrollRafRef = useRef<number | null>(null)
   const lastScrollTopRef = useRef(0)
   const earlierHistoryRequestRef = useRef<AbortController | null>(null)
   const historyAnchorRef = useRef<{
@@ -62,10 +65,22 @@ export function useAgentHistoryScroll({
     isProgrammaticScrollRef.current = true
     container.scrollTop = top
     lastScrollTopRef.current = container.scrollTop
-    requestAnimationFrame(() => {
+    if (programmaticScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(programmaticScrollRafRef.current)
+    }
+    programmaticScrollRafRef.current = requestAnimationFrame(() => {
+      programmaticScrollRafRef.current = null
       isProgrammaticScrollRef.current = false
     })
   }
+
+  useEffect(() => {
+    return () => {
+      if (programmaticScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(programmaticScrollRafRef.current)
+      }
+    }
+  }, [])
 
   const loadEarlierHistory = async () => {
     const firstMessageId = messages[0]?.id
@@ -169,7 +184,7 @@ export function useAgentHistoryScroll({
       userScrolledUpRef.current = false
     }
 
-    if (distanceFromBottom > 160) {
+    if (userScrolledUpRef.current && distanceFromBottom > 160) {
       setShowScrollBottom(true)
     } else if (distanceFromBottom <= 50) {
       setShowScrollBottom(false)
@@ -185,6 +200,32 @@ export function useAgentHistoryScroll({
     if (container) setScrollTop(container, container.scrollHeight)
   }
 
+  const pinToBottomIfFollowing = () => {
+    if (userScrolledUpRef.current || historyAnchorRef.current) return
+    setShowScrollBottom(false)
+    const container = messagesContainerRef.current
+    if (container) setScrollTop(container, container.scrollHeight)
+  }
+
+  useLayoutEffect(() => {
+    userScrolledUpRef.current = false
+    lastScrollTopRef.current = 0
+    setShowScrollBottom(false)
+  }, [activeBotId])
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const container = messagesContainerRef.current
+    const content = messagesContentRef.current
+    if (!container && !content) return
+    const observer = new ResizeObserver(() => {
+      pinToBottomIfFollowing()
+    })
+    if (content) observer.observe(content)
+    if (container) observer.observe(container)
+    return () => observer.disconnect()
+  }, [activeBotId, messages.length === 0])
+
   useLayoutEffect(() => {
     const container = messagesContainerRef.current
     const anchor = historyAnchorRef.current
@@ -199,6 +240,7 @@ export function useAgentHistoryScroll({
 
   return {
     messagesContainerRef,
+    messagesContentRef,
     userScrolledUpRef,
     showScrollBottom,
     setShowScrollBottom,
@@ -208,5 +250,6 @@ export function useAgentHistoryScroll({
     handleScroll,
     handleWheel,
     scrollToBottom,
+    pinToBottomIfFollowing,
   }
 }

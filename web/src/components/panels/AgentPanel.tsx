@@ -37,8 +37,12 @@ import {
   Menu,
   Blocks,
   MessageCircleQuestion,
+  MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
+  ChevronDown,
+  Layers,
+  Plug,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -58,9 +62,12 @@ import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMen
 import { AgentChatMessages } from './agent/AgentChatMessages'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
 import { AgentAutomationDialog } from './agent/AgentAutomationDialog'
+import { AgentHistorySearchDialog } from './agent/AgentHistorySearchDialog'
+import type { ScriptSkillDraft, SkillSecurityScanReport } from './agent/SkillSecurityReportView'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { findPendingQuestion } from '@/lib/agent-questions'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import { dialogStyles } from '@/components/common/dialogStyles'
 import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
@@ -434,6 +441,7 @@ export const AgentPanel: React.FC = () => {
 
   const {
     messagesContainerRef,
+    messagesContentRef,
     userScrolledUpRef,
     showScrollBottom,
     setShowScrollBottom,
@@ -443,6 +451,7 @@ export const AgentPanel: React.FC = () => {
     handleScroll,
     handleWheel,
     scrollToBottom,
+    pinToBottomIfFollowing,
   } = useAgentHistoryScroll({
     activeBotId,
     messages,
@@ -514,19 +523,64 @@ export const AgentPanel: React.FC = () => {
 
   const [isSavingBasePrompt, setIsSavingBasePrompt] = useState<boolean>(false)
 
-  // 顶部「更多」菜单与报告导出状态
+  // 顶部「更多」菜单、能力模式切换器与报告导出状态
   const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false)
+  const [showModeMenu, setShowModeMenu] = useState<boolean>(false)
   const [showAutomationsDialog, setShowAutomationsDialog] = useState<boolean>(false)
+  const [showHistorySearchDialog, setShowHistorySearchDialog] = useState<boolean>(false)
   const moreMenuRef = useRef<HTMLDivElement>(null)
+  const modeMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const onSearchShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        const target = e.target as HTMLElement | null
+        const tag = target?.tagName
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target?.isContentEditable ||
+          document.querySelector('dialog[open]')
+        ) {
+          return
+        }
+        if (activeBotId) {
+          e.preventDefault()
+          setShowMoreMenu(false)
+          setShowHistorySearchDialog(true)
+        }
+      }
+    }
+    window.addEventListener('keydown', onSearchShortcut)
+    return () => window.removeEventListener('keydown', onSearchShortcut)
+  }, [activeBotId])
+
+  useEffect(() => {
+    setShowModeMenu(false)
+  }, [activeBotId])
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
         setShowMoreMenu(false)
       }
+      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
+        setShowModeMenu(false)
+      }
+    }
+    const handleMenuEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMoreMenu(false)
+        setShowModeMenu(false)
+      }
     }
     document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
+    window.addEventListener('keydown', handleMenuEscape)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      window.removeEventListener('keydown', handleMenuEscape)
+    }
   }, [])
 
   const [isExporting, setIsExporting] = useState<boolean>(false)
@@ -596,10 +650,25 @@ export const AgentPanel: React.FC = () => {
   const [isSkillModalOpen, setIsSkillModalOpen] = useState<boolean>(false)
   const [inspectingSkill, setInspectingSkill] = useState<ScriptSkillItem | null>(null)
 
+  useEffect(() => {
+    if (!isSkillModalOpen) return
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsSkillModalOpen(false)
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [isSkillModalOpen])
+
   // 沉淀技能弹窗
   const [isSaveSkillModalOpen, setIsSaveSkillModalOpen] = useState<boolean>(false)
   const [extensionDialog, setExtensionDialog] = useState<{ connectionId?: string; packageId?: string; tab?: 'skill_package' | 'mcp'; draft?: { markdown: string; files: Record<string, string> } } | null>(null)
   const [editingScriptSkill, setEditingScriptSkill] = useState<ScriptSkillItem | null>(null)
+  const [distillingMessageId, setDistillingMessageId] = useState<string | null>(null)
+  const [skillDraftPayload, setSkillDraftPayload] = useState<{
+    draft: ScriptSkillDraft
+    securityScan: SkillSecurityScanReport | null
+    astError: string | null
+  } | null>(null)
   const [deletingScriptSkill, setDeletingScriptSkill] = useState<string | null>(null)
   const [deletingScriptBusy, setDeletingScriptBusy] = useState(false)
   const [deletingGuidelineId, setDeletingGuidelineId] = useState<string | null>(null)
@@ -1005,6 +1074,8 @@ export const AgentPanel: React.FC = () => {
     invalidateHistoryRequests,
     userScrolledUpRef,
     messagesContainerRef,
+    scrollToBottom,
+    pinToBottomIfFollowing,
     revokeDetachedPreviewUrls,
     setShowScrollBottom,
     setHasMoreHistory,
@@ -1569,6 +1640,54 @@ export const AgentPanel: React.FC = () => {
     } catch (cause) { if (isCurrentBotRequest(botId, at)) showToast({ type: 'error', message: cause instanceof Error ? cause.message : '无法生成草稿' }) }
   }
 
+  const handleDistillSkill = async (msg: ChatMessage) => {
+    if (!activeBotId || distillingMessageId) return
+    const botAtStart = activeBotId
+    const epochAtStart = botRequestEpochRef.current
+    const idx = messages.findIndex((item) => item.id === msg.id)
+    let pairedUserPrompt = ''
+    if (idx > 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (messages[i].role === 'user' && messages[i].content.trim()) {
+          pairedUserPrompt = messages[i].content.trim()
+          break
+        }
+      }
+    }
+    setDistillingMessageId(msg.id)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botAtStart)}/script-skills/distill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_prompt: pairedUserPrompt,
+          assistant_content: msg.content || '',
+          code_blocks: (msg.codeBlocks || []).map((b) => ({
+            step: b.step,
+            code: b.code,
+            status: b.status || null,
+          })),
+        }),
+      })
+      const data = await resp.json()
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '提炼技能草案失败')
+      }
+      if (!isCurrentBotRequest(botAtStart, epochAtStart)) return
+      setEditingScriptSkill(null)
+      setSkillDraftPayload({
+        draft: data.draft as ScriptSkillDraft,
+        securityScan: (data.security_scan || null) as SkillSecurityScanReport | null,
+        astError: typeof data.ast_error === 'string' ? data.ast_error : null,
+      })
+      setIsSaveSkillModalOpen(true)
+    } catch (err: any) {
+      showToast({ type: 'error', message: err?.message || '提炼脚本技能草案失败' })
+    } finally {
+      setDistillingMessageId((curr) => (curr === msg.id ? null : curr))
+    }
+  }
+
   const copyToClipboard = async (text: string, id: string) => {
     const at = copyEpoch.current
     clearTimeout(copyTimer.current)
@@ -1906,7 +2025,7 @@ export const AgentPanel: React.FC = () => {
       {/* 2. 中间主区域：会话沙箱与代码执行 */}
       <section className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
         {/* 会话顶部状态栏 */}
-        <div className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-3 sm:px-4 flex items-center justify-between backdrop-blur-sm z-10 shrink-0 min-w-0">
+        <div className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-3 sm:px-4 flex items-center justify-between backdrop-blur-sm z-20 shrink-0 min-w-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             {isMobile && (
               <button
@@ -1920,7 +2039,7 @@ export const AgentPanel: React.FC = () => {
             )}
             <div
               onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-              className="flex items-center gap-2 min-w-0 cursor-pointer group hover:opacity-85 transition-opacity"
+              className="flex items-center gap-2 min-w-0 cursor-pointer group"
               title="点击打开设置与智能体详情"
             >
               {isLoadingBots && !activeBot ? (
@@ -1949,39 +2068,186 @@ export const AgentPanel: React.FC = () => {
                             专属域 · {getServiceMeta(availableServices, (activeBot?.service_scope || 'all').toLowerCase()).shortName}
                           </Badge>
                         )
-                      ) : activeBot ? (
-                        <select
-                          aria-label="即时切换能力模式"
-                          value={(activeBot.service_scope || 'all').toLowerCase()}
-                          disabled={isSwitchingScope || activeBot?.permissions?.can_edit_definition === false}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => {
-                            e.stopPropagation()
-                            void handleQuickSwitchServiceScope(e.target.value)
-                          }}
-                          title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
-                          className={`h-5 text-[10px] font-medium rounded-md px-1.5 border cursor-pointer shrink-0 transition-colors focus:outline-hidden ${
-                            (activeBot.service_scope || 'all').toLowerCase() === 'none'
-                              ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                              : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                          } disabled:opacity-50`}
-                        >
-                          <option value="none">💬 轻量对话</option>
-                          <option value="all">☁️ 全量业务</option>
-                          {availableServices.map((svc) => (
-                            <option key={svc.id} value={svc.id.toLowerCase()}>
-                              {svc.protocol === 'openapi' ? '🔌' : '☁️'} 仅 {svc.shortName || svc.name} ({svc.id})
-                            </option>
-                          ))}
-                          {activeBot.service_scope &&
-                            !['none', 'all'].includes(activeBot.service_scope.toLowerCase()) &&
-                            !availableServices.some((s) => s.id.toLowerCase() === activeBot.service_scope.toLowerCase()) && (
-                              <option value={activeBot.service_scope.toLowerCase()}>
-                                🔌 仅 {activeBot.service_scope}
-                              </option>
+                      ) : activeBot ? (() => {
+                        const currentScope = (activeBot.service_scope || 'all').toLowerCase()
+                        const isModeReadonly = isSwitchingScope || activeBot?.permissions?.can_edit_definition === false
+                        const matchedSvc = availableServices.find((s) => s.id.toLowerCase() === currentScope)
+                        const triggerTone = currentScope === 'none'
+                          ? 'bg-emerald-50/90 hover:bg-emerald-100/80 dark:bg-emerald-950/60 dark:hover:bg-emerald-950/90 text-emerald-700 dark:text-emerald-300 border-emerald-200/90 dark:border-emerald-800/80'
+                          : currentScope === 'all'
+                          ? 'bg-blue-50/90 hover:bg-blue-100/80 dark:bg-blue-950/60 dark:hover:bg-blue-950/90 text-blue-700 dark:text-blue-300 border-blue-200/90 dark:border-blue-800/80'
+                          : 'bg-indigo-50/90 hover:bg-indigo-100/80 dark:bg-indigo-950/60 dark:hover:bg-indigo-950/90 text-indigo-700 dark:text-indigo-300 border-indigo-200/90 dark:border-indigo-800/80'
+                        const activeLabel = currentScope === 'none'
+                          ? '轻量对话'
+                          : currentScope === 'all'
+                          ? '全量业务'
+                          : `仅 ${matchedSvc?.shortName || matchedSvc?.name || activeBot.service_scope}`
+                        const selectScope = (nextScope: string, event: React.MouseEvent) => {
+                          event.stopPropagation()
+                          setShowModeMenu(false)
+                          if (nextScope !== currentScope) {
+                            void handleQuickSwitchServiceScope(nextScope)
+                          }
+                        }
+
+                        return (
+                          <div
+                            className="relative shrink-0"
+                            ref={modeMenuRef}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              aria-label="即时切换能力模式"
+                              aria-haspopup="listbox"
+                              aria-expanded={showModeMenu}
+                              data-service-scope={currentScope}
+                              disabled={isModeReadonly}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setShowMoreMenu(false)
+                                setShowModeMenu((prev) => !prev)
+                              }}
+                              title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
+                              className={`inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${triggerTone}`}
+                            >
+                              {currentScope === 'none' ? (
+                                <MessageSquare className="h-3 w-3 shrink-0" />
+                              ) : currentScope === 'all' ? (
+                                <Layers className="h-3 w-3 shrink-0" />
+                              ) : matchedSvc?.protocol === 'openapi' ? (
+                                <Plug className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <Server className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>{activeLabel}</span>
+                              {isSwitchingScope ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin opacity-70" />
+                              ) : (
+                                <ChevronDown className={`h-3 w-3 shrink-0 opacity-65 transition-transform duration-150 ${showModeMenu ? 'rotate-180' : ''}`} />
+                              )}
+                            </button>
+
+                            {showModeMenu && (
+                              <div
+                                role="listbox"
+                                aria-label="能力模式选项"
+                                className="absolute left-0 top-full mt-1.5 w-64 max-h-80 overflow-y-auto bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-0.5 animate-in fade-in duration-100"
+                              >
+                                <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  通用运行模式
+                                </div>
+
+                                <button
+                                  type="button"
+                                  role="option"
+                                  aria-selected={currentScope === 'none'}
+                                  data-scope-option="none"
+                                  onClick={(e) => selectScope('none', e)}
+                                  className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
+                                    currentScope === 'none'
+                                      ? 'bg-emerald-50/80 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200'
+                                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                  }`}
+                                >
+                                  <span className="h-6 w-6 rounded-md bg-emerald-100/90 dark:bg-emerald-900/60 text-emerald-600 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                                    <MessageSquare className="h-3.5 w-3.5" />
+                                  </span>
+                                  <div className="flex-1 min-w-0">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">轻量对话</div>
+                                    <div className="text-[10px] text-slate-400 truncate">纯自然沟通、长期记忆与文档知识库</div>
+                                  </div>
+                                  {currentScope === 'none' && <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  role="option"
+                                  aria-selected={currentScope === 'all'}
+                                  data-scope-option="all"
+                                  onClick={(e) => selectScope('all', e)}
+                                  className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
+                                    currentScope === 'all'
+                                      ? 'bg-blue-50/80 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200'
+                                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                  }`}
+                                >
+                                  <span className="h-6 w-6 rounded-md bg-blue-100/90 dark:bg-blue-900/60 text-blue-600 dark:text-blue-300 flex items-center justify-center shrink-0">
+                                    <Layers className="h-3.5 w-3.5" />
+                                  </span>
+                                  <div className="flex-1 min-w-0">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">全量业务</div>
+                                    <div className="text-[10px] text-slate-400 truncate">挂载全部业务接口与 Python 代码沙箱</div>
+                                  </div>
+                                  {currentScope === 'all' && <Check className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
+                                </button>
+
+                                {(availableServices.length > 0 || (activeBot.service_scope && !['none', 'all'].includes(currentScope) && !matchedSvc)) && (
+                                  <>
+                                    <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
+                                    <div className="px-2 pt-0.5 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                                      指定单一业务域
+                                    </div>
+                                    {availableServices.map((svc) => {
+                                      const svcId = svc.id.toLowerCase()
+                                      const isSelected = currentScope === svcId
+                                      return (
+                                        <button
+                                          key={svc.id}
+                                          type="button"
+                                          role="option"
+                                          aria-selected={isSelected}
+                                          data-scope-option={svcId}
+                                          onClick={(e) => selectScope(svcId, e)}
+                                          className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
+                                            isSelected
+                                              ? 'bg-indigo-50/80 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200'
+                                              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                          }`}
+                                        >
+                                          <span className="h-6 w-6 rounded-md bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
+                                            {svc.protocol === 'openapi' ? <Plug className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
+                                          </span>
+                                          <div className="flex-1 min-w-0">
+                                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                              仅 {svc.shortName || svc.name}
+                                            </div>
+                                            <div className="text-[10px] text-slate-400 truncate">
+                                              {svc.id} · {svc.protocol === 'openapi' ? 'OpenAPI' : '腾讯云'}
+                                            </div>
+                                          </div>
+                                          {isSelected && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />}
+                                        </button>
+                                      )
+                                    })}
+                                    {activeBot.service_scope && !['none', 'all'].includes(currentScope) && !matchedSvc && (
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        aria-selected={true}
+                                        data-scope-option={currentScope}
+                                        onClick={(e) => selectScope(currentScope, e)}
+                                        className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors bg-indigo-50/80 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200"
+                                      >
+                                        <span className="h-6 w-6 rounded-md bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
+                                          <Plug className="h-3.5 w-3.5" />
+                                        </span>
+                                        <div className="flex-1 min-w-0">
+                                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                            仅 {activeBot.service_scope}
+                                          </div>
+                                          <div className="text-[10px] text-slate-400 truncate">{currentScope}</div>
+                                        </div>
+                                        <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
                             )}
-                        </select>
-                      ) : null}
+                          </div>
+                        )
+                      })() : null}
                       {(activeBot?.service_scope || 'all').toLowerCase() !== 'none' &&
                         activeBot?.runtime_profile?.delegation_enabled !== false && (
                           <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
@@ -2127,6 +2393,26 @@ export const AgentPanel: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setShowMoreMenu(false)
+                        setShowHistorySearchDialog(true)
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                    >
+                      <Search className="h-4 w-4 text-emerald-500 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">历史会话检索</span>
+                          <span className="font-mono text-[10px] text-slate-400">⌘K</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate">跨话题搜索过往排障与结论</div>
+                      </div>
+                    </button>
+                  )}
+
+                  {activeBotId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false)
                         setShowAutomationsDialog(true)
                       }}
                       className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
@@ -2189,9 +2475,10 @@ export const AgentPanel: React.FC = () => {
           ref={messagesContainerRef}
           onScroll={handleScroll}
           onWheel={handleWheel}
-          className="flex-1 overflow-y-auto overflow-x-hidden px-2.5 sm:px-4 py-4 sm:py-5 space-y-6 relative min-w-0"
+          className="flex-1 overflow-y-auto overflow-x-hidden px-2.5 sm:px-4 py-4 sm:py-5 relative min-w-0"
           style={{ overflowAnchor: 'auto' }}
         >
+          <div ref={messagesContentRef} className={messages.length === 0 ? 'h-full' : 'space-y-6'}>
           {messages.length === 0 ? (
             isChatHydrating ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-md mx-auto">
@@ -2315,6 +2602,9 @@ export const AgentPanel: React.FC = () => {
                 submittingQuestionId={submittingQuestionId}
                 copiedCodeId={copiedCodeId}
                 copyToClipboard={copyToClipboard}
+                canDistillSkill={!isLightweightMode}
+                distillingMessageId={distillingMessageId}
+                onDistillSkill={(msg) => void handleDistillSkill(msg)}
                 getAttachmentIcon={getAttachmentIcon}
                 setPreviewImage={setPreviewImage}
                 handleEditUserMessage={handleEditUserMessage}
@@ -2344,6 +2634,7 @@ export const AgentPanel: React.FC = () => {
               </div>
             ))}
           <div ref={messagesEndRef} />
+          </div>
 
           {/* 浮动“直达最新”气泡：瞬时直达底部，移除迟缓的滚动动画 */}
           {showScrollBottom && (
@@ -2620,11 +2911,13 @@ export const AgentPanel: React.FC = () => {
           refreshKey: packagesRefresh,
           onOpenPackages: (packageId) => setExtensionDialog({ tab: 'skill_package', packageId }),
           onEditScriptSkill: (skill) => {
+            setSkillDraftPayload(null)
             setEditingScriptSkill(skill)
             setIsSaveSkillModalOpen(true)
           },
           onPackageDraft: (skill) => void generatePackageDraft(skill),
           onCreateScriptSkill: () => {
+            setSkillDraftPayload(null)
             setEditingScriptSkill(null)
             setIsSaveSkillModalOpen(true)
           },
@@ -3140,65 +3433,95 @@ export const AgentPanel: React.FC = () => {
 
       {/* 5. 查看自编技能代码弹窗 */}
       {isSkillModalOpen && inspectingSkill && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold font-mono text-blue-600 dark:text-blue-400">
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsSkillModalOpen(false)
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-xs p-0 sm:p-4"
+        >
+          <div className="flex h-dvh sm:h-auto sm:max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden sm:rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 shadow-2xl">
+            <header className={dialogStyles.header}>
+              <div className="min-w-0">
+                <h3 className={`${dialogStyles.title} font-mono text-blue-600 dark:text-blue-400 truncate`}>
                   {inspectingSkill.name}
                 </h3>
-                <p className="text-xs text-slate-500">{inspectingSkill.description}</p>
+                <p className={dialogStyles.subtitle}>
+                  {inspectingSkill.description || '查看已保存脚本源码、安全扫描报告、历史版本与直接参数调试'}
+                </p>
               </div>
-              <button onClick={() => setIsSkillModalOpen(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
-                &times;
+              <button
+                type="button"
+                aria-label="关闭脚本查看"
+                onClick={() => setIsSkillModalOpen(false)}
+                className={dialogStyles.close}
+              >
+                <X className="h-5 w-5" />
               </button>
-            </div>
+            </header>
 
-            <LazyBoundary>
-              <ScriptSkillReview
-                key={`${activeBotId}:${inspectingSkill.name}`}
-                botId={activeBotId}
-                name={inspectingSkill.name}
-                onChanged={() => { setIsSkillModalOpen(false); loadBotDetails(activeBotId); fetchBots() }}
-                sourceRevision={(inspectingSkill as ScriptSkillItem & { revision?: number }).revision}
-                source={
-                  <div className="rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-hidden">
-                    <CodeEditor
-                      value={inspectingSkill.code}
-                      filename={`${inspectingSkill.name || 'skill'}.py`}
-                      label={inspectingSkill.name || '脚本源码'}
-                      readOnly
-                      height="22rem"
-                    />
-                  </div>
-                }
-                actions={
-                  <div className="flex justify-between items-center pt-2">
-                    <div className="flex items-center gap-3">
-                      <span className="text-[11px] text-slate-400 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
-                      <button
-                        type="button"
-                        onClick={() => void copyToClipboard(inspectingSkill.code, 'skill-source')}
-                        className="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>{copiedCodeId === 'skill-source' ? '已复制代码' : '复制代码'}</span>
-                      </button>
+            <div className={`${dialogStyles.content} space-y-4`}>
+              <LazyBoundary>
+                <ScriptSkillReview
+                  key={`${activeBotId}:${inspectingSkill.name}`}
+                  botId={activeBotId}
+                  name={inspectingSkill.name}
+                  onChanged={() => { setIsSkillModalOpen(false); loadBotDetails(activeBotId); fetchBots() }}
+                  sourceRevision={(inspectingSkill as ScriptSkillItem & { revision?: number }).revision}
+                  source={
+                    <div className="rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <CodeEditor
+                        value={inspectingSkill.code}
+                        filename={`${inspectingSkill.name || 'skill'}.py`}
+                        label={inspectingSkill.name || '脚本源码'}
+                        readOnly
+                        height="20rem"
+                      />
                     </div>
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setIsSkillModalOpen(false)
-                        handleSendMessage(`运行脚本技能 ${inspectingSkill.name}`)
-                      }}
-                      className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
-                    >
-                      在聊天中运行 ▶
-                    </Button>
-                  </div>
-                }
-              />
-            </LazyBoundary>
+                  }
+                  actions={
+                    <div className="flex flex-wrap justify-between items-center gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                      <div className="flex items-center gap-3">
+                        <span className="text-xs text-slate-500 font-mono">创建于: {inspectingSkill.created_at?.slice(0, 10)}</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyToClipboard(inspectingSkill.code, 'skill-source')}
+                          className="text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>{copiedCodeId === 'skill-source' ? '已复制代码' : '复制代码'}</span>
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2 ml-auto">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setIsSkillModalOpen(false)
+                            setEditingScriptSkill(inspectingSkill)
+                            setSkillDraftPayload(null)
+                            setIsSaveSkillModalOpen(true)
+                          }}
+                          className="cursor-pointer"
+                        >
+                          <Edit3 className="h-3.5 w-3.5 mr-1.5" />
+                          编辑脚本
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setIsSkillModalOpen(false)
+                            handleSendMessage(`运行脚本技能 ${inspectingSkill.name}`)
+                          }}
+                          className="bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                        >
+                          在聊天中运行 ▶
+                        </Button>
+                      </div>
+                    </div>
+                  }
+                />
+              </LazyBoundary>
+            </div>
           </div>
         </div>
       )}
@@ -3344,12 +3667,25 @@ export const AgentPanel: React.FC = () => {
 
       {isSaveSkillModalOpen && (
         <LazyBoundary>
-          <ScriptSkillEditor key={`${activeBotId}:${editingScriptSkill?.name || 'new'}`} botId={activeBotId} skill={editingScriptSkill} onClose={() => setIsSaveSkillModalOpen(false)} onSaved={async () => {
-            const botId = activeBotId, at = botRequestEpochRef.current
-            await loadBotDetails(botId, at)
-            if (!isCurrentBotRequest(botId, at)) return
-            setIsSaveSkillModalOpen(false); fetchBots(); setActiveTab('skills'); setIsDrawerOpen(true)
-          }} />
+          <ScriptSkillEditor
+            key={`${activeBotId}:${editingScriptSkill?.name || skillDraftPayload?.draft.name || 'new'}`}
+            botId={activeBotId}
+            skill={editingScriptSkill}
+            initialDraft={editingScriptSkill ? null : skillDraftPayload?.draft}
+            initialSecurityScan={editingScriptSkill ? null : skillDraftPayload?.securityScan}
+            initialAstError={editingScriptSkill ? null : skillDraftPayload?.astError}
+            onClose={() => {
+              setIsSaveSkillModalOpen(false)
+              setSkillDraftPayload(null)
+            }}
+            onSaved={async () => {
+              const botId = activeBotId, at = botRequestEpochRef.current
+              setSkillDraftPayload(null)
+              await loadBotDetails(botId, at)
+              if (!isCurrentBotRequest(botId, at)) return
+              setIsSaveSkillModalOpen(false); fetchBots(); setActiveTab('skills'); setIsDrawerOpen(true)
+            }}
+          />
         </LazyBoundary>
       )}
       {deletingScriptSkill && <ConfirmationDialog title={`删除脚本技能“${deletingScriptSkill}”？`} description="删除当前用户在此智能体中的脚本技能及版本记录。" confirmLabel="删除脚本技能" destructive busy={deletingScriptBusy} onCancel={() => setDeletingScriptSkill(null)} onConfirm={() => void handleDeleteSkill(deletingScriptSkill)} />}
@@ -3502,6 +3838,23 @@ export const AgentPanel: React.FC = () => {
           botName={activeBot?.name || activeBotId}
           onClose={() => setShowAutomationsDialog(false)}
           showToast={showToast}
+        />
+      )}
+
+      {activeBotId && (
+        <AgentHistorySearchDialog
+          isOpen={showHistorySearchDialog}
+          activeBotId={activeBotId}
+          activeBotName={activeBot?.name || activeBotId}
+          onClose={() => setShowHistorySearchDialog(false)}
+          onInsertQuote={(snippet, hit) => {
+            const label = hit.bot_name || hit.bot_id
+            const quoted = `> [引用历史 · ${label}] ${snippet.replace(/\s+/g, ' ').trim()}\n\n`
+            setInputMessage((prev) => (prev ? `${prev.trimEnd()}\n\n${quoted}` : quoted))
+          }}
+          onSwitchBot={(botId) => {
+            setActiveBotId(botId)
+          }}
         />
       )}
     </div>

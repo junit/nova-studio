@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { CapabilityCatalog, CapabilityDraft, SettingsPage, WebsiteMode } from '@/lib/agent-settings'
 import { effectiveCapability, selectedCapability, toggleCapability, webLimits } from '@/lib/agent-settings'
 
@@ -43,11 +44,24 @@ type Props = {
   onPageChange: (page: SettingsPage) => void
   disabled: boolean
   errorField: string
+  defaultOpenDeployment?: boolean
+  hideCapabilityWebLink?: boolean
 }
 
 // All draft state and persistence belong to the settings dialog. Switching sections
 // never saves, reloads, or discards edits.
-export function CapabilitySettings({ catalog, draft, onChange, page, onPageChange, disabled, errorField }: Props) {
+export function CapabilitySettings({
+  catalog,
+  draft,
+  onChange,
+  page,
+  onPageChange,
+  disabled,
+  errorField,
+  defaultOpenDeployment = false,
+  hideCapabilityWebLink = false,
+}: Props) {
+  const [deploymentOpen, setDeploymentOpen] = useState(Boolean(defaultOpenDeployment))
   const selected = (id: string) => selectedCapability(catalog, draft, id)
   const webAvailable = catalog.capabilities.some((item) => item.id === 'web_read')
   const known = groups.flatMap((group) => group.ids)
@@ -84,7 +98,7 @@ export function CapabilitySettings({ catalog, draft, onChange, page, onPageChang
             </div>
           })}
         </fieldset>
-        {webAvailable && <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
+        {webAvailable && !hideCapabilityWebLink && <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
           <button type="button" onClick={() => onPageChange('web')} className="rounded text-sm font-medium text-blue-600 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-blue-400">配置网络访问 →</button>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">网页读取默认关闭；启用时选择访问范围，可按需限制或拒绝网站。</p>
         </div>}
@@ -114,17 +128,44 @@ export function CapabilitySettings({ catalog, draft, onChange, page, onPageChang
           </details>
         </fieldset>
         <fieldset disabled={disabled} aria-label="扩展网络访问策略" className="mt-6 space-y-4 border-t border-slate-200 pt-5 dark:border-slate-800">
-          <div><h4 className="text-sm font-semibold">技能来源与 MCP HTTP</h4><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">适用于发现、来源下载、MCP HTTP 连接及其授权服务。授权服务的域名也需符合规则；stdio 容器网络由启动模板控制。</p></div>
+          <div><h4 className="text-sm font-semibold">OpenAPI、技能来源与 MCP HTTP</h4><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">适用于内部服务 OpenAPI 导入与调用、技能发现/下载、MCP HTTP 连接及其授权服务。授权服务的域名也需符合规则；stdio 容器网络由启动模板控制。</p></div>
           <WebsiteFields prefix="extension" mode={draft.extensionPolicy.mode} allowed={draft.extensionAllowedText} denied={draft.extensionDeniedText}
             errorField={errorField} onMode={(mode) => onChange({ ...draft, extensionPolicy: { ...draft.extensionPolicy, mode } })}
             onAllowed={(text) => onChange({ ...draft, extensionAllowedText: text })} onDenied={(text) => onChange({ ...draft, extensionDeniedText: text })} />
         </fieldset>
-        {draft.deploymentPolicy && <details className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
-          <summary className="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-blue-500">部署级私网例外</summary>
+        {draft.deploymentPolicy && <details open={deploymentOpen} onToggle={(event) => setDeploymentOpen(event.currentTarget.open)} className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+          <summary className="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-blue-500">部署级私网例外与代理兼容</summary>
           <p className="mt-3 text-sm leading-6 text-slate-500 dark:text-slate-400">影响当前部署中的所有认证范围。仅为可信内网服务或代理映射批准准确来源；网站允许规则仍然有效，云元数据地址仍被拒绝。</p>
           <fieldset disabled={disabled} className="mt-4 space-y-4">
+            {(() => {
+              const fakeIpSource = draft.deploymentPolicy!.sources.allow_proxy_fake_ip || 'default'
+              const fakeIpLocked = fakeIpSource === 'environment' || fakeIpSource === 'file'
+              return (
+                <div className="rounded-md border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/40">
+                  <label htmlFor="deployment-fake-ip" className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      id="deployment-fake-ip"
+                      type="checkbox"
+                      checked={draft.allowProxyFakeIp}
+                      disabled={fakeIpLocked}
+                      aria-invalid={errorField === 'deployment-fake-ip'}
+                      onChange={(event) => onChange({ ...draft, allowProxyFakeIp: event.target.checked })}
+                      className="mt-1 h-4 w-4 shrink-0 accent-blue-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium">允许本机透明代理 Fake-IP 网段（198.18.0.0/15）</span>
+                      <span className="mt-1 block text-xs leading-5 text-slate-500 dark:text-slate-400">
+                        {fakeIpLocked
+                          ? `由${fakeIpSource === 'environment' ? '环境变量 TC_STUDIO_ALLOW_PROXY_FAKE_IP ' : '部署配置文件'}锁定。`
+                          : '适用于本机开启 Clash / Surge / Mihomo TUN Fake-IP 模式后，按域名发起的 HTTPS 请求（OpenAPI 导入/调用、MCP HTTP 与网页读取）。默认关闭以确保生产严谨性，开启后仍严格禁止 127.0.0.1、内网私有段与云元数据地址。'}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )
+            })()}
             {([
-              ['extension_private_origins', 'extension-origins', '技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
+              ['extension_private_origins', 'extension-origins', 'OpenAPI、技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
               ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText'],
             ] as const).map(([key, id, label, value, draftKey]) => {
               const source = draft.deploymentPolicy!.sources[key]

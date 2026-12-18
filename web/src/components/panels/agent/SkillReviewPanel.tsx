@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button'
 import { CodeEditor } from '@/components/common/CodeEditor'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { ScriptSkillDirectTest } from './ScriptSkillEditor'
+import { SkillSecurityReportView, type SkillSecurityScanReport } from './SkillSecurityReportView'
 import { getAccessToken } from '@/lib/auth'
 
 const editor = 'w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100'
@@ -33,6 +34,10 @@ export function ScriptSkillReview({ botId, name, sourceRevision, source, actions
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [versionReadAttempt, setVersionReadAttempt] = useState(0)
+  const [scanReport, setScanReport] = useState<SkillSecurityScanReport | null>(null)
+  const [scanLoading, setScanLoading] = useState(false)
+  const [scanError, setScanError] = useState('')
+  const [scanAttempt, setScanAttempt] = useState(0)
   const requestEpoch = useRef(0)
   const identity = useRef(getAccessToken())
   const controllers = useRef(new Set<AbortController>())
@@ -112,6 +117,33 @@ export function ScriptSkillReview({ botId, name, sourceRevision, source, actions
       .finally(() => clearTimeout(timer))
     return () => { sourceEpoch.current++; controller.abort(); clearTimeout(timer) }
   }, [botId, name, revision, versionReadAttempt])
+
+  useEffect(() => {
+    if (versions.length === 0) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10000)
+    const token = identity.current
+    setScanLoading(true)
+    setScanError('')
+    void fetch(`/api/agent/bots/${encodeURIComponent(botId)}/script-skills/${encodeURIComponent(name)}/security-scan`, {
+      method: 'POST',
+      signal: controller.signal,
+    }).then(async response => {
+      const value = await response.json()
+      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '安全扫描失败')
+      if (!controller.signal.aborted && token === getAccessToken()) {
+        setScanReport((value.security_scan || null) as SkillSecurityScanReport | null)
+      }
+    }).catch(cause => {
+      if (!controller.signal.aborted && token === getAccessToken()) {
+        setScanError(cause instanceof Error ? cause.message : '安全扫描失败')
+      }
+    }).finally(() => {
+      clearTimeout(timer)
+      if (!controller.signal.aborted) setScanLoading(false)
+    })
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [botId, name, versions.length, scanAttempt])
   async function mutate() {
     if (mutating || !confirmAction || identity.current !== getAccessToken()) return
     const at = requestEpoch.current
@@ -143,6 +175,13 @@ export function ScriptSkillReview({ botId, name, sourceRevision, source, actions
       <CodeEditor filename={`${name}.py`} label={`版本 ${revision} 完整源码`} value={historicalSource.code} readOnly />
       <details className="text-xs"><summary className="cursor-pointer">入参契约</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(historicalSource.input_schema || {}, null, 2)}</pre></details>
     </> : sourceMatchesRevision && source}
+    <SkillSecurityReportView
+      report={scanReport}
+      loading={scanLoading}
+      error={scanError}
+      rescanning={scanLoading}
+      onRescan={() => setScanAttempt(v => v + 1)}
+    />
     {sourceError && <p role="alert" className="text-sm text-rose-600">{sourceError}</p>}
     {versions.length > 0 && <div className="flex flex-wrap items-center gap-3"><label className="text-sm">历史版本 <select aria-label="脚本历史版本" disabled={loading || mutating} className="rounded-md border bg-transparent p-1 text-sm" value={revision} onChange={event => { setRevision(Number(event.target.value)); setComparison(null) }}>{versions.map(value => <option key={value.revision} value={value.revision}>版本 {value.revision}</option>)}</select></label>{versions.some((value, index) => value.revision === revision && versions[index + 1]) && <button type="button" className="extension-action text-xs text-blue-600" disabled={loading} onClick={() => void compare()}>与上一版本比较</button>}</div>}
     {error && <p role="alert" className="text-sm text-rose-600">{error}</p>}

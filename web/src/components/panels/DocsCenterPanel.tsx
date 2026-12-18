@@ -209,7 +209,7 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
     if (!currentService.docUrl) {
       showToast({
         type: 'info',
-        message: '该服务通过本地文件导入，请前往「环境配置」上传新文档更新。',
+        message: '该服务通过本地文件导入，请前往「系统配置」上传新文档更新。',
         actionLabel: '前往配置',
         onAction: onNavigateToSettings,
       }, 5000)

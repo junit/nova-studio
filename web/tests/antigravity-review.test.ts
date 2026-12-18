@@ -96,6 +96,7 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
     '@/components/ui/button': { Button: 'button' }, '@/components/ui/badge': { Badge: 'Badge' },
     '@/components/common/CodeEditor': { CodeEditor: 'CodeEditor' },
     './ScriptSkillEditor': { ScriptSkillDirectTest: 'ScriptSkillDirectTest' },
+    './SkillSecurityReportView': { SkillSecurityReportView: 'SkillSecurityReportView' },
     '@/components/common/MarkdownEditor': { MarkdownEditor: 'MarkdownEditor' },
     '@/components/common/ConfirmationDialog': { ConfirmationDialog: 'ConfirmationDialog' },
     '@/components/common/dialogStyles': { dialogStyles: {} },

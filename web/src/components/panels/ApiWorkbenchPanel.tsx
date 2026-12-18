@@ -2298,7 +2298,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       const region = config.tc_region || DEFAULT_TC_REGION
       const secId = config.tc_secret_id
         ? `${config.tc_secret_id.slice(0, 8)}...${config.tc_secret_id.slice(-4)}`
-        : '未配置 (请在环境配置中填写)'
+        : '未配置 (请在系统配置中填写)'
 
       return [
         {

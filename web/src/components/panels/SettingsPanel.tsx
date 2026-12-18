@@ -27,6 +27,8 @@ import {
   MessageSquare,
   Cloud,
   Lock,
+  Cpu,
+  Wifi,
 } from 'lucide-react'
 import { getServiceDotClass, DEFAULT_TIM_DOMAIN, DEFAULT_TC_REGION } from '@/lib/defaults'
 import { Button } from '@/components/ui/button'
@@ -39,6 +41,7 @@ import { getTagBadgeStyle } from '@/components/common/Header'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { McpServerSettingsCard } from './McpServerSettingsCard'
 import { OpenApiServicesCard } from './OpenApiServicesCard'
+import { PlatformGovernancePanel } from './agent/PlatformGovernancePanel'
 
 const PRESET_TAGS = ['PROD', 'DEV', 'TEST', 'STAGE', 'PRE']
 
@@ -261,7 +264,7 @@ export const SettingsPanel: React.FC = () => {
   // 当前正在配置的服务选项卡（默认与全局顶部选中的腾讯云服务联动）
   const [activeServiceTab, setActiveServiceTab] = useState<string>(activeServiceId || 'im')
   const currentTabService = cloudCredentialServices.find((s) => s.id === activeServiceTab) || cloudCredentialServices[0] || availableServices[0]
-  const [settingsSubView, setSettingsSubView] = useState<'environments' | 'openapi_services' | 'mcp_server'>('environments')
+  const [settingsSubView, setSettingsSubView] = useState<'environments' | 'openapi_services' | 'mcp_server' | 'model' | 'network' | 'security'>('environments')
 
   // 当全局服务切换为内置云服务时，配置面板自动同步切换对应视图
   useEffect(() => {
@@ -570,51 +573,45 @@ export const SettingsPanel: React.FC = () => {
       )}
 
       {/* Settings Sub-Navigation */}
-      <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-2.5 shrink-0">
-        <div className="flex items-center gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
-          <button
-            type="button"
-            onClick={() => setSettingsSubView('environments')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              settingsSubView === 'environments'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Server className="h-3.5 w-3.5" />
-            云环境与凭据配置
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsSubView('openapi_services')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              settingsSubView === 'openapi_services'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Globe className="h-3.5 w-3.5" />
-            内部服务导入 (OpenAPI)
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsSubView('mcp_server')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              settingsSubView === 'mcp_server'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Shield className="h-3.5 w-3.5" />
-            MCP Server 开放网关
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-6 py-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+          {(
+            [
+              ['environments', '云环境与凭据', Server],
+              ['openapi_services', '内部服务 (OpenAPI)', Globe],
+              ['mcp_server', 'MCP 开放网关', Shield],
+              ['model', '模型引擎', Cpu],
+              ['network', '网络安全与代理', Wifi],
+              ['security', '安全风控与能力', ShieldCheck],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSettingsSubView(id)}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                settingsSubView === id
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span>{label}</span>
+            </button>
+          ))}
         </div>
-        <span className="hidden sm:inline text-[11px] text-slate-500 dark:text-slate-400">
+        <span className="hidden xl:inline text-[11px] text-slate-500 dark:text-slate-400">
           {settingsSubView === 'mcp_server'
             ? '脱离内置智能体运行纯云能力 MCP 网关，控制只读 / 写权限与 API 白名单'
             : settingsSubView === 'openapi_services'
               ? '一键导入 OpenAPI 3.0 / 3.1 内部 HTTP 服务并自动接入风控审批与 MCP'
-              : '管理运行环境、多云服务密钥、默认环境与签名测试'}
+              : settingsSubView === 'model'
+                ? '配置服务默认大模型接入、超时策略与降级模型池'
+                : settingsSubView === 'network'
+                  ? '统一管理网页、OpenAPI 与 MCP 出站策略、代理 Fake-IP 与私网例外'
+                  : settingsSubView === 'security'
+                    ? '管理高危拦截关键词、审批超时策略与全局能力边界'
+                    : '管理运行环境、多云服务密钥、默认环境与签名测试'}
         </span>
       </div>
 
@@ -624,7 +621,14 @@ export const SettingsPanel: React.FC = () => {
         </div>
       ) : settingsSubView === 'openapi_services' ? (
         <div className="flex-1 overflow-y-auto">
-          <OpenApiServicesCard />
+          <OpenApiServicesCard onOpenNetworkSettings={() => setSettingsSubView('network')} />
+        </div>
+      ) : settingsSubView === 'model' || settingsSubView === 'network' || settingsSubView === 'security' ? (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <PlatformGovernancePanel
+            section={settingsSubView}
+            onNavigateSection={(next) => setSettingsSubView(next)}
+          />
         </div>
       ) : (
       /* Main Two-Column Layout */

@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from core.network_rules import WebsiteRules, canonical_hostname, is_blocked_public_ip
+from core.network_rules import WebsiteRules, canonical_hostname, is_blocked_public_ip, is_proxy_fake_ip
 
 
 class WebAccessError(ValueError):
@@ -94,13 +94,22 @@ def validate_web_url(url: str, policy: WebReadPolicy) -> tuple[str, str, str]:
         raise WebAccessError("仅允许批准域名的 HTTPS/443 URL，不接受账号密码、片段或 IP 地址") from exc
 
 
-def public_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+def public_address(
+    value: str,
+    *,
+    allow_proxy_fake_ip: bool = False,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     if "%" in value:
         raise WebAccessError("网页 DNS 不接受带区域标识的地址")
     try:
         address = ipaddress.ip_address(value)
     except ValueError as exc:
         raise WebAccessError("DNS 返回了无效地址") from exc
-    if is_blocked_public_ip(address):
+    if is_blocked_public_ip(address, allow_proxy_fake_ip=allow_proxy_fake_ip):
+        if is_proxy_fake_ip(address) and not allow_proxy_fake_ip:
+            raise WebAccessError(
+                "目标域名解析到了代理虚拟地址（198.18.0.0/15，疑似 Clash/Surge Fake-IP）。"
+                "可在「系统配置 → 网络安全与代理」开启透明代理 Fake-IP 兼容，或将该域名加入代理跳过列表"
+            )
         raise WebAccessError("禁止访问私网、环回、元数据、保留或转换地址")
     return address

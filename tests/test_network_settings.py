@@ -312,3 +312,79 @@ def test_http_deployment_permission_cas_and_tenant_settings(tmp_path, monkeypatc
     other = http.get("/api/agent/capabilities").json()
     assert other["extension_network"]["mode"] == "all_public" and other["enabled_ids"] == []
     assert other["deployment_network"] is None
+
+
+@pytest.mark.asyncio
+async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, monkeypatch):
+    from core.agent.web_policy import WebAccessError, public_address
+    from core.openapi_client import build_openapi_network_policy
+
+    # 1. Defaults to False, persists via database, and respects file > env precedence.
+    assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is False
+    saved = save_deployment_network(
+        store,
+        PrivateOrigins(allow_proxy_fake_ip=True),
+        expected_version=0,
+        updated_by="admin",
+    )
+    assert saved["values"]["allow_proxy_fake_ip"] is True
+    assert saved["sources"]["allow_proxy_fake_ip"] == "database"
+
+    config = tmp_path / "network.toml"
+    config.write_text("[network]\nallow_proxy_fake_ip = false\n")
+    monkeypatch.setenv("TC_STUDIO_NETWORK_CONFIG", str(config))
+    assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is False
+    assert deployment_view(store)["sources"]["allow_proxy_fake_ip"] == "file"
+
+    monkeypatch.setenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP", "true")
+    assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is True
+    assert deployment_view(store)["sources"]["allow_proxy_fake_ip"] == "environment"
+    with pytest.raises(NetworkSettingsConflict):
+        save_deployment_network(
+            store,
+            PrivateOrigins(allow_proxy_fake_ip=False),
+            expected_version=1,
+            updated_by="admin",
+        )
+
+    monkeypatch.setenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP", "maybe")
+    with pytest.raises(NetworkConfigurationError):
+        deployment_network(store)
+    monkeypatch.delenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP")
+    monkeypatch.delenv("TC_STUDIO_NETWORK_CONFIG")
+
+    # 2. Disabled by default rejects 198.18.3.29 with actionable Fake-IP message.
+    strict_policy = NetworkPolicy(approved_origins=[], allow_proxy_fake_ip=False, database_path=store.path)
+    with pytest.raises(NetworkPolicyError, match=r"198\.18\.0\.0/15|Fake-IP"):
+        strict_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", "198.18.3.29")
+
+    # 3. Enabled permits domain HTTPS resolving to 198.18.x.x, while still rejecting raw IPs, HTTP, localhost, RFC1918 & metadata.
+    fake_ip_policy = NetworkPolicy(approved_origins=[], allow_proxy_fake_ip=True, database_path=store.path)
+    fake_ip_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", "198.18.3.29")
+
+    async def _fake_getaddrinfo(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.3.29", port))]
+
+    monkeypatch.setattr("core.extensions.network.anyio.getaddrinfo", _fake_getaddrinfo)
+    resolved_origin, resolved_ip = await fake_ip_policy.resolve("https://petstore3.swagger.io/api/v3/openapi.json")
+    assert resolved_origin == ("https", "petstore3.swagger.io", 443)
+    assert resolved_ip == "198.18.3.29"
+
+    with pytest.raises(NetworkPolicyError, match="Fake-IP"):
+        fake_ip_policy.check_resolved("https://198.18.3.29/openapi.json", "198.18.3.29")
+    with pytest.raises(NetworkPolicyError):
+        fake_ip_policy.check_resolved("http://petstore3.swagger.io/api/v3/openapi.json", "198.18.3.29")
+    for blocked_ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254"):
+        with pytest.raises(NetworkPolicyError):
+            fake_ip_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", blocked_ip)
+
+    # 4. OpenAPI network policy inherits allow_proxy_fake_ip from deployment store; web public_address obeys flag.
+    openapi_policy = build_openapi_network_policy(db_path=store.path)
+    assert openapi_policy.allow_proxy_fake_ip is True
+    openapi_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", "198.18.3.29")
+
+    with pytest.raises(WebAccessError, match="Fake-IP"):
+        public_address("198.18.3.29", allow_proxy_fake_ip=False)
+    assert str(public_address("198.18.3.29", allow_proxy_fake_ip=True)) == "198.18.3.29"
+    with pytest.raises(WebAccessError):
+        public_address("127.0.0.1", allow_proxy_fake_ip=True)

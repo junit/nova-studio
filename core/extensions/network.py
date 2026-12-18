@@ -17,6 +17,7 @@ from core.network_rules import (
     canonical_hostname,
     is_cloud_metadata_or_unusable,
     is_ipv6_transition_address,
+    is_proxy_fake_ip,
 )
 from core.network_settings import deployment_network, extension_rules, network_scope, network_store
 from core.runtime_context import AuthScope
@@ -51,9 +52,12 @@ class NetworkResolutionError(ValueError):
 class NetworkPolicy:
     """Private HTTP requires a deployment allowlist; no browser user can grant it."""
 
-    def __init__(self, *, approved_origins: list[str] | None = None, scope: AuthScope | None = None,
+    def __init__(self, *, approved_origins: list[str] | None = None,
+                 allow_proxy_fake_ip: bool | None = None,
+                 scope: AuthScope | None = None,
                  database_path: str | None = None):
         self._approved = None if approved_origins is None else {origin(value) for value in approved_origins}
+        self._allow_proxy_fake_ip = allow_proxy_fake_ip
         self.scope = scope or network_scope()
         self.store = network_store(database_path)
 
@@ -62,6 +66,12 @@ class NetworkPolicy:
         if self._approved is not None:
             return self._approved
         return {origin(value) for value in self.deployment()["extension_private_origins"]}
+
+    @property
+    def allow_proxy_fake_ip(self) -> bool:
+        if self._allow_proxy_fake_ip is not None:
+            return bool(self._allow_proxy_fake_ip)
+        return bool(self.deployment().get("allow_proxy_fake_ip", False))
 
     def deployment(self):
         return deployment_network(self.store)["values"]
@@ -72,18 +82,38 @@ class NetworkPolicy:
         if not rules.allows(key[1]):
             raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
         if address is not None:
-            self._check_address(address, key, self.approved)
+            self._check_address(
+                address,
+                key,
+                self.approved,
+                allow_proxy_fake_ip=self.allow_proxy_fake_ip,
+            )
         return key
 
     @staticmethod
-    def _check_address(value, key, approved):
+    def _check_address(value, key, approved, *, allow_proxy_fake_ip: bool = False):
         address = ipaddress.ip_address(value)
         if getattr(address, "ipv4_mapped", None) is not None:
             address = address.ipv4_mapped
         if is_cloud_metadata_or_unusable(address):
             raise NetworkPolicyError("扩展网络目标不可用")
+        try:
+            ipaddress.ip_address(key[1])
+            is_ip_literal = True
+        except ValueError:
+            is_ip_literal = False
         if not address.is_global and key not in approved:
-            raise NetworkPolicyError("扩展网络禁止访问未经批准的内部地址")
+            if is_proxy_fake_ip(address):
+                if allow_proxy_fake_ip and key[0] == "https" and not is_ip_literal:
+                    pass
+                else:
+                    raise NetworkPolicyError(
+                        "目标域名解析到了代理虚拟地址（198.18.0.0/15，常见于 Clash/Surge 等 TUN Fake-IP 模式）。"
+                        "请在「系统配置 → 网络安全与代理 → 部署级私网例外与代理兼容」开启「允许本机透明代理 Fake-IP」，"
+                        "或将该来源加入批准列表/代理跳过列表"
+                    )
+            else:
+                raise NetworkPolicyError("扩展网络禁止访问未经批准的内部地址")
         if is_ipv6_transition_address(address, include_ipv4_mapped=False):
             raise NetworkPolicyError("扩展网络不支持地址转换隧道")
 
@@ -104,8 +134,9 @@ class NetworkPolicy:
         if not addresses or len(addresses) > 32:
             raise ValueError("扩展域名未解析到有效地址")
         approved = await anyio.to_thread.run_sync(lambda: self.approved)
+        allow_fake_ip = await anyio.to_thread.run_sync(lambda: self.allow_proxy_fake_ip)
         for value in addresses:
-            self._check_address(value, key, approved)
+            self._check_address(value, key, approved, allow_proxy_fake_ip=allow_fake_ip)
         return key, addresses[0]
 
 

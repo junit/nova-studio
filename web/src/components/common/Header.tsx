@@ -733,7 +733,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           }`}
         >
           <Settings className="h-3.5 w-3.5" />
-          <span>环境配置</span>
+          <span>系统配置</span>
         </button>
       </nav>
 

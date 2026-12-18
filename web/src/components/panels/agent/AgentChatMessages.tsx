@@ -1,5 +1,5 @@
 import React, { useMemo, type ReactNode } from 'react'
-import { Archive, Check, Copy, Download, Edit3, Eye, FolderArchive, RotateCcw, Sparkles } from 'lucide-react'
+import { Archive, Check, Copy, Download, Edit3, Eye, FolderArchive, Loader2, RotateCcw, Sparkles } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { DEFAULT_MODEL_NAME } from '@/lib/defaults'
@@ -29,6 +29,9 @@ interface AgentChatMessagesProps {
   submittingQuestionId: string | null
   copiedCodeId: string | null
   copyToClipboard: (text: string, id: string) => Promise<void>
+  canDistillSkill?: boolean
+  distillingMessageId?: string | null
+  onDistillSkill?: (message: ChatMessage) => void
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
   handleEditUserMessage: (message: ChatMessage) => void
@@ -93,6 +96,9 @@ interface AgentMessageRowProps {
   copiedCodeId: string | null
   followupReplies: ChatMessage[]
   copyToClipboard: (text: string, id: string) => Promise<void>
+  canDistillSkill?: boolean
+  distillingMessageId?: string | null
+  onDistillSkill?: (message: ChatMessage) => void
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
   handleEditUserMessage: (message: ChatMessage) => void
@@ -123,6 +129,9 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   copiedCodeId,
   followupReplies,
   copyToClipboard,
+  canDistillSkill = false,
+  distillingMessageId = null,
+  onDistillSkill,
   getAttachmentIcon,
   setPreviewImage,
   handleEditUserMessage,
@@ -456,6 +465,22 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                 </button>}
+
+                {canDistillSkill && onDistillSkill && ((msg.codeBlocks?.length || 0) > 0 || (msg.metadata?.metrics?.code_executions ?? 0) > 0 || msg.content.length >= 40) && (
+                  <button
+                    type="button"
+                    onClick={() => onDistillSkill(msg)}
+                    disabled={distillingMessageId === msg.id}
+                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
+                    title="沉淀为脚本技能草案"
+                  >
+                    {distillingMessageId === msg.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
               </div>
 
               <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
@@ -514,7 +539,8 @@ const EMPTY_FOLLOWUP_REPLIES: ChatMessage[] = []
 export function AgentChatMessages({
   messages, bots, activeBotId, activeRun, modelName, lastAssistantMessageId,
   isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId,
-  copiedCodeId, copyToClipboard, getAttachmentIcon, setPreviewImage, handleEditUserMessage,
+  copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
+  getAttachmentIcon, setPreviewImage, handleEditUserMessage,
   handleRegenerate, handleExportAllFiles, onOpenExtensions, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
@@ -558,6 +584,9 @@ export function AgentChatMessages({
             copiedCodeId={copiedCodeId}
             followupReplies={followupsByMessageId.get(targetId) ?? EMPTY_FOLLOWUP_REPLIES}
             copyToClipboard={copyToClipboard}
+            canDistillSkill={canDistillSkill}
+            distillingMessageId={distillingMessageId}
+            onDistillSkill={onDistillSkill}
             getAttachmentIcon={getAttachmentIcon}
             setPreviewImage={setPreviewImage}
             handleEditUserMessage={handleEditUserMessage}

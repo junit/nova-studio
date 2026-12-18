@@ -20,12 +20,14 @@ from .agent_dependencies import (
 from .agent_schemas import (
     BatchDeleteGuidelinesPayload,
     BatchDeleteMemoriesPayload,
+    DistillScriptSkillPayload,
     GuidelineCreatePayload,
     GuidelineReplacePayload,
     MemoryPayload,
     RollbackSkillPayload,
     RunScriptSkillPayload,
     SaveScriptSkillPayload,
+    ScanScriptSkillDraftPayload,
 )
 
 router = APIRouter()
@@ -275,6 +277,66 @@ def create_or_save_script_skill(
             detail=str(exc),
         ) from exc
     return {"success": True, "skill": skill.model_dump(), "security_scan": scan_report.to_dict()}
+
+
+@router.post(
+    "/bots/{bot_id}/script-skills/security-scan-draft",
+    dependencies=[Depends(require_bot_access)],
+)
+def scan_script_skill_draft(
+    bot_id: str,
+    payload: ScanScriptSkillDraftPayload,
+):
+    """在保存前对草稿代码执行 AST 预检与静态安全扫描。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    ast_error: str | None = None
+    try:
+        _validate_skill_ast(payload.python_code)
+    except (SyntaxError, ValueError) as exc:
+        ast_error = str(exc)
+
+    from core.agent.skill_security_scan import scan_script_skill
+
+    report = scan_script_skill(
+        payload.python_code,
+        high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
+    )
+    return {
+        "success": True,
+        "ast_error": ast_error,
+        "security_scan": report.to_dict(),
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/script-skills/distill",
+    dependencies=[Depends(require_bot_access)],
+)
+def distill_bot_script_skill(
+    bot_id: str,
+    payload: DistillScriptSkillPayload,
+):
+    """从排障会话内容与代码步骤提炼可审核的脚本技能草案。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    from core.agent.skill_distill import distill_script_skill_draft
+
+    existing_names = {
+        skill.name
+        for skill in agent_dependencies.bot_manager.list_script_skills(bot_id)
+    }
+    result = distill_script_skill_draft(
+        user_prompt=payload.user_prompt,
+        assistant_content=payload.assistant_content,
+        code_blocks=[block.model_dump() for block in payload.code_blocks],
+        existing_names=existing_names,
+        high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
+    )
+    return {"success": True, **result}
 
 
 @router.post(

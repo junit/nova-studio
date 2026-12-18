@@ -11,6 +11,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { build } from 'vite'
+import * as scriptSkillHelpers from '../src/lib/script-skill-helpers.ts'
 
 export async function compileComponent(filename) {
   const sourceFile = filename.endsWith('.ts') ? filename : `${filename}.tsx`
@@ -94,6 +95,9 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
     ['@/components/common/dialogStyles', { dialogStyles: {} }],
     ['@/components/common/MarkdownView', { MarkdownView: 'MarkdownView' }],
     ['./ScriptSkillEditor', { ScriptSkillDirectTest: 'ScriptSkillDirectTest' }],
+    ['./SkillSecurityReportView', { SkillSecurityReportView: 'SkillSecurityReportView' }],
+    ['@/lib/script-skill-helpers', scriptSkillHelpers],
+    ['lucide-react', new Proxy({}, { get: (_target, key) => key === '__esModule' ? false : String(key) })],
     ['@/components/common/CodeEditor', { CodeEditor: 'CodeEditor' }],
     ['./SkillPackagePanel', { SkillPackagePanel: 'SkillPackagePanel' }],
     ['./ExtensionHistoryPanel', { ExtensionHistoryPanel: 'ExtensionHistoryPanel' }],

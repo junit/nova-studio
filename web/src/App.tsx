@@ -430,7 +430,7 @@ export function App() {
         )}
 
         {activeTab === 'settings' && (
-          <Suspense fallback={<PanelFallback label="环境配置加载中…" />}>
+          <Suspense fallback={<PanelFallback label="系统配置加载中…" />}>
             <SettingsPanel />
           </Suspense>
         )}
@@ -506,7 +506,7 @@ export function App() {
           }`}
         >
           <Settings className="h-4 w-4" />
-          <span>环境配置</span>
+          <span>系统配置</span>
         </button>
       </nav>
 

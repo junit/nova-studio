@@ -326,7 +326,9 @@ const AuthCredentialInputs: React.FC<{
   </div>
 )
 
-export const OpenApiServicesCard: React.FC = () => {
+export const OpenApiServicesCard: React.FC<{ onOpenNetworkSettings?: () => void }> = ({
+  onOpenNetworkSettings,
+}) => {
   const { fetchServices, fetchApis, showToast } = useApiStore()
 
   // Step 1 state
@@ -867,13 +869,26 @@ export const OpenApiServicesCard: React.FC = () => {
               : 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-800'
           }`}
         >
-          <div className="flex items-center gap-2">
-            {banner.type === 'success' ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-            ) : (
-              <AlertCircle className="h-4 w-4 shrink-0" />
-            )}
-            <span>{banner.message}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {banner.type === 'success' ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              )}
+              <span>{banner.message}</span>
+            </div>
+            {banner.type === 'error' &&
+              onOpenNetworkSettings &&
+              /Fake-IP|198\.18|内部地址|网络|代理/.test(banner.message) && (
+                <button
+                  type="button"
+                  onClick={onOpenNetworkSettings}
+                  className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200 dark:hover:bg-rose-900/60 cursor-pointer"
+                >
+                  前往网络安全与代理 →
+                </button>
+              )}
           </div>
         </div>
       )}

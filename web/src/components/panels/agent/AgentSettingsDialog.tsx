@@ -13,6 +13,7 @@ import type { LLMConfigData } from './drawer/types'
 import { DEFAULT_BASE_URL, DEFAULT_MODEL_NAME, DEFAULT_PROVIDER_ID } from '@/lib/defaults'
 import { CapabilitySettings } from './CapabilitySettings'
 import { ModelCombobox } from './ModelCombobox'
+import { PlatformSecuritySettings } from './PlatformSecuritySettings'
 
 type ProviderOption = {
   id: string
@@ -54,10 +55,6 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
   const [reload, setReload] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const [approvalInlineSec, setApprovalInlineSec] = useState(60)
-  const [approvalTtlHours, setApprovalTtlHours] = useState(168)
-  const [savingApprovalPolicy, setSavingApprovalPolicy] = useState(false)
-  const [approvalPolicyNotice, setApprovalPolicyNotice] = useState('')
   const [errorField, setErrorField] = useState('')
   const [conflict, setConflict] = useState(false)
   const [notice, setNotice] = useState('')
@@ -104,8 +101,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
     Promise.all([
       settingsRequest<{ config: LLMConfigData; providers?: ProviderOption[] }>('/api/agent/config', { signal: controller.signal }),
       settingsRequest<CapabilityCatalog>('/api/agent/capabilities', { signal: controller.signal }),
-      settingsRequest<{ policy?: { inline_wait_seconds?: number; ttl_hours?: number } }>('/api/agent/security/approval-policy', { signal: controller.signal }).catch(() => ({})),
-    ]).then(([config, nextCatalog, approvalPolicyRes]) => {
+    ]).then(([config, nextCatalog]) => {
       if (controller.signal.aborted) return
       if (Array.isArray(config.providers) && config.providers.length > 0) {
         setProviderOptions(config.providers)
@@ -118,14 +114,6 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
       setApiKey('')
       setCatalog(nextCatalog)
       setDraft(capabilityDraft(nextCatalog))
-      if (approvalPolicyRes && 'policy' in approvalPolicyRes && approvalPolicyRes.policy) {
-        if (typeof approvalPolicyRes.policy.inline_wait_seconds === 'number') {
-          setApprovalInlineSec(approvalPolicyRes.policy.inline_wait_seconds)
-        }
-        if (typeof approvalPolicyRes.policy.ttl_hours === 'number') {
-          setApprovalTtlHours(approvalPolicyRes.policy.ttl_hours)
-        }
-      }
     }).catch((cause) => {
       if (!controller.signal.aborted) setError(`加载配置失败：${cause instanceof Error ? cause.message : '网络异常'}`)
     }).finally(() => {
@@ -194,13 +182,20 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
         onPolicySaved(next) {
           setCatalog(next)
           setDraft((current) => ({ ...capabilityDraft(next),
-            ...(current ? { deploymentPolicy: current.deploymentPolicy, extensionOriginText: current.extensionOriginText, webOriginText: current.webOriginText } : {}),
+            ...(current ? {
+              deploymentPolicy: current.deploymentPolicy,
+              extensionOriginText: current.extensionOriginText,
+              webOriginText: current.webOriginText,
+              allowProxyFakeIp: current.allowProxyFakeIp,
+            } : {}),
           }))
         },
         onDeploymentSaved(next) {
           setCatalog((current) => current ? { ...current, deployment_network: next } : current)
           setDraft((current) => current ? { ...current, deploymentPolicy: next,
-            extensionOriginText: next.values.extension_private_origins.join('\n'), webOriginText: next.values.web_private_origins.join('\n') } : current)
+            extensionOriginText: next.values.extension_private_origins.join('\n'),
+            webOriginText: next.values.web_private_origins.join('\n'),
+            allowProxyFakeIp: Boolean(next.values.allow_proxy_fake_ip) } : current)
         },
         onModelSaved(next) {
           setModel(next)
@@ -295,7 +290,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
       </div>}
       <form hidden={!!confirmAction} noValidate onSubmit={(event) => { event.preventDefault(); void save() }} className={confirmAction ? 'hidden' : 'flex h-full flex-col'}>
         <header className={dialogStyles.header}>
-          <div><h2 ref={titleRef} tabIndex={-1} id="agent-settings-title" className={dialogStyles.title}>模型与能力配置</h2><p className={dialogStyles.subtitle}>管理员设置 · 所有分区统一保存</p></div>
+          <div><h2 ref={titleRef} tabIndex={-1} id="agent-settings-title" className={dialogStyles.title}>模型与能力配置</h2><p className={dialogStyles.subtitle}>全局平台设置快捷入口 · 完整配置也可在顶栏「系统配置」查看</p></div>
           <button type="button" aria-label="关闭配置" disabled={saving} onClick={() => requestAction('close')} className={dialogStyles.close}><X className="h-5 w-5" /></button>
         </header>
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
@@ -389,95 +384,14 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
                   </div>
                   {modelDirty && <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">先保存模型修改，再测试实际生效的连接。</p>}
                 </div>
-                <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800 space-y-3">
-                  <div>
-                    <h4 className="text-sm font-semibold">高危操作审批等待与有效期</h4>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      方案 2 异步持久化策略：短等窗口内点击批准可原地继续；超时后自动转为持久化挂起并释放线程，有效期内可随时批准唤醒执行。
-                    </p>
-                  </div>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label htmlFor="approval-inline-wait" className="mb-1.5 block text-sm">短等原地继续窗口（秒，5–300）</label>
-                      <input
-                        id="approval-inline-wait"
-                        type="number"
-                        min={5}
-                        max={300}
-                        step={5}
-                        value={Number.isFinite(approvalInlineSec) ? approvalInlineSec : ''}
-                        onChange={(e) => {
-                          setApprovalPolicyNotice('')
-                          setApprovalInlineSec(e.target.value === '' ? Number.NaN : e.target.valueAsNumber)
-                        }}
-                        className={inputClass}
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="approval-ttl-hours" className="mb-1.5 block text-sm">持久审批有效期（小时，0 表示永不过期）</label>
-                      <input
-                        id="approval-ttl-hours"
-                        type="number"
-                        min={0}
-                        max={8760}
-                        step={1}
-                        value={Number.isFinite(approvalTtlHours) ? approvalTtlHours : ''}
-                        onChange={(e) => {
-                          setApprovalPolicyNotice('')
-                          setApprovalTtlHours(e.target.value === '' ? Number.NaN : e.target.valueAsNumber)
-                        }}
-                        className={inputClass}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={savingApprovalPolicy}
-                      onClick={async () => {
-                        setSavingApprovalPolicy(true)
-                        setApprovalPolicyNotice('')
-                        try {
-                          const waitSec = Number.isFinite(approvalInlineSec)
-                            ? Math.max(5, Math.min(300, Math.round(approvalInlineSec)))
-                            : 60
-                          const ttlH = Number.isFinite(approvalTtlHours)
-                            ? Math.max(0, Math.min(8760, Math.round(approvalTtlHours)))
-                            : 168
-                          const saved = await settingsRequest<{ policy?: { inline_wait_seconds: number; ttl_hours: number } }>(
-                            '/api/agent/security/approval-policy',
-                            {
-                              method: 'PUT',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ inline_wait_seconds: waitSec, ttl_hours: ttlH }),
-                            },
-                          )
-                          if (saved?.policy) {
-                            setApprovalInlineSec(saved.policy.inline_wait_seconds)
-                            setApprovalTtlHours(saved.policy.ttl_hours)
-                          }
-                          setApprovalPolicyNotice('已保存审批等待策略')
-                        } catch (err) {
-                          setApprovalPolicyNotice(`保存失败：${err instanceof Error ? err.message : '未知错误'}`)
-                        } finally {
-                          setSavingApprovalPolicy(false)
-                        }
-                      }}
-                    >
-                      {savingApprovalPolicy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                      保存审批策略
-                    </Button>
-                    {approvalPolicyNotice && (
-                      <span role="status" className="text-xs text-slate-600 dark:text-slate-400">
-                        {approvalPolicyNotice}
-                      </span>
-                    )}
-                  </div>
-                </div>
               </section>
               <CapabilitySettings catalog={catalog} draft={draft} page={page} onPageChange={setPage} disabled={saving}
                 errorField={errorField} onChange={(next) => { changed(); setDraft(next) }} />
+              {page === 'capabilities' && (
+                <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+                  <PlatformSecuritySettings />
+                </div>
+              )}
             </> : null}
           </div>
         </div>

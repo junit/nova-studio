@@ -77,6 +77,8 @@ interface UseAgentRunOptions {
   invalidateHistoryRequests: (resetRecovery?: boolean) => void
   userScrolledUpRef: MutableRefObject<boolean>
   messagesContainerRef: MutableRefObject<HTMLDivElement | null>
+  scrollToBottom?: () => void
+  pinToBottomIfFollowing?: () => void
   revokeDetachedPreviewUrls: (
     nextMessages: Array<{ attachments?: ChatMessage['attachments'] }>,
   ) => void
@@ -109,6 +111,8 @@ export function useAgentRun({
   invalidateHistoryRequests,
   userScrolledUpRef,
   messagesContainerRef,
+  scrollToBottom,
+  pinToBottomIfFollowing,
   revokeDetachedPreviewUrls,
   setShowScrollBottom,
   setHasMoreHistory,
@@ -758,7 +762,10 @@ export function useAgentRun({
         }))
 
         requestAnimationFrame(() => {
-          if (messagesContainerRef.current) {
+          if (!isCurrentHistory()) return
+          if (scrollToBottom) {
+            scrollToBottom()
+          } else if (messagesContainerRef.current) {
             messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
           }
         })
@@ -780,7 +787,10 @@ export function useAgentRun({
         setIsGenerating(false)
 
         requestAnimationFrame(() => {
-          if (messagesContainerRef.current) {
+          if (!isCurrentHistory()) return
+          if (scrollToBottom) {
+            scrollToBottom()
+          } else if (messagesContainerRef.current) {
             messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
           }
         })
@@ -821,7 +831,10 @@ export function useAgentRun({
                 revokeDetachedPreviewUrls(nextRetryMessages)
                 setMessages(nextRetryMessages)
                 requestAnimationFrame(() => {
-                  if (messagesContainerRef.current) {
+                  if (!isCurrentHistory()) return
+                  if (pinToBottomIfFollowing) {
+                    pinToBottomIfFollowing()
+                  } else if (messagesContainerRef.current) {
                     messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight
                   }
                 })

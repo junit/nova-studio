@@ -384,3 +384,22 @@ test('fallback_models validates count, deduplicates, and triggers dirty save', a
   assert.equal(writes.length, 1)
   assert.deepEqual(writes[0].body.fallback_models, ['backup-a', 'backup-b'])
 })
+
+test('allowProxyFakeIp toggles deployment save and respects environment locks', async () => {
+  const { options, writes } = fixture()
+  const saved = deploymentFixture(options)
+  options.draft.allowProxyFakeIp = true
+  assert.equal(deploymentChanged(options.catalog, options.draft), true)
+  await saveSettings(options)
+  assert.deepEqual(writes.map((entry) => entry.path), ['/api/agent/network/deployment'])
+  assert.equal(writes[0].body.allow_proxy_fake_ip, true)
+
+  saved.sources.allow_proxy_fake_ip = 'environment'
+  saved.values.allow_proxy_fake_ip = false
+  options.draft = capabilityDraft(options.catalog)
+  options.draft.allowProxyFakeIp = true
+  await assert.rejects(
+    saveSettings(options),
+    (error) => error instanceof SettingsValidationError && error.field === 'deployment-fake-ip',
+  )
+})

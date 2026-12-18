@@ -127,7 +127,7 @@ for (const action of ['rollback', 'archive']) test('history confirmation targets
   selectRevision(panel, 1)
   panel.sent.find(e => e.url.endsWith('/versions/1')).respond({ skill: { ...skill, revision: 1 } }); await panel.flush()
   await panel.click(action === 'rollback' ? '回滚到此版本' : '归档此历史版本')
-  assert.equal(panel.sent.filter(e => e.method !== 'GET').length, 0)
+  assert.equal(panel.sent.filter(e => e.method !== 'GET' && !e.url.endsWith('/security-scan')).length, 0)
   by(panel, e => e.type === 'ConfirmationDialog').props.onConfirm(); await panel.flush()
   const call = panel.sent.at(-1)
   if (action === 'rollback') {
@@ -200,4 +200,56 @@ test('Markdown edit uses asset CAS without reconstructing or dropping other pack
   assert.deepEqual(payload(call), { markdown: 'updated markdown', expected_version: 4 })
   call.respond({ detail: 'version conflict' }, 409); await panel.flush()
   assert.equal(by(panel, e => e.type === 'MarkdownEditor').props.value, 'updated markdown')
+})
+
+test('dirty close triggers ConfirmationDialog while clean close exits immediately', async t => {
+  let closed = 0
+  const cleanPanel = mountComponent(t, editor, 'ScriptSkillEditor', { botId: 'agent', onSaved: () => {}, onClose: () => { closed++ } }, [portal])
+  await cleanPanel.click('取消')
+  assert.equal(closed, 1)
+  assert.equal(cleanPanel.elements().some(e => e.type === 'ConfirmationDialog'), false)
+
+  const dirtyPanel = mountComponent(t, editor, 'ScriptSkillEditor', { botId: 'agent', onSaved: () => {}, onClose: () => { closed++ } }, [portal])
+  change(dirtyPanel, code(dirtyPanel, 'Python 脚本'), 'def execute(domain: str):\n    return domain\n')
+  await dirtyPanel.click('取消')
+  const confirm = by(dirtyPanel, e => e.type === 'ConfirmationDialog')
+  assert.ok(confirm.props.title.includes('放弃未保存的更改'))
+  assert.equal(closed, 1)
+  confirm.props.onConfirm(); await dirtyPanel.flush()
+  assert.equal(closed, 2)
+})
+
+test('从脚本推导 infers schema locally and 安全扫描 scans draft without saving', async t => {
+  const panel = mountComponent(t, editor, 'ScriptSkillEditor', { botId: 'agent', onSaved: () => {}, onClose: () => {} }, [portal])
+  change(panel, code(panel, 'Python 脚本'), 'def execute(domain: str, limit: int = 10):\n    return {"domain": domain, "limit": limit}\n')
+  await panel.click('从脚本推导')
+  assert.equal(panel.sent.length, 0)
+  const inferred = JSON.parse(code(panel, '入参契约 JSON').props.value)
+  assert.equal(typeof inferred.domain, 'string')
+  assert.equal(typeof inferred.limit, 'string')
+
+  await panel.click('安全扫描')
+  assert.equal(panel.sent.length, 1)
+  assert.equal(panel.sent[0].url, '/api/agent/bots/agent/script-skills/security-scan-draft')
+  panel.sent[0].respond({
+    success: true,
+    ast_error: null,
+    security_scan: { verdict: 'safe', summary: '未发现安全问题', findings: [] },
+  })
+  await panel.flush()
+  const reportView = by(panel, e => e.type === 'SkillSecurityReportView')
+  assert.equal(reportView.props.report.verdict, 'safe')
+})
+
+test('版本历史 tab lazy-loads versions only when selected and never on mount', async t => {
+  const panel = mountComponent(t, editor, 'ScriptSkillEditor', { botId: 'agent', skill, onSaved: () => {}, onClose: () => {} }, [portal])
+  assert.equal(panel.sent.length, 1)
+  assert.ok(panel.sent[0].url.endsWith('/script-skills/report'))
+  panel.sent[0].respond({ skill }); await panel.flush()
+  assert.equal(panel.sent.length, 1)
+
+  const versionsTab = by(panel, e => e.props?.id === 'skill-editor-tab-versions')
+  versionsTab.props.onClick(); panel.render(); await panel.flush()
+  assert.equal(panel.sent.length, 2)
+  assert.equal(panel.sent[1].url, '/api/agent/bots/agent/script-skills/report/versions')
 })

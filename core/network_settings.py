@@ -21,11 +21,21 @@ DEPLOYMENT_TENANT = "network"
 ENV_FIELDS = {
     "extension_private_origins": "TC_STUDIO_EXTENSION_PRIVATE_ORIGINS",
     "web_private_origins": "TC_STUDIO_WEB_PRIVATE_ORIGINS",
+    "allow_proxy_fake_ip": "TC_STUDIO_ALLOW_PROXY_FAKE_IP",
     "extension_proxy_url": "TC_STUDIO_EXTENSION_PROXY_URL",
     "extension_ca_file": "TC_STUDIO_EXTENSION_CA_FILE",
     "extension_client_cert": "TC_STUDIO_EXTENSION_CLIENT_CERT",
     "extension_client_key": "TC_STUDIO_EXTENSION_CLIENT_KEY",
 }
+
+
+def _parse_env_bool(value: str) -> bool:
+    cleaned = value.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError("invalid boolean")
 _network_context: ContextVar[tuple[AuthScope, str | None] | None] = ContextVar("network_context", default=None)
 
 
@@ -73,6 +83,7 @@ class PrivateOrigins(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     extension_private_origins: tuple[str, ...] = ()
     web_private_origins: tuple[str, ...] = ()
+    allow_proxy_fake_ip: bool = False
 
     @field_validator("extension_private_origins", "web_private_origins", mode="before")
     @classmethod
@@ -130,12 +141,18 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
         for field, variable in ENV_FIELDS.items():
             if variable in os.environ:
                 value = os.environ[variable]
-                effective[field] = [item.strip() for item in value.split(",") if item.strip()] if field.endswith("origins") else value
+                if field == "allow_proxy_fake_ip":
+                    effective[field] = _parse_env_bool(value)
+                elif field.endswith("origins"):
+                    effective[field] = [item.strip() for item in value.split(",") if item.strip()]
+                else:
+                    effective[field] = value
                 sources[field] = "environment"
             elif field in file_values:
                 effective[field], sources[field] = file_values[field], "file"
             else:
-                effective[field] = saved.get(field, "")
+                default_val: object = False if field == "allow_proxy_fake_ip" else ""
+                effective[field] = saved.get(field, default_val)
                 sources[field] = "database" if row and field in saved else "default"
         validated = DeploymentFile.model_validate(effective).model_dump(mode="json")
         if bool(validated["extension_client_cert"]) != bool(validated["extension_client_key"]):
@@ -153,14 +170,15 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
 
 def deployment_view(store: SqliteAppSettingsStore) -> dict:
     result = deployment_network(store)
-    values = {key: value for key, value in result["values"].items() if key.endswith("origins")}
+    exposed_keys = ("extension_private_origins", "web_private_origins", "allow_proxy_fake_ip")
+    values = {key: result["values"][key] for key in exposed_keys}
     proxy = result["values"]["extension_proxy_url"]
     if proxy:
         parsed = urlsplit(proxy)
         host = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else parsed.hostname
         proxy = urlunsplit((parsed.scheme, f"{host}:{parsed.port}" if parsed.port else host, "", "", ""))
     return {"version": result["version"], "values": values,
-            "sources": {key: result["sources"][key] for key in values}, "proxy": proxy}
+            "sources": {key: result["sources"][key] for key in exposed_keys}, "proxy": proxy}
 
 
 def save_deployment_network(store: SqliteAppSettingsStore, policy: PrivateOrigins, *, expected_version: int, updated_by: str) -> dict:
@@ -206,3 +224,7 @@ def web_origin_approved(path: str, url: str) -> bool:
     return approved_origin(urlunsplit((*urlsplit(url)[:2], "", "", ""))) in deployment_network(
         SqliteAppSettingsStore(path)
     )["values"]["web_private_origins"]
+
+
+def proxy_fake_ip_allowed(path: str | None = None) -> bool:
+    return bool(deployment_network(network_store(path))["values"].get("allow_proxy_fake_ip", False))

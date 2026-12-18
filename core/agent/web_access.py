@@ -21,7 +21,12 @@ from html.parser import HTMLParser
 from core.persistence import SqliteWebRequestLimiter, WebRequestLimitError
 from core.runtime_context import runtime_auth_scope, runtime_capability_cancelled, runtime_is_operator, runtime_user_id
 from core.runtime_context import AuthScope
-from core.network_settings import NetworkConfigurationError, web_origin_approved, web_request_policy
+from core.network_settings import (
+    NetworkConfigurationError,
+    proxy_fake_ip_allowed,
+    web_origin_approved,
+    web_request_policy,
+)
 from .executor_transport import decode_message, encode_message
 from .web_policy import WebAccessError, WebReadPolicy, public_address, validate_web_url
 
@@ -34,7 +39,13 @@ class _ResponseLimitExceeded(RuntimeError):
     """Do not inherit ValueError: http.client wraps chunk ValueErrors."""
 
 
-def _resolve_public_addresses(host: str, port: int, *, approved: bool = False) -> list[tuple[int, tuple]]:
+def _resolve_public_addresses(
+    host: str,
+    port: int,
+    *,
+    approved: bool = False,
+    allow_proxy_fake_ip: bool = False,
+) -> list[tuple[int, tuple]]:
     try:
         answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     except OSError as exc:
@@ -56,7 +67,11 @@ def _resolve_public_addresses(host: str, port: int, *, approved: bool = False) -
             except (ValueError, NetworkPolicyError) as exc:
                 raise WebAccessError("网页实际目标被网络防护拒绝") from exc
         else:
-            address = public_address(sockaddr[0])
+            address = (
+                public_address(sockaddr[0], allow_proxy_fake_ip=True)
+                if allow_proxy_fake_ip
+                else public_address(sockaddr[0])
+            )
         if (family == socket.AF_INET) != (address.version == 4):
             raise WebAccessError("DNS 地址类型不匹配")
         item = (family, (str(address), port) if family == socket.AF_INET else (str(address), port, 0, 0))
@@ -154,10 +169,15 @@ class _PageText(HTMLParser):
             self.length += len(part)
 
 
-def _fetch_page(url: str, policy: WebReadPolicy, *, guard=None) -> dict:
+def _fetch_page(url: str, policy: WebReadPolicy, *, guard=None, fake_ip_guard=None) -> dict:
     normalized, host, target = validate_web_url(url, policy)
     approved = guard() if guard else False
-    addresses = _resolve_public_addresses(host, 443, approved=approved)
+    allow_proxy_fake_ip = bool(fake_ip_guard()) if fake_ip_guard else False
+    addresses = (
+        _resolve_public_addresses(host, 443, approved=approved, allow_proxy_fake_ip=True)
+        if allow_proxy_fake_ip
+        else _resolve_public_addresses(host, 443, approved=approved)
+    )
     # The parent enforces the whole-operation deadline including DNS, TLS,
     # headers and slow-drip bodies. No automatic retry or redirect is performed.
     connection = _PinnedHTTPSConnection(host, addresses[0], timeout=policy.connect_timeout_seconds,
@@ -167,8 +187,12 @@ def _fetch_page(url: str, policy: WebReadPolicy, *, guard=None) -> dict:
         if guard:
             approved = guard()
             if not approved:
+                allow_fake_ip = bool(fake_ip_guard()) if fake_ip_guard else False
                 for _family, sockaddr in addresses:
-                    public_address(sockaddr[0])
+                    if allow_fake_ip:
+                        public_address(sockaddr[0], allow_proxy_fake_ip=True)
+                    else:
+                        public_address(sockaddr[0])
     try:
         recheck()
         connection.request("GET", target, headers={
@@ -253,7 +277,17 @@ def _web_worker(conn, liveness, url, policy_data):
                 path, issuer, tenant_id = network
                 validate_web_url(url, web_request_policy(path, AuthScope(issuer, tenant_id)))
                 return web_origin_approved(path, url)
-            result = {"ok": True, "result": _fetch_page(url, policy, guard=guard if network else None)}
+            def fake_ip_guard():
+                return proxy_fake_ip_allowed(network[0])
+            result = {
+                "ok": True,
+                "result": _fetch_page(
+                    url,
+                    policy,
+                    guard=guard if network else None,
+                    fake_ip_guard=fake_ip_guard if network else None,
+                ),
+            }
         except WebAccessError as exc:
             result = {"ok": False, "error": str(exc)}
         except Exception:

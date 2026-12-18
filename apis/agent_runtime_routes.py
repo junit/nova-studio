@@ -154,6 +154,7 @@ def update_deployment_network(
             "version": result["version"],
             "extension_origin_count": len(policy.extension_private_origins),
             "web_origin_count": len(policy.web_private_origins),
+            "allow_proxy_fake_ip": bool(policy.allow_proxy_fake_ip),
         },
     )
     return result

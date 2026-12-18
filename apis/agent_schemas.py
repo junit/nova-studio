@@ -401,3 +401,26 @@ class BatchDeleteGuidelinesPayload(BaseModel):
 
 class BatchDeleteMemoriesPayload(BaseModel):
     keys: List[str] = Field(..., min_length=1, max_length=100)
+
+
+class ScanScriptSkillDraftPayload(BaseModel):
+    python_code: str = Field(..., min_length=1, max_length=MAX_SKILL_CODE_BYTES, description="待扫描的 Python 脚本源码")
+
+    @field_validator("python_code")
+    @classmethod
+    def bound_scan_python_code_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_SKILL_CODE_BYTES:
+            raise ValueError("技能代码超过 64 KiB 限制")
+        return value
+
+
+class DistillCodeBlockItem(BaseModel):
+    step: Optional[int] = None
+    code: str = Field(default="", max_length=32_768)
+    status: Optional[str] = Field(default=None, max_length=32)
+
+
+class DistillScriptSkillPayload(BaseModel):
+    user_prompt: str = Field(default="", max_length=8_000)
+    assistant_content: str = Field(default="", max_length=16_000)
+    code_blocks: List[DistillCodeBlockItem] = Field(default_factory=list, max_length=30)

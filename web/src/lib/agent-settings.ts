@@ -5,8 +5,12 @@ export type WebsiteMode = 'disabled' | 'allowlist' | 'all_public'
 export type WebsiteRules = { mode: WebsiteMode; allowed_domains: string[]; denied_domains: string[] }
 export type DeploymentNetwork = {
   version: number
-  values: { extension_private_origins: string[]; web_private_origins: string[] }
-  sources: Record<'extension_private_origins' | 'web_private_origins', 'environment' | 'file' | 'database' | 'default'>
+  values: { extension_private_origins: string[]; web_private_origins: string[]; allow_proxy_fake_ip?: boolean }
+  sources: {
+    extension_private_origins: 'environment' | 'file' | 'database' | 'default'
+    web_private_origins: 'environment' | 'file' | 'database' | 'default'
+    allow_proxy_fake_ip?: 'environment' | 'file' | 'database' | 'default'
+  }
   proxy: string
 }
 export type Capability = {
@@ -52,6 +56,7 @@ export type CapabilityDraft = {
   deploymentPolicy: DeploymentNetwork | null
   extensionOriginText: string
   webOriginText: string
+  allowProxyFakeIp: boolean
 }
 
 export const defaultWebPolicy: WebReadPolicy = {
@@ -80,6 +85,7 @@ export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
     extensionDeniedText: extension.denied_domains.join('\n'), deploymentPolicy: catalog.deployment_network || null,
     extensionOriginText: catalog.deployment_network?.values.extension_private_origins.join('\n') || '',
     webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
+    allowProxyFakeIp: Boolean(catalog.deployment_network?.values.allow_proxy_fake_ip),
   }
 }
 
@@ -117,8 +123,11 @@ export function draftExtensionPolicy(draft: CapabilityDraft): WebsiteRules {
 }
 export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
   const saved = catalog.deployment_network
-  return !!saved && (JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
-    JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins))
+  return !!saved && (
+    JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
+    JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins) ||
+    draft.allowProxyFakeIp !== Boolean(saved.values.allow_proxy_fake_ip)
+  )
 }
 
 export function normalizeFallbackModels(values?: string[]): string[] {
@@ -248,6 +257,12 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
     throw new SettingsValidationError('启用网页读取前必须批准至少一个完整域名', 'web', 'web-domains')
   }
   if (draft.deploymentPolicy) {
+    if (
+      ['environment', 'file'].includes(draft.deploymentPolicy.sources.allow_proxy_fake_ip || '') &&
+      draft.allowProxyFakeIp !== Boolean(draft.deploymentPolicy.values.allow_proxy_fake_ip)
+    ) {
+      throw new SettingsValidationError('此字段由部署配置锁定，请修改对应环境变量或配置文件', 'web', 'deployment-fake-ip')
+    }
     for (const [text, key, field] of [[draft.extensionOriginText, 'extension_private_origins', 'extension-origins'],
       [draft.webOriginText, 'web_private_origins', 'web-origins']] as const) {
       const values = lines(text)
@@ -364,7 +379,9 @@ export async function saveSettings(options: SaveSettingsOptions) {
       const next = await settingsRequest<DeploymentNetwork>('/api/agent/network/deployment', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({ expected_version: draft.deploymentPolicy.version,
-          extension_private_origins: lines(draft.extensionOriginText), web_private_origins: lines(draft.webOriginText) }),
+          extension_private_origins: lines(draft.extensionOriginText),
+          web_private_origins: lines(draft.webOriginText),
+          allow_proxy_fake_ip: draft.allowProxyFakeIp }),
       }, fetcher)
       if (signal.aborted) return
       onDeploymentSaved?.(next)
