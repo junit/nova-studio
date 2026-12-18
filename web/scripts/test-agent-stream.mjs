@@ -1520,3 +1520,40 @@ test('AgentPanel sidebar renders compact search and category dropdown without ha
   panel.render()
   assert.ok(buttonTexts().some(txt => txt.includes('日常助手')))
 })
+
+test('lightweight mode adapts welcome/composer copy, hides @mention button, and folds secondary header actions into 更多 menu', async t => {
+  const lightBot = { id: 'default_assistant', name: '日常助手', service_scope: 'none', is_default: true }
+  const panel = await mount(t, [], {
+    response: (url, body) => {
+      if (url === '/api/agent/bots') return { bots: [lightBot] }
+      if (url === '/api/agent/bots/default_assistant') return { bot: lightBot }
+      return body
+    },
+  })
+
+  const allText = () => panel.elements()
+    .flatMap(el => [el.props?.children].flat(Infinity))
+    .filter(v => typeof v === 'string' || typeof v === 'number')
+    .map(String)
+    .join(' ')
+
+  // Welcome copy and composer adapt to lightweight mode and hide @协同 + approval-history clutter.
+  assert.match(allText(), /当前处于轻量对话模式，聚焦自然沟通/)
+  assert.equal(allText().includes('查看历史审批记录'), false)
+  assert.equal(panel.elements().some(el => el.props?.title === '协同指挥其他智能体 (@)'), false)
+  const textarea = panel.elements().find(el => el.type === 'textarea')
+  assert.ok(textarea)
+  assert.match(textarea.props.placeholder, /支持文档附件分析、知识库检索/)
+
+  // Top bar retains direct 清空聊天记录 / 智能体设置与资产 buttons and folds secondary actions into 更多.
+  assert.ok(panel.elements().find(el => el.props?.title === '清空聊天记录'))
+  assert.ok(panel.elements().find(el => el.props?.title === '智能体设置与资产'))
+  const moreBtn = panel.elements().find(el => el.props?.['aria-label'] === '更多操作')
+  assert.ok(moreBtn)
+  moreBtn.props.onClick()
+  panel.render()
+
+  assert.ok(allText().includes('我的扩展'))
+  assert.ok(allText().includes('下载 HTML 报告'))
+  assert.equal(allText().includes('协同拓扑'), false)
+})

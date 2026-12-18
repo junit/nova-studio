@@ -51,6 +51,7 @@ from .tool_memory import (
     RecallMemoryTool,
     ReplaceLearnedGuidelineTool,
     SaveMemoryTool,
+    SearchSessionsTool,
 )
 from .tool_runtime import (
     _TOOL_DEPS,
@@ -95,6 +96,7 @@ __all__ = [
     "SaveScriptSkillTool",
     "ScriptSkillRunner",
     "SearchKnowledgeTool",
+    "SearchSessionsTool",
     "_MISSING",
     "_SAFE_MODULE_ATTRS",
     "_SKILL_ALLOWED_IMPORTS",
@@ -172,10 +174,23 @@ class SaveScriptSkillTool(Tool):
             return f"❌ 技能代码预检失败: {exc}"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
+        from .skill_security_scan import format_scan_report, scan_script_skill
+
+        report = scan_script_skill(
+            python_code,
+            high_risk_keywords=bot_manager.get_high_risk_keywords() if bot_manager else None,
+        )
+        if report.verdict == "dangerous":
+            return f"❌ 技能代码未通过静态安全扫描：{format_scan_report(report)}"
         try:
             skill = bot_manager.save_script_skill(bot_id, name, description, python_code, input_schema, schema_format=schema_format or "description-map", expected_revision=0 if expected_revision is None else expected_revision)
         except ValueError as exc:
             return f"❌ 技能保存失败: {exc}"
+        if report.verdict == "caution":
+            return (
+                f"⚠️ 技能 [{skill.name}] 已保存，但因包含高危云操作已被标记为 pending_review（{report.summary}）。"
+                "请管理员在审核面板复核后再正式启用。"
+            )
         return f"⚡ 技能 [{skill.name}] 已成功保存到当前智能体的专属技能库！后续可通过 run_script_skill('{skill.name}') 直接调用。"
 
 
@@ -1286,17 +1301,22 @@ class CallAgentTool(Tool):
 
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "读取当前智能体产出物目录中的文本、代码、文档（DOCX/PDF/TXT/CSV/JSON/LOG）或已上传附件。只接受该目录内的文件名或绝对路径。"
+    description = "读取当前智能体产出物目录、已上传附件或超长输出临时溢出文件（支持 offset 分页读取）。只接受作用域内文件名或安全路径。"
     inputs = {
         "file_path": {
             "type": "string",
-            "description": "当前智能体产出物目录内的文件名或绝对路径"
+            "description": "当前智能体作用域内的文件名或安全路径"
         },
         "max_chars": {
             "type": "integer",
             "description": "最大读取字符数，默认 4000",
             "nullable": True
-        }
+        },
+        "offset": {
+            "type": "integer",
+            "description": "可选：文本/日志/溢出文件的起始字符偏移量（0 起始），用于分页阅读超长内容，默认 0",
+            "nullable": True
+        },
     }
     output_type = "string"
 
@@ -1312,16 +1332,43 @@ class ReadFileTool(Tool):
             return False
 
     def _resolve_readable_path(self, file_path: str) -> str | None:
-        """只解析当前智能体已登记的文件，拒绝宿主机路径与目录遍历。"""
+        """只解析当前智能体已登记的文件或当前会话临时工作区文件，拒绝宿主机路径与目录遍历。"""
         bot_id = _get_tool_dep(self, "bot_id")
         bot_manager = _get_tool_dep(self, "bot_manager")
         if not bot_id or not bot_manager:
             return None
-        uploads_dir = os.path.realpath(bot_manager._uploads_dir(bot_id))
         raw = file_path.strip()
         basename = os.path.basename(raw)
-        if not basename or basename in {".", ".."}:
+        if not basename or basename in {".", ".."} or basename.startswith("."):
             return None
+
+        # 1. Check current session scratch/spill directory first (non-symlink regular files only).
+        generated_files = _get_tool_dep(self, "generated_files", None)
+        work_dir = getattr(generated_files, "work_dir", None) if generated_files is not None else None
+        if isinstance(work_dir, str) and work_dir and os.path.isdir(work_dir):
+            work_root = os.path.realpath(work_dir)
+            if os.path.isabs(raw):
+                raw_norm = os.path.normpath(raw)
+                candidate = os.path.realpath(raw)
+                if (
+                    not os.path.islink(raw_norm)
+                    and not os.path.islink(candidate)
+                    and self._is_inside_root(work_root, candidate)
+                    and os.path.isfile(candidate)
+                ):
+                    return candidate
+            elif "/" not in raw and "\\" not in raw and ".." not in raw:
+                joined = os.path.join(work_root, basename)
+                candidate = os.path.realpath(joined)
+                if (
+                    not os.path.islink(joined)
+                    and not os.path.islink(candidate)
+                    and self._is_inside_root(work_root, candidate)
+                    and os.path.isfile(candidate)
+                ):
+                    return candidate
+
+        uploads_dir = os.path.realpath(bot_manager._uploads_dir(bot_id))
         registered_names = {
             str(item["name"])
             for item in bot_manager.list_bot_files(bot_id)
@@ -1338,7 +1385,12 @@ class ReadFileTool(Tool):
             return direct
         return None
 
-    def forward(self, file_path: str, max_chars: int | None = 4000) -> str:
+    def forward(
+        self,
+        file_path: str,
+        max_chars: int | None = 4000,
+        offset: int | None = 0,
+    ) -> str:
         if max_chars is None:
             limit = DEFAULT_READ_FILE_CHARS
         elif isinstance(max_chars, bool) or not isinstance(max_chars, int):
@@ -1347,6 +1399,14 @@ class ReadFileTool(Tool):
             return f"❌ max_chars 必须是 1 到 {MAX_READ_FILE_CHARS} 之间的整数"
         else:
             limit = max_chars
+
+        if offset is None:
+            start_offset = 0
+        elif isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return "❌ offset 必须是非负整数"
+        else:
+            start_offset = offset
+
         path = self._resolve_readable_path(file_path)
         if not path:
             return f"❌ 文件不存在: '{file_path}'"
@@ -1354,7 +1414,7 @@ class ReadFileTool(Tool):
         from .file_parser import (
             get_file_category_and_type,
             parse_file_summary,
-            read_text_with_encoding,
+            read_text_slice,
         )
         cat, ftype = get_file_category_and_type(os.path.basename(path))
         if ftype == "docx":
@@ -1365,9 +1425,18 @@ class ReadFileTool(Tool):
                 doc = docx.Document(path)
                 paras = [p.text for p in doc.paragraphs if p.text]
                 full_text = "\n\n".join(paras)
-                if len(full_text) > limit:
-                    return full_text[:limit] + f"\n\n[... DOCX 内容已截断，共读取前 {limit} 字符]"
-                return full_text or "文档内容为空。"
+                total_len = len(full_text)
+                if start_offset > 0:
+                    chunk = full_text[start_offset : start_offset + limit]
+                else:
+                    chunk = full_text[:limit]
+                end_pos = start_offset + len(chunk)
+                if end_pos < total_len:
+                    return (
+                        f"{chunk}\n\n[... DOCX 已读取第 {start_offset}~{end_pos} 字符（共 {total_len} 字符），"
+                        f"可传 offset={end_pos} 继续分页读取]"
+                    )
+                return chunk or ("已到文档末尾。" if start_offset > 0 and total_len > 0 else "文档内容为空。")
             except Exception as e:
                 return f"读取 DOCX 失败: {e!s}"
         elif ftype == "pdf":
@@ -1384,27 +1453,41 @@ class ReadFileTool(Tool):
                     return f"读取 PDF 失败: PDF 页数超过 {MAX_PDF_PAGES} 页限制"
                 pages_text = []
                 total_chars = 0
+                collect_cap = start_offset + limit
                 for page in reader.pages:
                     page_text = page.extract_text() or ""
                     if not page_text:
                         continue
-                    remaining = limit - total_chars
+                    remaining = collect_cap - total_chars
                     if remaining <= 0:
                         break
                     pages_text.append(page_text[:remaining])
                     total_chars += min(len(page_text), remaining)
                 full_text = "\n\n".join(pages_text)
-                if len(full_text) > limit:
-                    return full_text[:limit] + f"\n\n[... PDF 内容已截断，共读取前 {limit} 字符]"
-                return full_text or "PDF 内容为空或仅包含扫描图片。"
+                chunk = full_text[start_offset : start_offset + limit] if start_offset > 0 else full_text[:limit]
+                if total_chars >= collect_cap:
+                    end_pos = start_offset + len(chunk)
+                    return (
+                        f"{chunk}\n\n[... PDF 已读取第 {start_offset}~{end_pos} 字符，"
+                        f"可传 offset={end_pos} 继续读取]"
+                    )
+                return chunk or ("已到文档末尾。" if start_offset > 0 else "PDF 内容为空或仅包含扫描图片。")
             except Exception as e:
                 return f"读取 PDF 失败: {e!s}"
         elif ftype in ("xlsx", "xls", "csv"):
             summary_info = parse_file_summary(path, os.path.basename(path))
             return summary_info.get("summary", "")
 
-        text = read_text_with_encoding(path, max_chars=limit)
-        return text or "文件内容为空。"
+        text, total_chars = read_text_slice(path, offset=start_offset, max_chars=limit)
+        if not text:
+            return "已到达文件末尾（无更多内容）。" if start_offset > 0 and total_chars > 0 else "文件内容为空。"
+        end_pos = start_offset + len(text)
+        if end_pos < total_chars:
+            return (
+                f"{text}\n\n[... 已读取第 {start_offset}~{end_pos} 字符（总长 {total_chars} 字符），"
+                f"可用 read_file(file_path=\"{os.path.basename(path)}\", offset={end_pos}, max_chars={limit}) 继续分页读取]"
+            )
+        return text
 
 
 class ListFilesTool(Tool):

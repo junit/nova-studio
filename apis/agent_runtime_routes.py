@@ -47,6 +47,7 @@ from .agent_schemas import (
     FetchModelsPayload,
     HighRiskKeywordsPayload,
     LLMConfigPayload,
+    MAX_MODEL_NAME_CHARS,
 )
 
 
@@ -242,9 +243,31 @@ def save_llm_config(
     if not api_key and existing.api_key and payload.provider == existing.provider:
         api_key = existing.api_key
 
+    primary_model_name = payload.model_name.strip()
+    if payload.fallback_models is not None:
+        cleaned_fallbacks: list[str] = []
+        seen_fallbacks: set[str] = {primary_model_name.lower()}
+        for raw_fb in payload.fallback_models:
+            fb_name = str(raw_fb or "").strip()[:MAX_MODEL_NAME_CHARS]
+            if not fb_name:
+                continue
+            low = fb_name.lower()
+            if low in seen_fallbacks:
+                continue
+            seen_fallbacks.add(low)
+            cleaned_fallbacks.append(fb_name)
+            if len(cleaned_fallbacks) >= 5:
+                break
+    else:
+        cleaned_fallbacks = [
+            name
+            for name in (getattr(existing, "fallback_models", None) or [])
+            if str(name or "").strip().lower() != primary_model_name.lower()
+        ][:5]
+
     new_config = LLMConfig(
         provider=payload.provider,
-        model_name=payload.model_name.strip(),
+        model_name=primary_model_name,
         base_url=payload.base_url.strip(),
         api_key=api_key,
         temperature=payload.temperature,
@@ -268,6 +291,7 @@ def save_llm_config(
             if payload.summary_model_name is not None
             else getattr(existing, "summary_model_name", "")
         ),
+        fallback_models=cleaned_fallbacks,
         topic_idle_timeout_minutes=(
             payload.topic_idle_timeout_minutes
             if payload.topic_idle_timeout_minutes is not None

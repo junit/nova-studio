@@ -63,6 +63,7 @@ export interface LLMConfigData {
   context_budget?: number
   max_context_turns?: number
   summary_model_name?: string
+  fallback_models?: string[]
   topic_idle_timeout_minutes?: number
 }
 

@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -14,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from .constants import DEFAULT_SUMMARY_MAX_CHARS
+from .secret_redaction import redact_secrets, redact_structured
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +63,91 @@ _COMPACTION_SYSTEM_PROMPT = (
     "3. 新决定或新参数若与旧状态冲突，必须用新事实覆盖或移除旧条目；\n"
     "4. 已完成的待办必须从 open_items 移除并移入 completed_actions；\n"
     "5. 过滤寒暄、确认语与重复过程废话，每条保持 60 字以内，数组上限："
-    "goals<=5, decisions<=8, completed_actions<=8, open_items<=5, groups<=10, apis<=8, identifiers<=10。"
+    "goals<=5, decisions<=8, completed_actions<=8, open_items<=5, groups<=10, apis<=8, identifiers<=16。"
 )
+
+MAX_COMPACTED_IDENTIFIERS = 16
+
+_UUID_ANCHOR_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_CLOUD_ERROR_ANCHOR_RE = re.compile(
+    r"\b(?:FailedOperation|InvalidParameter|InvalidParameterValue|AuthFailure|ResourceNotFound|LimitExceeded|UnauthorizedOperation|InternalError)\.[A-Za-z0-9_]+\b"
+    r"|ErrorCode[\"']?\s*[:=]\s*-?\d+"
+    r"|\bHTTP\s+[45]\d{2}\b"
+)
+_BIZ_IDENT_ANCHOR_RE = re.compile(
+    r"\b(?:SdkAppId|AppId|StreamName|DomainName|GroupId|UserId|RequestId|TraceId|RunId|ApprovalId)\s*[:=]\s*[\"']?([A-Za-z0-9_@.#:\-]{3,64})[\"']?",
+    re.IGNORECASE,
+)
+_ARTIFACT_FILE_ANCHOR_RE = re.compile(
+    r"\b[A-Za-z0-9_\-]{2,64}\.(?:pdf|xlsx|csv|docx|json|py|md|log)\b"
+)
+_URL_PATH_ANCHOR_RE = re.compile(r"https?://[^\s?#\"'<>]{6,96}")
+
+
+def extract_hard_anchors(
+    messages: list[dict[str, Any]],
+    *,
+    limit: int = MAX_COMPACTED_IDENTIFIERS,
+) -> list[str]:
+    """Deterministically extract exact identifiers/error codes that must survive summarization."""
+    if not messages or limit <= 0:
+        return []
+    anchors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_item: str) -> None:
+        item = re.sub(r"\s+", " ", str(raw_item or "")).strip()
+        if not item:
+            return
+        item = item[:80]
+        key = item.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        anchors.append(item)
+
+    def _scan_text(raw_text: str) -> None:
+        safe = redact_secrets(raw_text)
+        if not safe:
+            return
+        for match in _CLOUD_ERROR_ANCHOR_RE.findall(safe):
+            _add(match)
+        for match in _UUID_ANCHOR_RE.findall(safe):
+            _add(match)
+        for match in _BIZ_IDENT_ANCHOR_RE.finditer(safe):
+            _add(match.group(0).replace('"', "").replace("'", ""))
+        for match in _ARTIFACT_FILE_ANCHOR_RE.findall(safe):
+            _add(match)
+        for match in _URL_PATH_ANCHOR_RE.findall(safe):
+            _add(match)
+
+    for msg in messages:
+        if len(anchors) >= limit * 2:
+            break
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            _scan_text(content)
+        meta = msg.get("metadata")
+        if not isinstance(meta, Mapping):
+            continue
+        for block in meta.get("code_blocks") or []:
+            code_txt = block.get("code", "") if isinstance(block, Mapping) else str(block)
+            if code_txt:
+                _scan_text(str(code_txt))
+        for log in meta.get("execution_logs") or []:
+            log_txt = log.get("output", "") if isinstance(log, Mapping) else str(log)
+            if log_txt:
+                _scan_text(str(log_txt))
+        for tc in meta.get("tool_calls") or []:
+            if isinstance(tc, Mapping):
+                args_txt = str(tc.get("args") or tc.get("arguments") or "")
+                if args_txt:
+                    _scan_text(args_txt)
+
+    return anchors[:limit]
 
 
 def empty_compaction_state() -> dict[str, Any]:
@@ -101,9 +187,13 @@ def normalize_compaction_state(raw: Any) -> dict[str, Any]:
         state["key_entities"] = {
             "groups": _normalize_str_list(entities.get("groups"), limit=10, item_max_len=80),
             "apis": _normalize_str_list(entities.get("apis"), limit=8, item_max_len=96),
-            "identifiers": _normalize_str_list(entities.get("identifiers"), limit=10, item_max_len=80),
+            "identifiers": _normalize_str_list(
+                entities.get("identifiers"),
+                limit=MAX_COMPACTED_IDENTIFIERS,
+                item_max_len=80,
+            ),
         }
-    return state
+    return redact_structured(state)
 
 
 def render_compacted_summary(
@@ -145,7 +235,7 @@ def render_compacted_summary(
     if lightweight:
         if ke["identifiers"]:
             parts.append("■ 历史关键提及:")
-            parts.append(f"  - 关键标识: {', '.join(ke['identifiers'][:10])}")
+            parts.append(f"  - 关键标识: {', '.join(ke['identifiers'][:MAX_COMPACTED_IDENTIFIERS])}")
     elif ke["groups"] or ke["apis"] or ke["identifiers"]:
         parts.append("■ 历史重点关联资产与接口:")
         if ke["groups"]:
@@ -153,9 +243,9 @@ def render_compacted_summary(
         if ke["apis"]:
             parts.append(f"  - 核心接口: {', '.join(ke['apis'][:8])}")
         if ke["identifiers"]:
-            parts.append(f"  - 关键标识: {', '.join(ke['identifiers'][:10])}")
+            parts.append(f"  - 关键标识: {', '.join(ke['identifiers'][:MAX_COMPACTED_IDENTIFIERS])}")
 
-    rendered = "\n".join(parts)
+    rendered = redact_secrets("\n".join(parts))
     if len(rendered) > max_chars:
         rendered = rendered[: max_chars - 12].rstrip() + "\n...(已精简)"
     return rendered
@@ -182,7 +272,7 @@ def compact_deterministic(
 
     for msg in older_history:
         role = msg.get("role")
-        content = (msg.get("content") or "").strip()
+        content = redact_secrets((msg.get("content") or "").strip())
         if _is_low_info_text(content):
             continue
         if role == "user":
@@ -207,9 +297,16 @@ def compact_deterministic(
     state["completed_actions"] = _normalize_str_list(completed, limit=8)
 
     extracted = extract_entities_fn(older_history) if extract_entities_fn else {"groups": set(), "apis": set(), "accounts": set()}
+    hard_anchors = extract_hard_anchors(older_history)
     ke = state["key_entities"]
     ke["groups"] = _normalize_str_list(list(ke["groups"]) + sorted(extracted.get("groups", set())), limit=10, item_max_len=80)
     ke["apis"] = _normalize_str_list(list(ke["apis"]) + sorted(extracted.get("apis", set())), limit=8, item_max_len=96)
+    ke["identifiers"] = _normalize_str_list(
+        list(ke["identifiers"]) + hard_anchors,
+        limit=MAX_COMPACTED_IDENTIFIERS,
+        item_max_len=80,
+    )
+    state = redact_structured(state)
 
     effective_total = len(older_history) if total_compacted is None else total_compacted
     summary_text = render_compacted_summary(state, effective_total, lightweight=lightweight)
@@ -274,18 +371,18 @@ def compact_with_llm(
     formatted_delta: list[str] = []
     for msg in delta_messages:
         role = "用户" if msg.get("role") == "user" else "助手"
-        content = re.sub(r"\s+", " ", str(msg.get("content") or "")).strip()[:1200]
+        content = redact_secrets(re.sub(r"\s+", " ", str(msg.get("content") or "")).strip())[:1200]
         if content:
             formatted_delta.append(f"[{role}] {content}")
     if not formatted_delta:
         raise ValueError("无新增可压缩消息")
 
-    delta_block = "\n".join(formatted_delta)
+    delta_block = redact_secrets("\n".join(formatted_delta))
     if len(delta_block) > 12000:
         delta_block = delta_block[-12000:]
 
     user_prompt = (
-        f"当前已有结构化记忆状态:\n{json.dumps(base_state, ensure_ascii=False)}\n\n"
+        f"当前已有结构化记忆状态:\n{json.dumps(redact_structured(base_state), ensure_ascii=False)}\n\n"
         f"新增滑出工作窗口的历史对话增量:\n{delta_block}\n\n"
         "请输出合并更新后的完整 JSON。"
     )
@@ -297,9 +394,16 @@ def compact_with_llm(
     )
     merged_state = _parse_compaction_json(_extract_response_text(response))
     extracted = extract_entities_fn(delta_messages) if extract_entities_fn else {"groups": set(), "apis": set()}
+    hard_anchors = extract_hard_anchors(delta_messages)
     ke = merged_state["key_entities"]
     ke["groups"] = _normalize_str_list(list(ke["groups"]) + sorted(extracted.get("groups", set())), limit=10, item_max_len=80)
     ke["apis"] = _normalize_str_list(list(ke["apis"]) + sorted(extracted.get("apis", set())), limit=8, item_max_len=96)
+    ke["identifiers"] = _normalize_str_list(
+        list(ke["identifiers"]) + hard_anchors,
+        limit=MAX_COMPACTED_IDENTIFIERS,
+        item_max_len=80,
+    )
+    merged_state = redact_structured(merged_state)
 
     effective_last_id = last_compacted_msg_id or (delta_messages[-1].get("id") if delta_messages else None)
     summary_text = render_compacted_summary(merged_state, total_compacted, lightweight=lightweight)
@@ -321,12 +425,66 @@ def compact_with_llm(
 
 
 def close_owned_model_client(model: Any) -> None:
-    if model is not None and getattr(model, "_owns_client", False):
+    if model is None:
+        return
+    proxy_close = getattr(model, "close", None)
+    if callable(proxy_close) and hasattr(model, "fallback_specs"):
+        with suppress(Exception):
+            proxy_close()
+        return
+    if getattr(model, "_owns_client", False):
         client = getattr(model, "client", None)
         close_fn = getattr(client, "close", None)
         if callable(close_fn):
             with suppress(Exception):
                 close_fn()
+
+
+class CompactionFailureCooldown:
+    """Bounded per-scope escalating cooldown (60s -> 300s -> 900s) for failed LLM compactions."""
+
+    _STEPS_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0)
+    _MAX_SCOPES = 256
+
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, ...], tuple[int, float]] = OrderedDict()
+
+    def is_in_cooldown(self, scope_key: tuple[str, ...]) -> bool:
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(scope_key)
+            if not entry:
+                return False
+            _, until = entry
+            if now >= until:
+                return False
+            self._entries.move_to_end(scope_key)
+            return True
+
+    def record_failure(self, scope_key: tuple[str, ...]) -> float:
+        now = self._clock()
+        with self._lock:
+            prev = self._entries.get(scope_key)
+            failures = (prev[0] + 1) if prev else 1
+            delay = self._STEPS_SECONDS[min(failures - 1, len(self._STEPS_SECONDS) - 1)]
+            self._entries[scope_key] = (failures, now + delay)
+            self._entries.move_to_end(scope_key)
+            while len(self._entries) > self._MAX_SCOPES:
+                self._entries.popitem(last=False)
+            return delay
+
+    def record_success(self, scope_key: tuple[str, ...]) -> None:
+        with self._lock:
+            self._entries.pop(scope_key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+compaction_cooldown = CompactionFailureCooldown()
 
 
 class AsyncCompactionScheduler:

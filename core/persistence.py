@@ -2788,6 +2788,124 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
+    def search_conversation_messages(
+        self,
+        *,
+        bot_ids: list[str],
+        query: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Search historical user/assistant messages within strict tenant+user scope."""
+        clean_bot_ids = [str(bid or "").strip() for bid in (bot_ids or []) if str(bid or "").strip()]
+        raw_query = str(query or "").strip()
+        max_results = max(1, min(20, int(limit or 10)))
+        if not clean_bot_ids or not raw_query:
+            return []
+
+        from core.agent.context_assembly import tokenize_for_relevance
+        from core.agent.secret_redaction import redact_secrets
+
+        q_tokens = tokenize_for_relevance(raw_query)
+        sql_terms = sorted(
+            [tok for tok in q_tokens if len(tok) >= 2],
+            key=lambda tok: (-len(tok), tok),
+        )[:6]
+        if not sql_terms:
+            sql_terms = sorted(q_tokens)[:6]
+        if not sql_terms:
+            sql_terms = [raw_query.lower()]
+
+        def _escape_like(term: str) -> str:
+            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return f"%{escaped}%"
+
+        bot_placeholders = ", ".join("?" for _ in clean_bot_ids)
+        like_clauses = " OR ".join("LOWER(m.content) LIKE ? ESCAPE '\\'" for _ in sql_terms)
+        params: list[Any] = [
+            str(issuer or ""),
+            str(tenant_id or ""),
+            str(owner_subject or ""),
+            *clean_bot_ids,
+            *(_escape_like(t) for t in sql_terms),
+        ]
+
+        connection = self._open()
+        try:
+            rows = connection.execute(
+                f"""
+                SELECT m.message_id, m.role, m.content, m.created_at, s.bot_id
+                FROM conversation_messages m
+                JOIN conversation_sessions s ON s.session_id = m.session_id
+                WHERE s.issuer = ?
+                  AND s.tenant_id = ?
+                  AND s.owner_subject = ?
+                  AND s.bot_id IN ({bot_placeholders})
+                  AND m.role IN ('user', 'assistant')
+                  AND ({like_clauses})
+                ORDER BY m.created_at DESC, m.sequence DESC
+                LIMIT 200
+                """,
+                tuple(params),
+            ).fetchall()
+        finally:
+            connection.close()
+
+        lowered_query = raw_query.lower()
+        scored: list[tuple[float, str, dict[str, Any]]] = []
+        for row in rows:
+            raw_content = str(row["content"] or "")
+            if not raw_content.strip():
+                continue
+            item_tokens = tokenize_for_relevance(raw_content)
+            matched = q_tokens & item_tokens
+            if not matched and lowered_query not in raw_content.lower():
+                continue
+            score = sum(2.0 if len(tok) >= 2 else 0.5 for tok in matched)
+            if lowered_query in raw_content.lower():
+                score += 4.0
+
+            safe_content = redact_secrets(raw_content)
+            lowered_safe = safe_content.lower()
+            hit_pos = lowered_safe.find(lowered_query)
+            if hit_pos == -1:
+                for term in sql_terms:
+                    pos = lowered_safe.find(term)
+                    if pos != -1:
+                        hit_pos = pos
+                        break
+            if hit_pos == -1 or len(safe_content) <= 280:
+                snippet = safe_content[:280]
+                if len(safe_content) > 280:
+                    snippet += "..."
+            else:
+                start = max(0, hit_pos - 90)
+                end = min(len(safe_content), start + 280)
+                if start > 0 and end - start < 280:
+                    start = max(0, end - 280)
+                snippet = ("..." if start > 0 else "") + safe_content[start:end] + ("..." if end < len(safe_content) else "")
+
+            created_at = str(row["created_at"] or "")
+            scored.append(
+                (
+                    score,
+                    created_at,
+                    {
+                        "bot_id": str(row["bot_id"] or ""),
+                        "message_id": str(row["message_id"] or ""),
+                        "role": str(row["role"] or ""),
+                        "created_at": created_at,
+                        "score": round(score, 2),
+                        "snippet": snippet.strip(),
+                    },
+                )
+            )
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:max_results]]
+
     # ------------------------------------------------------------------
     # File metadata and Blob references
     # ------------------------------------------------------------------

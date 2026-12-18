@@ -7,6 +7,7 @@ interface UseAgentKnowledgeOptions {
   requestEpochRef: { current: number }
   botSwitchAbortRef?: { current: AbortController | null }
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
+  confirmAction?: (options: { title: string; description: string; confirmLabel?: string }) => Promise<boolean>
   showToast?: (
     toast: { type: 'success' | 'info' | 'warning' | 'error'; message: string },
     duration?: number,
@@ -18,6 +19,7 @@ export function useAgentKnowledge({
   requestEpochRef,
   botSwitchAbortRef,
   isCurrentBotRequest,
+  confirmAction,
   showToast,
 }: UseAgentKnowledgeOptions) {
   const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDoc[]>([])
@@ -176,11 +178,17 @@ export function useAgentKnowledge({
   }
 
   const handleDeleteKnowledgeDoc = async (docId: string) => {
-    if (!window.confirm('确定要删除此知识库文档及其所有索引切片吗？')) {
-      return
-    }
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
+    if (!botId) return
+    if (confirmAction) {
+      const ok = await confirmAction({
+        title: '删除知识库文档？',
+        description: '将同时删除该文档及其所有检索索引切片，操作不可恢复。',
+        confirmLabel: '删除文档',
+      })
+      if (!ok || !isCurrentBotRequest(botId, requestEpoch)) return
+    }
     try {
       const response = await fetch(
         `/api/agent/bots/${botId}/knowledge/docs/${docId}`,
@@ -231,11 +239,16 @@ export function useAgentKnowledge({
   const handleBatchDeleteKnowledgeDocs = async (docIds: string[]): Promise<boolean> => {
     const uniqueIds = Array.from(new Set(docIds.filter(Boolean)))
     if (uniqueIds.length === 0 || !activeBotId) return false
-    if (!window.confirm(`确定要批量删除选中的 ${uniqueIds.length} 份知识库文档及索引切片吗？`)) {
-      return false
-    }
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
+    if (confirmAction) {
+      const ok = await confirmAction({
+        title: `批量删除 ${uniqueIds.length} 份知识库文档？`,
+        description: '将同时清理选中文档及其所有检索索引切片，操作不可恢复。',
+        confirmLabel: '确认批量删除',
+      })
+      if (!ok || !isCurrentBotRequest(botId, requestEpoch)) return false
+    }
     try {
       const response = await fetch(
         `/api/agent/bots/${botId}/knowledge/docs/batch-delete`,

@@ -9,6 +9,7 @@ interface UseAgentFilesOptions {
   botSwitchAbortRef?: { current: AbortController | null }
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
   loadBotDetails: (botId: string, requestEpoch?: number) => Promise<void>
+  confirmAction?: (options: { title: string; description: string; confirmLabel?: string }) => Promise<boolean>
   showToast: (
     toast: { type: 'success' | 'error'; message: string },
     duration?: number,
@@ -21,6 +22,7 @@ export function useAgentFiles({
   botSwitchAbortRef,
   isCurrentBotRequest,
   loadBotDetails,
+  confirmAction,
   showToast,
 }: UseAgentFilesOptions) {
   const [botFiles, setBotFiles] = useState<BotFileItem[]>([])
@@ -57,8 +59,14 @@ export function useAgentFiles({
   const handleDeleteBotFile = async (filename: string) => {
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
-    if (!botId || !window.confirm(`确定要彻底删除文件「${filename}」吗？`)) {
-      return
+    if (!botId) return
+    if (confirmAction) {
+      const ok = await confirmAction({
+        title: `删除文件「${filename}」？`,
+        description: '彻底删除后该文件将无法恢复，请确认是否继续。',
+        confirmLabel: '彻底删除',
+      })
+      if (!ok || !isCurrentBotRequest(botId, requestEpoch)) return
     }
     try {
       const response = await fetch(
@@ -131,8 +139,13 @@ export function useAgentFiles({
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
     if (!botId || uniqueNames.length === 0) return false
-    if (!window.confirm(`确定要批量彻底删除选中的 ${uniqueNames.length} 个文件吗？`)) {
-      return false
+    if (confirmAction) {
+      const ok = await confirmAction({
+        title: `批量删除 ${uniqueNames.length} 个文件？`,
+        description: '选中的文件将被彻底删除且不可恢复，请确认是否继续。',
+        confirmLabel: '确认批量删除',
+      })
+      if (!ok || !isCurrentBotRequest(botId, requestEpoch)) return false
     }
     try {
       const response = await fetch(

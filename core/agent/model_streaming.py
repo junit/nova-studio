@@ -7,12 +7,13 @@ import logging
 import re
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx2
 from smolagents import OpenAIServerModel
 from smolagents.models import (
     REMOVE_PARAMETER,
@@ -25,6 +26,7 @@ from smolagents.models import (
 
 from ..runtime_context import runtime_capability_cancelled
 from .model_parsing import strip_think_content
+from .multimodal import is_vision_unsupported_error
 
 
 logger = logging.getLogger("tim.agent.model_streaming")
@@ -932,13 +934,304 @@ class RobustStreamingOpenAIServerModel(OpenAIServerModel):
             self._close_response(stream_response)
 
 
+_FAILOVER_STATUS_CODES = frozenset({401, 403, 408, 429, 500, 502, 503, 504, 529})
+_FAILOVER_NON_RETRYABLE_CODES = frozenset({400, 404, 422})
+
+
+def is_failover_eligible_error(exc: BaseException) -> bool:
+    """Return True when a model error warrants failing over to a backup model."""
+    if isinstance(exc, KeyboardInterrupt):
+        return False
+    msg = str(exc or "").lower()
+    if "已取消" in msg or "cancelled" in msg or "canceled" in msg:
+        return False
+    if is_vision_unsupported_error(exc):
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in _FAILOVER_NON_RETRYABLE_CODES:
+            return False
+        if status_code in _FAILOVER_STATUS_CODES:
+            return True
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            httpx2.TimeoutException,
+            httpx2.ConnectError,
+            httpx2.RemoteProtocolError,
+        ),
+    ):
+        return True
+    exc_name = type(exc).__name__
+    if exc_name in {
+        "RateLimitError",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "ServiceUnavailableError",
+    }:
+        return True
+    if any(
+        marker in msg
+        for marker in (
+            "rate limit",
+            "too many requests",
+            "429",
+            "502",
+            "503",
+            "504",
+            "529",
+            "overloaded",
+            "timed out",
+            "timeout",
+            "connection error",
+        )
+    ):
+        return True
+    return False
+
+
+class FallbackModelProxy:
+    """Lazy sticky-failover wrapper across a primary model and fallback model factories."""
+
+    def __init__(
+        self,
+        primary_model: Any,
+        fallback_specs: list[tuple[str, Callable[[], Any]]] | None = None,
+    ) -> None:
+        self.primary_model = primary_model
+        self.fallback_specs: list[tuple[str, Callable[[], Any]]] = list(fallback_specs or [])
+        self.model_id: str = str(getattr(primary_model, "model_id", "") or "")
+        self._owns_client: bool = bool(getattr(primary_model, "_owns_client", False))
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._active_index = 0
+        self._instances: dict[int, Any] = {0: primary_model}
+
+    def _candidate_count(self) -> int:
+        return 1 + len(self.fallback_specs)
+
+    def _candidate_name(self, idx: int) -> str:
+        if idx == 0:
+            return str(getattr(self.primary_model, "model_id", "") or "primary")
+        return str(self.fallback_specs[idx - 1][0])
+
+    def _get_or_create(self, idx: int) -> Any:
+        with self._lock:
+            if self._cancelled:
+                raise RuntimeError("模型请求已取消")
+            existing = self._instances.get(idx)
+            if existing is not None:
+                return existing
+            if idx == 0:
+                return self.primary_model
+            _name, factory = self.fallback_specs[idx - 1]
+            inst = factory()
+            self._instances[idx] = inst
+            if getattr(inst, "_owns_client", False):
+                self._owns_client = True
+            return inst
+
+    def _order_indices(self) -> list[int]:
+        with self._lock:
+            start = self._active_index
+        total = self._candidate_count()
+        return [idx for idx in range(start, total)]
+
+    def _promote(self, idx: int) -> None:
+        with self._lock:
+            self._active_index = idx
+            inst = self._instances.get(idx)
+            self.model_id = str(getattr(inst, "model_id", None) or self._candidate_name(idx))
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            instances = list(self._instances.values())
+        for inst in instances:
+            cancel_fn = getattr(inst, "cancel", None)
+            if callable(cancel_fn):
+                with suppress(Exception):
+                    cancel_fn()
+
+    def close(self) -> None:
+        with self._lock:
+            instances = list(self._instances.values())
+            self._instances.clear()
+        for inst in instances:
+            if getattr(inst, "_owns_client", False):
+                client = getattr(inst, "client", None)
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
+
+    def generate_native_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = "auto",
+        **kwargs: Any,
+    ) -> Iterator[NativeStreamDelta]:
+        indices = self._order_indices()
+        last_exc: BaseException | None = None
+        for pos, idx in enumerate(indices):
+            model = self._get_or_create(idx)
+            emitted_visible = False
+            try:
+                if pos > 0:
+                    prev_name = self._candidate_name(indices[pos - 1])
+                    cur_name = self._candidate_name(idx)
+                    reason = str(last_exc or "服务异常")[:120]
+                    yield NativeStreamDelta(
+                        reasoning=f"⚠️ 模型 [{prev_name}] 暂时不可用（{reason}），已自动切换至备选模型 [{cur_name}] 继续执行。\n"
+                    )
+                for delta in model.generate_native_stream(
+                    messages, tools=tools, tool_choice=tool_choice, **kwargs
+                ):
+                    if delta.content or delta.tool_calls:
+                        emitted_visible = True
+                    yield delta
+                self._promote(idx)
+                return
+            except Exception as exc:
+                if emitted_visible or pos == len(indices) - 1 or not is_failover_eligible_error(exc):
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "Model '%s' failed before visible output (%s); failing over",
+                    self._candidate_name(idx),
+                    exc,
+                )
+
+    def generate_stream(
+        self,
+        messages,
+        stop_sequences=None,
+        response_format=None,
+        tools_to_call_from=None,
+        **kwargs,
+    ):
+        indices = self._order_indices()
+        last_exc: BaseException | None = None
+        for pos, idx in enumerate(indices):
+            model = self._get_or_create(idx)
+            emitted_visible = False
+            try:
+                for delta in model.generate_stream(
+                    messages,
+                    stop_sequences=stop_sequences,
+                    response_format=response_format,
+                    tools_to_call_from=tools_to_call_from,
+                    **kwargs,
+                ):
+                    delta_content = getattr(delta, "content", None) or ""
+                    delta_tools = getattr(delta, "tool_calls", None)
+                    if (delta_content and delta_content not in {"<think>", "</think>"}) or delta_tools:
+                        emitted_visible = True
+                    yield delta
+                self._promote(idx)
+                return
+            except Exception as exc:
+                if emitted_visible or pos == len(indices) - 1 or not is_failover_eligible_error(exc):
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "Model '%s' failed before visible output (%s); failing over",
+                    self._candidate_name(idx),
+                    exc,
+                )
+
+    def generate_native(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = "auto",
+        **kwargs: Any,
+    ) -> NativeModelResponse:
+        indices = self._order_indices()
+        for pos, idx in enumerate(indices):
+            model = self._get_or_create(idx)
+            try:
+                res = model.generate_native(
+                    messages, tools=tools, tool_choice=tool_choice, **kwargs
+                )
+                self._promote(idx)
+                return res
+            except Exception as exc:
+                if pos == len(indices) - 1 or not is_failover_eligible_error(exc):
+                    raise
+                logger.warning(
+                    "Model '%s' failed (%s); failing over",
+                    self._candidate_name(idx),
+                    exc,
+                )
+        raise RuntimeError("所有备选模型均不可用")
+
+    def generate(
+        self,
+        messages,
+        stop_sequences=None,
+        response_format=None,
+        tools_to_call_from=None,
+        **kwargs,
+    ):
+        indices = self._order_indices()
+        for pos, idx in enumerate(indices):
+            model = self._get_or_create(idx)
+            try:
+                res = model.generate(
+                    messages,
+                    stop_sequences=stop_sequences,
+                    response_format=response_format,
+                    tools_to_call_from=tools_to_call_from,
+                    **kwargs,
+                )
+                self._promote(idx)
+                return res
+            except Exception as exc:
+                if pos == len(indices) - 1 or not is_failover_eligible_error(exc):
+                    raise
+                logger.warning(
+                    "Model '%s' failed (%s); failing over",
+                    self._candidate_name(idx),
+                    exc,
+                )
+        raise RuntimeError("所有备选模型均不可用")
+
+    def __call__(self, messages, **kwargs):
+        indices = self._order_indices()
+        for pos, idx in enumerate(indices):
+            model = self._get_or_create(idx)
+            try:
+                res = model(messages, **kwargs)
+                self._promote(idx)
+                return res
+            except Exception as exc:
+                if pos == len(indices) - 1 or not is_failover_eligible_error(exc):
+                    raise
+                logger.warning(
+                    "Model '%s' failed (%s); failing over",
+                    self._candidate_name(idx),
+                    exc,
+                )
+        raise RuntimeError("所有备选模型均不可用")
+
+
 __all__ = [
     "DEFAULT_MAX_CONTENT_CHARS",
     "DEFAULT_MAX_REASONING_CHARS",
+    "FallbackModelProxy",
     "NativeModelResponse",
     "NativeStreamDelta",
     "NativeToolCall",
     "NativeToolCallDelta",
     "RobustStreamingOpenAIServerModel",
     "check_model_cancellation",
+    "is_failover_eligible_error",
 ]

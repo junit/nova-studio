@@ -244,6 +244,19 @@ def create_or_save_script_skill(
             status_code=400,
             detail=f"技能代码预检失败: {exc}",
         ) from exc
+
+    from core.agent.skill_security_scan import format_scan_report, scan_script_skill
+
+    scan_report = scan_script_skill(
+        payload.python_code,
+        high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
+    )
+    if scan_report.verdict == "dangerous":
+        raise HTTPException(
+            status_code=422,
+            detail=f"技能代码未通过静态安全扫描：{format_scan_report(scan_report)}",
+        )
+
     try:
         skill = agent_dependencies.bot_manager.save_script_skill(
             bot_id=bot_id,
@@ -261,7 +274,25 @@ def create_or_save_script_skill(
             status_code=409 if isinstance(exc, ExtensionConflict) else 422,
             detail=str(exc),
         ) from exc
-    return {"success": True, "skill": skill.model_dump()}
+    return {"success": True, "skill": skill.model_dump(), "security_scan": scan_report.to_dict()}
+
+
+@router.post(
+    "/bots/{bot_id}/script-skills/{name}/security-scan",
+    dependencies=[Depends(require_bot_access)],
+)
+def scan_bot_script_skill(bot_id: str, name: str):
+    """对指定已保存脚本技能执行实时静态安全扫描。"""
+    from core.agent.skill_security_scan import scan_script_skill
+
+    skill = agent_dependencies.bot_manager.get_script_skill(bot_id, name)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    report = scan_script_skill(
+        skill.code,
+        high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
+    )
+    return {"success": True, "name": skill.name, "security_scan": report.to_dict()}
 
 
 @router.get(

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -28,6 +30,7 @@ from .model_streaming import (
     check_model_cancellation,
 )
 from .multimodal import is_vision_unsupported_error
+from .secret_redaction import redact_secrets
 
 DEFAULT_DEFERRED_TOOL_THRESHOLD = 15
 _CORE_TOOL_NAMES = frozenset(
@@ -226,14 +229,87 @@ def tool_to_openai_schema(tool: Any) -> dict[str, Any]:
     }
 
 
+MAX_SPILLED_TOOL_OUTPUT_CHARS = 2_000_000
+
+
 def _truncate_text(text: str, limit: int | None) -> str:
+    return _spill_and_truncate_output(
+        text,
+        limit=limit,
+        spill_dir=None,
+        step=0,
+        tool_name="output",
+    )
+
+
+def _spill_to_work_dir(
+    text: str,
+    *,
+    spill_dir: str,
+    step: int,
+    tool_name: str,
+) -> str | None:
+    """Write sanitized full tool output to session scratch directory with 0600 permissions."""
+    try:
+        if not os.path.isdir(spill_dir):
+            return None
+        redacted = redact_secrets(text)
+        if len(redacted) > MAX_SPILLED_TOOL_OUTPUT_CHARS:
+            redacted = (
+                redacted[:MAX_SPILLED_TOOL_OUTPUT_CHARS]
+                + f"\n\n[... 已截断超出单文件上限 {MAX_SPILLED_TOOL_OUTPUT_CHARS:,} 字符的内容 ...]"
+            )
+        digest = hashlib.sha256(redacted.encode("utf-8", errors="replace")).hexdigest()[:8]
+        safe_tool = re.sub(r"[^a-zA-Z0-9_-]", "_", (tool_name or "tool").strip())[:24] or "tool"
+        filename = f"tool_output_s{max(1, int(step or 1))}_{safe_tool}_{digest}.txt"
+        dest = os.path.join(spill_dir, filename)
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(redacted)
+        except Exception:
+            raise
+        return filename
+    except Exception as exc:
+        logger.debug("Failed to spill tool output: %s", exc)
+        return None
+
+
+def _spill_and_truncate_output(
+    text: str,
+    *,
+    limit: int | None,
+    spill_dir: str | None,
+    step: int,
+    tool_name: str,
+) -> str:
+    """Truncate oversized outputs (40% head / 60% tail) and optionally spill sanitized full text."""
     if not limit or limit <= 0 or len(text) <= limit:
         return text
-    half = max(200, limit // 2 - 40)
-    return (
-        f"{text[:half]}\n\n... [已截断中间 {len(text) - limit} 字符，完整总长 {len(text)} 字符] ...\n\n"
-        f"{text[-half:]}"
+    total = len(text)
+    reserved = 260 if spill_dir else 120
+    avail = max(200, limit - reserved)
+    head_len = max(80, int(avail * 0.4))
+    tail_len = max(120, avail - head_len)
+    if head_len + tail_len >= total:
+        return text
+
+    spilled_name = (
+        _spill_to_work_dir(text, spill_dir=spill_dir, step=step, tool_name=tool_name)
+        if spill_dir
+        else None
     )
+    omitted = total - (head_len + tail_len)
+    if spilled_name:
+        notice = (
+            f"\n\n... [已省略中间 {omitted} 字符，完整输出共 {total} 字符；"
+            f'完整输出已脱敏暂存至临时文件 "{spilled_name}"，'
+            f'可用 read_file(file_path="{spilled_name}", offset={head_len}, max_chars=8000) '
+            f"分页查看省略部分，无需重复调用工具] ...\n\n"
+        )
+    else:
+        notice = f"\n\n... [已截断中间 {omitted} 字符，完整总长 {total} 字符] ...\n\n"
+    return f"{text[:head_len]}{notice}{text[-tail_len:]}"
 
 
 def _format_tool_display_code(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -280,7 +356,14 @@ def _coerce_tool_arguments(tool: Any, raw_args: dict[str, Any]) -> dict[str, Any
     return coerced
 
 
-def _serialize_tool_output(result: Any, max_chars: int) -> str:
+def _serialize_tool_output(
+    result: Any,
+    max_chars: int | None,
+    *,
+    spill_dir: str | None = None,
+    step: int = 1,
+    tool_name: str = "tool",
+) -> str:
     if result is None:
         return "(执行完成，无返回值)"
     if isinstance(result, str):
@@ -292,7 +375,13 @@ def _serialize_tool_output(result: Any, max_chars: int) -> str:
             text = str(result)
     else:
         text = str(result)
-    return _truncate_text(text, max_chars)
+    return _spill_and_truncate_output(
+        text,
+        limit=max_chars,
+        spill_dir=spill_dir,
+        step=step,
+        tool_name=tool_name,
+    )
 
 
 def _canonical_action_signature(tool_calls: list[NativeToolCall]) -> str:
@@ -322,6 +411,49 @@ def _canonical_action_signature(tool_calls: list[NativeToolCall]) -> str:
 _BLOCKED_INTROSPECTION_CALL_RE = re.compile(
     r"Forbidden function evaluation:\s*['\"](dir|globals|locals|vars)['\"]"
 )
+_BLOCKED_IMPORT_RE = re.compile(
+    r"(?:Import of|not allowed to import|Forbidden import|module named)\s*['\"]?"
+    r"(os|sys|subprocess|pathlib|shutil|requests|urllib|socket|http\.client|ctypes)['\"]?",
+    re.IGNORECASE,
+)
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([\w.]+)['\"]")
+_STR_NOT_DICT_RE = re.compile(
+    r"TypeError:\s*string indices must be integers"
+    r"|AttributeError:\s*'str' object has no attribute '(?:get|items|keys|values)'"
+    r"|InterpreterError:\s*Object\b.*\bhas no attribute (?:get|items|keys|values)\b"
+)
+
+
+def _sandbox_failure_hint(
+    exc: BaseException,
+    raw_code: str,
+    *,
+    funcs: list[str],
+    authorized_imports: list[str],
+) -> str | None:
+    msg = str(exc or "")
+    if _BLOCKED_IMPORT_RE.search(msg):
+        return (
+            "沙箱禁用系统/网络底层模块，请直接调用已注入工具函数"
+            f"（当前可用：{', '.join(funcs[:12]) or 'cloud_call / read_file / save_file'}）。"
+        )
+    mod_match = _MISSING_MODULE_RE.search(msg)
+    if mod_match:
+        mod_name = mod_match.group(1)
+        allowed_preview = ", ".join(authorized_imports[:12]) or "json, re, math, datetime, csv"
+        return (
+            f"沙箱未安装第三方库 '{mod_name}'，请仅使用 Python 标准库白名单（{allowed_preview}），"
+            "或改用内置 save_file / create_pdf_report / render_chart。"
+        )
+    if _STR_NOT_DICT_RE.search(msg):
+        return (
+            "沙箱工具函数（如 cloud_call / live_call / im_call）返回的是已解析的 dict/list，"
+            "请直接 res.get(...) 取值，不要再对其 json.loads() 或按字符串索引。"
+        )
+    if isinstance(exc, SyntaxError) or "SyntaxError" in type(exc).__name__ or "SyntaxError" in msg:
+        if "```" in raw_code or "final_answer(" in raw_code:
+            return "run_python 只接受纯 Python 代码：请去掉 Markdown ``` 包裹，且直接用自然语言回复，不要调用 final_answer(...)。"
+    return None
 
 _CORE_SANDBOX_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("cloud_call", "cloud_call(action_or_path, payload={}, service=None)"),
@@ -407,6 +539,19 @@ class RunPythonTool:
                     f"当前沙箱可用函数: {', '.join(funcs) or '(无)'}\n"
                     f"当前沙箱已存变量: {', '.join(vars_) or '(无)'}"
                 ) from exc
+            funcs, _ = self._agent._describe_sandbox_symbols()
+            hint = _sandbox_failure_hint(
+                exc,
+                str(code or ""),
+                funcs=funcs,
+                authorized_imports=self._agent.additional_authorized_imports,
+            )
+            if hint and "【纠错提示】" not in str(exc):
+                enriched_msg = f"{exc}\n【纠错提示】{hint}"
+                try:
+                    raise type(exc)(enriched_msg) from exc
+                except TypeError:
+                    raise RuntimeError(enriched_msg) from exc
             raise
         if isinstance(getattr(executor, "state", None), dict):
             self._agent.state.update(executor.state)
@@ -421,11 +566,17 @@ class RunPythonTool:
             # expression (e.g. a trailing `for` loop evaluates its last body expr),
             # suppress the redundant trailing `返回值:` block.
             if not logs.strip() or _ends_with_bare_expression(clean_code):
-                rendered = _serialize_tool_output(expr_out, self._agent.max_print_outputs_length)
+                rendered = _serialize_tool_output(expr_out, None)
                 if not parts or rendered.strip() != logs.strip():
                     parts.append(f"返回值:\n{rendered}")
         combined = "\n".join(parts).strip() or "(代码已执行完成，无标准输出)"
-        return _truncate_text(combined, self._agent.max_print_outputs_length)
+        return _spill_and_truncate_output(
+            combined,
+            limit=self._agent.max_print_outputs_length,
+            spill_dir=self._agent.spill_dir,
+            step=self._agent._current_step_number,
+            tool_name="run_python",
+        )
 
 
 class SearchToolsTool:
@@ -519,6 +670,8 @@ class NativeToolCallingAgent:
         executor: Any | None = None,
         final_answer_checks: list[Callable[..., Any]] | None = None,
         deferred_tool_threshold: int = DEFAULT_DEFERRED_TOOL_THRESHOLD,
+        volatile_context: str = "",
+        spill_dir: str | None = None,
     ) -> None:
         self.model = model
         self.instructions = instructions or ""
@@ -529,6 +682,10 @@ class NativeToolCallingAgent:
         self.python_executor = executor
         self.final_answer_checks = list(final_answer_checks or [])
         self.deferred_tool_threshold = max(1, int(deferred_tool_threshold or DEFAULT_DEFERRED_TOOL_THRESHOLD))
+        self.volatile_context = str(volatile_context or "").strip()
+        self.spill_dir = str(spill_dir).strip() if spill_dir else None
+        self._current_step_number = 0
+        self._initial_state_vars: list[str] = []
 
         self.state: dict[str, Any] = {}
         self.memory = _SimpleMemory()
@@ -569,11 +726,17 @@ class NativeToolCallingAgent:
             and len(self.tools) > self.deferred_tool_threshold
         )
         active_set = _CORE_TOOL_NAMES | self._activated_tools
-        selected_tools = [
-            tool
-            for name, tool in self.tools.items()
-            if (not deferred_active or name in active_set)
+        core_ordered = [
+            self.tools[name]
+            for name in sorted(self.tools)
+            if name in _CORE_TOOL_NAMES
         ]
+        dynamic_ordered = [
+            self.tools[name]
+            for name in sorted(self.tools)
+            if name not in _CORE_TOOL_NAMES and (not deferred_active or name in active_set)
+        ]
+        selected_tools = core_ordered + dynamic_ordered
         deferred_remaining = (
             sorted(name for name in self.tools if name not in active_set)
             if deferred_active
@@ -581,18 +744,18 @@ class NativeToolCallingAgent:
         )
 
         schemas = [tool_to_openai_schema(tool) for tool in selected_tools]
-        funcs, vars_ = self._describe_sandbox_symbols()
+        funcs, _vars = self._describe_sandbox_symbols()
         for schema in schemas:
             fn = schema.get("function") or {}
             if fn.get("name") == self.run_python_tool.name:
+                # Keep tool schemas invariant across turns so LLM prefix caching remains intact.
+                # Dynamic sandbox variables are injected via the user turn (Layer 4) instead.
                 extra_parts = []
                 if funcs:
                     extra_parts.append(f"当前沙箱已预置函数：{', '.join(funcs)}")
                     sig_hints = _format_sandbox_signature_hints(funcs)
                     if sig_hints:
                         extra_parts.append(f"核心签名：{sig_hints}")
-                if vars_:
-                    extra_parts.append(f"当前已保留变量：{', '.join(vars_)}")
                 extra_parts.append("沙箱不支持 dir()/globals()/locals()/vars()，请直接使用以上符号")
                 fn["description"] = f"{fn.get('description', '')}\n{'；'.join(extra_parts)}。"
             elif deferred_remaining and fn.get("name") == "search_tools":
@@ -631,8 +794,14 @@ class NativeToolCallingAgent:
                 )
 
         effective_prompt = task_prompt
+        if self.volatile_context:
+            effective_prompt = f"{effective_prompt}\n\n{self.volatile_context}"
+        if self._initial_state_vars and "当前沙箱已存变量" not in effective_prompt and "沙箱常驻运行时变量" not in effective_prompt:
+            effective_prompt = (
+                f"{effective_prompt}\n\n【当前沙箱已存变量】{', '.join(self._initial_state_vars)}"
+            )
         if self.vision_fallback_notice:
-            effective_prompt = f"{task_prompt}\n\n【系统提示】{self.vision_fallback_notice}"
+            effective_prompt = f"{effective_prompt}\n\n【系统提示】{self.vision_fallback_notice}"
         if self.current_turn_images:
             user_content: Any = [{"type": "text", "text": effective_prompt}, *self.current_turn_images]
         else:
@@ -751,8 +920,11 @@ class NativeToolCallingAgent:
 
     def _run_stream(self, task: str) -> Iterator[Any]:
         emitted_any_answer = False
+        _funcs, init_vars = self._describe_sandbox_symbols()
+        self._initial_state_vars = init_vars
 
         for step_number in range(1, self.max_steps + 1):
+            self._current_step_number = step_number
             check_model_cancellation()
             wire_messages = self.write_memory_to_messages(task)
 
@@ -944,9 +1116,16 @@ class NativeToolCallingAgent:
                                 raw_result = result_holder.get("value")
                             else:
                                 raw_result = tool.forward(**coerced)
-                            output_text = _serialize_tool_output(
-                                raw_result, self.max_print_outputs_length
-                            )
+                            if tc.name == "run_python" and isinstance(raw_result, str) and len(raw_result) <= self.max_print_outputs_length:
+                                output_text = raw_result
+                            else:
+                                output_text = _serialize_tool_output(
+                                    raw_result,
+                                    self.max_print_outputs_length,
+                                    spill_dir=self.spill_dir,
+                                    step=step_number,
+                                    tool_name=tc.name,
+                                )
                         except Exception as exc:
                             check_model_cancellation()
                             is_error = True

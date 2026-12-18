@@ -31,6 +31,9 @@ runtime_agent_invocation: ContextVar[tuple[str, str] | None] = ContextVar(
 runtime_root_bot_id: ContextVar[str | None] = ContextVar(
     "runtime_root_bot_id", default=None,
 )
+runtime_delegation_id: ContextVar[str | None] = ContextVar(
+    "runtime_delegation_id", default=None,
+)
 runtime_openapi_env_pins: ContextVar[dict[str, str] | None] = ContextVar(
     "runtime_openapi_env_pins", default=None,
 )

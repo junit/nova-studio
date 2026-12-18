@@ -131,7 +131,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           </Badge>
         </div>
         <div className="text-[11px] text-rose-700 dark:text-rose-300/80 font-mono">
-          API: {approval.api_path} · 操作已安全取消，未对腾讯云 IM 发起破坏性变更
+          API: {approval.api_path} · 操作已安全取消，未对目标业务发起破坏性变更
         </div>
       </div>
     )
@@ -275,7 +275,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       {/* 底部授权确认操作栏 */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 pt-1">
         <div className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
-          ⚡ 授权后将直接向腾讯云 IM 提交破坏性指令；拒绝后沙箱将安全中止调用并反馈给模型。
+          ⚡ 授权后将直接向目标业务接口提交高危指令；拒绝后沙箱将安全中止调用并反馈给模型。
         </div>
 
         <div className="flex items-center gap-2 justify-end shrink-0">

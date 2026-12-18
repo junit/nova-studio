@@ -45,6 +45,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
   const [page, setPage] = useState<SettingsPage>('model')
   const [savedModel, setSavedModel] = useState<LLMConfigData | null>(null)
   const [model, setModel] = useState<LLMConfigData | null>(null)
+  const [fallbackModelsText, setFallbackModelsText] = useState('')
   const [providerOptions, setProviderOptions] = useState<ProviderOption[]>(FALLBACK_PROVIDERS)
   const [apiKey, setApiKey] = useState('')
   const [catalog, setCatalog] = useState<CapabilityCatalog | null>(null)
@@ -93,6 +94,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
     setConflict(false)
     setModel(null)
     setSavedModel(null)
+    setFallbackModelsText('')
     setCatalog(null)
     setDraft(null)
     setApiKey('')
@@ -110,6 +112,9 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
       }
       setModel(config.config)
       setSavedModel(config.config)
+      setFallbackModelsText(
+        Array.isArray(config.config.fallback_models) ? config.config.fallback_models.join(', ') : '',
+      )
       setApiKey('')
       setCatalog(nextCatalog)
       setDraft(capabilityDraft(nextCatalog))
@@ -197,7 +202,13 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
           setDraft((current) => current ? { ...current, deploymentPolicy: next,
             extensionOriginText: next.values.extension_private_origins.join('\n'), webOriginText: next.values.web_private_origins.join('\n') } : current)
         },
-        onModelSaved(next) { setModel(next); setSavedModel(next); setApiKey(''); onModelSaved(next) },
+        onModelSaved(next) {
+          setModel(next)
+          setSavedModel(next)
+          setFallbackModelsText(Array.isArray(next.fallback_models) ? next.fallback_models.join(', ') : '')
+          setApiKey('')
+          onModelSaved(next)
+        },
       })
       if (!controller.signal.aborted) setNotice(policyDirty || deploymentDirty ? '配置已保存。后续网络请求按最新规则检查，其它能力变更对新任务生效。' : '配置已保存。')
     } catch (cause) {
@@ -345,6 +356,28 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
                     <div>
                       <label htmlFor="model-summary-name" className="mb-2 block text-sm">后台压缩模型（可选）</label>
                       <input id="model-summary-name" type="text" value={model.summary_model_name || ''} maxLength={256} placeholder="留空则复用主模型" aria-invalid={errorField === 'model-summary-name'} onChange={(event) => { changed(); setModel({ ...model, summary_model_name: event.target.value }) }} className={`${inputClass} font-mono`} />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label htmlFor="model-fallback-models" className="mb-2 block text-sm">备选降级模型（可选，逗号分隔）</label>
+                      <input
+                        id="model-fallback-models"
+                        type="text"
+                        value={fallbackModelsText}
+                        maxLength={1024}
+                        placeholder="如 deepseek-chat, qwen-plus；留空关闭"
+                        aria-invalid={errorField === 'model-fallback-models'}
+                        onChange={(event) => {
+                          const raw = event.target.value
+                          changed()
+                          setFallbackModelsText(raw)
+                          const parsed = raw
+                            .split(/[,，\n]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                          setModel({ ...model, fallback_models: parsed })
+                        }}
+                        className={`${inputClass} font-mono`}
+                      />
                     </div></div>
                     <p className="mt-4 text-sm leading-6 text-slate-500 dark:text-slate-400">上下文按字符数控制，超出预算时后台结构化压缩较早内容；静默超时会自动开启新话题隔离工作区。</p>
                   </details>

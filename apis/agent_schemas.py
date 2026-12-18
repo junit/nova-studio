@@ -118,6 +118,11 @@ class LLMConfigPayload(BaseModel):
         description="即时工作记忆保留最大轮数",
     )
     summary_model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS, description="可选：后台语义压缩模型")
+    fallback_models: Optional[list[str]] = Field(
+        default=None,
+        max_length=5,
+        description="可选：备选降级模型列表（最多 5 个）",
+    )
     topic_idle_timeout_minutes: Optional[int] = Field(
         default=None, ge=0, le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES, description="话题静默自动切段超时（分钟）"
     )

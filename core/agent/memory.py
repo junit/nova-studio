@@ -29,6 +29,7 @@ from .memory_compactor import (
     close_owned_model_client,
     compact_deterministic,
     compact_with_llm,
+    compaction_cooldown,
     compaction_scheduler,
     render_compacted_summary,
 )
@@ -828,6 +829,7 @@ class HierarchicalMemoryManager:
         max_context_turns: int | None = None,
         manager: Any | None = None,
         summary_model_factory: Callable[[], Any] | None = None,
+        fallback_model_factory: Callable[[], Any] | None = None,
         force_compact: bool = False,
     ):
         """单轮完成后，同步保底确定性摘要并按需调度后台 LLM 语义压缩。"""
@@ -869,8 +871,13 @@ class HierarchicalMemoryManager:
         )
         snapshot_history = list(older_history)
         snapshot_tid = active_topic_id
+        if compaction_cooldown.is_in_cooldown(scope_key):
+            logger.debug("Skipping async LLM compaction during cooldown for %s", bot_id)
+            return
 
         def run_async_compaction() -> None:
+            if compaction_cooldown.is_in_cooldown(scope_key):
+                return
             model = None
             try:
                 existing_data = (
@@ -900,16 +907,37 @@ class HierarchicalMemoryManager:
                 )
                 target_delta = delta_msgs or snapshot_history[-min(len(snapshot_history), 30):]
                 model = summary_model_factory()
-                payload = compact_with_llm(
-                    model,
-                    target_delta,
-                    seed_state,
-                    len(snapshot_history),
-                    last_compacted_msg_id=snapshot_history[-1].get("id"),
-                    extract_entities_fn=self.extract_entities_from_messages,
-                    topic_id=snapshot_tid,
-                    lightweight=is_lite,
-                )
+                try:
+                    payload = compact_with_llm(
+                        model,
+                        target_delta,
+                        seed_state,
+                        len(snapshot_history),
+                        last_compacted_msg_id=snapshot_history[-1].get("id"),
+                        extract_entities_fn=self.extract_entities_from_messages,
+                        topic_id=snapshot_tid,
+                        lightweight=is_lite,
+                    )
+                except Exception as primary_exc:
+                    if not callable(fallback_model_factory):
+                        raise
+                    logger.warning(
+                        "Summary model compaction failed for %s (%s); falling back to primary model",
+                        bot_id,
+                        primary_exc,
+                    )
+                    close_owned_model_client(model)
+                    model = fallback_model_factory()
+                    payload = compact_with_llm(
+                        model,
+                        target_delta,
+                        seed_state,
+                        len(snapshot_history),
+                        last_compacted_msg_id=snapshot_history[-1].get("id"),
+                        extract_entities_fn=self.extract_entities_from_messages,
+                        topic_id=snapshot_tid,
+                        lightweight=is_lite,
+                    )
                 payload["last_llm_compacted_msg_id"] = snapshot_history[-1].get("id")
                 payload["llm_state"] = payload.get("state")
                 self._persist_summary_guarded(
@@ -921,8 +949,15 @@ class HierarchicalMemoryManager:
                     expected_topic_id=snapshot_tid,
                     scope_override=scope_map,
                 )
+                compaction_cooldown.record_success(scope_key)
             except Exception as exc:
-                logger.warning("LLM compaction fell back to deterministic summary for %s: %s", bot_id, exc)
+                delay = compaction_cooldown.record_failure(scope_key)
+                logger.warning(
+                    "LLM compaction fell back to deterministic summary for %s (cooldown %.0fs): %s",
+                    bot_id,
+                    delay,
+                    exc,
+                )
             finally:
                 close_owned_model_client(model)
 

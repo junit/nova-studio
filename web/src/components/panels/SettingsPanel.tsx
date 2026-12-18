@@ -36,6 +36,7 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/com
 import { useConfigStore, Environment } from '@/stores/configStore'
 import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
 import { getTagBadgeStyle } from '@/components/common/Header'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { McpServerSettingsCard } from './McpServerSettingsCard'
 import { OpenApiServicesCard } from './OpenApiServicesCard'
 
@@ -285,6 +286,8 @@ export const SettingsPanel: React.FC = () => {
   // 环境列表检索与 Tag 快捷过滤
   const [envSearch, setEnvSearch] = useState('')
   const [envTagFilter, setEnvTagFilter] = useState<'all' | string>('all')
+  const [deletingEnv, setDeletingEnv] = useState<{ id: string; name: string } | null>(null)
+  const [isDeletingEnv, setIsDeletingEnv] = useState(false)
 
   const availableEnvTags = useMemo(() => {
     const set = new Set<string>()
@@ -473,27 +476,36 @@ export const SettingsPanel: React.FC = () => {
     }
   }
 
-  const handleDelete = async (envId: string) => {
+  const handleDelete = (envId: string) => {
     if (environments.length <= 1) {
       setFeedback({ type: 'error', message: '至少保留一个环境配置，无法删除最后一个环境' })
       showToast({ type: 'warning', message: '至少保留一个环境配置，无法删除最后一个环境' })
       return
     }
     const target = environments.find((e) => e.id === envId)
-    const name = target?.name || '该环境'
-    if (!window.confirm(`确定要删除环境「${name}」配置吗？此操作不可逆。`)) return
+    setDeletingEnv({ id: envId, name: target?.name || '该环境' })
+  }
 
-    const res = await deleteEnvironment(envId)
-    if (res.success) {
-      setIsCreatingNew(false)
-      const deleteMsg = `环境「${name}」配置已删除`
-      setFeedback({ type: 'success', message: deleteMsg })
-      setTimeout(() => setFeedback(null), 3000)
-      showToast({ type: 'info', message: deleteMsg })
-    } else {
-      const errorMsg = res.message || '删除失败'
-      setFeedback({ type: 'error', message: errorMsg })
-      showToast({ type: 'warning', message: errorMsg })
+  const handleConfirmDeleteEnv = async () => {
+    if (!deletingEnv || isDeletingEnv) return
+    const { id: envId, name } = deletingEnv
+    setIsDeletingEnv(true)
+    try {
+      const res = await deleteEnvironment(envId)
+      setDeletingEnv(null)
+      if (res.success) {
+        setIsCreatingNew(false)
+        const deleteMsg = `环境「${name}」配置已删除`
+        setFeedback({ type: 'success', message: deleteMsg })
+        setTimeout(() => setFeedback(null), 3000)
+        showToast({ type: 'info', message: deleteMsg })
+      } else {
+        const errorMsg = res.message || '删除失败'
+        setFeedback({ type: 'error', message: errorMsg })
+        showToast({ type: 'warning', message: errorMsg })
+      }
+    } finally {
+      setIsDeletingEnv(false)
     }
   }
 
@@ -646,13 +658,13 @@ export const SettingsPanel: React.FC = () => {
             </Button>
           </div>
 
-          {/* 环境搜索与 Tag 快捷筛选 */}
-          <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 space-y-1.5">
-            <div className="relative flex items-center">
+          {/* 环境搜索与单行 Tag 下拉筛选 */}
+          <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0 flex items-center">
               <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
               <input
                 type="text"
-                placeholder="搜索环境名称或标识..."
+                placeholder="搜索环境..."
                 value={envSearch}
                 onChange={(e) => setEnvSearch(e.target.value)}
                 className="w-full h-7 pl-8 pr-6 text-xs rounded-lg border border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-850 text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
@@ -668,34 +680,19 @@ export const SettingsPanel: React.FC = () => {
               )}
             </div>
 
-            {/* Tag 快捷过滤药丸 */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-thin text-[10px]">
-              <button
-                type="button"
-                onClick={() => setEnvTagFilter('all')}
-                className={`px-2 py-0.5 rounded-md font-semibold shrink-0 cursor-pointer transition-colors ${
-                  envTagFilter === 'all'
-                    ? 'bg-blue-600 text-white font-bold'
-                    : 'text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800'
-                }`}
-              >
-                全部
-              </button>
+            <select
+              aria-label="按环境标签筛选"
+              value={envTagFilter}
+              onChange={(e) => setEnvTagFilter(e.target.value)}
+              className="h-7 max-w-[92px] shrink-0 rounded-lg border border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-850 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
+            >
+              <option value="all">全部标签</option>
               {availableEnvTags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => setEnvTagFilter(tag)}
-                  className={`px-2 py-0.5 rounded-md font-mono font-bold shrink-0 cursor-pointer transition-colors ${
-                    envTagFilter === tag
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800'
-                  }`}
-                >
+                <option key={tag} value={tag}>
                   {tag}
-                </button>
+                </option>
               ))}
-            </div>
+            </select>
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
@@ -1688,6 +1685,19 @@ export const SettingsPanel: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
+      {deletingEnv && (
+        <ConfirmationDialog
+          title={`删除环境「${deletingEnv.name}」？`}
+          description="删除后该环境的鉴权凭据与域名配置将无法恢复，请确认是否继续。"
+          confirmLabel="确认删除"
+          destructive
+          busy={isDeletingEnv}
+          onCancel={() => {
+            if (!isDeletingEnv) setDeletingEnv(null)
+          }}
+          onConfirm={() => void handleConfirmDeleteEnv()}
+        />
       )}
     </div>
   )

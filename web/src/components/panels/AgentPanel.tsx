@@ -25,6 +25,7 @@ import {
   Lock,
   ArrowDown,
   CheckCircle2,
+  Clock,
   Loader2,
   Paperclip,
   FileSpreadsheet,
@@ -37,6 +38,7 @@ import {
   Blocks,
   MessageCircleQuestion,
   MessageSquarePlus,
+  MoreHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -55,6 +57,7 @@ import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
 import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
 import { AgentChatMessages } from './agent/AgentChatMessages'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
+import { AgentAutomationDialog } from './agent/AgentAutomationDialog'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { findPendingQuestion } from '@/lib/agent-questions'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
@@ -183,6 +186,8 @@ export const AgentPanel: React.FC = () => {
   const [isLoadingBots, setIsLoadingBots] = useState<boolean>(true)
   const [activeBotId, setActiveBotId] = useState<string>('')
   const [activeBot, setActiveBot] = useState<any>(null)
+  const isLightweightMode = (activeBot?.service_scope || 'all').toLowerCase() === 'none'
+  const isDelegationEnabled = !isLightweightMode && activeBot?.runtime_profile?.delegation_enabled !== false
 
   // 智能体动态分类筛选、运行态过滤与搜索
   const [botFilter, setBotFilter] = useState<string>('all')
@@ -494,11 +499,13 @@ export const AgentPanel: React.FC = () => {
   // 图片点击大图全屏预览弹窗状态 (Image Lightbox)
   const [previewImage, setPreviewImage] = useState<{ url: string; name?: string } | null>(null)
 
-  // 监听键盘 Escape 键关闭大图预览
+  // 监听键盘 Escape 键关闭大图预览与历史审批弹窗
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPreviewImage(null)
+        setShowApprovalHistory(false)
+        setShowAutomationsDialog(false)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -507,14 +514,15 @@ export const AgentPanel: React.FC = () => {
 
   const [isSavingBasePrompt, setIsSavingBasePrompt] = useState<boolean>(false)
 
-  // 门禁与导出状态
-  const [showExportMenu, setShowExportMenu] = useState<boolean>(false)
-  const exportMenuRef = useRef<HTMLDivElement>(null)
+  // 顶部「更多」菜单与报告导出状态
+  const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false)
+  const [showAutomationsDialog, setShowAutomationsDialog] = useState<boolean>(false)
+  const moreMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
-        setShowExportMenu(false)
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setShowMoreMenu(false)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
@@ -524,7 +532,7 @@ export const AgentPanel: React.FC = () => {
   const [isExporting, setIsExporting] = useState<boolean>(false)
 
   const handleExportChat = async (format: 'markdown' | 'html') => {
-    setShowExportMenu(false)
+    setShowMoreMenu(false)
     if (messages.length === 0) {
       showToast({ type: 'info', message: '当前会话暂无记录可供导出' })
       return
@@ -551,7 +559,7 @@ export const AgentPanel: React.FC = () => {
   }
 
   const handlePreviewHtml = () => {
-    setShowExportMenu(false)
+    setShowMoreMenu(false)
     if (messages.length === 0) {
       showToast({ type: 'info', message: '当前会话暂无记录可供预览' })
       return
@@ -597,6 +605,28 @@ export const AgentPanel: React.FC = () => {
   const [deletingGuidelineId, setDeletingGuidelineId] = useState<string | null>(null)
   const [deletingMemoryKey, setDeletingMemoryKey] = useState<string | null>(null)
   const [deletingMetaBusy, setDeletingMetaBusy] = useState(false)
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; description: string; confirmLabel?: string } | null>(null)
+  const confirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null)
+  const resolveConfirm = useCallback((result: boolean) => {
+    const resolver = confirmResolverRef.current
+    confirmResolverRef.current = null
+    setPendingConfirm(null)
+    resolver?.(result)
+  }, [])
+  const requestConfirm = useCallback(
+    (options: { title: string; description: string; confirmLabel?: string }): Promise<boolean> => {
+      if (confirmResolverRef.current) {
+        confirmResolverRef.current(false)
+        confirmResolverRef.current = null
+      }
+      return new Promise<boolean>((resolve) => {
+        confirmResolverRef.current = resolve
+        setPendingConfirm(options)
+      })
+    },
+    [],
+  )
+  useEffect(() => () => resolveConfirm(false), [resolveConfirm])
   const createBotTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
   useEffect(() => {
     return () => {
@@ -647,6 +677,13 @@ export const AgentPanel: React.FC = () => {
   const [slashArguments, setSlashArguments] = useState<Record<string, Record<string, string>>>({})
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const mentionDropdownRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea || !textarea.style || typeof textarea.scrollHeight !== 'number') return
+    textarea.style.height = 'auto'
+    textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 44), 180)}px`
+  }, [inputMessage])
   const [llmConfig, setLlmConfig] = useState<LLMConfigData>({
     provider: DEFAULT_PROVIDER_ID,
     model_name: DEFAULT_MODEL_NAME,
@@ -727,7 +764,9 @@ export const AgentPanel: React.FC = () => {
       approvalHistoryAbortRef.current = null
       setApprovalHistory([])
       setShowApprovalHistory(false)
+      setShowMoreMenu(false)
       setLoadingApprovalHistory(false)
+      resolveConfirm(false)
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
       setInputMessage('')
@@ -902,6 +941,7 @@ export const AgentPanel: React.FC = () => {
     botSwitchAbortRef,
     isCurrentBotRequest,
     loadBotDetails,
+    confirmAction: requestConfirm,
     showToast,
   })
 
@@ -933,6 +973,7 @@ export const AgentPanel: React.FC = () => {
     requestEpochRef: botRequestEpochRef,
     botSwitchAbortRef,
     isCurrentBotRequest,
+    confirmAction: requestConfirm,
     showToast,
   })
 
@@ -1300,7 +1341,12 @@ export const AgentPanel: React.FC = () => {
   const handleBatchDeleteGuidelines = async (guidelineIds: string[]): Promise<boolean> => {
     const uniqueIds = Array.from(new Set(guidelineIds.filter(Boolean)))
     if (!activeBotId || uniqueIds.length === 0) return false
-    if (!window.confirm(`确定要批量删除选中的 ${uniqueIds.length} 条行为准则吗？`)) return false
+    const ok = await requestConfirm({
+      title: `批量删除 ${uniqueIds.length} 条行为准则？`,
+      description: '删除选中准则后不可恢复，智能体后续对话将不再遵循这些规则。',
+      confirmLabel: '确认批量删除',
+    })
+    if (!ok) return false
     try {
       const res = await fetch(`/api/agent/bots/${activeBotId}/guidelines/batch-delete`, {
         method: 'POST',
@@ -1323,7 +1369,12 @@ export const AgentPanel: React.FC = () => {
   const handleBatchDeleteMemories = async (keys: string[]): Promise<boolean> => {
     const uniqueKeys = Array.from(new Set(keys.filter(Boolean)))
     if (!activeBotId || uniqueKeys.length === 0) return false
-    if (!window.confirm(`确定要批量删除选中的 ${uniqueKeys.length} 条记忆吗？`)) return false
+    const ok = await requestConfirm({
+      title: `批量删除 ${uniqueKeys.length} 条长期记忆？`,
+      description: '删除选中记忆后不可恢复，智能体将不再携带这些上下文信息。',
+      confirmLabel: '确认批量删除',
+    })
+    if (!ok) return false
     try {
       const res = await fetch(`/api/agent/bots/${activeBotId}/memories/batch-delete`, {
         method: 'POST',
@@ -1955,115 +2006,22 @@ export const AgentPanel: React.FC = () => {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setShowTopologyModal(true)}
-              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
-              title="查看多智能体协同网络拓扑架构与流转视图"
-            >
-              <Share2 className="h-3.5 w-3.5 sm:mr-1 text-sky-500" />
-              <span className="hidden sm:inline">协同拓扑</span>
-              <span className="sm:hidden">拓扑</span>
-            </Button>
-
-            {/* 导出排障记录报告下拉菜单 */}
-            <div className="relative" ref={exportMenuRef}>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowExportMenu(!showExportMenu)}
-                disabled={isExporting}
-                className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-                title="导出会话排障记录为 Markdown 或独立 HTML 报告"
-              >
-                {isExporting ? (
-                  <Loader2 className="h-3.5 w-3.5 sm:mr-1 text-blue-500 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5 sm:mr-1 text-blue-500" />
-                )}
-                <span>
-                  {isExporting ? (
-                    '生成中...'
-                  ) : (
-                    <>
-                      <span className="hidden sm:inline">导出报告</span>
-                      <span className="sm:hidden">导出</span>
-                    </>
-                  )}
-                </span>
-              </Button>
-
-              {showExportMenu && (
-                <div className="absolute right-0 top-full mt-1.5 w-56 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-1 animate-in fade-in duration-100">
-                  <button
-                    type="button"
-                    onClick={() => handleExportChat('html')}
-                    disabled={isExporting}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <Globe className="h-4 w-4 text-emerald-500 shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between">
-                        <span>下载 HTML 报告</span>
-                        <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">.html</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 truncate">单文件自包含、支持离线交互与打印</div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handlePreviewHtml}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <ExternalLink className="h-4 w-4 text-blue-500 shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">新标签页预览 HTML</div>
-                      <div className="text-[10px] text-slate-400 truncate">免下载直接在浏览器查看与快速打印</div>
-                    </div>
-                  </button>
-
-                  <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
-
-                  <button
-                    type="button"
-                    onClick={() => handleExportChat('markdown')}
-                    disabled={isExporting}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <FileText className="h-4 w-4 text-indigo-500 shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between">
-                        <span>下载 Markdown 报告</span>
-                        <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">.md</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 truncate">完整思维链与沙箱执行原始代码</div>
-                    </div>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <Button variant="outline" size="sm" className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300" title="我的扩展" onClick={() => setExtensionDialog({})}>
-              <Blocks className="h-3.5 w-3.5 sm:mr-1 text-slate-500" />
-              <span className="hidden sm:inline">我的扩展</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
               onClick={handleNewTopic}
               disabled={isStartingNewTopic || isClearingHistory}
-              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400"
+              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
               aria-label="开启新话题"
               title="开启新话题（保留长期记忆与滚动历史，隔离上文与沙箱变量）"
             >
               <MessageSquarePlus className="h-3.5 w-3.5 sm:mr-1" />
               <span className="hidden sm:inline">{isStartingNewTopic ? '切换中' : '新话题'}</span>
             </Button>
+
             <Button
               variant="outline"
               size="sm"
               onClick={handleClearHistory}
               disabled={isClearingHistory || isStartingNewTopic}
-              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400"
+              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
               aria-label="清空聊天记录"
               title="清空聊天记录"
             >
@@ -2090,6 +2048,139 @@ export const AgentPanel: React.FC = () => {
                 </span>
               ) : null}
             </Button>
+
+            {/* 更多操作下拉菜单：收纳扩展、协同拓扑、历史审批与导出报告 */}
+            <div className="relative" ref={moreMenuRef}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setShowMoreMenu((prev) => !prev)}
+                className={`h-8 px-2 text-xs font-medium cursor-pointer ${
+                  showMoreMenu
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-700 dark:text-slate-300'
+                }`}
+                aria-label="更多操作"
+                title="更多操作（扩展、拓扑、导出报告、历史审批）"
+              >
+                {isExporting ? (
+                  <Loader2 className="h-3.5 w-3.5 text-blue-500 animate-spin" />
+                ) : (
+                  <MoreHorizontal className="h-4 w-4" />
+                )}
+              </Button>
+
+              {showMoreMenu && (
+                <div className="absolute right-0 top-full mt-1.5 w-60 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-0.5 animate-in fade-in duration-100">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      setExtensionDialog({})
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                  >
+                    <Blocks className="h-4 w-4 text-slate-500 shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">我的扩展</div>
+                      <div className="text-[10px] text-slate-400 truncate">技能包与 MCP 工具连接授权</div>
+                    </div>
+                  </button>
+
+                  {!isLightweightMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false)
+                        setShowTopologyModal(true)
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                    >
+                      <Share2 className="h-4 w-4 text-sky-500 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">协同拓扑</div>
+                        <div className="text-[10px] text-slate-400 truncate">查看多智能体协作与调度关系</div>
+                      </div>
+                    </button>
+                  )}
+
+                  {!isLightweightMode && activeBotId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false)
+                        setShowApprovalHistory(true)
+                        void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                    >
+                      <Shield className="h-4 w-4 text-amber-500 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">历史审批记录</div>
+                        <div className="text-[10px] text-slate-400 truncate">查看已处理的持久化高危门禁</div>
+                      </div>
+                    </button>
+                  )}
+
+                  {activeBotId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false)
+                        setShowAutomationsDialog(true)
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                    >
+                      <Clock className="h-4 w-4 text-blue-500 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">定时巡检与 Webhook</div>
+                        <div className="text-[10px] text-slate-400 truncate">定时自动执行与企业 IM 推送</div>
+                      </div>
+                    </button>
+                  )}
+
+                  <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
+                  <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                    导出会话报告
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleExportChat('html')}
+                    disabled={isExporting}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                  >
+                    <Globe className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                    <div className="flex-1 min-w-0 flex items-center justify-between">
+                      <span className="font-medium">下载 HTML 报告</span>
+                      <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">.html</span>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handlePreviewHtml}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+                    <span className="font-medium">新标签页预览 HTML</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleExportChat('markdown')}
+                    disabled={isExporting}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                    <div className="flex-1 min-w-0 flex items-center justify-between">
+                      <span className="font-medium">下载 Markdown 报告</span>
+                      <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">.md</span>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -2129,7 +2220,9 @@ export const AgentPanel: React.FC = () => {
                 欢迎使用 {activeBot?.name || 'TC 架构智能体'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mb-6 leading-relaxed">
-                我具备直接调度腾讯云多业务全量接口（动态挂载 {totalApisCount} 项官方接口）、编写与执行 Python 脚本、以及根据您的要求<strong>自我沉淀技能</strong>和<strong>强化提示词</strong>的超能力。
+                {isLightweightMode
+                  ? '当前处于轻量对话模式，聚焦自然沟通、长期记忆与文档知识库检索，不挂载业务接口与代码沙箱（可随时在顶部切换模式）。'
+                  : <>我具备直接调度多业务全量接口（动态挂载 {totalApisCount} 项接口）、编写与执行 Python 脚本、以及根据您的要求<strong>自我沉淀技能</strong>和<strong>强化提示词</strong>的能力。</>}
               </p>
 
               {/* 快捷指令引导 */}
@@ -2152,11 +2245,18 @@ export const AgentPanel: React.FC = () => {
                 <div className="grid grid-cols-1 gap-2">
                   {(activeBot?.suggested_prompts && activeBot.suggested_prompts.length > 0
                     ? activeBot.suggested_prompts
+                    : isLightweightMode
+                    ? [
+                        `结合你的人设定位，为我梳理【${activeBot?.name || '当前智能体'}】适合处理哪些日常工作？`,
+                        '检索已挂载的知识库文档，为我总结其中的核心规范与注意事项',
+                        '把我常用的输出格式和沟通偏好记录到你的长期记忆中',
+                        '帮我把下面一段零散记录整理成结构化的周报/待办清单',
+                      ]
                     : [
-                        `结合全量 ${totalApisCount} 项腾讯云接口，为我分析【${activeBot?.name || '当前智能体'}】的核心能力清单`,
-                        '编写 Python 脚本批量检查关键管理员账号或活跃直播流在线状态',
-                        '扫描当前系统中的全部群组与推流域名并输出基础信息报表',
-                        '将我常用的排查参数与测试流 ID/群 ID 记录在你的长期记忆中',
+                        `结合已授权的 ${totalApisCount} 项业务接口，为我梳理【${activeBot?.name || '当前智能体'}】的核心能力清单`,
+                        '编写 Python 脚本批量查询关键业务状态并汇总关键指标',
+                        '读取上传的数据表格或日志文档，定位异常条目并生成分析结论',
+                        '将我常用的排查参数与查询条件记录在你的长期记忆中',
                       ]
                   ).map((prompt: string, idx: number) => (
                     <button
@@ -2243,49 +2343,6 @@ export const AgentPanel: React.FC = () => {
                 />
               </div>
             ))}
-          {activeBotId && !isChatHydrating && (
-            <div className="max-w-4xl mx-auto px-2 sm:px-4 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !showApprovalHistory
-                  setShowApprovalHistory(next)
-                  if (next) {
-                    void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-              >
-                <History className="h-3 w-3" />
-                <span>
-                  {showApprovalHistory
-                    ? `收起历史审批记录${approvalHistory.length > 0 ? ` (${approvalHistory.length})` : ''}`
-                    : '查看历史审批记录'}
-                </span>
-              </button>
-              {showApprovalHistory && (
-                <div className="mt-2 space-y-2">
-                  {loadingApprovalHistory ? (
-                    <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>正在加载历史审批记录...</span>
-                    </div>
-                  ) : approvalHistory.length === 0 ? (
-                    <div className="text-[11px] text-slate-400">暂无已处理的持久审批记录</div>
-                  ) : (
-                    approvalHistory.map((item) => (
-                      <ConsentGateCard
-                        key={`hist-${item.approval_id}`}
-                        approval={item}
-                        onDecide={() => {}}
-                        isResolving={true}
-                      />
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
-          )}
           <div ref={messagesEndRef} />
 
           {/* 浮动“直达最新”气泡：瞬时直达底部，移除迟缓的滚动动画 */}
@@ -2346,7 +2403,7 @@ export const AgentPanel: React.FC = () => {
                           )}
                         </div>
                         <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
-                          {bot.description || '协助处理专业 IM 业务需求'}
+                          {bot.description || '协助处理专业业务需求与自动化任务'}
                         </div>
                       </div>
                     </button>
@@ -2426,10 +2483,12 @@ export const AgentPanel: React.FC = () => {
                     ? '直接输入文字回复智能体的提问（Enter 发送），或在上方卡片中选择'
                     : attachedFiles.length > 0
                     ? `已附加 ${attachedFiles.length} 个文件，可直接按 Enter 发送自动解析，或补充具体分析需求...`
-                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 / 选择技能与 MCP 提示、@智能体协同，或调度 ${totalApisCount} 项云接口... (Enter 发送)`
+                    : isLightweightMode
+                    ? `给 ${activeBot?.name || '智能体'} 发消息，支持文档附件分析、知识库检索或输入 / 选择技能... (Enter 发送)`
+                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 / 选择技能与 MCP 提示${isDelegationEnabled ? '、@智能体协同' : ''}，或调度 ${totalApisCount} 项接口... (Enter 发送)`
                 }
                 rows={2}
-                className="flex-1 bg-transparent resize-none border-0 focus:outline-hidden text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 p-1 leading-relaxed"
+                className="flex-1 bg-transparent resize-none border-0 focus:outline-hidden text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 p-1 leading-relaxed max-h-[180px] overflow-y-auto"
               />
 
               {/* 文件上传触发按钮 */}
@@ -2458,16 +2517,18 @@ export const AgentPanel: React.FC = () => {
                 />
               </label>
 
-              {/* 快捷输入 @ 协同指挥按钮 */}
-              <button
-                type="button"
-                onClick={handleStartMention}
-                title="协同指挥其他智能体 (@)"
-                className="h-8.5 px-2 rounded-xl text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs font-medium cursor-pointer shrink-0"
-              >
-                <AtSign className="h-3.5 w-3.5 text-blue-500" />
-                <span className="hidden sm:inline text-[11px] font-medium text-slate-600 dark:text-slate-300">协同</span>
-              </button>
+              {/* 快捷输入 @ 协同指挥按钮（仅非轻量且允许协同时显示） */}
+              {isDelegationEnabled && (
+                <button
+                  type="button"
+                  onClick={handleStartMention}
+                  title="协同指挥其他智能体 (@)"
+                  className="h-8.5 px-2 rounded-xl text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs font-medium cursor-pointer shrink-0"
+                >
+                  <AtSign className="h-3.5 w-3.5 text-blue-500" />
+                  <span className="hidden sm:inline text-[11px] font-medium text-slate-600 dark:text-slate-300">协同</span>
+                </button>
+              )}
 
               {pendingQuestion && (
                 <button
@@ -2504,7 +2565,9 @@ export const AgentPanel: React.FC = () => {
             </div>
             <div className="text-center mt-1.5 select-none">
               <span className="text-[10px] text-slate-400 dark:text-slate-500 truncate block max-w-xs sm:max-w-none mx-auto">
-                支持上传 DOCX、XLSX、CSV、TXT、PDF 与图片 · 支持 Python 脚本处理、自然语言多 Agent 协同 · Enter 发送
+                {isLightweightMode
+                  ? '轻量对话模式 · 支持文档/图片附件、知识库检索与长期记忆 · Enter 发送 / Shift+Enter 换行'
+                  : '支持上传 DOCX、XLSX、CSV、TXT、PDF 与图片 · 支持 Python 脚本处理与多 Agent 协同 · Enter 发送 / Shift+Enter 换行'}
               </span>
             </div>
           </div>
@@ -3292,6 +3355,16 @@ export const AgentPanel: React.FC = () => {
       {deletingScriptSkill && <ConfirmationDialog title={`删除脚本技能“${deletingScriptSkill}”？`} description="删除当前用户在此智能体中的脚本技能及版本记录。" confirmLabel="删除脚本技能" destructive busy={deletingScriptBusy} onCancel={() => setDeletingScriptSkill(null)} onConfirm={() => void handleDeleteSkill(deletingScriptSkill)} />}
       {deletingGuidelineId && <ConfirmationDialog title="删除行为准则？" description="将从当前智能体删除该条自适应准则，删除后不可恢复。" confirmLabel="删除准则" destructive busy={deletingMetaBusy} onCancel={() => { if (!deletingMetaBusy) setDeletingGuidelineId(null) }} onConfirm={() => void handleDeleteGuideline(deletingGuidelineId)} />}
       {deletingMemoryKey && <ConfirmationDialog title={`删除记忆“${deletingMemoryKey}”？`} description="删除该条持久化键值记忆，删除后智能体将不再携带该上下文。" confirmLabel="删除记忆" destructive busy={deletingMetaBusy} onCancel={() => { if (!deletingMetaBusy) setDeletingMemoryKey(null) }} onConfirm={() => void handleDeleteMemory(deletingMemoryKey)} />}
+      {pendingConfirm && (
+        <ConfirmationDialog
+          title={pendingConfirm.title}
+          description={pendingConfirm.description}
+          confirmLabel={pendingConfirm.confirmLabel || '确认删除'}
+          destructive
+          onCancel={() => resolveConfirm(false)}
+          onConfirm={() => resolveConfirm(true)}
+        />
+      )}
 
       {/* 图片点击放大全屏灯箱预览 (Image Lightbox) */}
       {previewImage && (
@@ -3357,6 +3430,55 @@ export const AgentPanel: React.FC = () => {
         </div>
       )}
 
+      {/* 历史审批记录弹窗 */}
+      {showApprovalHistory && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4"
+          onClick={() => setShowApprovalHistory(false)}
+        >
+          <div
+            className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl space-y-3 max-h-[85vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-amber-500" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  历史审批记录{approvalHistory.length > 0 ? ` (${approvalHistory.length})` : ''}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowApprovalHistory(false)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-lg cursor-pointer"
+                title="关闭 (Esc)"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {loadingApprovalHistory ? (
+                <div className="py-10 text-xs text-slate-400 flex items-center justify-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                  <span>正在加载历史审批记录...</span>
+                </div>
+              ) : approvalHistory.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">暂无已处理的持久审批记录</div>
+              ) : (
+                approvalHistory.map((item) => (
+                  <ConsentGateCard
+                    key={`hist-${item.approval_id}`}
+                    approval={item}
+                    onDecide={() => {}}
+                    isResolving={true}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 多智能体协同网络拓扑全息视图弹窗 */}
       {showTopologyModal && (
         <LazyBoundary>
@@ -3371,6 +3493,16 @@ export const AgentPanel: React.FC = () => {
             activeBotId={activeBotId}
           />
         </LazyBoundary>
+      )}
+
+      {activeBotId && (
+        <AgentAutomationDialog
+          isOpen={showAutomationsDialog}
+          botId={activeBotId}
+          botName={activeBot?.name || activeBotId}
+          onClose={() => setShowAutomationsDialog(false)}
+          showToast={showToast}
+        />
       )}
     </div>
   )

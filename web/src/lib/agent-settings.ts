@@ -121,6 +121,21 @@ export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityD
     JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins))
 }
 
+export function normalizeFallbackModels(values?: string[]): string[] {
+  if (!Array.isArray(values)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of values) {
+    const trimmed = String(item || '').trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(trimmed)
+  }
+  return out
+}
+
 // Compare editable fields only: masked credentials and API response metadata are not drafts.
 export function modelValues(config: LLMConfigData) {
   return {
@@ -128,6 +143,7 @@ export function modelValues(config: LLMConfigData) {
     temperature: config.temperature, max_steps: config.max_steps ?? 30,
     context_budget: config.context_budget ?? 32000, max_context_turns: config.max_context_turns ?? 25,
     summary_model_name: (config.summary_model_name ?? '').trim(),
+    fallback_models: normalizeFallbackModels(config.fallback_models),
     topic_idle_timeout_minutes: config.topic_idle_timeout_minutes ?? 240,
   }
 }
@@ -183,6 +199,14 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
     if (value.length > limit) throw new SettingsValidationError(`${label}不能超过 ${limit} 个字符`, 'model', field)
   }
   const values = modelValues(model)
+  if (values.fallback_models.length > 5) {
+    throw new SettingsValidationError('备选降级模型最多配置 5 个', 'model', 'model-fallback-models')
+  }
+  for (const fb of values.fallback_models) {
+    if (fb.length > 256) {
+      throw new SettingsValidationError('备选降级模型名称不能超过 256 个字符', 'model', 'model-fallback-models')
+    }
+  }
   for (const [key, label, min, max] of modelLimits) {
     const integer = key !== 'temperature'
     const value = values[key]

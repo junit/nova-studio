@@ -246,6 +246,12 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
     )
   }
 
+  const resolvedElapsed =
+    msg.elapsedSeconds ??
+    (typeof msg.metadata?.metrics?.elapsed_seconds === 'number'
+      ? msg.metadata.metrics.elapsed_seconds
+      : undefined)
+
   const run = buildAgentRunFromMessage({
     thought: msg.thought,
     codeBlocks: msg.codeBlocks,
@@ -256,7 +262,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
     isStreaming: msg.isStreaming,
     streamStatus: msg.streamStatus,
     currentStep: msg.currentStep,
-    elapsedSeconds: msg.elapsedSeconds,
+    elapsedSeconds: resolvedElapsed,
   })
 
   const hasExecutionRun = Boolean(
@@ -271,7 +277,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
     /* 智能体消息：无头像、无名字，全宽优雅自适应阅读流 */
     <div
       data-chat-message
-      className="w-full max-w-4xl mx-auto px-2 sm:px-4 space-y-2 text-left min-w-0 group"
+      className="w-full max-w-4xl mx-auto px-2 sm:px-4 space-y-1.5 text-left min-w-0 group"
     >
       {/* 会话内嵌执行轨迹 (第一级概览 + 第二级步骤 + 第三级技术按需展开) */}
       {hasExecutionRun && (
@@ -279,7 +285,13 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
           run={run}
           isStreaming={Boolean(msg.isStreaming && msg.streamStatus !== 'answering')}
           currentStreamingStep={msg.currentStep || 1}
-          streamingStage={msg.streamStatus === 'thinking' ? 'thinking' : 'executing'}
+          streamingStage={
+            msg.streamStatus === 'thinking'
+              ? 'thinking'
+              : msg.streamStatus === 'coding'
+              ? 'coding'
+              : 'executing'
+          }
           onCopyText={copyToClipboard}
           copiedId={copiedCodeId}
         />

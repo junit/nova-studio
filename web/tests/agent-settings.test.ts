@@ -372,3 +372,15 @@ test('summary_model_name and topic_idle_timeout_minutes validate bounds and trig
   assert.equal(writes[0].body.summary_model_name, 'deepseek-lite')
   assert.equal(writes[0].body.topic_idle_timeout_minutes, 180)
 })
+
+test('fallback_models validates count, deduplicates, and triggers dirty save', async () => {
+  const { options, writes } = fixture()
+  options.model.fallback_models = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6']
+  await assert.rejects(saveSettings(options), SettingsValidationError)
+
+  options.model.fallback_models = [' backup-a ', 'backup-b', 'backup-a']
+  assert.equal(modelChanged(options.model, options.savedModel, ''), true)
+  await saveSettings(options)
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0].body.fallback_models, ['backup-a', 'backup-b'])
+})

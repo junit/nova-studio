@@ -242,6 +242,7 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
+    from core.agent.delegations import DelegationStore
     from core.agent.durable_approvals import SqliteDurableApprovalStore
     from core.agent.run_state_store import AgentRunStateStore
     from core.db_pubsub import close_all_notification_hubs
@@ -266,6 +267,12 @@ async def lifespan(_app: FastAPI):
             AgentRunStateStore(
                 bot_manager.metadata_store.path
             ).prune_old_runs(),
+            DelegationStore(
+                bot_manager.metadata_store.path
+            ).reconcile_orphaned_on_startup(),
+            DelegationStore(
+                bot_manager.metadata_store.path
+            ).prune_old_delegations(),
             cleanup_retention_records(bot_manager.metadata_store.path),
         )
     )
@@ -278,7 +285,9 @@ async def lifespan(_app: FastAPI):
                           or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
         gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
         observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
-        if docker_enabled or gc_enabled or observation_enabled:
+        automation_scheduler_enabled = os.getenv("TC_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
+        if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled:
+            from core.agent.automations import automation_scheduler_worker
             from core.extensions.bundles import BundleStore
             from core.extensions.maintenance import blob_janitor
             from core.extensions.stdio import container_janitor
@@ -291,6 +300,8 @@ async def lifespan(_app: FastAPI):
             except SecretConfigurationError:
                 vault = None
             async with anyio.create_task_group() as tasks:
+                if automation_scheduler_enabled:
+                    tasks.start_soon(automation_scheduler_worker, bot_manager.metadata_store.path)
                 if observation_enabled:
                     tasks.start_soon(observation_worker, store, vault)
                 if gc_enabled:

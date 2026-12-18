@@ -160,6 +160,10 @@ class LLMConfig(BaseModel):
     summary_model_name: str = Field(
         default="", description="可选：用于后台语义压缩的轻量模型标识，留空则复用主模型"
     )
+    fallback_models: list[str] = Field(
+        default_factory=list,
+        description="可选：同提供商/网关下的备选降级模型列表，主模型限流或故障时自动切换",
+    )
     topic_idle_timeout_minutes: int = Field(
         default=DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
         ge=0,

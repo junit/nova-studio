@@ -176,7 +176,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           <BookOpen className="h-9 w-9 mx-auto text-slate-300 dark:text-slate-600 stroke-[1.5]" />
           <div className="font-semibold text-slate-600 dark:text-slate-300 text-sm">暂未挂载任何知识库文档</div>
           <div className="text-[11px] text-slate-400 max-w-sm mx-auto leading-relaxed">
-            点击上方“上传规范手册”，上传团队自研 IM 业务文档、错误排查 SOP 或合规准则。系统将自动执行文本切片、Token 索引并构建本地 BM25 检索知识库。
+            点击上方“上传规范手册”，上传团队业务文档、错误排查 SOP 或合规准则。系统将自动执行文本切片、Token 索引并构建本地 BM25 检索知识库。
           </div>
         </div>
       ) : (

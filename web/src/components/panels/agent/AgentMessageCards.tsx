@@ -291,6 +291,7 @@ export interface AgentStep {
 export interface AgentRun {
   runId?: string
   status: 'running' | 'completed' | 'failed'
+  isPureThought?: boolean
   planning?: string
   steps: AgentStep[]
   verification?: string
@@ -301,9 +302,9 @@ export interface AgentRun {
 // ==========================================
 // 4. 会话内嵌执行轨迹与步骤展开组件 (AgentExecutionRun)
 //    核心规范：
-//    1. 默认直接展开代码与结果，无需手动点击展开
-//    2. 浅色/深色主题完美自适应 (浅色模式下为柔和浅灰底，深色模式下为深邃深灰底)
-//    3. 原生语义化 <pre><code> 全宽自适应 (w-full)
+//    1. 区分轻量纯思考与多步工具/代码执行
+//    2. 执行中聚焦当前步骤并限高滚动，避免回答时整块塌缩跳屏
+//    3. 源码与成功输出默认按需展开，核心摘要、指标与报错即时可见
 // ==========================================
 
 interface AgentExecutionRunProps {
@@ -329,10 +330,10 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
   const [isOverviewExpanded, setIsOverviewExpanded] = useState<boolean>(isStreaming)
   const [userToggledOverview, setUserToggledOverview] = useState<boolean>(false)
 
-  // 第二级与第三级：各步骤的折叠控制（用户需求：默认均不收起，思考、代码与结果直接展开完整呈现）
-  const [collapsedSteps, setCollapsedSteps] = useState<Record<number, boolean>>({})
-  const [collapsedCodes, setCollapsedCodes] = useState<Record<number, boolean>>({})
-  const [collapsedOutputs, setCollapsedOutputs] = useState<Record<number, boolean>>({})
+  // 步骤及技术细节展开控制（支持用户手工覆盖，否则走流式聚焦与按需展开默认策略）
+  const [stepExpandOverrides, setStepExpandOverrides] = useState<Record<number, boolean>>({})
+  const [expandedCodes, setExpandedCodes] = useState<Record<number, boolean>>({})
+  const [expandedOutputs, setExpandedOutputs] = useState<Record<number, boolean>>({})
 
   // 流式结束时，若用户未显式干预，平滑收拢为总览胶囊条；流式中保持展开
   useEffect(() => {
@@ -343,46 +344,122 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
     }
   }, [isStreaming, userToggledOverview])
 
-  const toggleStep = (stepNum: number) => {
-    setCollapsedSteps((prev) => ({
+  const stepsCount = run.steps.length
+  const hasOrchestrations = Boolean(
+    (run.orchestrations && run.orchestrations.length > 0) ||
+      (orchestrations && orchestrations.length > 0)
+  )
+  const hasToolOrCodeActivity = Boolean(
+    run.planning ||
+      run.verification ||
+      hasOrchestrations ||
+      run.steps.some((st) => Boolean(st.code || st.output || st.kind === 'format_retry'))
+  )
+  const isPureThought = run.isPureThought ?? !hasToolOrCodeActivity
+  const elapsedLabel = run.elapsedSeconds ? ` · ${run.elapsedSeconds}s` : ''
+
+  const toggleOverview = () => {
+    setUserToggledOverview(true)
+    setIsOverviewExpanded((prev) => !prev)
+  }
+
+  const toggleStep = (stepNum: number, currentlyExpanded: boolean) => {
+    setStepExpandOverrides((prev) => ({
       ...prev,
-      [stepNum]: !prev[stepNum],
+      [stepNum]: !currentlyExpanded,
     }))
   }
 
   const toggleCode = (stepNum: number) => {
-    setCollapsedCodes((prev) => ({
+    setExpandedCodes((prev) => ({
       ...prev,
       [stepNum]: !prev[stepNum],
     }))
   }
 
-  const toggleOutput = (stepNum: number) => {
-    setCollapsedOutputs((prev) => ({
+  const toggleOutput = (stepNum: number, currentlyExpanded: boolean) => {
+    setExpandedOutputs((prev) => ({
       ...prev,
-      [stepNum]: !prev[stepNum],
+      [stepNum]: !currentlyExpanded,
     }))
   }
 
-  const stepsCount = run.steps.length
+  if (isPureThought) {
+    const pureThoughtText = run.steps
+      .map((s) => s.thoughtSummary)
+      .filter(Boolean)
+      .join('\n\n')
+    return (
+      <div className="w-full space-y-1.5 select-text font-sans">
+        <button
+          type="button"
+          aria-expanded={isOverviewExpanded}
+          onClick={toggleOverview}
+          className="w-full h-8 min-h-[32px] flex items-center justify-between px-3 rounded-xl bg-slate-100/70 dark:bg-slate-900/70 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 transition-colors border border-slate-200/70 dark:border-slate-800/80 text-xs select-none cursor-pointer"
+        >
+          <span className="flex items-center gap-2 min-w-0 truncate text-slate-700 dark:text-slate-200 font-medium">
+            <Brain
+              className={`h-3.5 w-3.5 shrink-0 ${
+                isStreaming ? 'text-blue-500 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            />
+            <span className="truncate">
+              {isStreaming ? '正在思考...' : `已深度思考${elapsedLabel}`}
+            </span>
+          </span>
+          <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0 ml-2">
+            <span>{isOverviewExpanded ? '收起' : '展开'}</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                isOverviewExpanded ? 'rotate-180' : ''
+              }`}
+            />
+          </span>
+        </button>
+
+        {isOverviewExpanded && pureThoughtText && (
+          <div
+            className={`${
+              isStreaming ? 'max-h-56 overflow-y-auto' : ''
+            } ml-1.5 border-l-2 border-slate-200 dark:border-slate-700/80 pl-3 py-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed min-w-0 max-w-full animate-in fade-in-50 duration-150`}
+          >
+            <MarkdownView content={pureThoughtText} isStreaming={isStreaming} />
+            {isStreaming && (
+              <span className="inline-block w-1.5 h-3.5 bg-blue-500 animate-pulse ml-0.5 align-middle rounded-xs" />
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const latestStepNum = run.steps[run.steps.length - 1]?.step ?? currentStreamingStep
+  const activeStep = run.steps.find((st) => st.status === 'running') || run.steps[run.steps.length - 1]
+  const streamingTitle = activeStep?.title
+    ? `正在${activeStep.title.replace(/^正在/, '')}`
+    : '正在分析执行'
+  const stageLabel = streamingStage === 'thinking'
+    ? '思考中'
+    : streamingStage === 'coding'
+    ? '编写代码'
+    : '执行中'
 
   return (
-    <div className="w-full space-y-2 select-text font-sans">
+    <div className="w-full space-y-1.5 select-text font-sans">
       {/* ==================================================== */}
-      {/* 第一级：任务概览 (Task Overview) — 极简紧凑单行状态条 (严禁换行折叠) */}
+      {/* 第一级：任务概览 (Task Overview) — 单按钮紧凑状态条     */}
       {/* ==================================================== */}
-      <div className="w-full h-9 min-h-[36px] flex items-center justify-between px-3 rounded-xl bg-slate-100/80 dark:bg-slate-800/60 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors border border-slate-200/70 dark:border-slate-800/70 text-xs select-none">
-        <div
-          onClick={() => {
-            setUserToggledOverview(true)
-            setIsOverviewExpanded(!isOverviewExpanded)
-          }}
-          className="flex items-center gap-2 cursor-pointer flex-1 min-w-0 overflow-hidden mr-2"
-        >
+      <button
+        type="button"
+        aria-expanded={isOverviewExpanded}
+        onClick={toggleOverview}
+        className="w-full h-9 min-h-[36px] flex items-center justify-between px-3 rounded-xl bg-slate-100/70 dark:bg-slate-900/70 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 transition-colors border border-slate-200/70 dark:border-slate-800/80 text-xs select-none cursor-pointer"
+      >
+        <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden mr-2">
           {isStreaming ? (
-            <span className="relative flex h-3 w-3 shrink-0">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-500" />
+              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500" />
             </span>
           ) : run.status === 'failed' ? (
             <AlertTriangle className="h-3.5 w-3.5 text-rose-500 shrink-0" />
@@ -390,10 +467,12 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
           )}
 
-          <span className="font-semibold text-slate-800 dark:text-slate-100 truncate shrink-0">
+          <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
             {isStreaming
-              ? `正在执行第 ${currentStreamingStep || 1} 步排查...`
-              : `分析执行过程 · 共 ${stepsCount} 步${run.elapsedSeconds ? ` · ${run.elapsedSeconds}s` : ''}`}
+              ? `${streamingTitle}（第 ${activeStep?.step || currentStreamingStep || 1} 步）`
+              : run.status === 'failed'
+              ? `执行异常 · 共 ${stepsCount} 步${elapsedLabel}`
+              : `已完成 ${stepsCount} 步操作${elapsedLabel}`}
           </span>
 
           {/* 状态徽标 (单行紧凑) */}
@@ -406,57 +485,23 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                 : 'bg-emerald-100/70 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
             }`}
           >
-            {isStreaming ? '执行中' : run.status === 'failed' ? '存在异常' : '全部完成'}
+            {isStreaming ? stageLabel : run.status === 'failed' ? '存在异常' : '全部完成'}
           </span>
-
-          {/* 步骤轻量进度压缩显示 (单行自适应，步数多时压缩为 +N 步，绝对不换行撑高) */}
-          {run.steps.length > 0 && (
-            <div className="hidden md:flex items-center gap-1 ml-1 overflow-hidden shrink min-w-0">
-              {run.steps.slice(0, run.steps.length > 3 ? 2 : 3).map((st) => (
-                <span
-                  key={st.step}
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-mono whitespace-nowrap shrink-0 ${
-                    st.status === 'running'
-                      ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 animate-pulse'
-                      : st.kind === 'format_retry'
-                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
-                      : st.status === 'error'
-                      ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                      : 'bg-slate-200/70 dark:bg-slate-700/60 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <span className="truncate max-w-[72px]">{st.step}. {st.title.split(' ')[0]}</span>
-                </span>
-              ))}
-              {run.steps.length > (run.steps.length > 3 ? 2 : 3) && (
-                <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-mono bg-slate-200/70 dark:bg-slate-700/60 text-slate-500 dark:text-slate-400 shrink-0">
-                  +{run.steps.length - 2} 步
-                </span>
-              )}
-            </div>
-          )}
         </div>
 
         {/* 展开/收起切换 */}
-        <button
-          type="button"
-          onClick={() => {
-            setUserToggledOverview(true)
-            setIsOverviewExpanded(!isOverviewExpanded)
-          }}
-          className="flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer select-none"
-        >
+        <span className="flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 shrink-0">
           <span>{isOverviewExpanded ? '收起详情' : '查看详情'}</span>
           <ChevronDown
             className={`h-3.5 w-3.5 transition-transform duration-200 ${
               isOverviewExpanded ? 'rotate-180' : ''
             }`}
           />
-        </button>
-      </div>
+        </span>
+      </button>
 
       {/* 多智能体协同流水拓扑卡片 (当该轮对话存在协同调度时展示) */}
-      {((run.orchestrations && run.orchestrations.length > 0) || (orchestrations && orchestrations.length > 0)) && (
+      {hasOrchestrations && (
         <AgentTopologyViewer
           mode="inline"
           orchestrations={run.orchestrations || orchestrations}
@@ -464,10 +509,14 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
       )}
 
       {/* ==================================================== */}
-      {/* 第二级与第三级：步骤详情与代码/结果 (默认直接展开展示) */}
+      {/* 第二级与第三级：步骤详情与按需展开的代码/结果            */}
       {/* ==================================================== */}
       {isOverviewExpanded && (
-        <div className="ml-1 pl-3.5 pr-0.5 py-1 space-y-4 border-l-2 border-slate-200 dark:border-slate-800 min-w-0 max-w-full animate-in fade-in-50 duration-150">
+        <div
+          className={`${
+            isStreaming ? 'max-h-72 overflow-y-auto' : ''
+          } ml-1 pl-3.5 pr-0.5 py-1 space-y-3 border-l-2 border-slate-200 dark:border-slate-800 min-w-0 max-w-full animate-in fade-in-50 duration-150`}
+        >
           {/* 任务规划摘要 (如果有) */}
           {run.planning && (
             <div className="text-xs text-slate-600 dark:text-slate-300 pb-1 min-w-0 max-w-full">
@@ -482,21 +531,28 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
           {/* 步骤列表 */}
           {run.steps.map((st) => {
-            const isStepExpanded = !collapsedSteps[st.step] // 默认展开！
-            const isCodeExpanded = !collapsedCodes[st.step] // 代码默认直接展开！
-            const isOutputExpanded = !collapsedOutputs[st.step] // 结果默认直接展开！
-
             const parsedOutput = st.output ? parseExecutionOutput(st.output) : null
             const analysis = st.code ? analyzePythonScript(st.code) : null
+            const isStepExpanded =
+              st.step in stepExpandOverrides
+                ? stepExpandOverrides[st.step]
+                : isStreaming
+                ? st.status === 'running' || st.step === latestStepNum
+                : true
+            const isCodeExpanded = Boolean(expandedCodes[st.step])
+            const isOutputExpanded =
+              st.step in expandedOutputs
+                ? expandedOutputs[st.step]
+                : Boolean(st.status === 'running' || parsedOutput?.isError || parsedOutput?.isFormatRetry)
 
             return (
               <div
                 key={st.step}
-                className="w-full min-w-0 max-w-full space-y-2 pb-3 last:pb-0 border-b border-slate-100 dark:border-slate-800/60 last:border-0"
+                className="w-full min-w-0 max-w-full space-y-2 pb-2.5 last:pb-0 border-b border-slate-100 dark:border-slate-800/60 last:border-0"
               >
                 {/* 步骤标题行 */}
                 <div
-                  onClick={() => toggleStep(st.step)}
+                  onClick={() => toggleStep(st.step, isStepExpanded)}
                   className="flex items-center justify-between text-xs select-none cursor-pointer group py-0.5 min-w-0"
                 >
                   <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -525,6 +581,13 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                     ) : (
                       <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.2 rounded font-mono font-medium shrink-0">
                         <span>成功</span>
+                      </span>
+                    )}
+
+                    {/* 收起步骤时内联展示关键解析指标，不必点开就能看到结论数 */}
+                    {!isStepExpanded && parsedOutput && parsedOutput.metrics.length > 0 && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.2 rounded shrink-0">
+                        {parsedOutput.metrics[0].label}: {parsedOutput.metrics[0].value}
                       </span>
                     )}
 
@@ -559,14 +622,14 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                       </div>
                     )}
 
-                    {/* 2. 执行代码 · Python (默认直接展开，深浅色主题自适应) */}
+                    {/* 2. 执行代码 · Python (默认收起，点击按需展开查看或一键复制) */}
                     {st.code && (
-                      <div className="w-full min-w-0 max-w-full space-y-1 pt-1">
+                      <div className="w-full min-w-0 max-w-full space-y-1 pt-0.5">
                         <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none">
                           <button
                             type="button"
                             onClick={() => toggleCode(st.step)}
-                            className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                            className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
                           >
                             <Code2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                             <span>执行代码 · Python {analysis ? `(${analysis.lineCount} 行)` : ''}</span>
@@ -605,17 +668,17 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                       </div>
                     )}
 
-                    {/* 3. 执行结果 · Stdout / API 响应 (默认直接展开，深浅色主题自适应) */}
+                    {/* 3. 执行结果 · Stdout / API 响应 (关键指标与报错即时外显；完整输出按需展开，运行中/异常自动展开) */}
                     {st.output && (
-                      <div className="w-full min-w-0 max-w-full space-y-1.5 pt-1">
+                      <div className="w-full min-w-0 max-w-full space-y-1.5 pt-0.5">
                         <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none">
                           <button
                             type="button"
-                            onClick={() => toggleOutput(st.step)}
-                            className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                            onClick={() => toggleOutput(st.step, isOutputExpanded)}
+                            className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
                           >
                             <Terminal className="h-3.5 w-3.5 text-indigo-500" />
-                            <span>执行结果 · Stdout / API 响应</span>
+                            <span>{isOutputExpanded ? '执行结果 · Stdout / API 响应' : '查看执行输出'}</span>
                             <ChevronDown
                               className={`h-3 w-3 transition-transform duration-150 ${
                                 isOutputExpanded ? 'rotate-180' : ''
@@ -871,12 +934,25 @@ export function buildAgentRunFromMessage(msg: {
     return true
   })
 
+  const resolvedElapsed =
+    msg.elapsedSeconds ??
+    (typeof msg.metadata?.metrics?.elapsed_seconds === 'number'
+      ? msg.metadata.metrics.elapsed_seconds
+      : undefined)
+  const hasToolOrCodeActivity = Boolean(
+    planning ||
+      verification ||
+      orchestrations.length > 0 ||
+      steps.some((st) => Boolean(st.code || st.output || st.kind === 'format_retry'))
+  )
+
   return {
     status: isCompleted ? (hasError ? 'failed' : 'completed') : 'running',
+    isPureThought: !hasToolOrCodeActivity,
     planning,
     steps,
     verification,
     orchestrations,
-    elapsedSeconds: msg.elapsedSeconds,
+    elapsedSeconds: resolvedElapsed,
   }
 }

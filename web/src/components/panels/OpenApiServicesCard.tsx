@@ -387,6 +387,11 @@ export const OpenApiServicesCard: React.FC = () => {
     | { mode: 'save_and_activate'; sid: string; tag: string; name: string; baseUrl: string }
     | null
   >(null)
+  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<
+    | { mode: 'service'; svc: ImportedService }
+    | { mode: 'env'; sid: string; env: OpenApiEnvSummary }
+    | null
+  >(null)
 
   const loadImportedServices = async () => {
     setIsLoadingList(true)
@@ -585,8 +590,7 @@ export const OpenApiServicesCard: React.FC = () => {
     }
   }
 
-  const handleDeleteService = async (svc: ImportedService) => {
-    if (!window.confirm(`确认移除内部服务「${svc.name}」及其加密凭据吗？`)) return
+  const performDeleteService = async (svc: ImportedService) => {
     setBusyServiceId(svc.service_id)
     setBanner(null)
     try {
@@ -607,6 +611,10 @@ export const OpenApiServicesCard: React.FC = () => {
     } finally {
       setBusyServiceId(null)
     }
+  }
+
+  const handleDeleteService = (svc: ImportedService) => {
+    setPendingDeleteConfirm({ mode: 'service', svc })
   }
 
   const resetEnvForm = () => {
@@ -774,8 +782,7 @@ export const OpenApiServicesCard: React.FC = () => {
     await performActivateEnv(sid, env.id)
   }
 
-  const handleDeleteEnv = async (sid: string, env: OpenApiEnvSummary) => {
-    if (!window.confirm(`确认删除环境「${env.name} (${env.id})」及其加密凭据吗？`)) return
+  const performDeleteEnv = async (sid: string, env: OpenApiEnvSummary) => {
     setBusyServiceId(sid)
     setBanner(null)
     try {
@@ -794,6 +801,10 @@ export const OpenApiServicesCard: React.FC = () => {
     } finally {
       setBusyServiceId(null)
     }
+  }
+
+  const handleDeleteEnv = (sid: string, env: OpenApiEnvSummary) => {
+    setPendingDeleteConfirm({ mode: 'env', sid, env })
   }
 
   const serviceGroups = useMemo(
@@ -1602,6 +1613,38 @@ export const OpenApiServicesCard: React.FC = () => {
               void performActivateEnv(pending.sid, pending.env.id)
             } else {
               void performSaveEnvironment(pending.sid)
+            }
+          }}
+        />
+      )}
+      {pendingDeleteConfirm && (
+        <ConfirmationDialog
+          title={
+            pendingDeleteConfirm.mode === 'service'
+              ? `移除内部服务「${pendingDeleteConfirm.svc.name}」？`
+              : `删除环境「${pendingDeleteConfirm.env.name} (${pendingDeleteConfirm.env.id})」？`
+          }
+          description={
+            pendingDeleteConfirm.mode === 'service'
+              ? '移除后该服务的接口目录与加密凭据将被永久清理，操作不可恢复。'
+              : '删除后该环境的地址与加密凭据将被永久清理，操作不可恢复。'
+          }
+          confirmLabel="确认删除"
+          destructive={true}
+          busy={
+            busyServiceId ===
+            (pendingDeleteConfirm.mode === 'service'
+              ? pendingDeleteConfirm.svc.service_id
+              : pendingDeleteConfirm.sid)
+          }
+          onCancel={() => setPendingDeleteConfirm(null)}
+          onConfirm={() => {
+            const pending = pendingDeleteConfirm
+            setPendingDeleteConfirm(null)
+            if (pending.mode === 'service') {
+              void performDeleteService(pending.svc)
+            } else {
+              void performDeleteEnv(pending.sid, pending.env)
             }
           }}
         />

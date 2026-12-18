@@ -1,0 +1,241 @@
+"""Enterprise IM webhook notifier for WeCom, Feishu, and DingTalk."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import socket
+import time
+from typing import Any
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
+
+import httpx2
+
+from core.network_rules import is_blocked_public_ip
+
+from .secret_redaction import redact_secrets
+
+SUPPORTED_NOTIFY_CHANNELS: tuple[str, ...] = ("none", "wecom", "feishu", "dingtalk")
+MAX_IM_NOTIFY_CHARS = 3800
+
+
+def normalize_notify_channel(channel: str | None) -> str:
+    clean = str(channel or "none").strip().lower()
+    if clean not in SUPPORTED_NOTIFY_CHANNELS:
+        raise ValueError(f"不支持的通知渠道 '{channel}'，可选：{', '.join(SUPPORTED_NOTIFY_CHANNELS)}")
+    return clean
+
+
+def mask_webhook_url(url: str) -> str:
+    """Return a masked display string preserving host and hiding query tokens / trailing secrets."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "***"
+    host = parsed.hostname or ""
+    if not host:
+        return "***"
+    port = f":{parsed.port}" if parsed.port else ""
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) >= 2:
+        masked_path = "/" + "/".join(parts[:-1]) + "/***"
+    elif len(parts) == 1:
+        masked_path = f"/{parts[0]}"
+    else:
+        masked_path = ""
+    query_part = ""
+    if parsed.query:
+        q_keys = [k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)]
+        if q_keys:
+            query_part = "?" + "&".join(f"{k}=***" for k in q_keys[:4])
+    return f"{parsed.scheme}://{host}{port}{masked_path}{query_part}"
+
+
+def validate_notify_webhook_url(url: str, *, allow_http_for_tests: bool = False) -> str:
+    """Validate IM webhook URL and block internal/SSRF destinations."""
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 2048:
+        raise ValueError("Webhook 通知地址不能为空且不能超过 2048 个字符")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError("Webhook 通知地址格式无效") from exc
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = {"https", "http"} if allow_http_for_tests else {"https"}
+    if scheme not in allowed_schemes:
+        raise ValueError("企业 IM 通知地址必须使用 HTTPS 协议")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook 通知地址不能内嵌用户名或密码")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Webhook 通知地址缺少有效主机名")
+    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("禁止配置本地或内网保留域名作为 Webhook 通知目标")
+
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not allow_http_for_tests or is_blocked_public_ip(literal_ip):
+            raise ValueError("禁止将内网或保留 IP 地址配置为 Webhook 通知目标")
+    elif not allow_http_for_tests:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr_raw = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(addr_raw)
+            except ValueError:
+                continue
+            if is_blocked_public_ip(resolved):
+                raise ValueError("Webhook 目标域名解析到受限内网地址，已拒绝配置")
+    return raw
+
+
+def build_im_payload(
+    channel: str,
+    webhook_url: str,
+    *,
+    title: str,
+    content: str,
+    secret: str = "",
+    timestamp_ms: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build signed channel-specific request URL and redacted JSON body."""
+    norm_channel = normalize_notify_channel(channel)
+    if norm_channel == "none":
+        raise ValueError("未启用通知渠道")
+
+    safe_title = redact_secrets(str(title or "智能体自动化通知").strip())[:200]
+    safe_body = redact_secrets(str(content or "").strip())
+    if len(safe_body) > MAX_IM_NOTIFY_CHARS:
+        safe_body = safe_body[: MAX_IM_NOTIFY_CHARS - 20].rstrip() + "\n\n...(内容已截断)"
+
+    now_ms = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
+    clean_secret = str(secret or "").strip()
+
+    if norm_channel == "wecom":
+        return webhook_url, {
+            "msgtype": "markdown",
+            "markdown": {"content": f"### {safe_title}\n{safe_body}"},
+        }
+
+    if norm_channel == "feishu":
+        body: dict[str, Any] = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {"title": {"tag": "plain_text", "content": safe_title}},
+                "elements": [{"tag": "markdown", "content": safe_body}],
+            },
+        }
+        if clean_secret:
+            ts_sec = str(now_ms // 1000)
+            string_to_sign = f"{ts_sec}\n{clean_secret}".encode("utf-8")
+            hmac_code = hmac.new(string_to_sign, b"", digestmod=hashlib.sha256).digest()
+            body["timestamp"] = ts_sec
+            body["sign"] = base64.b64encode(hmac_code).decode("utf-8")
+        return webhook_url, body
+
+    # dingtalk
+    target_url = webhook_url
+    if clean_secret:
+        string_to_sign = f"{now_ms}\n{clean_secret}".encode("utf-8")
+        hmac_code = hmac.new(
+            clean_secret.encode("utf-8"),
+            string_to_sign,
+            digestmod=hashlib.sha256,
+        ).digest()
+        sign = quote_plus(base64.b64encode(hmac_code).decode("utf-8"))
+        parsed = urlsplit(webhook_url)
+        existing_q = parse_qsl(parsed.query, keep_blank_values=True)
+        existing_q.extend([("timestamp", str(now_ms)), ("sign", sign)])
+        target_url = urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, urlencode(existing_q), "")
+        )
+
+    return target_url, {
+        "msgtype": "markdown",
+        "markdown": {
+            "title": safe_title,
+            "text": f"### {safe_title}\n\n{safe_body}",
+        },
+    }
+
+
+def _check_channel_response(channel: str, status_code: int, payload: Any) -> tuple[bool, str]:
+    if status_code < 200 or status_code >= 300:
+        return False, f"HTTP {status_code}"
+    if not isinstance(payload, dict):
+        return True, ""
+    if channel in {"wecom", "dingtalk"}:
+        code = payload.get("errcode")
+        if code not in (None, 0):
+            return False, str(payload.get("errmsg") or f"errcode={code}")
+    elif channel == "feishu":
+        code = payload.get("code")
+        status_c = payload.get("StatusCode")
+        if code not in (None, 0):
+            return False, str(payload.get("msg") or f"code={code}")
+        if status_c not in (None, 0):
+            return False, str(payload.get("StatusMessage") or f"StatusCode={status_c}")
+    return True, ""
+
+
+def send_im_notification(
+    channel: str,
+    webhook_url: str,
+    *,
+    title: str,
+    content: str,
+    secret: str = "",
+    timeout_seconds: float = 10.0,
+    http_client: Any | None = None,
+    allow_http_for_tests: bool = False,
+) -> dict[str, Any]:
+    """Send an IM markdown/card notification synchronously with secret redaction."""
+    norm_channel = normalize_notify_channel(channel)
+    if norm_channel == "none":
+        return {"ok": True, "channel": "none", "skipped": True, "error": ""}
+
+    validate_notify_webhook_url(webhook_url, allow_http_for_tests=allow_http_for_tests)
+    target_url, body = build_im_payload(
+        norm_channel,
+        webhook_url,
+        title=title,
+        content=content,
+        secret=secret,
+    )
+
+    owns_client = http_client is None
+    client = http_client or httpx2.Client(
+        timeout=httpx2.Timeout(timeout_seconds, connect=5.0),
+        follow_redirects=False,
+    )
+    try:
+        response = client.post(target_url, json=body)
+        resp_json: Any = None
+        try:
+            resp_json = response.json()
+        except Exception:
+            resp_json = None
+        ok, err = _check_channel_response(norm_channel, response.status_code, resp_json)
+        return {"ok": ok, "channel": norm_channel, "error": err}
+    except Exception as exc:
+        return {"ok": False, "channel": norm_channel, "error": str(exc)}
+    finally:
+        if owns_client:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

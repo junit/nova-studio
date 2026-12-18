@@ -370,6 +370,13 @@ class AuthenticationMiddleware:
             scope["query_string"] = b""
             await self.app(callback_scope, receive, send)
             return
+        if request.method == "POST" and request.url.path.startswith("/api/agent/hooks/"):
+            # Webhook triggers authenticate in-route via constant-time bearer/header secret comparison.
+            hook_scope = dict(scope)
+            hook_scope["query_string"] = b""
+            scope["query_string"] = b""
+            await self.app(hook_scope, receive, send)
+            return
         path = request.url.path
         is_protected = path.startswith("/api/") or path == "/mcp" or path.startswith("/mcp/")
         if request.method == "OPTIONS" or not is_protected:

@@ -31,6 +31,7 @@ from ..runtime_context import (
     runtime_agent_invocation,
     runtime_auth_scope,
     runtime_capability_cancelled,
+    runtime_delegation_id,
     runtime_is_admin,
     runtime_openapi_env_pins,
     runtime_root_bot_id,
@@ -66,7 +67,8 @@ from .context_runtime import (
     estimate_model_context_window,
     prune_sandbox_state,
 )
-from .execution_guard import RepeatedActionGuard
+from .delegations import DelegationStore, load_delegation_limits
+from .execution_guard import ApprovalDenialBreaker, RepeatedActionGuard
 from .models import BotConfig, LLMConfig
 from .multimodal import build_image_content_parts
 from .native_agent import (
@@ -111,7 +113,13 @@ def _close_agent_stream(stream) -> None:
 
 
 def _close_model_client(model: Any) -> None:
-    """Close underlying httpx2 client created by AgentEngine.create_model."""
+    """Close underlying httpx2 client(s) created by AgentEngine.create_model."""
+    if model is None:
+        return
+    if hasattr(model, "fallback_specs") and callable(getattr(model, "close", None)):
+        with suppress(Exception):
+            model.close()
+        return
     if not getattr(model, "_owns_client", False):
         return
     client = getattr(model, "client", None)
@@ -212,8 +220,11 @@ class AgentEngine:
             if override_provider != global_provider or (
                 override_base and override_base != global_base
             ):
-                # Never forward global admin credentials to a different provider or URL.
+                # Never forward global admin credentials or incompatible fallback model names
+                # to a different provider or base URL.
                 data["api_key"] = ""
+                if "fallback_models" not in override:
+                    data["fallback_models"] = []
 
             data.update(override)
             raw_override_key = str(override.get("api_key") or "").strip()
@@ -231,8 +242,8 @@ class AgentEngine:
             return LLMConfig(**data)
         return global_cfg
 
-    def create_model(self, llm_cfg: LLMConfig) -> OpenAIServerModel:
-        """根据配置实例化 smolagents OpenAIServerModel"""
+    def _create_single_model(self, llm_cfg: LLMConfig) -> OpenAIServerModel:
+        """根据配置实例化单个 smolagents OpenAIServerModel"""
         from core.agent.providers import resolve_provider_connection
 
         provider, base_url, model_name, api_key = resolve_provider_connection(
@@ -284,6 +295,31 @@ class AgentEngine:
         model._owns_client = True
         return model
 
+    def create_model(self, llm_cfg: LLMConfig) -> Any:
+        """根据配置构造主模型或带粘滞降级链的 FallbackModelProxy。"""
+        primary_model = self._create_single_model(llm_cfg)
+        raw_fallbacks = getattr(llm_cfg, "fallback_models", None) or []
+        cleaned_fallbacks: list[str] = []
+        seen = {str(getattr(primary_model, "model_id", "") or llm_cfg.model_name or "").strip().lower()}
+        for item in raw_fallbacks:
+            fb_name = str(item or "").strip()
+            if not fb_name or fb_name.lower() in seen:
+                continue
+            seen.add(fb_name.lower())
+            cleaned_fallbacks.append(fb_name)
+        if not cleaned_fallbacks:
+            return primary_model
+        fallback_specs = [
+            (
+                fb_name,
+                lambda name=fb_name: self._create_single_model(
+                    llm_cfg.model_copy(update={"model_name": name, "fallback_models": []})
+                ),
+            )
+            for fb_name in cleaned_fallbacks
+        ]
+        return _model_streaming.FallbackModelProxy(primary_model, fallback_specs)
+
     def create_summary_model(self, llm_cfg: LLMConfig) -> OpenAIServerModel:
         """构造用于后台语义压缩的独立低温模型实例。"""
         override_name = (getattr(llm_cfg, "summary_model_name", "") or "").strip()
@@ -333,7 +369,10 @@ class AgentEngine:
         )
 
         docs = rag_manager.list_documents(bot.id) if enabled("knowledge") else []
-        enabled_docs = [d for d in docs if d.get("enabled", True)]
+        enabled_docs = sorted(
+            (d for d in docs if d.get("enabled", True)),
+            key=lambda d: (str(d.get("name") or ""), str(d.get("id") or "")),
+        )
         extension_summary = (
             self._extension_prompt_summary(bot, effective_user_id, snapshot)
             if (enabled("skill_packages") or enabled("mcp"))
@@ -557,16 +596,19 @@ class AgentEngine:
 
         # 8. 团队智能体协同网络与自然语言无感调度 (无需强制 @)
         if enabled("delegation"):
-            other_bots = [
-                b
-                for b in self.manager.list_bot_roster(user_id=effective_user_id)
-                if b.get("id") != bot.id
-                and (
-                    effective_is_admin
-                    or b.get("visibility") == "public"
-                    or b.get("owner_id") == effective_user_id
-                )
-            ]
+            other_bots = sorted(
+                [
+                    b
+                    for b in self.manager.list_bot_roster(user_id=effective_user_id)
+                    if b.get("id") != bot.id
+                    and (
+                        effective_is_admin
+                        or b.get("visibility") == "public"
+                        or b.get("owner_id") == effective_user_id
+                    )
+                ],
+                key=lambda b: (str(b.get("name") or ""), str(b.get("id") or "")),
+            )
             if other_bots:
                 roster_lines = [
                     f"- {b.get('avatar', '🤖')} **【{b.get('name')}】** (ID: `{b.get('id')}`): {b.get('description') or '协助处理专业业务需求'}"
@@ -728,11 +770,34 @@ class AgentEngine:
         # Normalize the delegation path at the engine boundary.  Tool objects
         # keep an immutable snapshot and callers cannot mutate the recursion
         # guard between validation and child-agent creation.
+        limits = load_delegation_limits()
         chain = tuple(call_chain or (caller_bot_id,))
-        if len(chain) >= 5:
+        parent_invocation = runtime_agent_invocation.get()
+        root_run_id = parent_invocation[0] if parent_invocation else f"delegate_{uuid.uuid4().hex}"
+        parent_delegation_id = runtime_delegation_id.get() or ""
+        active_scope = runtime_auth_scope.get()
+        current_user_id = runtime_user_id.get()
+        db_path = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+        delegation_store = DelegationStore(db_path) if db_path else None
+
+        if len(chain) > limits.max_depth or target_bot_id in chain:
+            if delegation_store is not None:
+                refusal = delegation_store.admit_delegation(
+                    root_run_id=root_run_id,
+                    parent_delegation_id=parent_delegation_id,
+                    caller_bot_id=caller_bot_id,
+                    target_bot_id=target_bot_id,
+                    chain=chain,
+                    task=task,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                    owner_subject=current_user_id,
+                    limits=limits,
+                )
+                return refusal.message
+            if target_bot_id in chain:
+                return f"⚠️ 检测到循环协同调用（{' -> '.join(chain)} -> {target_bot_id}），已自动阻断以避免死锁。"
             return f"⚠️ 检测到协同调用深度超过安全限制（{' -> '.join(chain)}），已自动阻断以避免级联递归。"
-        if target_bot_id in chain:
-            return f"⚠️ 检测到循环协同调用（{' -> '.join(chain)} -> {target_bot_id}），已自动阻断以避免死锁。"
 
         # Clean control characters (except newlines/tabs) and bound delegated prompt length.
         sanitized_task = "".join(
@@ -747,7 +812,6 @@ class AgentEngine:
             raise ValueError(f"目标智能体 '{target_bot_id}' 不存在")
 
         caller_bot = self.manager.get_bot(caller_bot_id)
-        active_scope = runtime_auth_scope.get()
         if not self.manager.bot_scope_matches(
             target_bot,
             issuer=active_scope.issuer,
@@ -764,28 +828,52 @@ class AgentEngine:
             or not (
                 runtime_is_admin.get()
                 or caller_bot.visibility == "public"
-                or caller_bot.owner_id == runtime_user_id.get()
+                or caller_bot.owner_id == current_user_id
             )
         ):
             raise PermissionError("当前智能体不属于当前认证范围或无权发起协同")
         if not (
             runtime_is_admin.get()
             or target_bot.visibility == "public"
-            or target_bot.owner_id == runtime_user_id.get()
+            or target_bot.owner_id == current_user_id
         ):
             raise PermissionError("无权委派到目标智能体")
         caller_name = caller_bot.name if caller_bot else caller_bot_id
 
-        parent_invocation = runtime_agent_invocation.get()
+        admission = (
+            delegation_store.admit_delegation(
+                root_run_id=root_run_id,
+                parent_delegation_id=parent_delegation_id,
+                caller_bot_id=caller_bot_id,
+                target_bot_id=target_bot_id,
+                chain=chain,
+                task=task,
+                issuer=active_scope.issuer,
+                tenant_id=active_scope.tenant_id,
+                owner_subject=current_user_id,
+                limits=limits,
+            )
+            if delegation_store is not None
+            else None
+        )
+        if admission is not None and not admission.admitted:
+            return admission.message
+
         root_bot_token = runtime_root_bot_id.set(
             runtime_root_bot_id.get() or (parent_invocation[1] if parent_invocation else caller_bot_id)
         )
         invocation_token = runtime_agent_invocation.set((
-            parent_invocation[0] if parent_invocation else f"delegate_{uuid.uuid4().hex}",
+            root_run_id,
             target_bot_id,
         ))
+        delegation_token = (
+            runtime_delegation_id.set(admission.delegation_id)
+            if admission is not None
+            else None
+        )
         commit_guard = getattr(self._local, "active_commit_guard", None) or (lambda: nullcontext(True))
         user_recorded = False
+        agent: Any | None = None
         try:
             # 记录到目标智能体历史中
             with self.manager._history_storage_lock(target_bot_id), commit_guard() as can_commit:
@@ -803,7 +891,7 @@ class AgentEngine:
             llm_cfg = self.get_effective_llm_config(target_bot)
             model = self.create_model(llm_cfg)
             resources.callback(_close_model_client, model)
-            if isinstance(model, _model_streaming.RobustStreamingOpenAIServerModel):
+            if callable(getattr(model, "cancel", None)):
                 resources.callback(model.cancel)
             new_chain = chain + (target_bot_id,)
             delegated_approval_requester = approval_requester
@@ -843,8 +931,9 @@ class AgentEngine:
             if child_terminators is not None:
                 def terminate_subtask():
                     try:
-                        if isinstance(model, _model_streaming.RobustStreamingOpenAIServerModel):
-                            model.cancel()
+                        cancel_fn = getattr(model, "cancel", None)
+                        if callable(cancel_fn):
+                            cancel_fn()
                     finally:
                         if executor is not None:
                             executor.terminate()
@@ -902,8 +991,9 @@ class AgentEngine:
                 instructions=system_prompt,
                 additional_authorized_imports=AUTHORIZED_IMPORTS if use_sandbox else [],
                 max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
-                max_steps=DEFAULT_SUBTASK_MAX_STEPS,
+                max_steps=admission.allocated_steps if admission is not None else DEFAULT_SUBTASK_MAX_STEPS,
                 executor=executor,
+                spill_dir=getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
             )
 
             if executor is not None:
@@ -925,11 +1015,32 @@ class AgentEngine:
                     metadata={"delegated_by": caller_bot_id, "attachments": capabilities.files, "artifacts": capabilities.files},
                 )
 
+            if delegation_store is not None and admission is not None:
+                steps_used = max(1, int(getattr(agent, "_current_step_number", 0) or 1))
+                delegation_store.settle_delegation(
+                    admission.delegation_id,
+                    status="completed",
+                    outcome="done",
+                    steps_used=steps_used,
+                    result_preview=cleaned_ans or "协同任务已完成。",
+                )
+
             return cleaned_ans or "协同任务已完成。"
-        except Exception:
+        except Exception as exc:
+            cancelled = runtime_capability_cancelled.get()
+            was_cancelled = bool((cancelled and cancelled()) or "已取消" in str(exc))
+            if delegation_store is not None and admission is not None:
+                steps_used = int(getattr(agent, "_current_step_number", 0) or 0) if agent is not None else 0
+                with suppress(Exception):
+                    delegation_store.settle_delegation(
+                        admission.delegation_id,
+                        status="cancelled" if was_cancelled else "failed",
+                        outcome="stopped" if was_cancelled else "error",
+                        steps_used=steps_used,
+                        error_message=str(exc),
+                    )
             if user_recorded:
                 with self.manager._history_storage_lock(target_bot_id), commit_guard() as can_commit:
-                    cancelled = runtime_capability_cancelled.get()
                     if can_commit and not (cancelled and cancelled()):
                         self.manager.append_history(
                             target_bot_id, "assistant", "[异常] 协同任务执行失败。",
@@ -937,6 +1048,8 @@ class AgentEngine:
                         )
             raise
         finally:
+            if delegation_token is not None:
+                runtime_delegation_id.reset(delegation_token)
             runtime_agent_invocation.reset(invocation_token)
             runtime_root_bot_id.reset(root_bot_token)
 
@@ -1070,11 +1183,8 @@ class AgentEngine:
             return
 
         resources.callback(_close_model_client, model)
-        cancel_model = (
-            model.cancel
-            if isinstance(model, _model_streaming.RobustStreamingOpenAIServerModel)
-            else None
-        )
+        cancel_fn = getattr(model, "cancel", None)
+        cancel_model = cancel_fn if callable(cancel_fn) else None
         if cancel_model:
             resources.callback(cancel_model)
 
@@ -1095,10 +1205,16 @@ class AgentEngine:
         )
         if executor is not None:
             resources.callback(executor.close)
+        approval_denial_breaker = ApprovalDenialBreaker()
+        guarded_approval_requester = (
+            approval_denial_breaker.wrap_requester(approval_requester)
+            if approval_requester
+            else None
+        )
         tool_approval_requester = (
-            executor.approval_requester(approval_requester)
+            executor.approval_requester(guarded_approval_requester)
             if executor is not None
-            else approval_requester
+            else guarded_approval_requester
         )
         tool_orchestration_recorder = (
             executor.orchestration_recorder(self.record_orchestration)
@@ -1173,6 +1289,7 @@ class AgentEngine:
             stream_outputs=True,
             executor=executor,
             final_answer_checks=[require_question_cards] if enforce_question_cards else [],
+            spill_dir=getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
         )
 
         child_terminators = (threading.Lock(), [], threading.Event())
@@ -1445,6 +1562,19 @@ class AgentEngine:
                         total_thought_chars += len(step.thought)
                         yield {"event": "thought", "data": {"content": thought_md}}
 
+                    if approval_denial_breaker.hard_stopped:
+                        execution_guard = {
+                            "reason": "approval_denial_circuit_breaker",
+                            "step": step.step_number,
+                        }
+                        final_answer = (
+                            f"本次执行已安全中止：高危操作已连续 {approval_denial_breaker.count} 次未获批准，"
+                            "智能体仍在熔断后尝试高危调用，已被安全熔断器拦截。"
+                            "请确认授权意愿或调整任务目标后再重新发起。"
+                        )
+                        live_streamed_answer = False
+                        break
+
                     if progress_guard.observe(step):
                         execution_guard = {"reason": "repeated_action", "step": step.step_number}
                         final_answer = (
@@ -1698,6 +1828,18 @@ class AgentEngine:
                         if (getattr(llm_cfg, "api_key", "") and getattr(model, "_owns_client", False))
                         else None
                     )
+                    summary_fallback_factory = (
+                        (
+                            lambda: self.create_summary_model(
+                                llm_cfg.model_copy(update={"summary_model_name": ""})
+                            )
+                        )
+                        if (
+                            summary_factory is not None
+                            and (getattr(llm_cfg, "summary_model_name", "") or "").strip()
+                        )
+                        else None
+                    )
                     memory_manager.on_turn_completed(
                         bot_id=bot_id,
                         bot_dir=self.manager._runtime_dir(bot_id),
@@ -1706,6 +1848,7 @@ class AgentEngine:
                         max_context_turns=effective_context_turns,
                         manager=self.manager,
                         summary_model_factory=summary_factory,
+                        fallback_model_factory=summary_fallback_factory,
                         force_compact=bool(context_ratio >= AUTO_COMPACT_TOKEN_RATIO),
                     )
             except Exception as mex:

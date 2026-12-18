@@ -57,10 +57,40 @@ export interface TopologyLink {
   elapsed_seconds?: number
 }
 
+export interface DelegationTreeNode {
+  delegation_id: string
+  caller_bot_id: string
+  target_bot_id: string
+  depth: number
+  status: string
+  outcome: string
+  step_budget: number
+  steps_used: number
+  task_preview?: string
+}
+
+export interface DelegationTreeSummary {
+  root_run_id: string
+  nodes: DelegationTreeNode[]
+  summary: {
+    total_nodes: number
+    active_nodes: number
+    completed_nodes: number
+    failed_nodes: number
+    refused_nodes: number
+    interrupted_nodes: number
+    max_depth: number
+    total_steps_used: number
+    status: string
+    updated_at?: number
+  }
+}
+
 export interface TopologyData {
   nodes: TopologyNode[]
   links: TopologyLink[]
   recent_events?: OrchestrationEvent[]
+  recent_trees?: DelegationTreeSummary[]
 }
 
 interface AgentTopologyViewerProps {
@@ -90,6 +120,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
   const [loading, setLoading] = useState<boolean>(false)
   const [selectedNode, setSelectedNode] = useState<TopologyNode | null>(null)
   const [hoveredLink, setHoveredLink] = useState<TopologyLink | null>(null)
+  const [sidebarTab, setSidebarTab] = useState<'events' | 'trees'>('events')
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof document !== 'undefined') {
       return document.documentElement.classList.contains('dark')
@@ -588,13 +619,91 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
               </div>
             </div>
           ) : (
-            <div>
-              <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-3 flex items-center gap-1.5">
-                <Activity className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                最新多智能体协同流水
-              </h4>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+                <div className="inline-flex rounded-lg bg-slate-200/70 dark:bg-slate-900 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarTab('events')}
+                    className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                      sidebarTab === 'events'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    协同流水
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSidebarTab('trees')}
+                    className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer flex items-center gap-1 ${
+                      sidebarTab === 'trees'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    委派树追踪
+                    {(topologyData?.recent_trees?.length || 0) > 0 && (
+                      <span className="text-[10px] font-mono text-sky-600 dark:text-sky-400">
+                        {topologyData?.recent_trees?.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                <Activity className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+              </div>
 
-              {recentEvents.length === 0 ? (
+              {sidebarTab === 'trees' ? (
+                (topologyData?.recent_trees?.length || 0) === 0 ? (
+                  <div className="text-center text-slate-400 dark:text-slate-500 text-xs py-10">
+                    暂无持久化委派状态树记录。
+                    <p className="mt-1 text-[11px]">当智能体触发多层协同或预算保护时，状态与步数消耗会实时落盘于此。</p>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900/80">
+                    {topologyData!.recent_trees!.map((tree) => {
+                      const statusStyle =
+                        tree.summary.status === 'completed'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : tree.summary.status === 'running'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                      return (
+                        <div key={tree.root_run_id} className="p-2.5 text-xs space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {tree.root_run_id}
+                            </span>
+                            <span className={`text-[10px] font-medium shrink-0 ${statusStyle}`}>
+                              {tree.summary.status}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3 text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                            <span>节点 {tree.summary.total_nodes}</span>
+                            <span>深度 {tree.summary.max_depth}</span>
+                            <span>步数 {tree.summary.total_steps_used}</span>
+                          </div>
+                          <div className="space-y-1 pt-0.5">
+                            {tree.nodes.slice(0, 6).map((node) => (
+                              <div
+                                key={node.delegation_id}
+                                className="flex items-center justify-between gap-2 text-[11px] text-slate-700 dark:text-slate-300"
+                              >
+                                <span className="truncate">
+                                  {'·'.repeat(Math.max(0, node.depth - 1))} {node.caller_bot_id} → {node.target_bot_id}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                                  {node.status} ({node.steps_used}/{node.step_budget})
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )
+              ) : recentEvents.length === 0 ? (
                 <div className="text-center text-slate-400 dark:text-slate-500 text-xs py-10">
                   暂无协同调用历史。
                   <p className="mt-1 text-[11px]">在对话中让助手指挥其他智能体（例如“让风控官排查违规”），即可自动生成协同链路。</p>

@@ -344,7 +344,27 @@ class CloudCallTool(Tool):
                     ),
                 }
 
+            if decision == "circuit_broken":
+                breaker = getattr(approval_requester, "breaker", None)
+                denied_count = breaker.count if breaker is not None else 3
+                from .execution_guard import ApprovalDenialBreaker
+
+                return {
+                    "ActionStatus": "CANCELLED",
+                    "ErrorCode": -999,
+                    "CircuitBreakerTripped": True,
+                    "RequiredApprovalPath": target_name,
+                    "ErrorInfo": (
+                        f"⛔ 操作已拦截：用户已连续拒绝高危授权，禁止继续发起「{target_name}」试探。"
+                        + ApprovalDenialBreaker.circuit_breaker_notice(denied_count)
+                    ),
+                }
+
             if decision != "approve":
+                breaker = getattr(approval_requester, "breaker", None)
+                extra_notice = ""
+                if breaker is not None and breaker.tripped:
+                    extra_notice = breaker.circuit_breaker_notice(breaker.count)
                 return {
                     "ActionStatus": "CANCELLED",
                     "ErrorCode": -999,
@@ -353,6 +373,7 @@ class CloudCallTool(Tool):
                         f"⚠️ 操作已安全取消：用户拒绝或未获得「{target_name}」高危调用的执行授权。"
                         f"手动调试请同时设置 confirm_high_risk=true，"
                         f"并将 approved_high_risk_paths 设为包含该 API 路径。"
+                        + extra_notice
                     ),
                 }
 

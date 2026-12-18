@@ -189,17 +189,34 @@ def format_file_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
-def read_text_with_encoding(file_path: str, max_chars: int = 5000) -> str:
-    """尝试以 UTF-8、GBK、GB18030、latin-1 等多重编码鲁棒读取文本"""
+MAX_TEXT_READ_FILE_BYTES = 10 * 1024 * 1024
+
+
+def read_text_slice(
+    file_path: str,
+    *,
+    offset: int = 0,
+    max_chars: int = 5000,
+) -> tuple[str, int]:
+    """Read a character slice from a text file with multi-encoding fallback, returning (chunk, total_chars)."""
+    safe_offset = max(0, int(offset or 0))
+    safe_limit = max(0, int(max_chars or 0))
     encodings = ["utf-8", "gb18030", "gbk", "utf-16", "latin-1"]
     for enc in encodings:
         try:
             with open(file_path, "r", encoding=enc, errors="replace") as f:
-                content = f.read(max_chars)
-                return content
+                content = f.read(MAX_TEXT_READ_FILE_BYTES)
+                total = len(content)
+                return content[safe_offset : safe_offset + safe_limit], total
         except Exception:
             continue
-    return ""
+    return "", 0
+
+
+def read_text_with_encoding(file_path: str, max_chars: int = 5000, offset: int = 0) -> str:
+    """尝试以 UTF-8、GBK、GB18030、latin-1 等多重编码鲁棒读取文本（支持 offset 分页）"""
+    chunk, _ = read_text_slice(file_path, offset=offset, max_chars=max_chars)
+    return chunk
 
 
 def parse_file_summary(file_path: str, filename: str) -> Dict[str, Any]:

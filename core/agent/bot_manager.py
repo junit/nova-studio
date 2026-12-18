@@ -911,13 +911,15 @@ class BotManager:
     # 提示词自我增强 (Prompt Self-Enhancement)
     # -------------------------------------------------------------
     def add_learned_guideline(self, bot_id: str, instruction: str, reason: str = "") -> LearnedGuideline | None:
+        from .secret_redaction import redact_secrets
+
         bot = self.get_bot(bot_id)
         if not bot:
             return None
         if not self.can_edit_bot_definition(bot):
             raise PermissionError("无权修改该智能体的共享定义")
-        instruction = str(instruction or "").strip()
-        reason = str(reason or "").strip()
+        instruction = redact_secrets(str(instruction or "").strip())
+        reason = redact_secrets(str(reason or "").strip())
         if not instruction:
             raise ValueError("准则内容不能为空")
         if len(instruction) > MAX_GUIDELINE_INSTRUCTION_CHARS:
@@ -987,13 +989,15 @@ class BotManager:
         *,
         expected_instruction: str | None = None,
     ) -> LearnedGuideline | None:
+        from .secret_redaction import redact_secrets
+
         bot = self.get_bot(bot_id)
         if not bot:
             return None
         if not self.can_edit_bot_definition(bot):
             raise PermissionError("无权修改该智能体的共享定义")
-        instruction = str(instruction or "").strip()
-        reason = str(reason or "").strip()
+        instruction = redact_secrets(str(instruction or "").strip())
+        reason = redact_secrets(str(reason or "").strip())
         if not instruction:
             raise ValueError("准则内容不能为空")
         if len(instruction) > MAX_GUIDELINE_INSTRUCTION_CHARS:
@@ -1039,12 +1043,14 @@ class BotManager:
             return []
 
     def save_memory(self, bot_id: str, key: str, content: str) -> MemoryItem:
+        from .secret_redaction import redact_secrets
+
         with self._lock:
             bot = self.get_bot(bot_id)
             if not bot:
                 raise ValueError("智能体不存在")
             key = str(key or "").strip()
-            content = str(content or "").strip()
+            content = redact_secrets(str(content or "").strip())
             if not key:
                 raise ValueError("记忆键不能为空")
             if len(key) > MAX_MEMORY_KEY_CHARS:
@@ -1233,7 +1239,18 @@ class BotManager:
     def save_script_skill(self, bot_id: str, name: str, description: str, code: str, input_schema: dict | None = None,
                    *, schema_format: str = "description-map", expected_revision: int | None = None) -> ScriptSkillItem:
         from core.extensions.contracts import validate_schema
+        from .skill_security_scan import format_scan_report, scan_script_skill
+
         validate_schema(input_schema or {}, schema_format)
+        scan_report = scan_script_skill(
+            code,
+            high_risk_keywords=self.get_high_risk_keywords(),
+        )
+        if scan_report.verdict == "dangerous":
+            raise ValueError(f"技能代码未通过静态安全扫描：{format_scan_report(scan_report)}")
+        initial_validation_status = (
+            "pending_review" if scan_report.verdict == "caution" else "not_run"
+        )
         with self._history_storage_lock(bot_id), self._lock:
             bot = self.get_bot(bot_id)
             if not bot:
@@ -1266,7 +1283,7 @@ class BotManager:
                 integrity_status="verified",
                 schema_format=schema_format,
                 revision=int(previous.get("revision") or 1) + 1 if previous else 1,
-                validation_status="not_run",
+                validation_status=initial_validation_status,
             )
             self._write_script_skill_source(py_file, code_bytes)
             try:
@@ -1428,6 +1445,72 @@ class BotManager:
                     message=msg,
                     **scope,
                 )
+
+    def search_history(
+        self,
+        bot_id: str,
+        query: str,
+        *,
+        limit: int = 8,
+        all_bots: bool = False,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """检索当前或全部可访问智能体的历史会话片段（严格遵守租户与私有边界）。"""
+        clean_query = str(query or "").strip()
+        max_results = max(1, min(20, int(limit or 8)))
+        if not clean_query:
+            return []
+
+        bot = self.get_bot(bot_id)
+        if not bot or not self.can_access_bot(bot):
+            raise PermissionError("无权检索该智能体的历史记录")
+
+        candidates: list[BotConfig] = [bot]
+        if all_bots:
+            active_scope = runtime_auth_scope.get()
+            candidates = []
+            for raw in self.metadata_store.list_bots():
+                try:
+                    entry = self._normalize_builtin_bot(BotConfig(**raw))
+                except Exception:
+                    continue
+                if not self.bot_scope_matches(
+                    entry,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                ):
+                    continue
+                if self.can_access_bot(entry):
+                    candidates.append(entry)
+
+        grouped: dict[tuple[str, str, str], list[str]] = {}
+        names_by_id: dict[str, str] = {}
+        for entry in candidates:
+            names_by_id[entry.id] = entry.name
+            scope = self._metadata_scope(entry.id, user_id=user_id, bot=entry)
+            scope_key = (
+                str(scope.get("issuer") or ""),
+                str(scope.get("tenant_id") or ""),
+                str(scope.get("owner_subject") or ""),
+            )
+            grouped.setdefault(scope_key, []).append(entry.id)
+
+        merged: list[dict[str, Any]] = []
+        for (issuer, tenant_id, owner_subject), scoped_ids in grouped.items():
+            hits = self.metadata_store.search_conversation_messages(
+                bot_ids=scoped_ids,
+                query=clean_query,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                limit=max_results,
+            )
+            for hit in hits:
+                hit["bot_name"] = names_by_id.get(hit["bot_id"], hit["bot_id"])
+                merged.append(hit)
+
+        merged.sort(key=lambda item: (float(item.get("score") or 0), str(item.get("created_at") or "")), reverse=True)
+        return merged[:max_results]
 
     def history_clear_epoch(self, bot_id: str, user_id: str | None = None) -> int:
         runtime_dir = self._runtime_dir(bot_id, user_id)
@@ -1954,10 +2037,25 @@ class BotManager:
                             "elapsed_seconds": 0
                         }
 
+        recent_trees: list[dict[str, Any]] = []
+        try:
+            from .delegations import DelegationStore
+
+            active_scope = runtime_auth_scope.get()
+            recent_trees = DelegationStore(self.metadata_store.path).list_recent_trees(
+                issuer=active_scope.issuer,
+                tenant_id=active_scope.tenant_id,
+                owner_subject=None,
+                limit=12,
+            )
+        except Exception:
+            recent_trees = []
+
         return {
             "nodes": nodes,
             "links": list(edge_map.values()),
-            "recent_events": events[:20]
+            "recent_events": events[:20],
+            "recent_trees": recent_trees,
         }
 
 

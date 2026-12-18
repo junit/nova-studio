@@ -403,6 +403,7 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
     executor.additional_functions["live_call"] = lambda *a, **k: {"ok": True}
     try:
         seen_descriptions: list[str] = []
+        seen_user_prompts: list[str] = []
 
         class ProbeModel:
             def __init__(self):
@@ -413,6 +414,7 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
                 py_schema = next(t for t in (tools or []) if t["function"]["name"] == "run_python")
                 seen_descriptions.append(py_schema["function"]["description"])
                 if self.turns == 1:
+                    seen_user_prompts.append(str(messages[-1]["content"]))
                     yield NativeStreamDelta(
                         tool_calls=[
                             NativeToolCallDelta(index=0, id="probe_dir", name="run_python", arguments='{"code": "print(dir())"}')
@@ -432,7 +434,8 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
         )
         agent.state["cached_rows"] = [1, 2, 3]
         events = list(agent.run("检查可用工具", stream=True))
-        assert "live_call" in seen_descriptions[0] and "cached_rows" in seen_descriptions[0]
+        assert "live_call" in seen_descriptions[0] and "cached_rows" not in seen_descriptions[0]
+        assert "cached_rows" in seen_user_prompts[0]
         assert any(isinstance(e, ToolCallResult) and e.is_error and "live_call" in e.output for e in events)
         assert next(e for e in events if isinstance(e, FinalAnswerEvent)).content == "已直接识别可用符号。"
     finally:

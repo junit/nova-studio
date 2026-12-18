@@ -258,6 +258,67 @@ class RecallMemoryTool(Tool):
         return [item[1] for item in scored_memories]
 
 
+class SearchSessionsTool(Tool):
+    name = "search_sessions"
+    description = (
+        "跨话题与历史会话检索过往排障经过、接口参数、错误码定位结论与用户交代过的细节。"
+        "当当前工作窗口找不到早期的完整过程时使用。"
+    )
+    inputs = {
+        "query": {
+            "type": "string",
+            "description": "要检索的关键词、错误码、域名、群ID或故障现象",
+        },
+        "scope": {
+            "type": "string",
+            "description": "检索范围：'current_bot'（仅当前智能体，默认）或 'all_bots'（当前用户全部有权限智能体）",
+            "nullable": True,
+        },
+        "limit": {
+            "type": "integer",
+            "description": "返回最大条数（1-15，默认 6）",
+            "nullable": True,
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(
+        self,
+        query: str,
+        scope: str | None = "current_bot",
+        limit: int | None = 6,
+    ) -> dict[str, Any]:
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        clean_q = str(query or "").strip()
+        if not clean_q:
+            return {"query": "", "results": [], "message": "检索关键词不能为空"}
+        if not bot_manager or not bot_id:
+            return {"query": clean_q, "results": [], "message": "记忆存储不可用"}
+        all_bots = str(scope or "").strip().lower() == "all_bots"
+        max_hits = max(1, min(15, int(limit or 6)))
+        try:
+            hits = bot_manager.search_history(
+                bot_id,
+                clean_q,
+                limit=max_hits,
+                all_bots=all_bots,
+            )
+        except PermissionError as exc:
+            return {"query": clean_q, "results": [], "message": str(exc)}
+        return {
+            "query": clean_q,
+            "scope": "all_bots" if all_bots else "current_bot",
+            "count": len(hits),
+            "results": hits,
+            **({"message": "未检索到匹配的历史会话记录。"} if not hits else {}),
+        }
+
+
 class DeleteMemoryTool(Tool):
     name = "delete_memory"
     description = "删除当前智能体中过时或不再适用的记忆项。"

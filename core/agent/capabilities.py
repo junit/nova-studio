@@ -372,11 +372,13 @@ class CapabilitySession:
             if context.kind in {"script_skill", "skill_package_script"}:
                 for tool in context.tools:
                     self.scope.setdefault(tool.name, tool.forward)
-            from .tools import CallAgentTool, RunScriptSkillTool, _register_tool_deps
+            from .tools import CallAgentTool, ReadFileTool, RunScriptSkillTool, _register_tool_deps
 
             for tool in context.tools:
                 if isinstance(tool, (RunScriptSkillTool, CallAgentTool)):
                     _register_tool_deps(tool, capability_snapshot=snapshot, generated_files=context.files)
+                elif isinstance(tool, ReadFileTool):
+                    _register_tool_deps(tool, generated_files=context.files)
         except BaseException:
             self.close()
             raise
@@ -698,8 +700,8 @@ def _builtin_catalog():
                                  "ReplaceLearnedGuidelineTool",
                                  "DeleteLearnedGuidelineTool",
                              )),
-        CapabilityDefinition("memory", "长期记忆", "读取、保存和删除当前用户的记忆。", ("save_memory", "recall_memory", "delete_memory"),
-                             tools=_named_tools("SaveMemoryTool", "RecallMemoryTool", "DeleteMemoryTool")),
+        CapabilityDefinition("memory", "长期记忆", "读取、保存、删除当前用户的记忆与跨会话历史检索。", ("save_memory", "recall_memory", "delete_memory", "search_sessions"),
+                             tools=_named_tools("SaveMemoryTool", "RecallMemoryTool", "DeleteMemoryTool", "SearchSessionsTool")),
         CapabilityDefinition("script_skills", "脚本技能", "保存、列出和隔离运行当前用户的 Python 脚本；脚本内不能递归执行脚本技能。",
                              ("save_script_skill", "list_script_skills", "read_script_skill", "delete_script_skill", "run_script_skill"), tools=_skill_tools),
         CapabilityDefinition("skill_packages", "技能包", "读取和使用已安装的 SKILL.md 多文件包；包内容不自动授予权限。",

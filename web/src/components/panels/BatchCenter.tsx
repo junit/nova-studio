@@ -602,55 +602,42 @@ export const BatchCenter: React.FC = () => {
                       {/* Dropdown Floating Combobox Popover */}
                       {isApiPickerOpen && (
                         <div className="absolute left-0 top-full mt-1.5 z-50 w-84 sm:w-96 max-w-[calc(100vw-32px)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl shadow-slate-900/10 dark:shadow-slate-950/60 p-2 animate-in fade-in zoom-in-95 duration-120">
-                          {/* 搜索框 */}
-                          <div className="relative flex items-center mb-2">
-                            <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
-                            <input
-                              ref={apiPickerSearchInputRef}
-                              type="text"
-                              placeholder="搜索接口中文名、Command、缩写..."
-                              value={apiSearchKeyword}
-                              onChange={(e) => setApiSearchKeyword(e.target.value)}
-                              className="w-full h-8 pl-8 pr-7 text-xs rounded-lg border border-slate-200 dark:border-slate-750 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                            />
-                            {apiSearchKeyword && (
-                              <button
-                                type="button"
-                                onClick={() => setApiSearchKeyword('')}
-                                className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 cursor-pointer"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            )}
-                          </div>
+                          {/* 搜索与单行分类下拉工具栏 */}
+                          <div className="flex items-center gap-1.5 pb-1.5 mb-1.5 border-b border-slate-100 dark:border-slate-800">
+                            <div className="relative flex-1 min-w-0 flex items-center">
+                              <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
+                              <input
+                                ref={apiPickerSearchInputRef}
+                                type="text"
+                                placeholder="搜索接口中文名、Command、缩写..."
+                                value={apiSearchKeyword}
+                                onChange={(e) => setApiSearchKeyword(e.target.value)}
+                                className="w-full h-8 pl-8 pr-7 text-xs rounded-lg border border-slate-200 dark:border-slate-750 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                              {apiSearchKeyword && (
+                                <button
+                                  type="button"
+                                  onClick={() => setApiSearchKeyword('')}
+                                  className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 cursor-pointer"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
 
-                          {/* 分类快捷药丸横滑栏 */}
-                          <div className="flex items-center gap-1 overflow-x-auto pb-1.5 mb-1.5 text-[11px] scrollbar-thin border-b border-slate-100 dark:border-slate-800">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedCategory('all')}
-                              className={`px-2 py-0.5 rounded-md font-medium shrink-0 cursor-pointer transition-colors ${
-                                selectedCategory === 'all'
-                                  ? 'bg-blue-600 text-white font-bold'
-                                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                              }`}
+                            <select
+                              aria-label="按接口分类筛选"
+                              value={selectedCategory}
+                              onChange={(e) => setSelectedCategory(e.target.value)}
+                              className="h-8 max-w-[140px] shrink-0 rounded-lg border border-slate-200 dark:border-slate-750 bg-slate-50 dark:bg-slate-800 px-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
                             >
-                              全部 ({currentServiceApis.length})
-                            </button>
-                            {l1Categories.map((cat) => (
-                              <button
-                                key={cat.name}
-                                type="button"
-                                onClick={() => setSelectedCategory(cat.name)}
-                                className={`px-2 py-0.5 rounded-md font-medium shrink-0 cursor-pointer transition-colors ${
-                                  selectedCategory === cat.name
-                                    ? 'bg-blue-600 text-white font-bold'
-                                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                }`}
-                              >
-                                {cat.name} ({cat.count})
-                              </button>
-                            ))}
+                              <option value="all">全部分类 ({currentServiceApis.length})</option>
+                              {l1Categories.map((cat) => (
+                                <option key={cat.name} value={cat.name}>
+                                  {cat.name} ({cat.count})
+                                </option>
+                              ))}
+                            </select>
                           </div>
 
                           {/* 接口搜索与过滤列表 */}

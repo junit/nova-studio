@@ -7,7 +7,7 @@ import inspect
 import json
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -736,6 +736,31 @@ def resolve_bot_question(
     return {"success": True, "question_id": question_id, "action": payload.action}
 
 
+@router.get(
+    "/bots/{bot_id}/history/search",
+    dependencies=[Depends(require_bot_access)],
+)
+def search_bot_history(
+    bot_id: str,
+    q: str = Query(default="", max_length=500),
+    limit: int = Query(default=10, ge=1, le=20),
+    all_bots: bool = Query(default=False),
+    user: CurrentUser = Depends(current_user),
+):
+    """跨会话检索当前或全部有权限智能体的历史对话片段（已自动脱敏）。"""
+    clean_q = str(q or "").strip()
+    if not clean_q:
+        return {"query": "", "results": []}
+    results = agent_dependencies.bot_manager.search_history(
+        bot_id,
+        clean_q,
+        limit=limit,
+        all_bots=all_bots,
+        user_id=user.subject,
+    )
+    return {"query": clean_q, "all_bots": all_bots, "results": results}
+
+
 __all__ = [
     "_resolve_chat_command",
     "_stream_run_sse",
@@ -747,6 +772,7 @@ __all__ = [
     "resolve_bot_approval",
     "resolve_bot_question",
     "resume_chat_stream",
+    "search_bot_history",
     "stop_bot_chat",
     "truncate_bot_history",
 ]

@@ -2,6 +2,7 @@
 
 import json
 import time
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -9,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from core.auth import CurrentUser, current_user, require_admin
 
 from . import agent_dependencies
+from .agent_automation_routes import router as automation_router
 from .agent_bot_routes import router as bot_router
 from .agent_chat_routes import router as chat_router
 from .agent_dependencies import require_bot_access
@@ -447,9 +449,59 @@ def get_bot_orchestrations(bot_id: str, limit: int = Query(default=20, ge=1, le=
     return {"orchestrations": related[:limit]}
 
 
+@router.get("/delegations")
+def list_agent_delegations(
+    root_run_id: Optional[str] = Query(default=None),
+    bot_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    user: CurrentUser = Depends(current_user),
+):
+    """查询当前认证作用域内的多智能体委派状态节点与近期委派树。"""
+    from core.agent.delegations import DelegationStore
+
+    store = DelegationStore(agent_dependencies.bot_manager.metadata_store.path)
+    owner_filter = None if user.is_admin else user.subject
+    delegations = store.list_delegations(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+        root_run_id=root_run_id,
+        bot_id=bot_id,
+        limit=limit,
+    )
+    trees = store.list_recent_trees(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+        limit=min(20, limit),
+    )
+    return {"delegations": delegations, "trees": trees}
+
+
+@router.get("/delegations/{root_run_id}")
+def get_agent_delegation_tree(
+    root_run_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """查询指定 root_run_id 下的完整委派状态树与步数预算消耗汇总。"""
+    from core.agent.delegations import DelegationStore
+
+    store = DelegationStore(agent_dependencies.bot_manager.metadata_store.path)
+    tree = store.get_tree(
+        root_run_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=None if user.is_admin else user.subject,
+    )
+    if tree is None:
+        raise HTTPException(status_code=404, detail="委派任务树不存在或无权查看")
+    return tree
+
+
 router.include_router(bot_router)
 router.include_router(chat_router)
 router.include_router(runtime_router)
 router.include_router(lifecycle_router)
 router.include_router(knowledge_router)
 router.include_router(files_router)
+router.include_router(automation_router)
