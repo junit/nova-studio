@@ -805,6 +805,52 @@ _PROTO_ID_TO_LEGACY_LABEL = {
 }
 
 
+def _build_canonical_invocation_from_legacy(
+    resp: dict[str, Any],
+    *,
+    proto_id: str,
+    http_method: str,
+    executed_url: str,
+) -> dict[str, Any]:
+    """Normalize legacy IM/TC3 invoke dicts into the canonical InvocationResult shape."""
+    action_ok = str(resp.get("ActionStatus") or "").upper() == "OK"
+    tc_err = None
+    if isinstance(resp.get("Response"), dict) and isinstance(resp["Response"].get("Error"), dict):
+        tc_err = resp["Response"]["Error"]
+    is_ok = action_ok and tc_err is None
+    err_code = resp.get("ErrorCode") if tc_err is None else (tc_err.get("Code") or resp.get("ErrorCode"))
+    err_msg = str(resp.get("ErrorInfo") or "") if tc_err is None else str(tc_err.get("Message") or resp.get("ErrorInfo") or "")
+    http_status = int(resp["HttpStatus"]) if isinstance(resp.get("HttpStatus"), int) else (200 if is_ok else None)
+    cost_ms = int(resp.get("_cost_ms") or 0)
+    try:
+        size_bytes = len(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        size_bytes = 0
+    out: dict[str, Any] = {
+        "ok": is_ok,
+        "protocol_id": proto_id,
+        "status": {
+            "code": 0 if is_ok else (err_code if err_code not in (None, "") else -1),
+            "label": "OK" if is_ok else (f"ERR {err_code}" if err_code not in (None, "") else "ERROR"),
+            "category": "success" if is_ok else "business_error",
+        },
+        "payload": {
+            "kind": "json",
+            "data": resp,
+            "content_type": "application/json",
+            "size_bytes": size_bytes,
+        },
+        "error": None if is_ok else {"code": err_code if err_code not in (None, "") else -1, "message": err_msg, "retryable": False},
+        "http_status": http_status,
+        "headers": dict(resp.get("ResponseHeaders") or {}) if isinstance(resp.get("ResponseHeaders"), dict) else {},
+        "cookies": [],
+        "cost_ms": cost_ms,
+        "executed_method": http_method,
+        "executed_url": executed_url,
+    }
+    return out
+
+
 def _execute_single_api_invoke(
     api_id: str,
     req: ApiInvokeRequest,
@@ -1015,10 +1061,18 @@ def _execute_single_api_invoke(
         "headers": preview_data.get("headers", {}),
         "credentials_redacted": credentials_redacted,
         "response": resp,
+        "invocation": (
+            invocation_payload
+            if invocation_payload is not None
+            else _build_canonical_invocation_from_legacy(
+                resp,
+                proto_id=proto_id,
+                http_method=resolved_http_method,
+                executed_url=str(preview_data.get("preview_url") or ""),
+            )
+        ),
         "cost_ms": resp.get("_cost_ms", 0),
     }
-    if invocation_payload is not None:
-        out_payload["invocation"] = invocation_payload
     return out_payload
 
 

@@ -239,4 +239,27 @@ test('workbench-assertions evaluates all 5 targets, 9 operators, variables, and 
   // Helpers
   const tpl = createAssertionRule('http_200')
   assert.equal(describeAssertionRule(tpl), 'HTTP 状态码 == 200')
+
+  // Canonical invocation path preserves isTencentApi3Error for api3 Error responses
+  const tc3ErrorRes = classifyInvokeResponse(
+    {
+      protocol_id: 'tc_api3',
+      response: { ActionStatus: 'FAIL', Response: { Error: { Code: 'AuthFailure', Message: 'bad key' } } },
+      invocation: {
+        ok: false,
+        protocol_id: 'tc_api3',
+        status: { code: 'AuthFailure', label: 'ERR AuthFailure', category: 'business_error' },
+        payload: {
+          kind: 'json',
+          data: { Response: { Error: { Code: 'AuthFailure', Message: 'bad key' } } },
+          content_type: 'application/json',
+          size_bytes: 50,
+        },
+        error: { code: 'AuthFailure', message: 'bad key', retryable: false },
+        cost_ms: 20,
+      },
+    },
+    'api3'
+  )
+  assert.equal(tc3ErrorRes.isTencentApi3Error, true)
 })

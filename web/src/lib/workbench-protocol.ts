@@ -1060,7 +1060,9 @@ export function classifyInvokeResponse(
       httpStatus: typeof inv.http_status === 'number' ? inv.http_status : undefined,
       errorCode: inv.ok ? 0 : (invError?.code ?? invStatus.code ?? -1),
       errorMessage: inv.ok ? undefined : String(invError?.message || ''),
-      isTencentApi3Error: false,
+      isTencentApi3Error: Boolean(
+        resolvedProto === 'api3' && (invPayload?.data?.Response?.Error || resp?.Response?.Error)
+      ),
       prettyPayload: invPayload.data !== undefined ? invPayload.data : invokeResponse,
       responseHeaders: invHeaders || actualHeaders || previewHeaders,
       responseKind,

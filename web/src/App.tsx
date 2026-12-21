@@ -1,8 +1,6 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  ChevronLeft,
-  ChevronRight,
   CheckCircle2,
   AlertCircle,
   X,
@@ -156,6 +154,7 @@ export function App() {
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   )
+  const [isDraggingSidebar, setIsDraggingSidebar] = useState<boolean>(false)
 
   const {
     fetchApis,
@@ -269,11 +268,16 @@ export function App() {
     window.history.replaceState(null, '', cleanUrl)
   }, [showToast])
 
-  // 鼠标拖拽微调固定宽度（双击快速重置为 320px）
+  // 鼠标拖拽微调侧栏宽度（拖拽期间禁用宽度补间避免发粘；锁定文本选中；双击复位 320px）
   const handleMouseDown = (e: React.MouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
     const startWidth = sidebarWidth
+    const prevUserSelect = document.body.style.userSelect
+    const prevCursor = document.body.style.cursor
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+    setIsDraggingSidebar(true)
 
     const onMouseMove = (moveEvent: MouseEvent) => {
       const delta = moveEvent.clientX - startX
@@ -281,6 +285,9 @@ export function App() {
     }
 
     const onMouseUp = () => {
+      document.body.style.userSelect = prevUserSelect
+      document.body.style.cursor = prevCursor
+      setIsDraggingSidebar(false)
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', onMouseUp)
     }
@@ -310,17 +317,20 @@ export function App() {
               />
             )}
 
-            {/* 树型导航栏：大屏为固定/可拖拽侧边栏，移动端为轻巧浮层抽屉 */}
-            <motion.aside
-              initial={false}
-              animate={{
+            {/* 树型导航栏：大屏无拖拽延迟动画，移动端为浮层抽屉 */}
+            <aside
+              style={{
                 width: isMobile
-                  ? (isSidebarOpen ? Math.min(340, typeof window !== 'undefined' ? window.innerWidth * 0.85 : 320) : 0)
-                  : (isSidebarOpen ? sidebarWidth : 0),
-                opacity: isSidebarOpen ? 1 : 0,
+                  ? isSidebarOpen
+                    ? Math.min(340, typeof window !== 'undefined' ? window.innerWidth * 0.85 : 320)
+                    : 0
+                  : isSidebarOpen
+                  ? sidebarWidth
+                  : 0,
               }}
-              transition={{ duration: 0.2, ease: 'easeInOut' }}
               className={`h-full shrink-0 overflow-hidden bg-white dark:bg-slate-900 ${
+                isDraggingSidebar ? 'transition-none' : 'transition-[width,opacity] duration-150 ease-out'
+              } ${isSidebarOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'} ${
                 isMobile
                   ? 'fixed inset-y-0 left-0 z-50 shadow-2xl border-r border-slate-200 dark:border-slate-800'
                   : 'relative z-20'
@@ -347,56 +357,27 @@ export function App() {
                   />
                 </Suspense>
               </div>
-            </motion.aside>
+            </aside>
 
-            {/* 大屏模式下的栏目分隔线与拖拽手柄 */}
+            {/* 大屏模式下的极简拖拽分隔线（双击复位 320px，收起按钮位于导航栏与 Tab 栏两端，零遮挡） */}
             {isSidebarOpen ? (
               <div
                 onMouseDown={handleMouseDown}
                 onDoubleClick={handleDoubleClickSplitter}
-                title="左右拖拽微调宽度，双击复位 320px"
-                className="hidden lg:flex group relative w-1 h-full cursor-col-resize items-center justify-center bg-slate-200/90 dark:bg-slate-800 hover:bg-blue-500/40 active:bg-blue-600 transition-colors z-30"
-              >
-                {/* 居中一体化清晰收起手柄（16px宽 x 56px高） */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    toggleSidebar()
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  title="点击收起侧边栏 (快捷键 ⌘B)"
-                  className="absolute top-1/2 -translate-y-1/2 -left-2 flex h-14 w-4.5 items-center justify-center rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs hover:shadow-md hover:border-blue-400 dark:hover:border-blue-500 hover:bg-blue-50/60 dark:hover:bg-slate-700 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:scale-105 active:scale-95 transition-all cursor-pointer z-40 group"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5 group-hover:-translate-x-0.5 transition-transform" />
-                </button>
-              </div>
+                title="左右拖拽调整宽度，双击复位 320px（⌘B 收起）"
+                className="hidden lg:flex relative w-1 h-full cursor-col-resize items-center justify-center bg-slate-200/80 dark:bg-slate-800 hover:bg-blue-500/50 active:bg-blue-600 transition-colors z-30 shrink-0"
+              />
             ) : (
-              <>
-                {/* 桌面大屏收起状态：居中停靠在屏幕最左侧的竖向展开标签手柄 */}
-                <button
-                  type="button"
-                  onClick={toggleSidebar}
-                  title="点击展开 API 导航栏 (快捷键 ⌘B)"
-                  className="hidden lg:flex absolute left-0 top-1/2 -translate-y-1/2 flex-col items-center justify-center gap-1.5 py-3 px-1.5 rounded-r-xl border-y border-r border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-md hover:shadow-lg hover:border-blue-400 dark:hover:border-blue-500 hover:bg-blue-50/30 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:pl-2 transition-all cursor-pointer z-30 group"
-                >
-                  <ChevronRight className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 group-hover:translate-x-0.5 transition-transform" />
-                  <span className="text-[10px] font-bold tracking-widest text-slate-600 dark:text-slate-300 group-hover:text-blue-600 dark:group-hover:text-blue-400 [writing-mode:vertical-lr] select-none py-1">
-                    API 导航
-                  </span>
-                </button>
-
-                {/* 移动端/小屏收起状态：悬浮于左下角的轻盈 Pill 胶囊按钮（不遮挡中部表单） */}
-                <button
-                  type="button"
-                  onClick={toggleSidebar}
-                  title="点击展开 API 导航抽屉"
-                  className="fixed bottom-18 left-3 z-30 flex lg:hidden items-center gap-1.5 py-1.5 px-3 rounded-full bg-blue-600 hover:bg-blue-500 text-white shadow-xl shadow-blue-600/30 active:scale-95 transition-all cursor-pointer"
-                >
-                  <Layers className="h-3.5 w-3.5" />
-                  <span className="text-xs font-semibold">API 导航</span>
-                </button>
-              </>
+              /* 移动端/小屏收起状态：悬浮于左下角的轻盈 Pill 胶囊按钮 */
+              <button
+                type="button"
+                onClick={toggleSidebar}
+                title="点击展开 API 导航抽屉"
+                className="fixed bottom-18 left-3 z-30 flex lg:hidden items-center gap-1.5 py-1.5 px-3 rounded-full bg-blue-600 hover:bg-blue-500 text-white shadow-xl shadow-blue-600/30 active:scale-95 transition-all cursor-pointer"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span className="text-xs font-semibold">API 导航</span>
+              </button>
             )}
 
             {/* 右侧互动调试沙箱工作台 */}

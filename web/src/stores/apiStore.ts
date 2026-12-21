@@ -152,6 +152,37 @@ export interface ApiMeta {
   sample_payload: Record<string, any>
 }
 
+export function normalizeApiTreeSegments(
+  api: ApiMeta,
+  service?: CloudService | null
+): string[] {
+  let segments =
+    api.path && api.path.length > 0
+      ? [...api.path]
+      : ([api.category || '其它分类', api.subcategory].filter(Boolean) as string[])
+
+  const isOpenApi = (api.protocol || '').toLowerCase() === 'openapi'
+  if (isOpenApi && segments.length > 1 && segments[segments.length - 1] === '常规') {
+    segments = segments.slice(0, -1)
+  }
+
+  if (segments.length === 0) {
+    segments = ['其它分类']
+  }
+
+  if (
+    segments.length > 1 &&
+    service &&
+    (segments[0] === service.name ||
+      segments[0] === service.shortName ||
+      (service.shortName && service.tag && segments[0] === `${service.shortName} (${service.tag})`))
+  ) {
+    segments = segments.slice(1)
+  }
+
+  return segments
+}
+
 export function getCleanApiName(name: string, command?: string, action?: string): string {
   if (!name) return ''
   const target = (action || command || '').trim()
@@ -328,6 +359,7 @@ interface ApiState {
   invokeResponse: any
   isSidebarOpen: boolean
   sidebarWidth: number
+  workbenchOrientation: 'vertical' | 'horizontal'
   isPreviewMode: boolean
   activeServiceId: string
   cloudServices: CloudService[]
@@ -366,9 +398,11 @@ interface ApiState {
   toggleCategory: (key: string) => void
   expandAll: () => void
   collapseAll: () => void
+  expandAncestorsForApi: (api: ApiMeta) => void
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setWorkbenchOrientation: (orientation: 'vertical' | 'horizontal') => void
   setPreviewMode: (enabled: boolean) => void
   togglePreviewMode: () => void
   recentApiIds: string[]
@@ -728,7 +762,22 @@ export const useApiStore = create<ApiState>((set, get) => ({
   isInvoking: false,
   invokeResponse: null,
   isSidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true, // 大屏默认展开，小屏/移动端默认收起
-  sidebarWidth: 320, // 侧边栏固定默认宽度 320px
+  sidebarWidth: (() => {
+    if (typeof localStorage === 'undefined') return 320
+    try {
+      const saved = Number(readTcStorage(localStorage, 'sidebar_width'))
+      if (Number.isFinite(saved) && saved >= 240 && saved <= 520) return Math.round(saved)
+    } catch {}
+    return 320
+  })(),
+  workbenchOrientation: (() => {
+    if (typeof localStorage === 'undefined') return 'vertical'
+    try {
+      const saved = readTcStorage(localStorage, 'workbench_split_orientation')
+      if (saved === 'horizontal' || saved === 'vertical') return saved
+    } catch {}
+    return 'vertical'
+  })() as 'vertical' | 'horizontal',
   isPreviewMode: false,
   activeServiceId: (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) || 'im',
   cloudServices: DEFAULT_CLOUD_SERVICES,
@@ -892,8 +941,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
               const adhocTab = createTabFromApi(draft.adhocApi)
               if (draft.formData) adhocTab.formData = draft.formData
               if (draft.jsonText) adhocTab.jsonText = draft.jsonText
-              const restoredDraft = draft.requestDraft || (draft as any).openApiDraft
-              if (restoredDraft) adhocTab.requestDraft = restoredDraft
+              if (draft.requestDraft) adhocTab.requestDraft = draft.requestDraft
               if (draft.isModified !== undefined) adhocTab.isModified = draft.isModified
               if (draft.requestTab) adhocTab.requestTab = draft.requestTab
               if (draft.bodyMode) adhocTab.bodyMode = draft.bodyMode
@@ -911,9 +959,8 @@ export const useApiStore = create<ApiState>((set, get) => ({
               if (draft) {
                 if (draft.formData) tab.formData = draft.formData
                 if (draft.jsonText) tab.jsonText = draft.jsonText
-                const restoredDraft = draft.requestDraft || (draft as any).openApiDraft
-                if (restoredDraft) {
-                  tab.requestDraft = restoredDraft
+                if (draft.requestDraft) {
+                  tab.requestDraft = draft.requestDraft
                 }
                 if (draft.isModified !== undefined) tab.isModified = draft.isModified
                 if (draft.requestTab) tab.requestTab = draft.requestTab
@@ -1430,8 +1477,14 @@ export const useApiStore = create<ApiState>((set, get) => ({
   },
 
   expandAll: () => {
-    const { apis } = get()
+    const { apis, cloudServices } = get()
     const all: Record<string, boolean> = {}
+    const rootAliases = new Set<string>()
+    for (const srv of cloudServices) {
+      if (srv.name) rootAliases.add(srv.name)
+      if (srv.shortName) rootAliases.add(srv.shortName)
+      if (srv.shortName && srv.tag) rootAliases.add(`${srv.shortName} (${srv.tag})`)
+    }
     apis.forEach((a) => {
       const parts = (a.path && a.path.length > 0)
         ? [...a.path]
@@ -1441,12 +1494,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         cur = cur ? `${cur}:::${p}` : p
         all[cur] = true
       })
-
-      // 同时注册去除顶层业务名（如 '云直播 (CSS)'、'即时通信 (IM)' 等）后的路径键，确保侧边栏树结构展开兼容
-      if (parts.length > 1 && (parts[0].includes('云直播') || parts[0].includes('CSS') || parts[0].includes('IM') || parts[0].includes('即时通信'))) {
-        const stripped = parts.slice(1)
+      if (parts.length > 1 && rootAliases.has(parts[0])) {
         let curStripped = ''
-        stripped.forEach((p) => {
+        parts.slice(1).forEach((p) => {
           curStripped = curStripped ? `${curStripped}:::${p}` : p
           all[curStripped] = true
         })
@@ -1459,6 +1509,26 @@ export const useApiStore = create<ApiState>((set, get) => ({
     set({ openCategories: {} })
   },
 
+  expandAncestorsForApi: (api: ApiMeta) => {
+    if (!api || api.service_type === '__adhoc__') return
+    const { cloudServices, openCategories } = get()
+    const svc = cloudServices.find((s) => s.id === (api.service_type || 'im'))
+    const segments = normalizeApiTreeSegments(api, svc)
+    let changed = false
+    const nextOpen = { ...openCategories }
+    let cur = ''
+    for (const seg of segments) {
+      cur = cur ? `${cur}:::${seg}` : seg
+      if (!nextOpen[cur]) {
+        nextOpen[cur] = true
+        changed = true
+      }
+    }
+    if (changed) {
+      set({ openCategories: nextOpen })
+    }
+  },
+
   toggleSidebar: () => {
     set((state) => ({ isSidebarOpen: !state.isSidebarOpen }))
   },
@@ -1468,7 +1538,22 @@ export const useApiStore = create<ApiState>((set, get) => ({
   },
 
   setSidebarWidth: (width: number) => {
-    set({ sidebarWidth: Math.max(260, Math.min(560, width)) })
+    const clamped = Math.round(Math.max(240, Math.min(520, width)))
+    if (typeof localStorage !== 'undefined') {
+      try {
+        writeTcStorage(localStorage, 'sidebar_width', String(clamped))
+      } catch {}
+    }
+    set({ sidebarWidth: clamped })
+  },
+
+  setWorkbenchOrientation: (orientation: 'vertical' | 'horizontal') => {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        writeTcStorage(localStorage, 'workbench_split_orientation', orientation)
+      } catch {}
+    }
+    set({ workbenchOrientation: orientation })
   },
 
   setPreviewMode: (enabled: boolean) => set({ isPreviewMode: enabled }),
