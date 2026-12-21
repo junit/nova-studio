@@ -1,6 +1,156 @@
 import type { ApiField, ApiMeta, CloudService, OpenApiEnvSummary } from '../stores/apiStore'
 
-export type ApiProtocol = 'openapi' | 'api3' | 'rest'
+export type ApiProtocol = 'openapi' | 'api3' | 'rest' | 'aliyun_acs3' | 'custom_http_rpc'
+export type ProtocolId =
+  | 'tc_im_v4'
+  | 'tc_api3'
+  | 'openapi_http'
+  | 'aliyun_acs3'
+  | 'custom_http_rpc'
+  | string
+
+export interface ProtocolCapabilities {
+  protocol_id: string
+  display_name: string
+  provider: string
+  transport_kind: 'http' | 'grpc' | 'graphql' | 'custom' | string
+  credential_scope_mode: 'provider_shared' | 'service_scoped' | 'hybrid' | string
+  supports_custom_method: boolean
+  supports_path_params: boolean
+  supports_query_params: boolean
+  supports_custom_headers: boolean
+  supports_cookies: boolean
+  body_modes: string[]
+  auth_schemes: string[]
+  supports_auth_override: boolean
+  supports_response_headers: boolean
+  supports_binary_response: boolean
+  supports_doc_sync: boolean
+  supports_xml?: boolean
+  supports_token_exchange?: boolean
+  supports_default_params?: boolean
+  pagination_style?: string
+  lro_style?: string
+}
+
+export const DEFAULT_PROTOCOL_CAPABILITIES: Record<string, ProtocolCapabilities> = {
+  tc_im_v4: {
+    protocol_id: 'tc_im_v4',
+    display_name: '腾讯云 IM v4 REST',
+    provider: 'tencent_cloud',
+    transport_kind: 'http',
+    credential_scope_mode: 'service_scoped',
+    supports_custom_method: false,
+    supports_path_params: false,
+    supports_query_params: false,
+    supports_custom_headers: false,
+    supports_cookies: false,
+    body_modes: ['json'],
+    auth_schemes: ['tc_im_usersig'],
+    supports_auth_override: false,
+    supports_response_headers: true,
+    supports_binary_response: false,
+    supports_doc_sync: true,
+  },
+  tc_api3: {
+    protocol_id: 'tc_api3',
+    display_name: '腾讯云 API 3.0',
+    provider: 'tencent_cloud',
+    transport_kind: 'http',
+    credential_scope_mode: 'provider_shared',
+    supports_custom_method: false,
+    supports_path_params: false,
+    supports_query_params: false,
+    supports_custom_headers: false,
+    supports_cookies: false,
+    body_modes: ['json'],
+    auth_schemes: ['tc3_hmac_sha256'],
+    supports_auth_override: false,
+    supports_response_headers: true,
+    supports_binary_response: false,
+    supports_doc_sync: true,
+  },
+  openapi_http: {
+    protocol_id: 'openapi_http',
+    display_name: 'OpenAPI 3.0 / HTTP REST',
+    provider: 'generic',
+    transport_kind: 'http',
+    credential_scope_mode: 'service_scoped',
+    supports_custom_method: true,
+    supports_path_params: true,
+    supports_query_params: true,
+    supports_custom_headers: true,
+    supports_cookies: true,
+    body_modes: ['none', 'json', 'form-data', 'urlencoded', 'raw', 'binary'],
+    auth_schemes: [
+      'none',
+      'bearer',
+      'api_key',
+      'basic',
+      'headers',
+      'oauth2_client_credentials',
+      'endpoint_login',
+      'gcp_service_account',
+      'aws_sigv4',
+      'hmac_template',
+    ],
+    supports_auth_override: true,
+    supports_response_headers: true,
+    supports_binary_response: true,
+    supports_doc_sync: true,
+  },
+  aliyun_acs3: {
+    protocol_id: 'aliyun_acs3',
+    display_name: '阿里云 OpenAPI (ACS3)',
+    provider: 'alibaba_cloud',
+    transport_kind: 'http',
+    credential_scope_mode: 'provider_shared',
+    supports_custom_method: false,
+    supports_path_params: true,
+    supports_query_params: true,
+    supports_custom_headers: true,
+    supports_cookies: false,
+    body_modes: ['none', 'json', 'urlencoded', 'raw'],
+    auth_schemes: ['aliyun_acs3'],
+    supports_auth_override: false,
+    supports_response_headers: true,
+    supports_binary_response: false,
+    supports_doc_sync: true,
+    supports_default_params: true,
+  },
+  custom_http_rpc: {
+    protocol_id: 'custom_http_rpc',
+    display_name: '自定义 HTTP / RPC 协议',
+    provider: 'custom',
+    transport_kind: 'http',
+    credential_scope_mode: 'service_scoped',
+    supports_custom_method: true,
+    supports_path_params: true,
+    supports_query_params: true,
+    supports_custom_headers: true,
+    supports_cookies: true,
+    body_modes: ['none', 'json', 'form-data', 'urlencoded', 'raw', 'binary'],
+    auth_schemes: [
+      'none',
+      'bearer',
+      'api_key',
+      'basic',
+      'headers',
+      'oauth2_client_credentials',
+      'endpoint_login',
+      'gcp_service_account',
+      'aws_sigv4',
+      'hmac_template',
+    ],
+    supports_auth_override: true,
+    supports_response_headers: true,
+    supports_binary_response: true,
+    supports_doc_sync: false,
+    supports_xml: true,
+    supports_token_exchange: true,
+    supports_default_params: true,
+  },
+}
 
 export const HTTP_STATUS_TEXT: Record<number, string> = {
   200: 'OK',
@@ -27,15 +177,40 @@ export const HTTP_STATUS_TEXT: Record<number, string> = {
 }
 
 export function resolveApiProtocol(
-  api?: Pick<ApiMeta, 'protocol' | 'service_type'> | null,
-  service?: Pick<CloudService, 'protocol' | 'id'> | null
+  api?: Pick<ApiMeta, 'protocol' | 'protocol_id' | 'service_type'> | null,
+  service?: Pick<CloudService, 'protocol' | 'protocolId' | 'id'> | null
 ): ApiProtocol {
-  const rawProto = (api?.protocol || service?.protocol || '').trim().toLowerCase()
-  if (rawProto === 'openapi') return 'openapi'
-  if (rawProto === 'rest') return 'rest'
-  if (rawProto === 'api3') return 'api3'
+  const rawProto = (
+    api?.protocol_id ||
+    api?.protocol ||
+    service?.protocolId ||
+    service?.protocol ||
+    ''
+  )
+    .trim()
+    .toLowerCase()
+  if (rawProto === 'openapi' || rawProto === 'openapi_http') return 'openapi'
+  if (rawProto === 'aliyun_acs3' || rawProto === 'aliyun' || rawProto === 'acs3') return 'aliyun_acs3'
+  if (rawProto === 'custom_http_rpc') return 'custom_http_rpc'
+  if (rawProto === 'rest' || rawProto === 'tc_im_v4') return 'rest'
+  if (rawProto === 'api3' || rawProto === 'tc_api3') return 'api3'
   const serviceId = (api?.service_type || service?.id || 'im').trim().toLowerCase()
   return serviceId === 'im' ? 'rest' : 'api3'
+}
+
+export function resolveProtocolCapabilities(
+  api?: Pick<ApiMeta, 'protocol' | 'protocol_id' | 'service_type'> | null,
+  service?: Pick<CloudService, 'protocol' | 'protocolId' | 'capabilities' | 'id'> | null
+): ProtocolCapabilities {
+  if (service?.capabilities && service.capabilities.protocol_id) {
+    return service.capabilities
+  }
+  const proto = resolveApiProtocol(api, service)
+  if (proto === 'openapi') return DEFAULT_PROTOCOL_CAPABILITIES.openapi_http
+  if (proto === 'aliyun_acs3') return DEFAULT_PROTOCOL_CAPABILITIES.aliyun_acs3
+  if (proto === 'custom_http_rpc') return DEFAULT_PROTOCOL_CAPABILITIES.custom_http_rpc
+  if (proto === 'rest') return DEFAULT_PROTOCOL_CAPABILITIES.tc_im_v4
+  return DEFAULT_PROTOCOL_CAPABILITIES.tc_api3
 }
 
 export function getApiHttpMethod(api?: Pick<ApiMeta, 'http_method'> | null): string {
@@ -109,7 +284,9 @@ export function resolveOpenApiBaseUrl(
 ): string {
   const activeEnv = getActiveOpenApiEnv(service)
   const raw = (activeEnv?.base_url || service?.baseUrl || api?.endpoint || '').trim()
-  return raw.replace(/\/+$/, '')
+  if (!raw) return ''
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
+  return withScheme.replace(/\/+$/, '')
 }
 
 export function resolveOpenApiPathTemplate(
@@ -143,11 +320,13 @@ export function extractPathTemplateVars(pathTemplate: string): string[] {
 }
 
 const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE'])
+const NO_BODY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 export interface PartitionedOpenApiFields {
   pathFields: ApiField[]
   queryFields: ApiField[]
   headerFields: ApiField[]
+  cookieFields: ApiField[]
   bodyFields: ApiField[]
 }
 
@@ -164,11 +343,12 @@ export function partitionOpenApiFields(
   const pathFields: ApiField[] = []
   const queryFields: ApiField[] = []
   const headerFields: ApiField[] = []
+  const cookieFields: ApiField[] = []
   const bodyFields: ApiField[] = []
   const seenPathVars = new Set<string>()
 
   for (const field of effectiveFields) {
-    const rawLoc = paramLocations[field.name]
+    const rawLoc = paramLocations[field.name] || field.location
     let loc = rawLoc ? rawLoc.toLowerCase() : ''
     if (!loc) {
       if (templateVarSet.has(field.name)) {
@@ -187,6 +367,8 @@ export function partitionOpenApiFields(
       queryFields.push(field)
     } else if (loc === 'header') {
       headerFields.push(field)
+    } else if (loc === 'cookie') {
+      cookieFields.push(field)
     } else {
       bodyFields.push(field)
     }
@@ -207,13 +389,29 @@ export function partitionOpenApiFields(
     }
   }
 
-  return { pathFields, queryFields, headerFields, bodyFields }
+  return { pathFields, queryFields, headerFields, cookieFields, bodyFields }
 }
 
 export function getDefaultRequestTab(
-  api?: Pick<ApiMeta, 'protocol' | 'http_method' | 'path_template' | 'command' | 'param_locations' | 'fields'> | null
+  api?: Pick<ApiMeta, 'protocol' | 'protocol_id' | 'service_type' | 'http_method' | 'path_template' | 'command' | 'param_locations' | 'fields' | 'request_body_mode'> | null,
+  service?: Pick<CloudService, 'protocol' | 'protocolId' | 'capabilities' | 'id'> | null
 ): 'params' | 'body' {
-  if (!api || (api.protocol || '').toLowerCase() !== 'openapi') {
+  if (!api) return 'body'
+  const caps = resolveProtocolCapabilities(api, service)
+  if (!caps.supports_path_params && !caps.supports_query_params) {
+    return 'body'
+  }
+  const declaredMode = (api.request_body_mode || '').trim().toLowerCase()
+  if (declaredMode === 'none') {
+    return 'params'
+  }
+  if (
+    declaredMode === 'binary' ||
+    declaredMode === 'form-data' ||
+    declaredMode === 'urlencoded' ||
+    declaredMode === 'raw' ||
+    declaredMode === 'json'
+  ) {
     return 'body'
   }
   const partitions = partitionOpenApiFields(api, api.fields || [])
@@ -254,7 +452,7 @@ export function buildOpenApiUrlPreview(opts: {
 
   for (const varName of templateVars) {
     const val = payload[varName]
-    if (val === undefined || val === null || String(val) === '') {
+    if (val === undefined || val === null || String(val).trim() === '') {
       missingPathParams.push(varName)
     } else {
       resolvedPath = resolvedPath
@@ -387,6 +585,117 @@ function escapeSingleQuotedShellArg(value: string): string {
   return value.replace(/'/g, `'\\''`)
 }
 
+export function buildAliyunAcs3Headers(
+  api?: Pick<ApiMeta, 'action' | 'command' | 'version' | 'endpoint'> | null,
+  service?: CloudService | null,
+  hasBody: boolean = false
+): HeaderRow[] {
+  const action = api?.action || api?.command || '<Action>'
+  const version = api?.version || '<Version>'
+  const endpointHost = String(api?.endpoint || service?.baseUrl || 'ecs.cn-hangzhou.aliyuncs.com')
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+  const rows: HeaderRow[] = [
+    {
+      key: 'Host',
+      value: endpointHost,
+      desc: '阿里云 OpenAPI 产品接入域名',
+      required: true,
+    },
+    {
+      key: 'x-acs-action',
+      value: action,
+      desc: '阿里云 ACS3 操作名 (Action)',
+      required: true,
+    },
+    {
+      key: 'x-acs-version',
+      value: version,
+      desc: '阿里云 OpenAPI 版本日期',
+      required: true,
+    },
+    {
+      key: 'x-acs-date',
+      value: '<UTC ISO8601 时间戳，由签名引擎自动注入>',
+      desc: 'ACS3-HMAC-SHA256 请求时间戳 (YYYY-MM-DDTHH:MM:SSZ)',
+      required: true,
+    },
+    {
+      key: 'x-acs-signature-nonce',
+      value: '<随机防重放 Nonce，由签名引擎自动注入>',
+      desc: '每次请求唯一随机串，用于防止重放攻击',
+      required: true,
+    },
+    {
+      key: 'x-acs-content-sha256',
+      value: '<RequestBody SHA256 Hex，由签名引擎计算>',
+      desc: '规范化请求体摘要',
+      required: true,
+    },
+    {
+      key: 'Authorization',
+      value: 'ACS3-HMAC-SHA256 Credential=<AccessKeyId>,SignedHeaders=...,Signature=<Calculated>',
+      desc: '阿里云 V3 签名摘要头（执行或预览时自动计算注入）',
+      required: true,
+    },
+  ]
+  if (hasBody) {
+    rows.unshift({
+      key: 'Content-Type',
+      value: 'application/json; charset=utf-8',
+      desc: '请求体编码格式',
+      required: false,
+    })
+  }
+  return rows
+}
+
+export function buildAliyunAcs3CurlFromDraft(opts: {
+  baseUrl: string
+  pathTemplate: string
+  httpMethod: string
+  draft: OpenApiRequestDraft
+  api?: ApiMeta | null
+  service?: CloudService | null
+}): string {
+  const method = (opts.httpMethod || 'POST').trim().toUpperCase()
+  const preview = buildOpenApiUrlPreviewFromDraft({
+    baseUrl: opts.baseUrl,
+    pathTemplate: opts.pathTemplate,
+    draft: opts.draft,
+    api: opts.api,
+    service: opts.service,
+  })
+  const url = preview.fullUrl || `${opts.baseUrl}${opts.pathTemplate}`
+  const action = opts.api?.action || opts.api?.command || 'Action'
+  const version = opts.api?.version || ''
+  const lines = [
+    `curl -X ${method} "${url}"`,
+    `  -H "x-acs-action: ${action}"`,
+    ...(version ? [`  -H "x-acs-version: ${version}"`] : []),
+    `  -H "x-acs-date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"`,
+    `  -H "Authorization: ACS3-HMAC-SHA256 Credential=<ACCESS_KEY_ID>,SignedHeaders=...,Signature=<redacted>"`,
+  ]
+  for (const row of opts.draft.headers || []) {
+    if (row.enabled && row.key.trim()) {
+      lines.push(`  -H "${row.key.trim()}: ${row.value}"`)
+    }
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && opts.draft.bodyMode !== 'none') {
+    const rawBody =
+      opts.draft.bodyMode === 'json'
+        ? opts.draft.bodyJsonText.trim()
+        : opts.draft.bodyMode === 'raw'
+        ? opts.draft.bodyRawText.trim()
+        : ''
+    if (rawBody) {
+      lines.push(`  -H "Content-Type: ${opts.draft.contentType || 'application/json'}"`)
+      lines.push(`  -d '${escapeSingleQuotedShellArg(rawBody)}'`)
+    }
+  }
+  return lines.join(' \\\n')
+}
+
 export function buildOpenApiCurl(opts: {
   baseUrl: string
   pathTemplate: string
@@ -436,7 +745,7 @@ export function buildOpenApiCurl(opts: {
     }
   }
 
-  const hasBody = Object.keys(bodyPayload).length > 0 && !BODYLESS_METHODS.has(method)
+  const hasBody = Object.keys(bodyPayload).length > 0 && !NO_BODY_METHODS.has(method)
   if (hasBody) {
     lines.push('  -H "Content-Type: application/json; charset=utf-8"')
     lines.push(`  -d '${escapeSingleQuotedShellArg(JSON.stringify(bodyPayload, null, 2))}'`)
@@ -478,6 +787,17 @@ export function hasRealCurlCredentials(curlStr: string): boolean {
     return true
   }
 
+  // 2.5 ACS3 Authorization (Alibaba Cloud)
+  const acs3Match = curlStr.match(/Authorization:\s*ACS3-HMAC-SHA256\s+Credential=([^,\s"']+)/i)
+  if (
+    acs3Match &&
+    !isPlaceholderCredential(acs3Match[1]) &&
+    !curlStr.includes('Signature=***') &&
+    !curlStr.includes('Signature=<')
+  ) {
+    return true
+  }
+
   // 3. Bearer / Basic Authorization
   const authMatch = curlStr.match(/Authorization:\s*(Bearer|Basic)\s+([^\s"']+)/i)
   if (authMatch && !isPlaceholderCredential(authMatch[2])) {
@@ -494,9 +814,13 @@ export function hasRealCurlCredentials(curlStr: string): boolean {
       headerName === 'authorization' ||
       headerName === 'x-api-key' ||
       headerName === 'api-key' ||
+      headerName === 'x-acs-security-token' ||
       /(token|secret|key|auth)$/.test(headerName)
     ) {
-      if (headerVal.toLowerCase().startsWith('tc3-hmac-sha256')) {
+      if (
+        headerVal.toLowerCase().startsWith('tc3-hmac-sha256') ||
+        headerVal.toLowerCase().startsWith('acs3-hmac-sha256')
+      ) {
         continue
       }
       const strippedVal =
@@ -545,13 +869,21 @@ export function maskCurlCredentials(curlStr: string): string {
     }
   )
 
-  // 3. Mask TC3 Authorization
+  // 3. Mask TC3 & ACS3 Authorization
   masked = masked.replace(
     /(-H\s*["']Authorization:\s*TC3-HMAC-SHA256\s+Credential=)([^/]+)(\/[^"']*)(["'])/g,
     (fullMatch, p1, secId, rest, p4) => {
       if (isPlaceholderCredential(secId)) return fullMatch
       const maskedSecId = secId.length > 8 ? `${secId.slice(0, 4)}...${secId.slice(-4)}` : '****'
       return `${p1}${maskedSecId}${rest.replace(/Signature=[^"',\s]+/, 'Signature=******')}${p4}`
+    }
+  )
+  masked = masked.replace(
+    /(-H\s*["']Authorization:\s*ACS3-HMAC-SHA256\s+Credential=)([^,\s"']+)(,[^"']*)(["'])/gi,
+    (fullMatch, p1, akId, rest, p4) => {
+      if (isPlaceholderCredential(akId)) return fullMatch
+      const maskedAkId = akId.length > 8 ? `${akId.slice(0, 4)}...${akId.slice(-4)}` : '****'
+      return `${p1}${maskedAkId}${rest.replace(/Signature=[^"',\s]+/, 'Signature=******')}${p4}`
     }
   )
 
@@ -573,6 +905,7 @@ export function maskCurlCredentials(curlStr: string): string {
       const isSensitive =
         lower === 'x-api-key' ||
         lower === 'api-key' ||
+        lower === 'x-acs-security-token' ||
         /(token|secret|key|auth)$/.test(lower)
       if (!isSensitive || isPlaceholderCredential(headerVal)) {
         return fullMatch
@@ -594,6 +927,12 @@ export interface ClassifiedInvokeResponse {
   isTencentApi3Error: boolean
   prettyPayload: any
   responseHeaders: Record<string, string> | null
+  responseKind?: OpenApiResponseKind
+  responseContentType?: string
+  responseBase64?: string
+  responseFilename?: string
+  responseSizeBytes?: number
+  responseCookies?: ResponseCookie[]
   envName?: string
   envTag?: string
   executedUrl?: string
@@ -630,8 +969,12 @@ export function classifyInvokeResponse(
 
   const resolvedProto: ApiProtocol =
     protocol ||
-    (invokeResponse.protocol === 'openapi' || invokeResponse.response?._protocol === 'openapi'
+    (invokeResponse.protocol === 'openapi' || invokeResponse.response?._protocol === 'openapi' || invokeResponse.protocol_id === 'openapi_http'
       ? 'openapi'
+      : invokeResponse.protocol === 'aliyun_acs3' || invokeResponse.response?._protocol === 'aliyun_acs3' || invokeResponse.protocol_id === 'aliyun_acs3'
+      ? 'aliyun_acs3'
+      : invokeResponse.protocol === 'custom_http_rpc' || invokeResponse.response?._protocol === 'custom_http_rpc' || invokeResponse.protocol_id === 'custom_http_rpc'
+      ? 'custom_http_rpc'
       : invokeResponse.response?.Response
       ? 'api3'
       : 'rest')
@@ -656,7 +999,7 @@ export function classifyInvokeResponse(
     }
   }
 
-  if (invokeResponse.status === 'error' && !resp) {
+  if (invokeResponse.status === 'error' && !resp && !invokeResponse.invocation) {
     return {
       isDryRun: false,
       isOk: false,
@@ -669,7 +1012,57 @@ export function classifyInvokeResponse(
     }
   }
 
-  if (resolvedProto === 'openapi') {
+  // Canonical InvocationResult path (direct protocol-agnostic envelope without legacy guessing)
+  const inv = invokeResponse.invocation
+  if (inv && typeof inv === 'object' && inv.status && inv.payload) {
+    const invStatus = inv.status || {}
+    const invPayload = inv.payload || {}
+    const invError = inv.error || null
+    const invHeaders = normalizeResponseHeaders(inv.headers)
+    const rawKind = typeof invPayload.kind === 'string' ? invPayload.kind.toLowerCase() : undefined
+    const responseKind: OpenApiResponseKind | undefined =
+      rawKind === 'json' ||
+      rawKind === 'xml' ||
+      rawKind === 'html' ||
+      rawKind === 'text' ||
+      rawKind === 'image' ||
+      rawKind === 'binary' ||
+      rawKind === 'empty'
+        ? rawKind
+        : undefined
+    const responseCookies: ResponseCookie[] | undefined = Array.isArray(inv.cookies)
+      ? inv.cookies
+          .filter((c: any) => c && typeof c === 'object' && c.name)
+          .map((c: any) => ({
+            name: String(c.name),
+            value: String(c.value ?? ''),
+            attributes: c.attributes ? String(c.attributes) : undefined,
+          }))
+      : undefined
+    const envSnap = inv.env_snapshot || {}
+    return {
+      isDryRun: false,
+      isOk: Boolean(inv.ok),
+      statusLabel: String(invStatus.label || (inv.ok ? 'OK' : 'FAIL')),
+      httpStatus: typeof inv.http_status === 'number' ? inv.http_status : undefined,
+      errorCode: inv.ok ? 0 : (invError?.code ?? invStatus.code ?? -1),
+      errorMessage: inv.ok ? undefined : String(invError?.message || ''),
+      isTencentApi3Error: false,
+      prettyPayload: invPayload.data !== undefined ? invPayload.data : invokeResponse,
+      responseHeaders: invHeaders || actualHeaders || previewHeaders,
+      responseKind,
+      responseContentType: invPayload.content_type ? String(invPayload.content_type) : undefined,
+      responseBase64: typeof invPayload.base64 === 'string' ? invPayload.base64 : undefined,
+      responseFilename: typeof invPayload.filename === 'string' ? invPayload.filename : undefined,
+      responseSizeBytes: typeof invPayload.size_bytes === 'number' ? invPayload.size_bytes : undefined,
+      responseCookies,
+      envName: envSnap.env_name || resp?._env_name,
+      envTag: envSnap.env_tag || resp?._env_tag,
+      executedUrl: inv.executed_url || invokeResponse.preview_url || resp?._url,
+    }
+  }
+
+  if (resolvedProto === 'openapi' || resolvedProto === 'aliyun_acs3' || resolvedProto === 'custom_http_rpc') {
     const httpStatus =
       typeof resp?.HttpStatus === 'number'
         ? resp.HttpStatus
@@ -691,6 +1084,27 @@ export function classifyInvokeResponse(
     const prettyPayload =
       resp && typeof resp === 'object' && 'Response' in resp ? resp.Response : resp || invokeResponse
 
+    const rawKind = typeof resp?.ResponseKind === 'string' ? resp.ResponseKind.toLowerCase() : undefined
+    const responseKind: OpenApiResponseKind | undefined =
+      rawKind === 'json' ||
+      rawKind === 'xml' ||
+      rawKind === 'html' ||
+      rawKind === 'text' ||
+      rawKind === 'image' ||
+      rawKind === 'binary' ||
+      rawKind === 'empty'
+        ? rawKind
+        : undefined
+    const responseCookies: ResponseCookie[] | undefined = Array.isArray(resp?.ResponseCookies)
+      ? resp.ResponseCookies
+          .filter((c: any) => c && typeof c === 'object' && c.name)
+          .map((c: any) => ({
+            name: String(c.name),
+            value: String(c.value ?? ''),
+            attributes: c.attributes ? String(c.attributes) : undefined,
+          }))
+      : undefined
+
     return {
       isDryRun: false,
       isOk,
@@ -701,6 +1115,12 @@ export function classifyInvokeResponse(
       isTencentApi3Error: false,
       prettyPayload,
       responseHeaders: actualHeaders || previewHeaders,
+      responseKind,
+      responseContentType: typeof resp?.ResponseContentType === 'string' ? resp.ResponseContentType : undefined,
+      responseBase64: typeof resp?.ResponseBase64 === 'string' ? resp.ResponseBase64 : undefined,
+      responseFilename: typeof resp?.ResponseFilename === 'string' ? resp.ResponseFilename : undefined,
+      responseSizeBytes: typeof resp?.ResponseSizeBytes === 'number' ? resp.ResponseSizeBytes : undefined,
+      responseCookies: responseCookies && responseCookies.length > 0 ? responseCookies : undefined,
       envName: resp?._env_name,
       envTag: resp?._env_tag,
       executedUrl: resp?._url || invokeResponse.preview_url,
@@ -742,4 +1162,782 @@ export function classifyInvokeResponse(
     prettyPayload: resp || invokeResponse,
     responseHeaders: actualHeaders || previewHeaders,
   }
+}
+
+export type OpenApiBodyMode = 'none' | 'json' | 'form-data' | 'urlencoded' | 'binary' | 'raw'
+export type OpenApiAuthMode = 'inherit' | 'none' | 'bearer' | 'api_key' | 'basic' | 'headers'
+export type OpenApiResponseKind = 'json' | 'xml' | 'html' | 'text' | 'image' | 'binary' | 'empty'
+export type RequestDraft = OpenApiRequestDraft
+
+export function createInitialRequestDraft(
+  api: ApiMeta,
+  caps?: ProtocolCapabilities | null
+): RequestDraft {
+  const draft = createInitialOpenApiDraft(api)
+  if (caps && caps.body_modes.length > 0 && !caps.body_modes.includes(draft.bodyMode)) {
+    return {
+      ...draft,
+      bodyMode: (caps.body_modes[0] as OpenApiBodyMode) || 'none',
+    }
+  }
+  return draft
+}
+
+export interface OpenApiKvRow {
+  id: string
+  enabled: boolean
+  key: string
+  value: string
+  description?: string
+  required?: boolean
+  type?: string
+  format?: string
+  deprecated?: boolean
+  style?: string
+  explode?: boolean
+  enumValues?: any[]
+  declared?: boolean
+}
+
+export interface OpenApiFormDataRow {
+  id: string
+  enabled: boolean
+  key: string
+  type: 'text' | 'file'
+  value: string
+  filename?: string
+  contentType?: string
+  dataBase64?: string
+  fileSize?: number
+  description?: string
+  required?: boolean
+  declared?: boolean
+  fieldType?: string
+  enumValues?: any[]
+}
+
+export interface OpenApiBinaryFile {
+  filename: string
+  contentType: string
+  dataBase64: string
+  fileSize: number
+}
+
+export interface OpenApiAuthOverride {
+  mode: OpenApiAuthMode
+  token?: string
+  apiKeyIn?: 'header' | 'query'
+  apiKeyName?: string
+  apiKeyValue?: string
+  username?: string
+  password?: string
+  headers?: OpenApiKvRow[]
+}
+
+export interface OpenApiRequestDraft {
+  pathParams: Record<string, string>
+  queryParams: OpenApiKvRow[]
+  headers: OpenApiKvRow[]
+  cookies: OpenApiKvRow[]
+  auth: OpenApiAuthOverride
+  bodyMode: OpenApiBodyMode
+  contentType: string
+  bodyJsonText: string
+  bodyJsonError: string | null
+  bodyRawText: string
+  bodyUrlEncoded: OpenApiKvRow[]
+  bodyFormData: OpenApiFormDataRow[]
+  bodyBinary: OpenApiBinaryFile | null
+  jsonSubMode: 'form' | 'json'
+}
+
+export interface ResponseCookie {
+  name: string
+  value: string
+  attributes?: string
+}
+
+function makeRowId(prefix: string, name: string, idx: number): string {
+  const safe = (name || 'row').replace(/[^a-zA-Z0-9_-]/g, '_')
+  return `${prefix}_${safe}_${idx}`
+}
+
+function stringifyParamValue(val: any): string {
+  if (val === undefined || val === null) return ''
+  if (Array.isArray(val)) return val.map((item) => String(item ?? '')).join(', ')
+  if (typeof val === 'object') {
+    try {
+      return JSON.stringify(val)
+    } catch {
+      return String(val)
+    }
+  }
+  return String(val)
+}
+
+function isNormalizedBodyMode(mode: string | undefined): mode is OpenApiBodyMode {
+  return (
+    mode === 'none' ||
+    mode === 'json' ||
+    mode === 'form-data' ||
+    mode === 'urlencoded' ||
+    mode === 'binary' ||
+    mode === 'raw'
+  )
+}
+
+export function createInitialOpenApiDraft(api: ApiMeta): OpenApiRequestDraft {
+  const fields = api.fields || []
+  const sample = (api.sample_payload && typeof api.sample_payload === 'object' ? api.sample_payload : {}) as Record<string, any>
+  const partitions = partitionOpenApiFields(api, fields)
+  const httpMethod = getApiHttpMethod(api)
+
+  const pathParams: Record<string, string> = {}
+  for (const f of partitions.pathFields) {
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    pathParams[f.name] = stringifyParamValue(raw)
+  }
+
+  const queryParams: OpenApiKvRow[] = partitions.queryFields.map((f, idx) => {
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    const valStr = stringifyParamValue(raw)
+    return {
+      id: makeRowId('q', f.name, idx),
+      enabled: Boolean(f.required || valStr !== ''),
+      key: f.name,
+      value: valStr,
+      description: f.help_text || (f.label && f.label !== f.name ? f.label : ''),
+      required: Boolean(f.required),
+      type: f.type,
+      format: f.format || undefined,
+      deprecated: f.deprecated || undefined,
+      style: f.style || undefined,
+      explode: typeof f.explode === 'boolean' ? f.explode : undefined,
+      enumValues: Array.isArray(f.enum) && f.enum.length > 0 ? f.enum : undefined,
+      declared: true,
+    }
+  })
+
+  const headers: OpenApiKvRow[] = partitions.headerFields.map((f, idx) => {
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    const valStr = stringifyParamValue(raw)
+    return {
+      id: makeRowId('h', f.name, idx),
+      enabled: Boolean(f.required || valStr !== ''),
+      key: f.name,
+      value: valStr,
+      description: f.help_text || (f.label && f.label !== f.name ? f.label : ''),
+      required: Boolean(f.required),
+      type: f.type,
+      format: f.format || undefined,
+      deprecated: f.deprecated || undefined,
+      enumValues: Array.isArray(f.enum) && f.enum.length > 0 ? f.enum : undefined,
+      declared: true,
+    }
+  })
+
+  const cookies: OpenApiKvRow[] = partitions.cookieFields.map((f, idx) => {
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    const valStr = stringifyParamValue(raw)
+    return {
+      id: makeRowId('c', f.name, idx),
+      enabled: Boolean(f.required || valStr !== ''),
+      key: f.name,
+      value: valStr,
+      description: f.help_text || (f.label && f.label !== f.name ? f.label : ''),
+      required: Boolean(f.required),
+      type: f.type,
+      format: f.format || undefined,
+      deprecated: f.deprecated || undefined,
+      enumValues: Array.isArray(f.enum) && f.enum.length > 0 ? f.enum : undefined,
+      declared: true,
+    }
+  })
+
+  const rawBodyMode = (api.request_body_mode || '').trim().toLowerCase()
+  let bodyMode: OpenApiBodyMode = 'none'
+  if (isNormalizedBodyMode(rawBodyMode)) {
+    bodyMode = rawBodyMode
+  } else if (!NO_BODY_METHODS.has(httpMethod) && partitions.bodyFields.length > 0) {
+    bodyMode = 'json'
+  }
+
+  const firstMedia = Array.isArray(api.request_media_types) && api.request_media_types.length > 0
+    ? api.request_media_types[0]
+    : undefined
+  const contentType =
+    (api.request_content_type || firstMedia?.media_type || '').trim() ||
+    (bodyMode === 'json'
+      ? 'application/json'
+      : bodyMode === 'urlencoded'
+      ? 'application/x-www-form-urlencoded'
+      : bodyMode === 'form-data'
+      ? 'multipart/form-data'
+      : bodyMode === 'binary'
+      ? 'application/octet-stream'
+      : bodyMode === 'raw'
+      ? 'text/plain'
+      : '')
+
+  // Derive JSON sample (supports top-level array/object/scalar via request_body_sample)
+  let bodyJsonSample: any = undefined
+  if (api.request_body_sample !== undefined && api.request_body_sample !== null) {
+    if (typeof api.request_body_sample === 'string') {
+      try {
+        bodyJsonSample = JSON.parse(api.request_body_sample)
+      } catch {
+        // XML or plain string sample — fall through to media-type JSON sample if present
+      }
+    } else {
+      bodyJsonSample = api.request_body_sample
+    }
+  }
+  if (bodyJsonSample === undefined && Array.isArray(api.request_media_types)) {
+    const jsonMedia = api.request_media_types.find((m) => m.body_mode === 'json' && m.sample !== undefined)
+    if (jsonMedia) {
+      bodyJsonSample = jsonMedia.sample
+    }
+  }
+  if (bodyJsonSample === undefined) {
+    const bodyObj: Record<string, any> = {}
+    for (const f of partitions.bodyFields) {
+      const val = sample[f.name] !== undefined ? sample[f.name] : f.default
+      if (val !== undefined && val !== null) {
+        bodyObj[f.name] = val
+      }
+    }
+    bodyJsonSample = bodyObj
+  }
+
+  const bodyJsonText =
+    bodyJsonSample !== undefined ? JSON.stringify(bodyJsonSample, null, 2) : '{}'
+
+  // Derive Raw sample (XML / text / HTML)
+  let bodyRawText = ''
+  if (Array.isArray(api.request_media_types)) {
+    const rawMedia = api.request_media_types.find(
+      (m) => m.body_mode === 'raw' && typeof m.sample === 'string' && m.sample.trim() !== ''
+    )
+    if (rawMedia && typeof rawMedia.sample === 'string') {
+      bodyRawText = rawMedia.sample
+    }
+  }
+  if (!bodyRawText && typeof api.request_body_sample === 'string') {
+    bodyRawText = api.request_body_sample
+  }
+
+  // Derive urlencoded & form-data rows from bodyFields
+  const bodyUrlEncoded: OpenApiKvRow[] = partitions.bodyFields.map((f, idx) => {
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    const valStr = stringifyParamValue(raw)
+    return {
+      id: makeRowId('ue', f.name, idx),
+      enabled: Boolean(f.required || valStr !== ''),
+      key: f.name,
+      value: valStr,
+      description: f.help_text || (f.label && f.label !== f.name ? f.label : ''),
+      required: Boolean(f.required),
+      type: f.type,
+      enumValues: Array.isArray(f.enum) && f.enum.length > 0 ? f.enum : undefined,
+      declared: true,
+    }
+  })
+
+  const bodyFormData: OpenApiFormDataRow[] = partitions.bodyFields.map((f, idx) => {
+    const isFile =
+      (f.type || '').toLowerCase() === 'file' ||
+      (f.format || '').toLowerCase() === 'binary' ||
+      (f.format || '').toLowerCase() === 'byte'
+    const raw = sample[f.name] !== undefined ? sample[f.name] : f.default
+    const valStr = isFile ? '' : stringifyParamValue(raw)
+    return {
+      id: makeRowId('fd', f.name, idx),
+      enabled: Boolean(f.required || isFile || valStr !== ''),
+      key: f.name,
+      type: isFile ? 'file' : 'text',
+      value: valStr,
+      description: f.help_text || (f.label && f.label !== f.name ? f.label : ''),
+      required: Boolean(f.required),
+      declared: true,
+      fieldType: f.type,
+      enumValues: Array.isArray(f.enum) && f.enum.length > 0 ? f.enum : undefined,
+    }
+  })
+
+  const hasFormSchema =
+    partitions.bodyFields.length > 0 ||
+    api.request_body_schema_type === 'array' ||
+    Array.isArray(bodyJsonSample) ||
+    Boolean(api.request_body_additional_properties) ||
+    Boolean(api.request_body_variants && api.request_body_variants.length > 0)
+  const jsonSubMode: 'form' | 'json' = hasFormSchema ? 'form' : 'json'
+
+  return {
+    pathParams,
+    queryParams,
+    headers,
+    cookies,
+    auth: {
+      mode: 'inherit',
+      apiKeyIn: 'header',
+      apiKeyName: 'X-API-Key',
+    },
+    bodyMode,
+    contentType,
+    bodyJsonText,
+    bodyJsonError: null,
+    bodyRawText,
+    bodyUrlEncoded,
+    bodyFormData,
+    bodyBinary: null,
+    jsonSubMode,
+  }
+}
+
+/**
+ * Strip binary file blobs and ephemeral override secrets before saving tab drafts to localStorage.
+ */
+export function sanitizeDraftForStorage(
+  draft?: OpenApiRequestDraft
+): OpenApiRequestDraft | undefined {
+  if (!draft) return undefined
+  return {
+    ...draft,
+    auth: {
+      mode: draft.auth.mode === 'inherit' || draft.auth.mode === 'none' ? draft.auth.mode : 'inherit',
+      apiKeyIn: draft.auth.apiKeyIn || 'header',
+      apiKeyName: draft.auth.apiKeyName || 'X-API-Key',
+    },
+    bodyBinary: null,
+    bodyFormData: (draft.bodyFormData || []).map((row) =>
+      row.type === 'file'
+        ? { ...row, dataBase64: undefined, filename: undefined, fileSize: undefined }
+        : row
+    ),
+  }
+}
+
+export function buildOpenApiRequestOptions(
+  draft: OpenApiRequestDraft,
+  api?: ApiMeta | null
+): { requestOptions: Record<string, any>; error?: string } {
+  const fieldsByName = new Map<string, ApiField>()
+  for (const f of api?.fields || []) {
+    fieldsByName.set(f.name, f)
+  }
+
+  const queryParams = (draft.queryParams || [])
+    .filter((r) => r.enabled && r.key.trim() !== '')
+    .map((r) => {
+      const key = r.key.trim()
+      const field = fieldsByName.get(key)
+      const isList =
+        (r.type || field?.type || '').toLowerCase().includes('list') ||
+        (r.type || field?.type || '').toLowerCase().includes('array')
+      const style = r.style || field?.style || undefined
+      const explode =
+        typeof r.explode === 'boolean'
+          ? r.explode
+          : typeof field?.explode === 'boolean'
+          ? field.explode
+          : undefined
+      let value: any = r.value
+      if (isList && typeof r.value === 'string') {
+        const sep =
+          style === 'spaceDelimited' && explode === false
+            ? /\s+/
+            : style === 'pipeDelimited' && explode === false
+            ? /\|/
+            : /[,，]/
+        if (sep.test(r.value)) {
+          value = r.value
+            .split(sep)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        }
+      }
+      const entry: Record<string, any> = { key, value, enabled: true }
+      if (style) entry.style = style
+      if (typeof explode === 'boolean') entry.explode = explode
+      return entry
+    })
+
+  const headers = (draft.headers || [])
+    .filter((r) => r.enabled && r.key.trim() !== '')
+    .map((r) => ({ key: r.key.trim(), value: r.value, enabled: true }))
+
+  const cookies = (draft.cookies || [])
+    .filter((r) => r.enabled && r.key.trim() !== '')
+    .map((r) => ({ key: r.key.trim(), value: r.value, enabled: true }))
+
+  let authOverride: Record<string, any> | undefined = undefined
+  if (draft.auth && draft.auth.mode !== 'inherit') {
+    if (draft.auth.mode === 'none') {
+      authOverride = { mode: 'none' }
+    } else if (draft.auth.mode === 'bearer') {
+      authOverride = { mode: 'bearer', token: draft.auth.token || '' }
+    } else if (draft.auth.mode === 'api_key') {
+      authOverride = {
+        mode: 'api_key',
+        in: draft.auth.apiKeyIn || 'header',
+        name: (draft.auth.apiKeyName || 'X-API-Key').trim() || 'X-API-Key',
+        value: draft.auth.apiKeyValue || '',
+      }
+    } else if (draft.auth.mode === 'basic') {
+      authOverride = {
+        mode: 'basic',
+        username: draft.auth.username || '',
+        password: draft.auth.password || '',
+      }
+    } else if (draft.auth.mode === 'headers') {
+      const hdrMap: Record<string, string> = {}
+      for (const h of draft.auth.headers || []) {
+        if (h.enabled && h.key.trim()) {
+          hdrMap[h.key.trim()] = h.value || ''
+        }
+      }
+      authOverride = {
+        mode: 'headers',
+        headers: hdrMap,
+      }
+    }
+  }
+
+  const reqOpts: Record<string, any> = {
+    path_params: { ...(draft.pathParams || {}) },
+    query_params: queryParams,
+    headers,
+    cookies,
+    body_mode: draft.bodyMode,
+    content_type: draft.contentType || undefined,
+  }
+  if (authOverride) {
+    reqOpts.auth_override = authOverride
+  }
+
+  if (draft.bodyMode === 'json') {
+    const trimmed = (draft.bodyJsonText || '').trim()
+    if (trimmed) {
+      try {
+        reqOpts.body_json = JSON.parse(trimmed)
+      } catch (e: any) {
+        return { requestOptions: reqOpts, error: `JSON 语法错误: ${e.message}` }
+      }
+    }
+  } else if (draft.bodyMode === 'raw') {
+    reqOpts.body_raw = draft.bodyRawText || ''
+  } else if (draft.bodyMode === 'urlencoded') {
+    reqOpts.body_urlencoded = (draft.bodyUrlEncoded || [])
+      .filter((r) => r.enabled && r.key.trim() !== '')
+      .map((r) => ({ key: r.key.trim(), value: r.value, enabled: true }))
+  } else if (draft.bodyMode === 'form-data') {
+    reqOpts.body_form_data = (draft.bodyFormData || [])
+      .filter((r) => r.enabled && r.key.trim() !== '')
+      .map((r) =>
+        r.type === 'file'
+          ? {
+              key: r.key.trim(),
+              type: 'file',
+              filename: r.filename || 'upload.bin',
+              content_type: r.contentType || 'application/octet-stream',
+              data_base64: r.dataBase64 || '',
+              enabled: true,
+            }
+          : {
+              key: r.key.trim(),
+              type: 'text',
+              value: r.value,
+              enabled: true,
+            }
+      )
+  } else if (draft.bodyMode === 'binary') {
+    if (draft.bodyBinary) {
+      reqOpts.body_binary = {
+        filename: draft.bodyBinary.filename,
+        content_type: draft.contentType || draft.bodyBinary.contentType || 'application/octet-stream',
+        data_base64: draft.bodyBinary.dataBase64,
+      }
+    }
+  }
+
+  return { requestOptions: reqOpts }
+}
+
+function getCustomRpcConfig(api?: ApiMeta | null): Record<string, any> | null {
+  if (!api || !api.rpc_profile || typeof api.rpc_profile !== 'object') return null
+  return api.rpc_profile
+}
+
+export function buildOpenApiUrlPreviewFromDraft(opts: {
+  baseUrl: string
+  pathTemplate: string
+  draft: OpenApiRequestDraft
+  api?: ApiMeta | null
+  service?: CloudService | null
+}): OpenApiUrlPreview {
+  const baseClean = (opts.baseUrl || '').trim().replace(/\/+$/, '')
+  const rpcCfg = getCustomRpcConfig(opts.api)
+  const isCustomRpcMode =
+    resolveApiProtocol(opts.api, opts.service) === 'custom_http_rpc' &&
+    String(rpcCfg?.dispatch_mode || 'rest').toLowerCase() === 'rpc'
+  const template = (isCustomRpcMode ? String(rpcCfg?.rpc_path || opts.pathTemplate || '/') : opts.pathTemplate || '/').trim()
+  const pathWithSlash = template.startsWith('/') ? template : `/${template}`
+  const templateVars = extractPathTemplateVars(pathWithSlash)
+
+  const missingPathParams: string[] = []
+  let resolvedPath = pathWithSlash
+  for (const varName of templateVars) {
+    const val = opts.draft.pathParams?.[varName]
+    if (val === undefined || val === null || String(val).trim() === '') {
+      missingPathParams.push(varName)
+    } else {
+      resolvedPath = resolvedPath
+        .split(`{${varName}}`)
+        .join(encodeURIComponent(String(val)))
+    }
+  }
+
+  const fieldsByName = new Map<string, ApiField>()
+  for (const f of opts.api?.fields || []) {
+    fieldsByName.set(f.name, f)
+  }
+
+  const queryPairs: string[] = []
+  const existingKeys = new Set<string>()
+  for (const row of opts.draft.queryParams || []) {
+    if (!row.enabled || !row.key.trim() || row.value === '') continue
+    const key = row.key.trim()
+    existingKeys.add(key)
+    const field = fieldsByName.get(key)
+    const isList =
+      (row.type || field?.type || '').toLowerCase().includes('list') ||
+      (row.type || field?.type || '').toLowerCase().includes('array')
+    const style = row.style || field?.style || 'form'
+    const explode =
+      typeof row.explode === 'boolean'
+        ? row.explode
+        : typeof field?.explode === 'boolean'
+        ? field.explode
+        : style !== 'spaceDelimited' && style !== 'pipeDelimited'
+    const splitSep =
+      style === 'spaceDelimited' && !explode
+        ? /\s+/
+        : style === 'pipeDelimited' && !explode
+        ? /\|/
+        : /[,，]/
+    if (isList && splitSep.test(row.value)) {
+      const items = row.value.split(splitSep).map((s) => s.trim()).filter(Boolean)
+      if (!explode) {
+        const joiner = style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ','
+        queryPairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(items.join(joiner))}`)
+      } else {
+        for (const item of items) {
+          queryPairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(item)}`)
+        }
+      }
+    } else {
+      queryPairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(row.value)}`)
+    }
+  }
+
+  if (isCustomRpcMode && rpcCfg) {
+    const actionName = String(opts.api?.action || opts.api?.command || '').trim()
+    const actionIn = String(rpcCfg.action_in || 'header').trim().toLowerCase()
+    const actionParam = String(rpcCfg.action_param || 'action').trim() || 'action'
+    if (actionName && actionIn === 'query' && !existingKeys.has(actionParam)) {
+      queryPairs.push(`${encodeURIComponent(actionParam)}=${encodeURIComponent(actionName)}`)
+    }
+    const verVal = String(opts.api?.version || rpcCfg.version || '').trim()
+    const verIn = String(rpcCfg.version_in || '').trim().toLowerCase()
+    const verParam = String(rpcCfg.version_param || 'X-Version').trim() || 'X-Version'
+    if (verVal && verIn === 'query' && !existingKeys.has(verParam)) {
+      queryPairs.push(`${encodeURIComponent(verParam)}=${encodeURIComponent(verVal)}`)
+    }
+  }
+
+  if (opts.draft.auth?.mode === 'api_key' && opts.draft.auth.apiKeyIn === 'query') {
+    const keyName = (opts.draft.auth.apiKeyName || 'api_key').trim()
+    if (keyName) {
+      queryPairs.push(`${encodeURIComponent(keyName)}=<api_key>`)
+    }
+  } else if (opts.draft.auth?.mode === 'inherit') {
+    const qAuth = getOpenApiAuthQueryParam(opts.service)
+    if (qAuth) {
+      queryPairs.push(`${encodeURIComponent(qAuth.key)}=<vault_api_key>`)
+    }
+  }
+
+  const queryString = queryPairs.join('&')
+  const pathAndQuery = queryString ? `${resolvedPath}?${queryString}` : resolvedPath
+  const fullUrl = baseClean ? `${baseClean}${pathAndQuery}` : pathAndQuery
+  return {
+    baseUrl: baseClean,
+    resolvedPath,
+    queryString,
+    fullUrl,
+    missingPathParams,
+  }
+}
+
+export function buildOpenApiCurlFromDraft(opts: {
+  baseUrl: string
+  pathTemplate: string
+  httpMethod: string
+  draft: OpenApiRequestDraft
+  api?: ApiMeta | null
+  service?: CloudService | null
+}): string {
+  const method = (opts.httpMethod || 'POST').trim().toUpperCase()
+  const preview = buildOpenApiUrlPreviewFromDraft({
+    baseUrl: opts.baseUrl,
+    pathTemplate: opts.pathTemplate,
+    draft: opts.draft,
+    api: opts.api,
+    service: opts.service,
+  })
+  const lines: string[] = [`curl -X ${method} "${preview.fullUrl}"`]
+
+  // Auth header
+  const auth = opts.draft.auth || { mode: 'inherit' as const }
+  if (auth.mode === 'bearer') {
+    lines.push(`  -H "Authorization: Bearer ${auth.token ? '<redacted>' : '<token>'}"`)
+  } else if (auth.mode === 'basic') {
+    lines.push('  -H "Authorization: Basic <credentials>"')
+  } else if (auth.mode === 'api_key' && auth.apiKeyIn !== 'query') {
+    lines.push(`  -H "${(auth.apiKeyName || 'X-API-Key').trim()}: <api_key>"`)
+  } else if (auth.mode === 'headers') {
+    for (const h of auth.headers || []) {
+      if (h.enabled && h.key.trim()) {
+        lines.push(`  -H "${h.key.trim()}: <redacted>"`)
+      }
+    }
+  } else if (auth.mode === 'inherit') {
+    const env = getActiveOpenApiEnv(opts.service)
+    const authType = (env?.auth_type || 'none').toLowerCase()
+    const authCfg = env?.auth_config || {}
+    if (authType === 'bearer') {
+      lines.push('  -H "Authorization: Bearer <token>"')
+    } else if (authType === 'basic') {
+      lines.push('  -H "Authorization: Basic <credentials>"')
+    } else if (authType === 'api_key' && String(authCfg.in || 'header').toLowerCase() !== 'query') {
+      lines.push(`  -H "${String(authCfg.name || 'X-API-Key')}: <api_key>"`)
+    } else if (authType === 'headers') {
+      lines.push('  -H "X-Custom-Auth: <vault_headers>"')
+    }
+  }
+
+  // Custom / declared headers + RPC dispatch headers
+  let hasContentTypeHeader = false
+  const headerNamesLower = new Set<string>()
+  for (const h of opts.draft.headers || []) {
+    if (!h.enabled || !h.key.trim() || !h.value.trim()) continue
+    const kTrim = h.key.trim()
+    headerNamesLower.add(kTrim.toLowerCase())
+    if (kTrim.toLowerCase() === 'content-type') hasContentTypeHeader = true
+    lines.push(`  -H "${kTrim}: ${h.value.replace(/"/g, '\\"')}"`)
+  }
+  const rpcCfg = getCustomRpcConfig(opts.api)
+  const isCustomProto = resolveApiProtocol(opts.api, opts.service) === 'custom_http_rpc'
+  const isRpcDispatch = isCustomProto && String(rpcCfg?.dispatch_mode || 'rest').toLowerCase() === 'rpc'
+  const actionName = String(opts.api?.action || opts.api?.command || '').trim()
+  if (isRpcDispatch && rpcCfg) {
+    const actionIn = String(rpcCfg.action_in || 'header').trim().toLowerCase()
+    const actionParam = String(rpcCfg.action_param || 'X-Action').trim() || 'X-Action'
+    if (actionName && actionIn === 'header' && !headerNamesLower.has(actionParam.toLowerCase())) {
+      lines.push(`  -H "${actionParam}: ${actionName}"`)
+    }
+    const verVal = String(opts.api?.version || rpcCfg.version || '').trim()
+    const verIn = String(rpcCfg.version_in || '').trim().toLowerCase()
+    const verParam = String(rpcCfg.version_param || 'X-Version').trim() || 'X-Version'
+    if (verVal && verIn === 'header' && !headerNamesLower.has(verParam.toLowerCase())) {
+      lines.push(`  -H "${verParam}: ${verVal}"`)
+    }
+  }
+
+  // Cookies
+  const enabledCookies = (opts.draft.cookies || []).filter((c) => c.enabled && c.key.trim() !== '')
+  if (enabledCookies.length > 0) {
+    const cookieStr = enabledCookies.map((c) => `${c.key.trim()}=${c.value}`).join('; ')
+    lines.push(`  -H "Cookie: ${cookieStr.replace(/"/g, '\\"')}"`)
+  }
+
+  // Body (applying body_envelope / action_in=body when custom_http_rpc is configured)
+  const allowBody = !NO_BODY_METHODS.has(method)
+  if (allowBody) {
+    const envCfg = rpcCfg?.body_envelope
+    const hasEnvelope =
+      isCustomProto &&
+      envCfg &&
+      typeof envCfg === 'object' &&
+      (Boolean(envCfg.wrapper_key) || Boolean(envCfg.static_fields && Object.keys(envCfg.static_fields).length > 0))
+    const injectActionBody =
+      isRpcDispatch && String(rpcCfg?.action_in || '').trim().toLowerCase() === 'body' && Boolean(actionName)
+
+    if ((opts.draft.bodyMode === 'json' && opts.draft.bodyJsonText.trim()) || (opts.draft.bodyMode === 'none' && (hasEnvelope || injectActionBody))) {
+      let jsonOut = opts.draft.bodyJsonText.trim() || '{}'
+      if (hasEnvelope || injectActionBody) {
+        try {
+          let payloadObj: any = jsonOut ? JSON.parse(jsonOut) : {}
+          if (hasEnvelope) {
+            const wrapped: Record<string, any> = {}
+            if (envCfg.static_fields && typeof envCfg.static_fields === 'object') {
+              Object.assign(wrapped, envCfg.static_fields)
+            }
+            const wrapperKey = String(envCfg.wrapper_key || '').trim()
+            if (wrapperKey) {
+              wrapped[wrapperKey] = payloadObj
+            } else if (payloadObj && typeof payloadObj === 'object' && !Array.isArray(payloadObj)) {
+              Object.assign(wrapped, payloadObj)
+            }
+            payloadObj = wrapped
+          }
+          if (injectActionBody && payloadObj && typeof payloadObj === 'object' && !Array.isArray(payloadObj)) {
+            const actionParam = String(rpcCfg?.action_param || 'action').trim() || 'action'
+            if (payloadObj[actionParam] === undefined) {
+              payloadObj[actionParam] = actionName
+            }
+          }
+          jsonOut = JSON.stringify(payloadObj)
+        } catch {}
+      }
+      if (!hasContentTypeHeader) {
+        lines.push(`  -H "Content-Type: ${opts.draft.contentType || 'application/json; charset=utf-8'}"`)
+      }
+      lines.push(`  -d '${escapeSingleQuotedShellArg(jsonOut)}'`)
+    } else if (opts.draft.bodyMode === 'raw' && opts.draft.bodyRawText) {
+      if (!hasContentTypeHeader) {
+        lines.push(`  -H "Content-Type: ${opts.draft.contentType || 'text/plain; charset=utf-8'}"`)
+      }
+      lines.push(`  -d '${escapeSingleQuotedShellArg(opts.draft.bodyRawText)}'`)
+    } else if (opts.draft.bodyMode === 'urlencoded') {
+      const pairs = (opts.draft.bodyUrlEncoded || []).filter((r) => r.enabled && r.key.trim() !== '')
+      if (pairs.length > 0) {
+        if (!hasContentTypeHeader) {
+          lines.push('  -H "Content-Type: application/x-www-form-urlencoded; charset=utf-8"')
+        }
+        const encoded = pairs
+          .map((r) => `${encodeURIComponent(r.key.trim())}=${encodeURIComponent(r.value)}`)
+          .join('&')
+        lines.push(`  --data-raw '${escapeSingleQuotedShellArg(encoded)}'`)
+      }
+    } else if (opts.draft.bodyMode === 'form-data') {
+      for (const row of opts.draft.bodyFormData || []) {
+        if (!row.enabled || !row.key.trim()) continue
+        if (row.type === 'file') {
+          lines.push(`  -F "${row.key.trim()}=@${row.filename || 'file.bin'}"`)
+        } else {
+          lines.push(`  -F "${row.key.trim()}=${row.value.replace(/"/g, '\\"')}"`)
+        }
+      }
+    } else if (opts.draft.bodyMode === 'binary' && opts.draft.bodyBinary) {
+      if (!hasContentTypeHeader) {
+        lines.push(
+          `  -H "Content-Type: ${opts.draft.contentType || opts.draft.bodyBinary.contentType || 'application/octet-stream'}"`
+        )
+      }
+      lines.push(`  --data-binary "@${opts.draft.bodyBinary.filename}"`)
+    }
+  }
+
+  return lines.join(' \\\n')
 }

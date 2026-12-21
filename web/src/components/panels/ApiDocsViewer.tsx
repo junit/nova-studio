@@ -222,7 +222,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     const requestedApiId = api.api_id
     if (showLoading) setIsLoading(true)
     try {
-      const res = await fetch(`/api/docs/${requestedApiId}`, { signal })
+      const res = await fetch(`/api/docs/${encodeURIComponent(requestedApiId)}`, { signal })
       const data = await res.json()
       if (!mountedRef.current || signal?.aborted || activeApiIdRef.current !== requestedApiId) return
       if (data.status === 'success') {
@@ -243,7 +243,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     const requestedApiId = api.api_id
     try {
       const svc = api.service_type || 'im'
-      const res = await fetch(`/api/docs/summary?service=${svc}`, { signal })
+      const res = await fetch(`/api/docs/summary?service=${encodeURIComponent(svc)}`, { signal })
       const data = await res.json()
       if (!mountedRef.current || signal?.aborted || activeApiIdRef.current !== requestedApiId) return
       if (data.status === 'success') {
@@ -293,7 +293,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
       controller.abort()
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
     }
-  }, [api.api_id])
+  }, [api.api_id, api.endpoint])
 
   // 单接口即时同步 (支持指定数据源模式)
   const handleSingleSync = async (modeToUse: 'auto' | 'html' | 'api' = syncMode) => {
@@ -302,7 +302,10 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     const at = syncEpochRef.current
     setIsSyncingSingle(true)
     try {
-      const res = await fetch(`/api/docs/sync/${requestedApiId}?mode=${modeToUse}`, { method: 'POST' })
+      const res = await fetch(
+        `/api/docs/sync/${encodeURIComponent(requestedApiId)}?mode=${encodeURIComponent(modeToUse)}`,
+        { method: 'POST' }
+      )
       const data = await res.json()
       if (!mountedRef.current || activeApiIdRef.current !== requestedApiId || syncEpochRef.current !== at) return
       if (data.status === 'success') {

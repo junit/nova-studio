@@ -2,7 +2,64 @@ import { create } from 'zustand'
 import { getServiceMeta } from '@/lib/defaults'
 import { readTcStorage, removeTcStorage, writeTcStorage } from '@/lib/storage'
 import { extractApiError } from '@/lib/http'
-import { classifyInvokeResponse, getDefaultRequestTab, resolveApiProtocol } from '@/lib/workbench-protocol'
+import {
+  classifyInvokeResponse,
+  createInitialRequestDraft,
+  getDefaultRequestTab,
+  OpenApiRequestDraft,
+  ProtocolCapabilities,
+  RequestDraft,
+  resolveApiProtocol,
+  resolveProtocolCapabilities,
+  sanitizeDraftForStorage,
+} from '@/lib/workbench-protocol'
+
+export interface ApiSchemaConstraints {
+  minimum?: number
+  maximum?: number
+  exclusiveMinimum?: number
+  exclusiveMaximum?: number
+  minLength?: number
+  maxLength?: number
+  pattern?: string
+  minItems?: number
+  maxItems?: number
+  uniqueItems?: boolean
+  multipleOf?: number
+}
+
+export interface ApiSchemaDiscriminator {
+  property_name: string
+  mapping?: Record<string, string>
+}
+
+export interface ApiSchemaVariant {
+  title: string
+  type: string
+  description?: string
+  format?: string
+  enum?: any[]
+  nullable?: boolean
+  constraints?: ApiSchemaConstraints
+  fields?: ApiField[]
+  item_schema?: ApiItemSchema
+  additional_properties?: boolean | Record<string, any>
+  sample?: any
+}
+
+export interface ApiItemSchema {
+  type?: string
+  struct_name?: string
+  fields?: ApiField[]
+  format?: string
+  enum?: any[]
+  nullable?: boolean
+  constraints?: ApiSchemaConstraints
+  additional_properties?: boolean | Record<string, any>
+  item_schema?: ApiItemSchema
+  variants?: ApiSchemaVariant[]
+  discriminator?: ApiSchemaDiscriminator
+}
 
 export interface ApiField {
   name: string
@@ -13,12 +70,34 @@ export interface ApiField {
   placeholder: string
   help_text: string
   aliases: string[]
+  enum?: any[]
+  format?: string
+  location?: string
+  style?: string
+  explode?: boolean
+  nullable?: boolean
+  read_only?: boolean
+  write_only?: boolean
+  deprecated?: boolean
+  additional_properties?: boolean | Record<string, any>
+  constraints?: ApiSchemaConstraints
+  variants?: ApiSchemaVariant[]
+  discriminator?: ApiSchemaDiscriminator
   struct_name?: string
   sub_fields?: ApiField[]
-  item_schema?: {
-    struct_name?: string
-    fields?: ApiField[]
-  }
+  item_schema?: ApiItemSchema
+}
+
+export interface OpenApiMediaTypeSpec {
+  media_type: string
+  body_mode: string
+  schema_type?: string
+  sample?: any
+  fields?: ApiField[]
+  item_schema?: ApiItemSchema
+  additional_properties?: boolean | Record<string, any>
+  variants?: ApiSchemaVariant[]
+  discriminator?: ApiSchemaDiscriminator
 }
 
 export interface ApiMeta {
@@ -39,10 +118,35 @@ export interface ApiMeta {
   description: string
   is_high_risk?: boolean
   protocol?: string
+  protocol_id?: string
+  style?: string
   http_method?: string
   path_template?: string
   param_locations?: Record<string, string>
   access_level?: string
+  request_content_type?: string
+  request_body_mode?: string
+  request_body_schema_type?: string
+  request_body_sample?: any
+  request_body_item_schema?: ApiItemSchema
+  request_body_additional_properties?: boolean | Record<string, any>
+  request_body_variants?: ApiSchemaVariant[]
+  request_body_discriminator?: ApiSchemaDiscriminator
+  request_media_types?: OpenApiMediaTypeSpec[]
+  response_media_types?: string[]
+  response_specs?: Array<Record<string, any>>
+  rpc_profile?: Record<string, any>
+  security_requirements?: Array<
+    | {
+        name: string
+        type?: string
+        scheme?: string
+        in?: string
+        param_name?: string
+        scopes?: string[]
+      }
+    | Record<string, string[]>
+  >
   fields: ApiField[]
   sample_payload: Record<string, any>
 }
@@ -68,6 +172,8 @@ export interface OpenApiEnvSummary {
   auth_config?: Record<string, any>
   has_credentials?: boolean
   is_active?: boolean
+  region?: string
+  provider_profile_id?: string
 }
 
 export interface CloudService {
@@ -80,7 +186,10 @@ export interface CloudService {
   badgeColor: string
   docUrl?: string
   baseUrl?: string
-  protocol?: 'rest' | 'api3' | 'openapi'
+  protocol?: 'rest' | 'api3' | 'openapi' | 'aliyun_acs3' | 'custom_http_rpc'
+  protocolId?: string
+  provider?: string
+  capabilities?: ProtocolCapabilities
   default_version?: string
   api_count?: number
   businessGroup?: string
@@ -133,6 +242,39 @@ export interface InvokeHistoryItem {
   response: any
 }
 
+export type WorkbenchRequestTab = 'params' | 'body' | 'headers' | 'cookies' | 'auth' | 'docs'
+export type WorkbenchResponseTab = 'pretty' | 'headers' | 'cookies' | 'sent' | 'curl' | 'raw'
+
+export interface UnifiedProviderProfile {
+  profile_id: string
+  provider: string
+  name: string
+  tag: string
+  visibility: 'tenant' | 'personal' | string
+  region: string
+  endpoint: string
+  auth_scheme: string
+  auth_config?: Record<string, any>
+  is_active: boolean
+  has_credentials: boolean
+  selectable?: boolean
+}
+
+export interface UnifiedServiceEnvironment {
+  service_id: string
+  env_id: string
+  protocol_id: string
+  name: string
+  tag: string
+  provider_profile_id?: string
+  endpoint: string
+  region: string
+  auth_scheme: string
+  is_active: boolean
+  has_credentials: boolean
+  selectable?: boolean
+}
+
 export interface ApiTab {
   id: string
   apiId: string
@@ -140,10 +282,11 @@ export interface ApiTab {
   formData: Record<string, any>
   jsonText: string
   jsonError: string | null
+  requestDraft?: RequestDraft
   isModified: boolean
-  requestTab: 'params' | 'body' | 'headers' | 'docs'
+  requestTab: WorkbenchRequestTab
   bodyMode: 'form' | 'json'
-  responseTab: 'pretty' | 'headers' | 'sent' | 'curl' | 'raw'
+  responseTab: WorkbenchResponseTab
   invokeResponse: any
   invokeHistory?: InvokeHistoryItem[]
   isInvoking: boolean
@@ -156,6 +299,13 @@ export interface ToastMessage {
   message: string
   actionLabel?: string
   onAction?: () => void
+}
+
+export type SettingsSection = 'services' | 'accounts' | 'mcp_server' | 'model' | 'network' | 'security'
+
+export interface SettingsNavigationTarget {
+  section?: SettingsSection
+  serviceId?: string
 }
 
 interface ApiState {
@@ -173,12 +323,20 @@ interface ApiState {
   isPreviewMode: boolean
   activeServiceId: string
   cloudServices: CloudService[]
+  protocolCapabilities: Record<string, ProtocolCapabilities>
+  unifiedProviderProfiles: UnifiedProviderProfile[]
+  unifiedServiceEnvs: UnifiedServiceEnvironment[]
+  settingsTarget: SettingsNavigationTarget | null
   loadedServices: Record<string, boolean>
   loadingServiceApis: Record<string, boolean>
   attemptedServices: Record<string, boolean>
   allApisLoaded: boolean
 
   fetchServices: () => Promise<void>
+  fetchProtocolCapabilities: () => Promise<void>
+  fetchUnifiedEnvironments: () => Promise<void>
+  setSettingsTarget: (target: SettingsNavigationTarget | null) => void
+  clearSettingsTarget: () => void
   setActiveServiceId: (serviceId: string) => void
   fetchServiceApis: (serviceId: string, opts?: { force?: boolean }) => Promise<ApiMeta[]>
   ensureAllApisLoaded: (opts?: { force?: boolean }) => Promise<ApiMeta[]>
@@ -211,7 +369,13 @@ interface ApiState {
     apiId: string,
     payload: Record<string, any>,
     dryRun?: boolean,
-    options?: { confirmHighRisk?: boolean; approvedHighRiskPaths?: string[] }
+    options?: {
+      confirmHighRisk?: boolean
+      approvedHighRiskPaths?: string[]
+      requestOptions?: Record<string, any>
+      serviceId?: string
+      envId?: string
+    }
   ) => Promise<any>
   clearTabInvokeHistory: (tabId: string) => void
   restoreTabInvokeHistory: (tabId: string, historyItem: InvokeHistoryItem, restorePayload?: boolean) => void
@@ -345,14 +509,16 @@ function extractSampleFieldValue(
   return field.default !== undefined && field.default !== null ? field.default : undefined
 }
 
-  const isOpenApi = (api.protocol || '').toLowerCase() === 'openapi'
+  const apiProto = resolveApiProtocol(api)
+  const isOpenApi = apiProto === 'openapi'
+  const isPartitionedHttp = isOpenApi || apiProto === 'aliyun_acs3' || apiProto === 'custom_http_rpc'
   // 针对有定义 fields 的接口，根据 fields 进行字段智能补全与映射
   if (api.fields && api.fields.length > 0) {
     for (const f of api.fields) {
       if (result[f.name] !== undefined) {
         continue
       }
-      const extracted = extractSampleFieldValue(api.sample_payload, f, isOpenApi)
+      const extracted = extractSampleFieldValue(api.sample_payload, f, isPartitionedHttp)
       if (extracted !== undefined) {
         result[f.name] = extracted
       }
@@ -413,10 +579,11 @@ function recordRecentApiId(apiId: string) {
 interface PersistedTabDraft {
   formData?: Record<string, any>
   jsonText?: string
+  requestDraft?: RequestDraft
   isModified?: boolean
-  requestTab?: 'params' | 'body' | 'headers' | 'docs'
+  requestTab?: WorkbenchRequestTab
   bodyMode?: 'form' | 'json'
-  responseTab?: 'pretty' | 'headers' | 'sent' | 'curl' | 'raw'
+  responseTab?: WorkbenchResponseTab
 }
 
 interface PersistedTabsState {
@@ -444,9 +611,11 @@ function savePersistedTabsState(tabs: ApiTab[], activeTabId: string | null) {
   try {
     const drafts: Record<string, PersistedTabDraft> = {}
     tabs.forEach((t) => {
+      const syncedDraft = sanitizeDraftForStorage(t.requestDraft)
       drafts[t.apiId] = {
         formData: t.formData,
         jsonText: t.jsonText,
+        requestDraft: syncedDraft,
         isModified: t.isModified,
         requestTab: t.requestTab,
         bodyMode: t.bodyMode,
@@ -483,6 +652,10 @@ function createTabFromApi(api: ApiMeta): ApiTab {
   const initialData = initializeFormData(api)
   const savedHistory = getLocalApiHistory(api.api_id)
   const lastHistory = savedHistory[0] || null
+  const caps = resolveProtocolCapabilities(api)
+  const usesPartitioned =
+    caps.supports_path_params || caps.supports_query_params || caps.supports_custom_headers
+  const draft = usesPartitioned ? createInitialRequestDraft(api, caps) : undefined
 
   return {
     id: api.api_id,
@@ -491,6 +664,7 @@ function createTabFromApi(api: ApiMeta): ApiTab {
     formData: initialData,
     jsonText: JSON.stringify(initialData, null, 2),
     jsonError: null,
+    requestDraft: draft,
     isModified: false,
     requestTab: getDefaultRequestTab(api),
     bodyMode: 'form',
@@ -520,6 +694,10 @@ export const useApiStore = create<ApiState>((set, get) => ({
   isPreviewMode: false,
   activeServiceId: (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) || 'im',
   cloudServices: DEFAULT_CLOUD_SERVICES,
+  protocolCapabilities: {},
+  unifiedProviderProfiles: [],
+  unifiedServiceEnvs: [],
+  settingsTarget: null,
   loadedServices: {},
   loadingServiceApis: {},
   attemptedServices: {},
@@ -545,6 +723,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
             docUrl: srv.doc_url || fallback?.docUrl,
             baseUrl: srv.base_url || srv.baseUrl || '',
             protocol: srv.protocol || fallback?.protocol || (srv.id === 'im' ? 'rest' : 'api3'),
+            protocolId: srv.protocol_id || srv.protocolId || undefined,
+            provider: srv.provider || srv.capabilities?.provider || undefined,
+            capabilities: srv.capabilities || undefined,
             default_version: srv.default_version ?? fallback?.default_version ?? '',
             api_count: typeof srv.api_count === 'number' ? srv.api_count : undefined,
             businessGroup: srv.business_group ?? srv.businessGroup ?? '',
@@ -557,9 +738,28 @@ export const useApiStore = create<ApiState>((set, get) => ({
         })
         set({ cloudServices: merged })
 
-        // 若当前选中的服务已被移除（例如已删除的 OpenAPI 服务），平滑回退到可用服务
+        // 若某些服务已被移除（例如已删除的 OpenAPI 服务），清理其悬空标签页并平滑回退当前服务
+        const validServiceIds = new Set(merged.map((s) => s.id))
+        const stateAfterServices = get()
+        const survivingTabs = stateAfterServices.tabs.filter((t) =>
+          validServiceIds.has(t.api.service_type || 'im')
+        )
+        if (survivingTabs.length !== stateAfterServices.tabs.length) {
+          const activeStillExists = survivingTabs.some((t) => t.id === stateAfterServices.activeTabId)
+          const fallbackTab = activeStillExists
+            ? survivingTabs.find((t) => t.id === stateAfterServices.activeTabId) || null
+            : survivingTabs[survivingTabs.length - 1] || null
+          const nextTabId = fallbackTab ? fallbackTab.id : null
+          savePersistedTabsState(survivingTabs, nextTabId)
+          set({
+            tabs: survivingTabs,
+            activeTabId: nextTabId,
+            activeApi: fallbackTab ? fallbackTab.api : null,
+            invokeResponse: fallbackTab ? fallbackTab.invokeResponse ?? null : null,
+          })
+        }
         const currentSid = get().activeServiceId
-        if (currentSid && !merged.some((s) => s.id === currentSid)) {
+        if (currentSid && !validServiceIds.has(currentSid)) {
           const fallbackSid = merged.some((s) => s.id === 'im') ? 'im' : merged[0].id
           get().setActiveServiceId(fallbackSid)
         }
@@ -567,6 +767,42 @@ export const useApiStore = create<ApiState>((set, get) => ({
     } catch (e) {
       console.warn('Failed to fetch dynamic services, using default fallback', e)
     }
+  },
+
+  setSettingsTarget: (target) => set({ settingsTarget: target }),
+  clearSettingsTarget: () => set({ settingsTarget: null }),
+
+  fetchProtocolCapabilities: async () => {
+    try {
+      const res = await fetch('/api/protocols/capabilities')
+      const json = await res.json()
+      if (json.status === 'success' && Array.isArray(json.data)) {
+        const map: Record<string, ProtocolCapabilities> = {}
+        for (const item of json.data) {
+          if (item?.protocol_id) {
+            map[String(item.protocol_id)] = item as ProtocolCapabilities
+          }
+        }
+        set({ protocolCapabilities: map })
+      }
+    } catch {}
+  },
+
+  fetchUnifiedEnvironments: async () => {
+    try {
+      const res = await fetch('/api/protocols/environments')
+      const json = await res.json()
+      if (json.status === 'success' && json.data) {
+        set({
+          unifiedProviderProfiles: Array.isArray(json.data.provider_profiles)
+            ? json.data.provider_profiles
+            : [],
+          unifiedServiceEnvs: Array.isArray(json.data.service_environments)
+            ? json.data.service_environments
+            : [],
+        })
+      }
+    } catch {}
   },
 
   fetchServiceApis: async (serviceId: string, opts?: { force?: boolean }) => {
@@ -599,19 +835,28 @@ export const useApiStore = create<ApiState>((set, get) => ({
         const preservedOthers = stateNow.apis.filter((a) => (a.service_type || 'im') !== targetSid)
         const mergedApis = [...preservedOthers, ...cleanedSlice]
 
-        // 恢复历史打开标签，并为当前激活服务补足默认 Tab
+        // 同步刷新当前服务已打开标签页的 API 元数据（例如 OpenAPI 切换环境或重新同步 Spec 后）
+        const freshById = new Map(cleanedSlice.map((a) => [a.api_id, a]))
         const persisted = typeof localStorage !== 'undefined' ? getPersistedTabsState() : { tabIds: [], activeTabId: null, drafts: {} }
-        let nextTabs = [...stateNow.tabs]
+        let nextTabs = stateNow.tabs.map((tab) => {
+          if ((tab.api.service_type || 'im') !== targetSid) return tab
+          const updated = freshById.get(tab.apiId)
+          return updated ? { ...tab, api: updated } : tab
+        })
         if (persisted.tabIds.length > 0) {
           for (const tid of persisted.tabIds) {
             if (nextTabs.some((t) => t.apiId === tid || t.id === tid)) continue
-            const matched = cleanedSlice.find((a) => a.api_id === tid)
+            const matched = freshById.get(tid)
             if (matched) {
               const tab = createTabFromApi(matched)
               const draft = persisted.drafts?.[tid]
               if (draft) {
                 if (draft.formData) tab.formData = draft.formData
                 if (draft.jsonText) tab.jsonText = draft.jsonText
+                const restoredDraft = draft.requestDraft || (draft as any).openApiDraft
+                if (restoredDraft) {
+                  tab.requestDraft = restoredDraft
+                }
                 if (draft.isModified !== undefined) tab.isModified = draft.isModified
                 if (draft.requestTab) tab.requestTab = draft.requestTab
                 if (draft.bodyMode) tab.bodyMode = draft.bodyMode
@@ -623,7 +868,12 @@ export const useApiStore = create<ApiState>((set, get) => ({
         }
 
         let nextActiveTabId = stateNow.activeTabId
-        let nextActiveApi = stateNow.activeApi
+        const refreshedActiveTab = nextTabs.find((t) => t.id === nextActiveTabId) || null
+        let nextActiveApi = refreshedActiveTab
+          ? refreshedActiveTab.api
+          : stateNow.activeApi && (stateNow.activeApi.service_type || 'im') === targetSid
+          ? freshById.get(stateNow.activeApi.api_id) || stateNow.activeApi
+          : stateNow.activeApi
         let nextInvokeResponse = stateNow.invokeResponse
 
         if (get().activeServiceId === targetSid) {
@@ -713,10 +963,21 @@ export const useApiStore = create<ApiState>((set, get) => ({
         for (const api of cleanedAll) {
           nextLoaded[api.service_type || 'im'] = true
         }
+        const allById = new Map(cleanedAll.map((a) => [a.api_id, a]))
+        const curState = get()
+        const syncedTabs = curState.tabs.map((tab) => {
+          const updated = allById.get(tab.apiId)
+          return updated ? { ...tab, api: updated } : tab
+        })
+        const syncedActiveApi = curState.activeApi
+          ? allById.get(curState.activeApi.api_id) || curState.activeApi
+          : null
         set({
           apis: cleanedAll,
+          tabs: syncedTabs,
+          activeApi: syncedActiveApi,
           loadedServices: nextLoaded,
-          attemptedServices: { ...get().attemptedServices, ...nextLoaded },
+          attemptedServices: { ...curState.attemptedServices, ...nextLoaded },
           allApisLoaded: true,
         })
         return cleanedAll
@@ -1109,22 +1370,40 @@ export const useApiStore = create<ApiState>((set, get) => ({
     apiId: string,
     payload: Record<string, any>,
     dryRun?: boolean,
-    options?: { confirmHighRisk?: boolean; approvedHighRiskPaths?: string[] }
+    options?: {
+      confirmHighRisk?: boolean
+      approvedHighRiskPaths?: string[]
+      requestOptions?: Record<string, any>
+      serviceId?: string
+      envId?: string
+    }
   ) => {
     incrementApiCallCount(apiId)
     const isDry = dryRun !== undefined ? dryRun : get().isPreviewMode
-    const { activeTabId } = get()
+    const { activeTabId, tabs, activeApi } = get()
     if (activeTabId) {
       get().updateTab(activeTabId, { isInvoking: true })
     }
     set({ isInvoking: true, invokeResponse: null })
     try {
       const requestBody: Record<string, any> = { payload, dry_run: isDry }
+      if (options?.requestOptions) {
+        requestBody.request_options = options.requestOptions
+      }
+      if (options?.envId) {
+        requestBody.env_id = options.envId
+      }
       if (options?.confirmHighRisk) {
         requestBody.confirm_high_risk = true
         requestBody.approved_high_risk_paths = options.approvedHighRiskPaths || [apiId]
       }
-      const res = await fetch(`/api/apis/${apiId}/invoke`, {
+      const matchedTab = tabs.find((t) => t.id === activeTabId || t.apiId === apiId)
+      const matchedApi = matchedTab?.api || (activeApi?.api_id === apiId ? activeApi : undefined)
+      const resolvedServiceId = (options?.serviceId || matchedApi?.service_type || '').trim()
+      const invokeUrl = resolvedServiceId
+        ? `/api/apis/${encodeURIComponent(resolvedServiceId)}/${encodeURIComponent(apiId)}/invoke`
+        : `/api/apis/${encodeURIComponent(apiId)}/invoke`
+      const res = await fetch(invokeUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
@@ -1155,11 +1434,11 @@ export const useApiStore = create<ApiState>((set, get) => ({
         now.toTimeString().split(' ')[0] +
         '.' +
         String(now.getMilliseconds()).padStart(3, '0')
-      const { tabs, cloudServices, activeApi } = get()
-      const targetTab = tabs.find((t) => t.id === activeTabId || t.apiId === apiId)
-      const targetApi = targetTab?.api || (activeApi?.api_id === apiId ? activeApi : undefined)
+      const { tabs: latestTabs, cloudServices: latestServices, activeApi: latestActiveApi } = get()
+      const targetTab = latestTabs.find((t) => t.id === activeTabId || t.apiId === apiId)
+      const targetApi = targetTab?.api || (latestActiveApi?.api_id === apiId ? latestActiveApi : undefined)
       const targetService = targetApi
-        ? cloudServices.find((s) => s.id === (targetApi.service_type || 'im'))
+        ? latestServices.find((s) => s.id === (targetApi.service_type || 'im'))
         : undefined
       const classified = classifyInvokeResponse(
         data,

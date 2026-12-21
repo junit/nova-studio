@@ -53,10 +53,16 @@ const ApiItem: React.FC<ApiItemProps> = ({
   onSetBatchTarget,
 }) => {
   const displayName = getCleanApiName(api.name, api.command, api.action)
+  const isOpenApi = (api.protocol || '').toLowerCase() === 'openapi' || Boolean(api.path_template)
   const httpMethod = (api.http_method || 'POST').toUpperCase()
+  const openApiPostClass =
+    'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
   const methodBadgeClass = isActive
     ? 'bg-blue-600 text-white shadow-2xs font-bold border-blue-600'
+    : isOpenApi && httpMethod === 'POST'
+    ? openApiPostClass
     : METHOD_BADGE_STYLES[httpMethod] || METHOD_BADGE_STYLES.POST
+  const subtitle = isOpenApi && api.path_template ? api.path_template : api.command
 
   return (
     <div
@@ -76,8 +82,11 @@ const ApiItem: React.FC<ApiItemProps> = ({
           </span>
           <span className="text-xs truncate leading-snug">{displayName}</span>
         </div>
-        <p className="font-mono text-[10px] text-slate-400 dark:text-slate-500 truncate pl-0.5">
-          {api.command}
+        <p
+          title={subtitle}
+          className="font-mono text-[10px] text-slate-400 dark:text-slate-500 truncate pl-0.5"
+        >
+          {subtitle}
         </p>
       </div>
 
@@ -299,6 +308,15 @@ export const ApiTreePanel: React.FC<ApiTreePanelProps> = ({ onNavigateToBatch, o
       let segments = (api.path && api.path.length > 0)
         ? [...api.path]
         : [api.category || '其它分类', api.subcategory].filter(Boolean) as string[]
+
+      // 清理历史 OpenAPI 缓存中多余的合成「常规」二级目录
+      if (
+        (api.protocol || '').toLowerCase() === 'openapi' &&
+        segments.length > 1 &&
+        segments[segments.length - 1] === '常规'
+      ) {
+        segments = segments.slice(0, -1)
+      }
 
       if (segments.length === 0) {
         segments.push('其它分类')
