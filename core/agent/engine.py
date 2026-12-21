@@ -1072,9 +1072,9 @@ class AgentEngine:
         pins_to_bind: dict[str, str] | None = None
         if runtime_openapi_env_pins.get() is None:
             with suppress(Exception):
-                from ..openapi_store import OpenApiServiceStore
+                from ..protocols import UnifiedCredentialVault
 
-                pins_to_bind = OpenApiServiceStore().snapshot_active_env_pins(runtime_auth_scope.get()) or None
+                pins_to_bind = UnifiedCredentialVault().snapshot_active_env_pins(runtime_auth_scope.get()) or None
         try:
             with (
                 capability_cancellation(stop_checker or (lambda: False)),

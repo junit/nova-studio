@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import json
 import re
 import threading
@@ -12,13 +12,18 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from core.agent.context_assembly import tokenize_for_relevance
-from core.cloud_client import UniversalCloudClient
+from core.cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 from core.cloud_policy import (
     query_cloud_common_specs,
     redact_cloud_preview,
     resolve_cloud_api,
 )
 from core.persistence import SqliteAuditStore
+from core.protocols import (
+    ExecutionContext,
+    UnifiedCredentialVault,
+    protocol_id_for_api,
+)
 from core.registry import registry
 from core.runtime_context import runtime_auth_scope, runtime_is_operator
 from core.service_registry import infer_api3_service_from_target, is_rest_protocol
@@ -102,6 +107,107 @@ class CloudMcpGateway:
         cfg = load_config_for_env(effective_env_id)
         return self._client_factory(cfg)
 
+    def _resolve_execution_for_api(
+        self,
+        policy: CloudMcpPolicy,
+        api_meta: Any | None,
+        env_id: str | None = None,
+    ) -> tuple[UniversalCloudClient, ExecutionContext | None]:
+        requested = (env_id or "").strip()
+        if requested:
+            if policy.allowed_env_ids and requested not in policy.allowed_env_ids:
+                raise PermissionError(
+                    f"环境 `{requested}` 不在 MCP 策略允许的环境列表 ({', '.join(policy.allowed_env_ids)}) 内"
+                )
+            if (
+                not policy.allowed_env_ids
+                and policy.env_id
+                and requested != policy.env_id
+            ):
+                raise PermissionError(
+                    f"MCP 策略已锁定环境 `{policy.env_id}`，禁止切换到 `{requested}`"
+                )
+
+        effective_env_id = requested or (policy.env_id or "").strip()
+        if api_meta is not None:
+            proto_id = protocol_id_for_api(api_meta)
+            service_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+            scope = runtime_auth_scope.get()
+            if proto_id not in {"tc_im_v4", "tc_api3"}:
+                try:
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
+                        service_id,
+                        proto_id,
+                        env_id=effective_env_id or None,
+                        scope=scope,
+                        include_secrets=False,
+                    )
+                except KeyError as exc:
+                    raise ValueError(
+                        f"服务 '{service_id}' 下不存在环境 '{effective_env_id or 'active'}'"
+                    ) from exc
+
+                if policy.allowed_env_ids and profile.env_id not in policy.allowed_env_ids:
+                    raise PermissionError(
+                        f"服务 '{service_id}' 当前环境 `{profile.env_id}` 不在 MCP 策略允许的环境列表 ({', '.join(policy.allowed_env_ids)}) 内"
+                    )
+                if (
+                    not policy.allowed_env_ids
+                    and policy.env_id
+                    and profile.env_id != policy.env_id
+                ):
+                    raise PermissionError(
+                        f"MCP 策略已锁定环境 `{policy.env_id}`，禁止使用 `{profile.env_id}`"
+                    )
+
+                exec_ctx = ExecutionContext(
+                    auth_scope=scope,
+                    actor_subject=(scope.subject or "").strip() or "standalone-mcp",
+                    is_operator=True,
+                    is_admin=False,
+                    service_env_bindings={service_id: profile.env_id},
+                )
+                client = self._client_factory(None)
+                if hasattr(client, "execution_context"):
+                    client.execution_context = exec_ctx
+                return client, exec_ctx
+
+            if effective_env_id:
+                try:
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
+                        service_id or "im",
+                        proto_id,
+                        env_id=effective_env_id,
+                        scope=scope,
+                        include_secrets=False,
+                    )
+                except (KeyError, RuntimeError, ValueError) as exc:
+                    raise ValueError(
+                        f"服务 '{service_id or 'im'}' 下不存在环境 '{effective_env_id}'"
+                    ) from exc
+
+                if policy.allowed_env_ids and profile.env_id not in policy.allowed_env_ids:
+                    raise PermissionError(
+                        f"服务 '{service_id or 'im'}' 当前环境 `{profile.env_id}` 不在 MCP 策略允许的环境列表 ({', '.join(policy.allowed_env_ids)}) 内"
+                    )
+                if (
+                    not policy.allowed_env_ids
+                    and policy.env_id
+                    and profile.env_id != policy.env_id
+                ):
+                    raise PermissionError(
+                        f"MCP 策略已锁定环境 `{policy.env_id}`，禁止使用 `{profile.env_id}`"
+                    )
+                cfg = resolve_legacy_config_for_service(
+                    service_id or "im",
+                    proto_id,
+                    env_id=profile.env_id,
+                    scope=scope,
+                )
+                return self._client_factory(cfg), None
+
+        return self._resolve_cloud_client(policy, env_id=env_id), None
+
     @staticmethod
     def _record_invoke_audit(
         *,
@@ -178,12 +284,41 @@ class CloudMcpGateway:
                     "configured_services": configured,
                 }
             )
+
+        def _is_env_selectable(eid: str) -> bool:
+            if not eid:
+                return False
+            if allowed_set:
+                return eid in allowed_set
+            if policy.env_id:
+                return eid == policy.env_id
+            return True
+
+        unified_envs = UnifiedCredentialVault().list_all_environments(
+            scope=runtime_auth_scope.get()
+        )
+        service_environments = [
+            {
+                **se,
+                "selectable": _is_env_selectable(str(se.get("env_id") or "")),
+            }
+            for se in unified_envs.get("service_environments") or []
+        ]
+        provider_profiles = [
+            {
+                **pp,
+                "selectable": _is_env_selectable(str(pp.get("profile_id") or "")),
+            }
+            for pp in unified_envs.get("provider_profiles") or []
+        ]
         return {
             "ok": True,
             "active_env_id": active_id,
             "policy_default_env_id": policy.env_id,
             "allowed_env_ids": list(policy.allowed_env_ids),
             "environments": items,
+            "service_environments": service_environments,
+            "provider_profiles": provider_profiles,
         }
 
     def policy_snapshot(self) -> dict[str, Any]:
@@ -400,10 +535,14 @@ class CloudMcpGateway:
 
         built_payload = api_meta.build_payload(raw_payload)
         try:
-            client = self._resolve_cloud_client(policy, env_id=env_id)
+            client, exec_ctx = self._resolve_execution_for_api(
+                policy, api_meta, env_id=env_id
+            )
         except (PermissionError, RuntimeError, ValueError) as exc:
             return {"ok": False, "blocked": True, "error": str(exc)}
-        preview = redact_cloud_preview(client.generate_preview(api_meta, built_payload))
+        cm = exec_ctx.activate() if exec_ctx is not None else nullcontext()
+        with cm:
+            preview = redact_cloud_preview(client.generate_preview(api_meta, built_payload))
         decision = evaluate_api_access(
             policy, target, api_meta, service=service, confirm_high_risk=False
         )
@@ -529,7 +668,9 @@ class CloudMcpGateway:
             }
 
         try:
-            client = self._resolve_cloud_client(policy, env_id=env_id)
+            client, exec_ctx = self._resolve_execution_for_api(
+                policy, api_meta, env_id=env_id
+            )
         except (PermissionError, RuntimeError, ValueError) as exc:
             self._record_invoke_audit(
                 policy=policy,
@@ -545,45 +686,47 @@ class CloudMcpGateway:
             return {"ok": False, "blocked": True, "error": str(exc)}
 
         try:
-            if api_meta is not None:
-                built_payload = api_meta.build_payload(raw_payload)
-                result = client.invoke_api(api_meta, built_payload)
-                out = {
-                    "ok": True,
-                    "api_id": api_meta.api_id,
-                    "service": getattr(api_meta, "service_type", service or "im"),
-                    "access_level": decision.access_level,
-                    "result": result,
-                }
-            else:
-                api3_resolved = infer_api3_service_from_target(target, service)
-                if api3_resolved is not None:
-                    svc_desc, api3_action = api3_resolved
-                    if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", api3_action):
-                        return {"ok": False, "error": f"非法的 {svc_desc.short_name} Action 名称"}
-                    result = client.tc3_client.invoke(
-                        service=svc_desc.id,
-                        action=api3_action,
-                        version=svc_desc.default_version,
-                        payload=raw_payload,
-                    )
+            cm = exec_ctx.activate() if exec_ctx is not None else nullcontext()
+            with cm:
+                if api_meta is not None:
+                    built_payload = api_meta.build_payload(raw_payload)
+                    result = client.invoke_api(api_meta, built_payload)
                     out = {
                         "ok": True,
-                        "api_id": target,
-                        "service": svc_desc.id,
+                        "api_id": api_meta.api_id,
+                        "service": getattr(api_meta, "service_type", service or "im"),
                         "access_level": decision.access_level,
                         "result": result,
                     }
                 else:
-                    svc_path, cmd_path = validate_tim_path("", target)
-                    result = client.tim_client.invoke(svc_path, cmd_path, raw_payload)
-                    out = {
-                        "ok": True,
-                        "api_id": f"{svc_path}/{cmd_path}",
-                        "service": "im",
-                        "access_level": decision.access_level,
-                        "result": result,
-                    }
+                    api3_resolved = infer_api3_service_from_target(target, service)
+                    if api3_resolved is not None:
+                        svc_desc, api3_action = api3_resolved
+                        if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", api3_action):
+                            return {"ok": False, "error": f"非法的 {svc_desc.short_name} Action 名称"}
+                        result = client.tc3_client.invoke(
+                            service=svc_desc.id,
+                            action=api3_action,
+                            version=svc_desc.default_version,
+                            payload=raw_payload,
+                        )
+                        out = {
+                            "ok": True,
+                            "api_id": target,
+                            "service": svc_desc.id,
+                            "access_level": decision.access_level,
+                            "result": result,
+                        }
+                    else:
+                        svc_path, cmd_path = validate_tim_path("", target)
+                        result = client.tim_client.invoke(svc_path, cmd_path, raw_payload)
+                        out = {
+                            "ok": True,
+                            "api_id": f"{svc_path}/{cmd_path}",
+                            "service": "im",
+                            "access_level": decision.access_level,
+                            "result": result,
+                        }
         except Exception as exc:
             self._record_invoke_audit(
                 policy=policy,

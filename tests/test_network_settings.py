@@ -317,7 +317,7 @@ def test_http_deployment_permission_cas_and_tenant_settings(tmp_path, monkeypatc
 @pytest.mark.asyncio
 async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, monkeypatch):
     from core.agent.web_policy import WebAccessError, public_address
-    from core.openapi_client import build_openapi_network_policy
+    from core.protocols.transport import build_guarded_network_policy
 
     # 1. Defaults to False, persists via database, and respects file > env precedence.
     assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is False
@@ -379,7 +379,7 @@ async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, mo
             fake_ip_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", blocked_ip)
 
     # 4. OpenAPI network policy inherits allow_proxy_fake_ip from deployment store; web public_address obeys flag.
-    openapi_policy = build_openapi_network_policy(db_path=store.path)
+    openapi_policy = build_guarded_network_policy(db_path=store.path)
     assert openapi_policy.allow_proxy_fake_ip is True
     openapi_policy.check_resolved("https://petstore3.swagger.io/api/v3/openapi.json", "198.18.3.29")
 

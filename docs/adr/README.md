@@ -10,6 +10,7 @@
 | [0002](0002-tc-studio-namespace-compatibility.md) | TC Studio 运行命名空间收口 | Completed | 2026-12-06 |
 | [0003](0003-mcp-automatic-package-builds.md) | MCP 包自动准备与个人使用分层 | Accepted（标准公开 npm / wheel-only PyPI 已实现） | 2026-11-15 |
 | [0004](0004-script-skills-and-skill-packages.md) | 脚本技能、技能包与 MCP 的独立契约 | Accepted（已实现，本地验收通过） | 2026-11-17 |
+| [0005](0005-multi-protocol-platform-architecture.md) | 面向多云与多协议并存的平台统一架构重构 | Completed（Phase 1-4 已全部完成并通过前后端整体验证） | 2026-12-18 |
 
 ## 状态说明
 

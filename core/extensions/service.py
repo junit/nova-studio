@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from core.db_backend import DbIntegrityError
 from core.runtime_context import AuthScope
 from .bundles import BundleStore, inspect_zip
 from .config import McpConfig, PERSONAL_CLIENT_FIELDS
@@ -123,7 +124,7 @@ class ExtensionService:
                         "UPDATE extension_assets SET name=?,config_json=?,enabled=?,version=version+1,updated_at=? WHERE id=?",
                         (name.strip(), encode(checked), int(enabled), time.time(), asset_id),
                     )
-                except sqlite3.IntegrityError:
+                except (sqlite3.IntegrityError, DbIntegrityError):
                     raise ExtensionConflict("当前作用域已有同名扩展") from None
                 if changed:
                     connection.execute("DELETE FROM extension_secrets WHERE asset_id=?", (asset_id,))

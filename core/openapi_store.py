@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import sqlite3
@@ -882,6 +883,104 @@ class OpenApiServiceStore:
         finally:
             connection.close()
 
+    def append_endpoints(
+        self,
+        service_id: str,
+        new_endpoints: list[dict[str, Any]],
+        *,
+        scope: AuthScope | None = None,
+    ) -> dict[str, Any]:
+        """Merge or append endpoints into an existing OpenAPI service catalog without altering auth."""
+        if not new_endpoints:
+            raise ValueError("请至少提供 1 个要追加的接口")
+        t_scope = self._tenant_scope(scope)
+        clean_id = str(service_id or "").strip().lower()
+        now = time.time()
+        connection = _ensure_openapi_schema(self.db_path)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM openapi_services WHERE issuer=? AND tenant_id=? AND service_id=?",
+                (t_scope.issuer, t_scope.tenant_id, clean_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"OpenAPI 服务 '{service_id}' 不存在")
+
+            existing_catalog = json.loads(str(row["catalog_json"] or "[]"))
+            if not isinstance(existing_catalog, list):
+                existing_catalog = []
+            risk_overrides = json.loads(str(row["risk_overrides_json"] or "{}"))
+            if not isinstance(risk_overrides, dict):
+                risk_overrides = {}
+
+            merged_list: list[dict[str, Any]] = [
+                dict(item) for item in existing_catalog if isinstance(item, dict)
+            ]
+            index_by_id: dict[str, int] = {
+                str(item.get("api_id") or ""): idx
+                for idx, item in enumerate(merged_list)
+                if str(item.get("api_id") or "")
+            }
+
+            for raw_ep in new_endpoints:
+                if not isinstance(raw_ep, dict):
+                    continue
+                ep = dict(raw_ep)
+                aid = str(ep.get("api_id") or "").strip()
+                if not aid:
+                    continue
+                if aid in risk_overrides:
+                    override = str(risk_overrides[aid]).lower()
+                    ep["risk_level"] = override
+                    ep["is_destructive"] = override in {"high", "high_risk", "destructive"}
+                    ep["access_level"] = "high_risk" if ep["is_destructive"] else ("read" if str(ep.get("http_method") or "").upper() == "GET" else "write")
+                if aid in index_by_id:
+                    merged_list[index_by_id[aid]] = ep
+                else:
+                    index_by_id[aid] = len(merged_list)
+                    merged_list.append(ep)
+
+            high_risk_count = sum(
+                1
+                for item in merged_list
+                if item.get("is_destructive") is True
+                or str(item.get("risk_level") or "").lower() in {"high", "high_risk", "destructive"}
+                or str(item.get("access_level") or "").lower() == "high_risk"
+            )
+            next_hash = hashlib.sha256(
+                json.dumps(merged_list, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+
+            connection.execute(
+                """
+                UPDATE openapi_services
+                SET spec_hash=?, catalog_json=?, api_count=?, high_risk_count=?, updated_at=?
+                WHERE issuer=? AND tenant_id=? AND service_id=?
+                """,
+                (
+                    next_hash,
+                    json.dumps(merged_list, ensure_ascii=False),
+                    len(merged_list),
+                    high_risk_count,
+                    now,
+                    t_scope.issuer,
+                    t_scope.tenant_id,
+                    clean_id,
+                ),
+            )
+            updated = connection.execute(
+                "SELECT * FROM openapi_services WHERE issuer=? AND tenant_id=? AND service_id=?",
+                (t_scope.issuer, t_scope.tenant_id, clean_id),
+            ).fetchone()
+            self._commit(connection)
+            assert updated is not None
+            return self._row_to_dict(updated, t_scope, include_secrets=False, include_catalog=True)
+        except BaseException:
+            self._rollback(connection)
+            raise
+        finally:
+            connection.close()
+
     def update_service_metadata(
         self,
         service_id: str,
@@ -1249,6 +1348,91 @@ class OpenApiServiceStore:
                 raise ValueError(f"接口 '{api_id}' 不属于服务 '{service_id}'")
 
             overrides[clean_api] = access_level
+            high_risk_count = sum(
+                1
+                for item in catalog
+                if item.get("is_destructive") is True
+                or str(item.get("risk_level") or "").lower() in {"high", "high_risk", "destructive"}
+                or str(item.get("access_level") or "").lower() == "high_risk"
+            )
+            connection.execute(
+                """
+                UPDATE openapi_services
+                SET catalog_json=?, risk_overrides_json=?, high_risk_count=?, updated_at=?
+                WHERE issuer=? AND tenant_id=? AND service_id=?
+                """,
+                (
+                    json.dumps(catalog, ensure_ascii=False),
+                    json.dumps(overrides, ensure_ascii=False),
+                    high_risk_count,
+                    now,
+                    t_scope.issuer,
+                    t_scope.tenant_id,
+                    clean_service,
+                ),
+            )
+            updated = connection.execute(
+                "SELECT * FROM openapi_services WHERE issuer=? AND tenant_id=? AND service_id=?",
+                (t_scope.issuer, t_scope.tenant_id, clean_service),
+            ).fetchone()
+            self._commit(connection)
+            assert updated is not None
+            return self._row_to_dict(updated, t_scope, include_secrets=False, include_catalog=True)
+        except BaseException:
+            self._rollback(connection)
+            raise
+        finally:
+            connection.close()
+
+    def update_risk_overrides_batch(
+        self,
+        service_id: str,
+        api_ids: list[str],
+        access_level: Literal["read", "write", "high_risk"],
+        *,
+        scope: AuthScope | None = None,
+    ) -> dict[str, Any]:
+        if access_level not in {"read", "write", "high_risk"}:
+            raise ValueError("access_level 必须是 'read', 'write' 或 'high_risk'")
+        clean_ids = {str(aid or "").strip() for aid in (api_ids or []) if str(aid or "").strip()}
+        if not clean_ids:
+            raise ValueError("请至少选择一个接口进行批量风控更新")
+        t_scope = self._tenant_scope(scope)
+        clean_service = str(service_id or "").strip().lower()
+        now = time.time()
+        connection = _ensure_openapi_schema(self.db_path)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM openapi_services WHERE issuer=? AND tenant_id=? AND service_id=?",
+                (t_scope.issuer, t_scope.tenant_id, clean_service),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"OpenAPI 服务 '{service_id}' 不存在")
+
+            catalog = json.loads(row["catalog_json"] or "[]")
+            overrides = json.loads(row["risk_overrides_json"] or "{}")
+            matched_ids: set[str] = set()
+            for item in catalog:
+                aid = str(item.get("api_id") or "")
+                if aid not in clean_ids:
+                    continue
+                matched_ids.add(aid)
+                item["access_level"] = access_level
+                if access_level == "high_risk":
+                    item["risk_level"] = "high"
+                    item["is_destructive"] = True
+                elif access_level == "write":
+                    item["risk_level"] = "medium"
+                    item["is_destructive"] = False
+                else:
+                    item["risk_level"] = "low"
+                    item["is_destructive"] = False
+                overrides[aid] = access_level
+
+            if not matched_ids:
+                raise ValueError(f"所选接口均不属于服务 '{service_id}'")
+
             high_risk_count = sum(
                 1
                 for item in catalog

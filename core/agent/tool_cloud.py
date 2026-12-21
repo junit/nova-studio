@@ -56,6 +56,16 @@ def _build_target_summary(
     seen_keys: set[str] = set()
     summary: list[str] = []
 
+    custom_summary_fields = getattr(api_meta, "summary_fields", None) if api_meta is not None else None
+    if isinstance(custom_summary_fields, (list, tuple)):
+        for pair in custom_summary_fields:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            key, label = str(pair[0] or "").strip(), str(pair[1] or "").strip()
+            if key and key in payload and key not in seen_keys and payload[key] not in (None, ""):
+                seen_keys.add(key)
+                summary.append(_format_summary_value(label or key, payload[key]))
+
     descriptors = (
         [get_service_descriptor(service_type)]
         if service_type
@@ -273,24 +283,25 @@ class CloudCallTool(Tool):
             )
             bound_client = _get_tool_dep(self, "cloud_client")
             locked_env_id = ""
-            if getattr(api_meta, "protocol", "") == "openapi":
-                with suppress(Exception):
-                    from ..openapi_store import OpenApiServiceStore
+            from ..protocols import UnifiedCredentialVault, protocol_id_for_api
 
+            proto_id = protocol_id_for_api(api_meta) if api_meta is not None else "tc_im_v4"
+            if proto_id not in {"tc_im_v4", "tc_api3"}:
+                with suppress(Exception):
                     pinned_map = runtime_openapi_env_pins.get() or {}
-                    oa_rec = OpenApiServiceStore().get_service_environment_runtime(
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
                         resolved_service,
+                        proto_id,
                         env_id=pinned_map.get(resolved_service.lower()),
                         scope=runtime_auth_scope.get(),
                         include_secrets=False,
                     )
-                    if oa_rec is not None:
-                        locked_env_id = str(oa_rec.get("env_id") or oa_rec.get("active_env_id") or "")
-                        env_tag = str(oa_rec.get("env_tag") or oa_rec.get("active_env_tag") or "").strip()
-                        env_name = str(oa_rec.get("env_name") or oa_rec.get("active_env_name") or "").strip()
-                        if env_tag or env_name:
-                            label = f"[{env_tag}] {env_name}".strip() if env_tag else env_name
-                            target_desc = [f"目标环境: {label}", *target_desc]
+                    locked_env_id = str(profile.env_id or "")
+                    env_tag = str(profile.env_tag or "").strip()
+                    env_name = str(profile.env_name or "").strip()
+                    if env_tag or env_name:
+                        label = f"[{env_tag}] {env_name}".strip() if env_tag else env_name
+                        target_desc = [f"目标环境: {label}", *target_desc]
             elif bound_client is not None and isinstance(getattr(bound_client, "config", None), dict):
                 locked_env_id = str(
                     bound_client.config.get("active_env_id")
@@ -299,9 +310,24 @@ class CloudCallTool(Tool):
                 )
             else:
                 with suppress(Exception):
-                    from ..config import load_config
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
+                        resolved_service,
+                        proto_id,
+                        env_id=None,
+                        scope=runtime_auth_scope.get(),
+                        include_secrets=False,
+                    )
+                    locked_env_id = str(profile.env_id or "")
+                    env_tag = str(profile.env_tag or "").strip()
+                    env_name = str(profile.env_name or "").strip()
+                    if env_tag or env_name:
+                        label = f"[{env_tag}] {env_name}".strip() if env_tag else env_name
+                        target_desc = [f"目标环境: {label}", *target_desc]
+                if not locked_env_id:
+                    with suppress(Exception):
+                        from ..config import load_config
 
-                    locked_env_id = str(load_config().get("active_env_id") or "")
+                        locked_env_id = str(load_config().get("active_env_id") or "")
 
             summary_str = "，".join(target_desc) if target_desc else "未指定具体目标标识"
 

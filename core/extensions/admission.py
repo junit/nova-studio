@@ -69,8 +69,11 @@ class McpAdmission:
     @staticmethod
     def _purge(sql, now):
         sql.execute(
-            "DELETE FROM extension_leases WHERE rowid IN (SELECT rowid FROM extension_leases "
-            "WHERE purpose IN ('mcp-wait','mcp-call') AND expires_at<=? ORDER BY expires_at LIMIT 128)", (now,),
+            "DELETE FROM extension_leases "
+            "WHERE (issuer, tenant_id, owner_subject, resource, purpose) IN ("
+            "SELECT issuer, tenant_id, owner_subject, resource, purpose FROM extension_leases "
+            "WHERE purpose IN ('mcp-wait','mcp-call') AND expires_at<=? ORDER BY expires_at LIMIT 128)",
+            (now,),
         )
 
     def _health(self, sql, scope, asset, *, create):
@@ -156,11 +159,14 @@ class McpAdmission:
             # waiter would incorrectly consume the last queue slot while its
             # owner is on the way to claim an otherwise free active slot.
             generation = self._grant_health(sql, scope, asset, ticket, health, now) if immediate else None
+            next_seq = int(
+                sql.execute("SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM extension_leases").fetchone()[0]
+            )
             sql.execute(
-                "INSERT INTO extension_leases(issuer,tenant_id,owner_subject,resource,purpose,lease_id,generation,expires_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO extension_leases(issuer,tenant_id,owner_subject,resource,purpose,lease_id,generation,expires_at,queue_seq) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (*scope_values(scope), ticket.resource, "mcp-call" if immediate else "mcp-wait", ticket.token,
-                 generation or 0, now + min(ACTIVE_TTL, ticket.duration) if immediate else ticket.deadline),
+                 generation or 0, now + min(ACTIVE_TTL, ticket.duration) if immediate else ticket.deadline, next_seq),
             )
         return Ticket(ticket.resource, ticket.token, ticket.deadline, ticket.duration, remote, generation, now + ticket.duration if immediate else 0)
 
@@ -173,7 +179,7 @@ class McpAdmission:
             now = time.time()
             self._current(sql, scope, asset)
             row = sql.execute(
-                "SELECT rowid,* FROM extension_leases WHERE issuer=? AND tenant_id=? AND owner_subject=? AND resource=? "
+                "SELECT * FROM extension_leases WHERE issuer=? AND tenant_id=? AND owner_subject=? AND resource=? "
                 "AND purpose='mcp-wait' AND lease_id=?", (*identity, ticket.resource, ticket.token),
             ).fetchone()
             if not row or row["expires_at"] <= now:
@@ -187,8 +193,8 @@ class McpAdmission:
             prefix = self._prefix(asset["id"])
             older = sql.execute(
                 "SELECT 1 FROM extension_leases WHERE issuer=? AND tenant_id=? AND owner_subject=? AND purpose='mcp-wait' "
-                "AND expires_at>? AND rowid<? AND substr(resource,1,?)=? LIMIT 1",
-                (*identity, now, row["rowid"], len(prefix), prefix),
+                "AND expires_at>? AND (queue_seq < ? OR (queue_seq = ? AND resource < ?)) AND substr(resource,1,?)=? LIMIT 1",
+                (*identity, now, row["queue_seq"], row["queue_seq"], row["resource"], len(prefix), prefix),
             ).fetchone()
             if total >= GLOBAL_ACTIVE or personal >= PERSONAL_ACTIVE or own >= config.max_concurrency or older:
                 if now >= ticket.deadline:
@@ -196,8 +202,15 @@ class McpAdmission:
                 return None
             generation = self._grant_health(sql, scope, asset, ticket, health, now)
             sql.execute(
-                "UPDATE extension_leases SET purpose='mcp-call',generation=?,expires_at=? WHERE rowid=? AND lease_id=?",
-                (generation, now + min(ACTIVE_TTL, ticket.duration), row["rowid"], ticket.token),
+                "UPDATE extension_leases SET purpose='mcp-call',generation=?,expires_at=? "
+                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND resource=? AND purpose='mcp-wait' AND lease_id=?",
+                (
+                    generation,
+                    now + min(ACTIVE_TTL, ticket.duration),
+                    *identity,
+                    ticket.resource,
+                    ticket.token,
+                ),
             )
         # Publish local ownership only after the transaction has committed.
         ticket.generation = generation

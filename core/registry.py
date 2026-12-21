@@ -25,9 +25,22 @@ class DynamicTimApi(BaseTimApi):
         self.api_id = data.get("api_id", "")
         self.service_type = data.get("service_type", "im")
         self.protocol = data.get("protocol", "")
+        self.style = data.get("style", "")
         self.http_method = data.get("http_method", "")
         self.path_template = data.get("path_template", "")
         self.param_locations = dict(data.get("param_locations") or {})
+        self.request_content_type = data.get("request_content_type", "")
+        self.request_body_mode = data.get("request_body_mode", "")
+        self.request_body_schema_type = data.get("request_body_schema_type", "")
+        self.request_body_sample = data.get("request_body_sample")
+        self.request_body_item_schema = data.get("request_body_item_schema")
+        self.request_body_additional_properties = data.get("request_body_additional_properties")
+        self.request_body_variants = list(data.get("request_body_variants") or []) if isinstance(data.get("request_body_variants"), list) else None
+        self.request_body_discriminator = dict(data.get("request_body_discriminator") or {}) if isinstance(data.get("request_body_discriminator"), dict) else None
+        self.request_media_types = list(data.get("request_media_types") or [])
+        self.response_media_types = list(data.get("response_media_types") or [])
+        self.response_specs = list(data.get("response_specs") or [])
+        self.security_requirements = list(data.get("security_requirements") or [])
         self.access_level = data.get("access_level")
         self.doc_id = data.get("doc_id", 0)
         self.name = data.get("name", "")
@@ -44,6 +57,12 @@ class DynamicTimApi(BaseTimApi):
         self.description = data.get("description", "")
         self.risk_level = data.get("risk_level")
         self.is_destructive = data.get("is_destructive")
+        self.rpc_profile = dict(data.get("rpc_profile") or {}) if isinstance(data.get("rpc_profile"), dict) else {}
+        self.summary_fields = tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in (data.get("summary_fields") or [])
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2 and str(pair[0]).strip()
+        )
         self.sample_payload = data.get("sample_payload", {})
         self.fields = [
             Field(
@@ -57,7 +76,20 @@ class DynamicTimApi(BaseTimApi):
                 aliases=f.get("aliases", []),
                 struct_name=f.get("struct_name"),
                 sub_fields=f.get("sub_fields"),
-                item_schema=f.get("item_schema")
+                item_schema=f.get("item_schema"),
+                enum=f.get("enum"),
+                format=f.get("format", ""),
+                location=f.get("location", ""),
+                style=f.get("style", ""),
+                explode=f.get("explode"),
+                nullable=bool(f.get("nullable", False)),
+                read_only=bool(f.get("read_only", False)),
+                write_only=bool(f.get("write_only", False)),
+                deprecated=bool(f.get("deprecated", False)),
+                additional_properties=f.get("additional_properties"),
+                constraints=f.get("constraints"),
+                variants=f.get("variants"),
+                discriminator=f.get("discriminator"),
             )
             for f in data.get("fields", [])
         ]
@@ -71,6 +103,10 @@ class ApiRegistry:
         self._lock = threading.RLock()
         self._catalog_signature: tuple[tuple[str, int, int], ...] = ()
         self._openapi_cache: dict[
+            tuple[str, str, str],
+            tuple[tuple[str, str, str, int, float], dict[str, BaseTimApi], list[BaseTimApi], list[dict]],
+        ] = {}
+        self._protocol_catalog_cache: dict[
             tuple[str, str, str],
             tuple[tuple[str, str, str, int, float], dict[str, BaseTimApi], list[BaseTimApi], list[dict]],
         ] = {}
@@ -349,6 +385,7 @@ class ApiRegistry:
                     "environments": svc.get("environments") or [],
                 }
             )
+            active_base_url = str(svc.get("base_url") or "").strip()
             for item in catalog:
                 if not isinstance(item, dict):
                     continue
@@ -357,6 +394,7 @@ class ApiRegistry:
                     "service_type": sid,
                     "service_name": sid,
                     "protocol": "openapi",
+                    "endpoint": active_base_url or item.get("endpoint", ""),
                 }
                 inst = DynamicTimApi(enriched)
                 ordered.append(inst)
@@ -372,22 +410,230 @@ class ApiRegistry:
             self._openapi_cache[cache_key] = (stamp, lookup, ordered, service_defs)
         return lookup, ordered, service_defs
 
-    def get_api(self, api_id: str) -> Optional[BaseTimApi]:
+    def _protocol_catalog_overlay(self) -> tuple[dict[str, BaseTimApi], list[BaseTimApi], list[dict]]:
+        """Load tenant-scoped imported protocol catalog services (e.g. Alibaba Cloud) without leakage."""
+        try:
+            from core.protocols.catalogs import ProtocolCatalogStore
+            from core.runtime_context import runtime_auth_scope
+
+            scope = runtime_auth_scope.get()
+            store = ProtocolCatalogStore()
+            stamp = store.scope_version_stamp(scope)
+        except Exception:
+            return {}, [], []
+
+        try:
+            from core.protocols.vault import UnifiedCredentialVault
+
+            vault = UnifiedCredentialVault()
+            vault_stamp: tuple = vault.service_env_version_stamp(scope)
+        except Exception:
+            vault = None
+            vault_stamp = ()
+
+        combined_stamp = (stamp, vault_stamp)
+        cache_key = (stamp[0], stamp[1], stamp[2])
+        with self._lock:
+            cached = self._protocol_catalog_cache.get(cache_key)
+            if cached is not None and cached[0] == combined_stamp:
+                return cached[1], cached[2], cached[3]
+
+        rows = store.list_services(scope, include_catalog=True)
+        envs_by_service: dict[str, list[dict]] = {}
+        if vault is not None:
+            try:
+                all_vault_envs = vault.list_service_environments(scope=scope, include_secrets=False)
+                for env in all_vault_envs:
+                    env_sid = str(env.get("service_id") or "").strip().lower()
+                    if env_sid:
+                        envs_by_service.setdefault(env_sid, []).append(env)
+            except Exception:
+                envs_by_service = {}
+        lookup: dict[str, BaseTimApi] = {}
+        ordered: list[BaseTimApi] = []
+        service_defs: list[dict] = []
+
+        def _bind_local(key: Optional[str], inst: BaseTimApi) -> None:
+            if not key:
+                return
+            s = str(key).strip()
+            if not s:
+                return
+            lookup[s] = inst
+            lookup[s.lower()] = inst
+
+        for svc in rows:
+            sid = str(svc.get("service_id") or "").strip().lower()
+            proto_id = str(svc.get("protocol_id") or "aliyun_acs3").strip().lower()
+            provider = str(svc.get("provider") or "").strip().lower()
+            catalog = svc.get("catalog") or []
+            if not sid:
+                continue
+            env_summaries = [
+                {
+                    "id": str(e.get("env_id") or "default"),
+                    "name": str(e.get("name") or "默认环境"),
+                    "tag": str(e.get("tag") or "PROD"),
+                    "base_url": str(e.get("endpoint") or ""),
+                    "auth_type": str(e.get("auth_scheme") or "none"),
+                    "auth_config": e.get("auth_config") if isinstance(e.get("auth_config"), dict) else {},
+                    "has_credentials": bool(e.get("has_credentials")),
+                    "is_active": bool(e.get("is_active")),
+                }
+                for e in envs_by_service.get(sid, [])
+            ]
+            active_env = next(
+                (e for e in env_summaries if e["is_active"]),
+                env_summaries[0] if env_summaries else None,
+            )
+            active_base_url = (
+                str(active_env["base_url"]).strip()
+                if active_env and active_env.get("base_url")
+                else str(svc.get("endpoint") or "").strip()
+            )
+            badge_color = (
+                "purple"
+                if proto_id == "custom_http_rpc"
+                else ("amber" if provider == "alibaba_cloud" else "blue")
+            )
+            icon_name = "globe" if proto_id == "custom_http_rpc" else "cloud"
+            service_defs.append(
+                {
+                    "id": sid,
+                    "name": svc.get("name") or sid.upper(),
+                    "short_name": svc.get("short_name") or sid.upper(),
+                    "tag": sid.upper()[:10],
+                    "description": svc.get("description") or f"{svc.get('name')} ({proto_id})",
+                    "protocol": proto_id,
+                    "protocol_id": proto_id,
+                    "provider": provider,
+                    "default_version": svc.get("default_version") or "",
+                    "doc_url": svc.get("doc_url") or "",
+                    "icon_name": icon_name,
+                    "badge_color": badge_color,
+                    "api_count": len(catalog),
+                    "business_group": str(svc.get("business_group") or ""),
+                    "tags": svc.get("tags") if isinstance(svc.get("tags"), list) else [],
+                    "summary_fields": svc.get("summary_fields") if isinstance(svc.get("summary_fields"), list) else [],
+                    "base_url": active_base_url,
+                    "active_env_id": active_env["id"] if active_env else "default",
+                    "active_env_name": active_env["name"] if active_env else "默认环境",
+                    "active_env_tag": active_env["tag"] if active_env else "PROD",
+                    "environments": env_summaries,
+                }
+            )
+            for item in catalog:
+                if not isinstance(item, dict):
+                    continue
+                enriched = {
+                    **item,
+                    "service_type": sid,
+                    "protocol": proto_id,
+                    "endpoint": active_base_url or item.get("endpoint", ""),
+                }
+                inst = DynamicTimApi(enriched)
+                ordered.append(inst)
+                _bind_local(inst.api_id, inst)
+                _bind_local(inst.command, inst)
+                _bind_local(inst.action, inst)
+                _bind_local(inst.name, inst)
+                if inst.command:
+                    _bind_local(f"{sid}/{inst.command}", inst)
+                    _bind_local(f"{sid}_{inst.command}", inst)
+
+        with self._lock:
+            self._protocol_catalog_cache[cache_key] = (combined_stamp, lookup, ordered, service_defs)
+        return lookup, ordered, service_defs
+
+    def get_api(
+        self,
+        api_id: str,
+        service_type: Optional[str] = None,
+    ) -> Optional[BaseTimApi]:
         self.discover()
         if not api_id:
             return None
         clean = str(api_id).strip()
         with self._lock:
             apis = self._apis
-        oa_lookup, _, oa_services = self._openapi_overlay()
+        oa_lookup, oa_ordered, oa_services = self._openapi_overlay()
         oa_service_ids = {str(s["id"]).lower() for s in oa_services}
+        cat_lookup, cat_ordered, cat_services = self._protocol_catalog_overlay()
+        cat_service_ids = {str(s["id"]).lower() for s in cat_services}
         lower_clean = clean.lower()
-        # Prefer explicit service-qualified OpenAPI matches when targeting an OpenAPI service
+
+        if service_type is not None:
+            svc_norm = str(service_type).strip().lower()
+            if not svc_norm:
+                return None
+
+            def _matches_svc(candidate: Optional[BaseTimApi]) -> bool:
+                return (
+                    candidate is not None
+                    and str(getattr(candidate, "service_type", "") or "").strip().lower() == svc_norm
+                )
+
+            candidate_keys = [
+                f"{svc_norm}_{clean}",
+                f"{svc_norm}_{lower_clean}",
+                f"{svc_norm}/{clean}",
+                f"{svc_norm}/{lower_clean}",
+                clean,
+                lower_clean,
+            ]
+            if svc_norm in oa_service_ids:
+                for ck in candidate_keys:
+                    found = oa_lookup.get(ck)
+                    if _matches_svc(found):
+                        return found
+                for api in oa_ordered:
+                    if not _matches_svc(api):
+                        continue
+                    for attr in ("api_id", "command", "action", "full_command"):
+                        val = str(getattr(api, attr, "") or "").strip().lower()
+                        if val and val == lower_clean:
+                            return api
+                return None
+
+            if svc_norm in cat_service_ids:
+                for ck in candidate_keys:
+                    found = cat_lookup.get(ck)
+                    if _matches_svc(found):
+                        return found
+                for api in cat_ordered:
+                    if not _matches_svc(api):
+                        continue
+                    for attr in ("api_id", "command", "action", "full_command"):
+                        val = str(getattr(api, attr, "") or "").strip().lower()
+                        if val and val == lower_clean:
+                            return api
+                return None
+
+            for ck in candidate_keys:
+                found = apis.get(ck)
+                if _matches_svc(found):
+                    return found
+            for api in self.iter_apis(service_type=svc_norm):
+                for attr in ("api_id", "command", "action", "full_command"):
+                    val = str(getattr(api, attr, "") or "").strip().lower()
+                    if val and val == lower_clean:
+                        return api
+            return None
+
+        # Prefer explicit service-qualified OpenAPI or dynamic protocol catalog matches
         if any(
             lower_clean.startswith(f"{sid}_") or lower_clean.startswith(f"{sid}/")
             for sid in oa_service_ids
         ):
             found = oa_lookup.get(clean) or oa_lookup.get(lower_clean)
+            if found:
+                return found
+
+        if any(
+            lower_clean.startswith(f"{sid}_") or lower_clean.startswith(f"{sid}/")
+            for sid in cat_service_ids
+        ):
+            found = cat_lookup.get(clean) or cat_lookup.get(lower_clean)
             if found:
                 return found
 
@@ -402,15 +648,21 @@ class ApiRegistry:
             found = apis.get(f"v4/{clean}") or apis.get(f"v4/{clean}".lower())
             if found:
                 return found
-        return oa_lookup.get(clean) or oa_lookup.get(lower_clean)
+        return (
+            oa_lookup.get(clean)
+            or oa_lookup.get(lower_clean)
+            or cat_lookup.get(clean)
+            or cat_lookup.get(lower_clean)
+        )
 
     def iter_apis(self, service_type: Optional[str] = None) -> List[BaseTimApi]:
-        """Return ordered API instances for built-in services plus caller tenant's OpenAPI services."""
+        """Return ordered API instances for built-in services plus caller tenant's dynamic services."""
         self.discover()
         with self._lock:
             ordered = list(self._ordered_apis)
         _, oa_ordered, _ = self._openapi_overlay()
-        combined = ordered + oa_ordered
+        _, cat_ordered, _ = self._protocol_catalog_overlay()
+        combined = ordered + oa_ordered + cat_ordered
         if service_type:
             target = str(service_type).strip().lower()
             return [
@@ -424,7 +676,7 @@ class ApiRegistry:
         return [api.to_metadata() for api in self.iter_apis(service_type=service_type)]
 
     def list_services(self) -> List[dict]:
-        """统计并返回已注册的腾讯云产品服务列表（含 IM、云直播、OpenAPI 内部服务及任意未来扩展服务）"""
+        """统计并返回已注册的腾讯云产品服务列表（含 IM、云直播、OpenAPI、阿里云及任意未来扩展服务）"""
         self.discover()
         with self._lock:
             ordered = list(self._ordered_apis)
@@ -446,6 +698,98 @@ class ApiRegistry:
 
         _, _, oa_services = self._openapi_overlay()
         service_defs.extend(oa_services)
+        _, _, cat_services = self._protocol_catalog_overlay()
+        service_defs.extend(cat_services)
+
+        from core.protocols.registry import protocol_registry
+
+        _legacy_to_proto_id = {
+            "rest": "tc_im_v4",
+            "api3": "tc_api3",
+            "openapi": "openapi_http",
+        }
+        vault_envs_by_sid: dict[str, list[dict]] = {}
+        vault_ui_meta: dict[str, dict] = {}
+        try:
+            from core.protocols.vault import UnifiedCredentialVault
+            from core.runtime_context import runtime_auth_scope
+
+            _scope = runtime_auth_scope.get()
+            _vault = UnifiedCredentialVault()
+            _vault.ensure_legacy_migrated(_scope)
+            for _ev in _vault.list_service_environments(scope=_scope, include_secrets=False):
+                _esid = str(_ev.get("service_id") or "").strip().lower()
+                if _esid:
+                    vault_envs_by_sid.setdefault(_esid, []).append(_ev)
+            vault_ui_meta = _vault.list_service_ui_metadata(scope=_scope)
+        except Exception:
+            pass
+
+        for svc in service_defs:
+            sid = str(svc.get("id") or "").strip().lower()
+            raw_proto = str(svc.get("protocol") or "api3").strip().lower()
+            proto_id = _legacy_to_proto_id.get(raw_proto, raw_proto)
+            driver = protocol_registry.get(proto_id)
+            is_builtin = raw_proto in {"rest", "api3"}
+            svc["protocol_id"] = proto_id
+            svc["is_builtin"] = is_builtin
+            svc["capabilities"] = driver.capabilities.to_dict() if driver is not None else {}
+            svc["supports_sync"] = proto_id == "openapi_http" and bool(svc.get("doc_url"))
+            svc["supports_custom_endpoints"] = proto_id == "custom_http_rpc"
+            svc["supports_risk_override"] = proto_id in {"openapi_http", "custom_http_rpc", "aliyun_acs3"}
+
+            meta_override = vault_ui_meta.get(sid)
+            if meta_override:
+                if not svc.get("business_group"):
+                    svc["business_group"] = meta_override.get("business_group") or ""
+                if not svc.get("tags"):
+                    svc["tags"] = meta_override.get("tags") or []
+                if not svc.get("summary_fields"):
+                    svc["summary_fields"] = meta_override.get("summary_fields") or []
+            else:
+                svc.setdefault("business_group", "")
+                svc.setdefault("tags", [])
+                svc.setdefault("summary_fields", [])
+
+            if is_builtin:
+                raw_vault_envs = vault_envs_by_sid.get(sid, [])
+                if raw_vault_envs:
+                    env_summaries = [
+                        {
+                            "id": str(e.get("env_id") or "default"),
+                            "name": str(e.get("name") or "默认环境"),
+                            "tag": str(e.get("tag") or "PROD"),
+                            "base_url": str(e.get("endpoint") or ""),
+                            "auth_type": str(e.get("auth_scheme") or "none"),
+                            "auth_config": e.get("auth_config") if isinstance(e.get("auth_config"), dict) else {},
+                            "has_credentials": bool(e.get("has_credentials")),
+                            "is_active": bool(e.get("is_active")),
+                            "region": str(e.get("region") or ""),
+                            "provider_profile_id": str(e.get("provider_profile_id") or ""),
+                        }
+                        for e in raw_vault_envs
+                    ]
+                    active_env = next((e for e in env_summaries if e["is_active"]), env_summaries[0])
+                    svc["environments"] = env_summaries
+                    svc["active_env_id"] = active_env["id"]
+                    svc["active_env_name"] = active_env["name"]
+                    svc["active_env_tag"] = active_env["tag"]
+                    svc["base_url"] = active_env["base_url"] or svc.get("base_url") or ""
+                else:
+                    try:
+                        from core.config import load_config
+
+                        _cfg = load_config()
+                        svc["active_env_id"] = str(_cfg.get("active_env_id") or _cfg.get("id") or "default")
+                        svc["active_env_name"] = str(_cfg.get("name") or "默认环境")
+                        svc["active_env_tag"] = str(_cfg.get("tag") or "DEV")
+                        svc["base_url"] = (
+                            str(_cfg.get("domain") or "console.tim.qq.com")
+                            if sid == "im"
+                            else str(_cfg.get(f"tc_{sid}_endpoint") or _cfg.get("tc_endpoint") or "")
+                        )
+                    except Exception:
+                        pass
 
         return service_defs
 
@@ -466,7 +810,8 @@ class ApiRegistry:
         else:
             services = all_services
             _, oa_ordered, _ = self._openapi_overlay()
-            total_apis = len(self._ordered_apis) + len(oa_ordered)
+            _, cat_ordered, _ = self._protocol_catalog_overlay()
+            total_apis = len(self._ordered_apis) + len(oa_ordered) + len(cat_ordered)
 
         parts = [f"{s.get('name', s.get('id'))} ({s.get('api_count', 0)} 项)" for s in services]
         service_names = [s.get("name", s.get("id")) for s in services]
@@ -501,6 +846,7 @@ class ApiRegistry:
             self._discovered = True
             self._catalog_signature = shadow._catalog_signature
             self._openapi_cache.clear()
+            self._protocol_catalog_cache.clear()
 
 
 registry = ApiRegistry()

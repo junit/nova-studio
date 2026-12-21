@@ -32,6 +32,8 @@ from core.persistence import (
     SqliteBotMetadataStore,
     database_path,
 )
+from core.protocols import UnifiedCredentialVault, reset_unified_vault_schema_cache
+from core.protocols.catalogs import ProtocolCatalogStore, reset_protocol_catalog_schema_cache
 from core.runtime_context import AuthScope
 from scripts.migrate_sqlite_to_postgres import (
     discover_sqlite_tables_in_order,
@@ -291,6 +293,7 @@ def test_quotas_pg_path_generates_plpgsql_triggers():
     assert "LANGUAGE plpgsql" in joined
     assert "EXECUTE FUNCTION quota_extension_assets_owner_fn()" in joined
     assert "octet_length(coalesce(" in joined
+    assert "GREATEST(" in joined
 
 
 def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, monkeypatch):
@@ -347,6 +350,47 @@ def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, m
         catalog=[{"api_id": "orders_list", "name": "List", "command": "list", "access_level": "read"}],
     )
 
+    reset_unified_vault_schema_cache()
+    reset_protocol_catalog_schema_cache()
+    uv = UnifiedCredentialVault(db_path=str(sqlite_file))
+    uv.upsert_provider_profile(
+        profile_id="pg_ali",
+        provider="alibaba_cloud",
+        name="Aliyun PG",
+        auth_scheme="acs3_hmac_sha256",
+        auth_config={"access_key_id": "LTAI_PG"},
+        auth_secrets={"access_key_secret": "pg-secret-ak"},
+        activate=True,
+        scope=scope,
+    )
+    uv.upsert_service_environment(
+        service_id="pg_custom",
+        env_id="default",
+        protocol_id="custom_http_rpc",
+        name="Prod",
+        endpoint="https://custom.pg.internal",
+        auth_scheme="bearer",
+        auth_secrets={"token": "pg-bearer"},
+        activate=True,
+        scope=scope,
+    )
+    pcs = ProtocolCatalogStore(db_path=str(sqlite_file))
+    pcs.upsert_service(
+        service_id="pg_custom",
+        protocol_id="custom_http_rpc",
+        provider="custom",
+        product="pg_custom",
+        name="PG Custom",
+        short_name="PGC",
+        description="Custom PG service",
+        default_version="1.0",
+        endpoint="https://custom.pg.internal",
+        doc_url="",
+        spec_hash="pg1",
+        catalog=[{"api_id": "pg_custom_ping", "name": "Ping", "command": "ping"}],
+        scope=scope,
+    )
+
     # Verify FK topological order puts parents before children
     with sqlite3.connect(str(sqlite_file)) as sconn:
         ordered = discover_sqlite_tables_in_order(sconn)
@@ -395,22 +439,483 @@ def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, m
     assert by_table["rag_chunks"]["target_rows"] == 1
     assert by_table["cloud_environments"]["target_rows"] == 2
     assert by_table["openapi_services"]["target_rows"] == 1
+    assert by_table["protocol_credential_profiles"]["target_rows"] == 1
+    assert by_table["protocol_service_environments"]["target_rows"] == 1
+    assert by_table["protocol_catalog_services"]["target_rows"] == 1
 
 
-def test_optional_live_postgres_roundtrip(tmp_path):
-    """Run live PostgreSQL smoke test when TC_STUDIO_TEST_POSTGRES_URL is supplied."""
+def _prepare_live_pg_env(monkeypatch, tmp_path) -> str:
     dsn = os.environ.get("TC_STUDIO_TEST_POSTGRES_URL", "").strip()
     if not dsn:
-        pytest.skip("TC_STUDIO_TEST_POSTGRES_URL 未配置，跳过真实 PostgreSQL 冒烟测试")
-
-    store = SqliteAppSettingsStore(dsn)
-    saved = store.set(
-        "pg.live.smoke",
-        {"ok": True},
-        issuer="https://pg.smoke",
-        tenant_id="tenant-pg",
-        updated_by="smoke-tester",
+        pytest.skip("TC_STUDIO_TEST_POSTGRES_URL 未配置，跳过真实 PostgreSQL 测试")
+    monkeypatch.setenv(
+        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        base64.urlsafe_b64encode(b"p" * 32).decode("ascii"),
     )
-    assert saved["version"] >= 1
-    loaded = store.get("pg.live.smoke", issuer="https://pg.smoke", tenant_id="tenant-pg")
-    assert loaded is not None and loaded["value"] == {"ok": True}
+    monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
+    from core.persistence import initialize_database
+
+    initialize_database(dsn)
+    return dsn
+
+
+def test_optional_live_postgres_roundtrip(tmp_path, monkeypatch):
+    """Run comprehensive live PostgreSQL roundtrip across stores, triggers, leases, and LISTEN/NOTIFY."""
+    import threading
+    import uuid
+    from core.agent.automations import AutomationStore
+    from core.agent.delegations import DelegationStore
+    from core.agent.run_state_store import AgentRunStateStore
+    from core.blob_store import SharedBlobStore
+    from core.db_backend import close_postgres_pools
+    from core.db_pubsub import (
+        CHANNEL_RUN_EVENTS,
+        close_all_notification_hubs,
+        get_notification_hub,
+        publish_notification,
+    )
+    from core.extensions.admission import McpAdmission
+    from core.extensions.config import McpConfig
+    from core.persistence import SqliteOrchestrationStore
+
+    dsn = _prepare_live_pg_env(monkeypatch, tmp_path)
+    tag = uuid.uuid4().hex[:10]
+    scope = AuthScope(issuer="https://pg.smoke", tenant_id=f"tenant-{tag}", subject="alice")
+    try:
+        # 1. App settings + Bots + RAG + OrchestrationEvents (no rowid)
+        settings = SqliteAppSettingsStore(dsn)
+        saved = settings.set(
+            f"pg.live.smoke.{tag}",
+            {"ok": True, "tag": tag},
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            updated_by="smoke-tester",
+        )
+        assert saved["version"] >= 1
+        loaded = settings.get(f"pg.live.smoke.{tag}", issuer=scope.issuer, tenant_id=scope.tenant_id)
+        assert loaded is not None and loaded["value"] == {"ok": True, "tag": tag}
+
+        bot_meta = SqliteBotMetadataStore(dsn)
+        bot_id = f"bot_pg_{tag}"
+        bot_meta.upsert_bot(
+            {
+                "bot_id": bot_id,
+                "issuer": scope.issuer,
+                "tenant_id": scope.tenant_id,
+                "owner_subject": scope.subject,
+                "visibility": "private",
+                "definition": {"name": "Live PG Bot"},
+            }
+        )
+        bot_meta.replace_rag_document(
+            bot_id=bot_id,
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+            document={"id": f"doc_{tag}", "name": "pg.txt", "enabled": True},
+            chunks=[{"index": 0, "title": "PG", "content": "chunk pg", "tokens": ["pg"]}],
+        )
+        assert bot_meta.get_bot(bot_id) is not None
+
+        orch = SqliteOrchestrationStore(dsn)
+        eid = orch.append(
+            {"kind": "handoff", "summary": "pg test", "tag": tag},
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+        )
+        assert eid
+        recent = orch.list_recent(
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+            limit=10,
+        )
+        assert any(item.get("tag") == tag for item in recent)
+
+        # 2. SharedBlobStore, EnvVault, OpenAPI, UnifiedCredentialVault & ProtocolCatalogStore
+        blobs = SharedBlobStore(dsn)
+        blobs.put_bytes(f"blob://{tag}/demo.bin", b"pg-binary-payload", content_type="application/octet-stream")
+        loaded_blob = blobs.get_bytes(f"blob://{tag}/demo.bin")
+        assert loaded_blob is not None and loaded_blob[0] == b"pg-binary-payload"
+
+        uv = UnifiedCredentialVault(db_path=dsn)
+        uv.upsert_provider_profile(
+            profile_id=f"prof_{tag}",
+            provider="custom",
+            name="PG Profile",
+            auth_scheme="bearer",
+            auth_config={},
+            auth_secrets={"token": f"secret-{tag}"},
+            activate=True,
+            scope=scope,
+        )
+        uv.upsert_service_environment(
+            service_id=f"svc_{tag}",
+            env_id="prod",
+            protocol_id="custom_http_rpc",
+            name="Prod",
+            endpoint="https://pg-service.example.com",
+            auth_scheme="bearer",
+            auth_secrets={"token": f"env-secret-{tag}"},
+            activate=True,
+            scope=scope,
+        )
+        resolved = uv.resolve_credential_profile(
+            f"svc_{tag}",
+            "custom_http_rpc",
+            env_id="prod",
+            scope=scope,
+        )
+        assert resolved is not None and resolved.auth_secrets.get("token") == f"env-secret-{tag}"
+
+        pcs = ProtocolCatalogStore(db_path=dsn)
+        pcs.upsert_service(
+            service_id=f"svc_{tag}",
+            protocol_id="custom_http_rpc",
+            provider="custom",
+            product=f"svc_{tag}",
+            name="Live PG Svc",
+            short_name="LPG",
+            description="PG Test",
+            default_version="1.0",
+            endpoint="https://pg-service.example.com",
+            doc_url="",
+            spec_hash=tag,
+            catalog=[{"api_id": f"svc_{tag}_ping", "name": "Ping", "command": "ping"}],
+            scope=scope,
+        )
+        assert pcs.get_service(f"svc_{tag}", scope=scope) is not None
+
+        # 3. AgentRunStateStore, DelegationStore, AutomationStore
+        runs = AgentRunStateStore(dsn)
+        run_id = f"run_{tag}"
+        runs.register_run(
+            run_id=run_id,
+            bot_id=bot_id,
+            run_key=f"key_{tag}",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            user_id=scope.subject,
+            worker_id="w1",
+            user_message="hello pg",
+            snapshot={"status": "running", "stream_status": "thinking", "current_step": 1},
+            start_time=100.0,
+        )
+        cmd_id = runs.enqueue_command(
+            run_id=run_id,
+            bot_id=bot_id,
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            user_id=scope.subject,
+            command_type="stop",
+        )
+        assert cmd_id > 0
+        claimed_cmds = runs.claim_pending_commands(run_id)
+        assert len(claimed_cmds) == 1 and claimed_cmds[0]["id"] == cmd_id
+
+        deleg = DelegationStore(dsn, worker_id="w1")
+        adm = deleg.admit_delegation(
+            root_run_id=run_id,
+            caller_bot_id=bot_id,
+            target_bot_id=f"child_{tag}",
+            chain=[bot_id],
+            task="subtask",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+        )
+        assert adm.admitted is True
+
+        auto_store = AutomationStore(dsn)
+        auto_rec, _sec = auto_store.create(
+            bot_id=bot_id,
+            name=f"Auto {tag}",
+            kind="cron",
+            prompt="check status",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+            schedule_expr="*/5 * * * *",
+        )
+        assert auto_rec["automation_id"]
+
+        # 4. ExtensionStore (PL/pgSQL triggers + GREATEST) + McpAdmission FIFO queue_seq
+        ext_store = ExtensionStore(dsn)
+        mcp_cfg = McpConfig(transport="streamable-http", url="https://mcp.example.com/sse", max_concurrency=1)
+        asset = ext_store.save_asset(
+            scope,
+            kind="mcp",
+            name=f"pg-mcp-{tag}",
+            config=mcp_cfg.model_dump(mode="json"),
+        )
+        admission = McpAdmission(ext_store)
+        t1 = admission.begin(scope, asset, mcp_cfg, duration=30.0, remote=False)
+        t2 = admission.begin(scope, asset, mcp_cfg, duration=30.0, remote=False)
+        assert t1.generation is not None
+        assert t2.generation is None  # queued because max_concurrency=1
+        assert admission.claim(scope, asset, mcp_cfg, t2, first=True) is None  # t1 still active
+
+        # 5. PostgreSQL LISTEN/NOTIFY cross-connection fanout
+        received: list[dict] = []
+        done_ev = threading.Event()
+        hub = get_notification_hub(dsn)
+
+        def _on_msg(payload: dict) -> None:
+            if payload.get("tag") == tag:
+                received.append(payload)
+                done_ev.set()
+
+        unsub = hub.subscribe(CHANNEL_RUN_EVENTS, run_id, _on_msg)
+        try:
+            # Give PG LISTEN thread a brief moment to execute LISTEN on live connection
+            import time as _time
+            _time.sleep(0.35)
+            publish_notification(dsn, CHANNEL_RUN_EVENTS, {"run_id": run_id, "tag": tag, "seq": 1})
+            assert done_ev.wait(timeout=4.0), "PG LISTEN/NOTIFY did not deliver event"
+            assert received and received[0]["tag"] == tag
+        finally:
+            unsub()
+    finally:
+        close_all_notification_hubs()
+        close_postgres_pools()
+
+
+def test_optional_live_postgres_migration_and_sequence_reset(tmp_path, monkeypatch):
+    """Verify real SQLite -> PostgreSQL migration, secret roundtrip, idempotency, and BIGSERIAL sequence reset."""
+    import uuid
+    from core.agent.run_state_store import AgentRunStateStore, reset_run_state_schema_cache
+    from core.blob_store import SharedBlobStore, reset_blob_store_schema_cache
+    from core.db_backend import close_postgres_pools, open_postgres_connection
+    from core.persistence import initialize_database
+
+    dsn = _prepare_live_pg_env(monkeypatch, tmp_path)
+    tag = uuid.uuid4().hex[:8]
+    sqlite_file = tmp_path / "live_mig_source.sqlite3"
+    initialize_database(str(sqlite_file))
+
+    try:
+        scope = AuthScope(issuer="https://mig.live", tenant_id=f"t-{tag}", subject="alice")
+        ExtensionStore(str(sqlite_file))
+        bot_meta = SqliteBotMetadataStore(str(sqlite_file))
+        bot_meta.upsert_bot(
+            {
+                "bot_id": f"mig_bot_{tag}",
+                "issuer": scope.issuer,
+                "tenant_id": scope.tenant_id,
+                "owner_subject": scope.subject,
+                "visibility": "private",
+                "definition": {"name": "Mig Bot"},
+            }
+        )
+        bot_meta.replace_rag_document(
+            bot_id=f"mig_bot_{tag}",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+            document={"id": "doc_m1", "name": "m.txt", "enabled": True},
+            chunks=[{"index": 0, "title": "M", "content": "mig chunk", "tokens": ["mig"]}],
+        )
+
+        vault = EnvVaultStore(str(sqlite_file))
+        vault.save_environment(
+            {"id": f"env_{tag}", "name": "Mig Env", "secret_key": f"sk-{tag}"},
+            scope=scope,
+            default_env=config_module.DEFAULT_ENV,
+            validate_delay_fn=config_module.validate_delay_sec,
+            is_sensitive_fn=config_module.is_field_sensitive,
+            is_masked_fn=config_module.is_secret_masked,
+        )
+        oa = OpenApiServiceStore(str(sqlite_file))
+        oa.upsert_service(
+            scope=scope,
+            service_id=f"oa_{tag}",
+            name="OA",
+            short_name="OA",
+            description="OA",
+            base_url="https://oa.example.com",
+            spec_hash=tag,
+            catalog=[{"api_id": f"oa_{tag}_get", "name": "Get", "command": "get"}],
+        )
+
+        reset_unified_vault_schema_cache()
+        reset_protocol_catalog_schema_cache()
+        reset_blob_store_schema_cache()
+        reset_run_state_schema_cache()
+
+        uv_src = UnifiedCredentialVault(db_path=str(sqlite_file))
+        uv_src.upsert_provider_profile(
+            profile_id=f"mig_prof_{tag}",
+            provider="alibaba_cloud",
+            name="Mig Ali",
+            auth_scheme="acs3_hmac_sha256",
+            auth_config={"access_key_id": f"LTAI_{tag}"},
+            auth_secrets={"access_key_secret": f"pg-mig-sec-{tag}"},
+            activate=True,
+            scope=scope,
+        )
+        uv_src.upsert_service_environment(
+            service_id=f"mig_svc_{tag}",
+            env_id="default",
+            protocol_id="custom_http_rpc",
+            name="Default",
+            endpoint="https://mig.example.com",
+            auth_scheme="bearer",
+            auth_secrets={"token": f"mig-tok-{tag}"},
+            activate=True,
+            scope=scope,
+        )
+        ProtocolCatalogStore(db_path=str(sqlite_file)).upsert_service(
+            service_id=f"mig_svc_{tag}",
+            protocol_id="custom_http_rpc",
+            provider="custom",
+            product=f"mig_svc_{tag}",
+            name="Mig Svc",
+            short_name="MS",
+            description="Mig",
+            default_version="1.0",
+            endpoint="https://mig.example.com",
+            doc_url="",
+            spec_hash=tag,
+            catalog=[{"api_id": f"mig_svc_{tag}_ping", "name": "Ping", "command": "ping"}],
+            scope=scope,
+        )
+        SharedBlobStore(str(sqlite_file)).put_bytes(f"blob://mig/{tag}", b"hello-mig")
+        runs_src = AgentRunStateStore(str(sqlite_file))
+        runs_src.register_run(
+            run_id=f"mig_run_{tag}",
+            bot_id=f"mig_bot_{tag}",
+            run_key=f"mk_{tag}",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            user_id=scope.subject,
+            worker_id="w0",
+            user_message="mig",
+            snapshot={"status": "running", "current_step": 1},
+            start_time=10.0,
+        )
+        cmd_id_src = runs_src.enqueue_command(
+            run_id=f"mig_run_{tag}",
+            bot_id=f"mig_bot_{tag}",
+            command_type="pause",
+        )
+        ext_src = ExtensionStore(str(sqlite_file))
+        ext_src.save_asset(
+            scope,
+            kind="mcp",
+            name=f"mcp_src_{tag}",
+            config={"transport": "streamable-http", "url": "https://mcp.example.com/sse"},
+        )
+
+        # First full migration (truncate_target=True)
+        summary = migrate_sqlite_to_postgres(sqlite_file, dsn, truncate_target=True)
+        assert summary["verified"] is True
+        assert summary["mismatches"] == []
+
+        # Verify encrypted secrets decrypt properly from PostgreSQL
+        reset_unified_vault_schema_cache()
+        uv_pg = UnifiedCredentialVault(db_path=dsn)
+        resolved_pg = uv_pg.resolve_credential_profile(
+            f"mig_svc_{tag}",
+            "custom_http_rpc",
+            env_id="default",
+            scope=scope,
+        )
+        assert resolved_pg is not None and resolved_pg.auth_secrets.get("token") == f"mig-tok-{tag}"
+
+        # Append after migration to verify BIGSERIAL sequence was reset cleanly
+        runs_pg = AgentRunStateStore(dsn)
+        cmd_id_pg = runs_pg.enqueue_command(
+            run_id=f"mig_run_{tag}",
+            bot_id=f"mig_bot_{tag}",
+            command_type="resume",
+        )
+        assert cmd_id_pg > cmd_id_src
+        ext_pg = ExtensionStore(dsn)
+        ext_pg.save_asset(
+            scope,
+            kind="mcp",
+            name=f"mcp_post_{tag}",
+            config={"transport": "streamable-http", "url": "https://mcp.example.com/sse"},
+        )
+
+        # Verify idempotent second migration does not fail or duplicate rows
+        summary2 = migrate_sqlite_to_postgres(sqlite_file, dsn, truncate_target=False)
+        assert summary2["verified"] is True
+        with open_postgres_connection(dsn) as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM rag_chunks WHERE document_id = 'doc_m1'").fetchone()[0])
+            assert cnt == 1
+    finally:
+        close_postgres_pools()
+
+
+def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
+    """Verify pooled concurrent writes across stores under PostgreSQL without errors or tx leakage."""
+    from concurrent.futures import ThreadPoolExecutor
+    import uuid
+    from core.agent.run_state_store import AgentRunStateStore
+    from core.db_backend import close_postgres_pools
+    from core.persistence import SqliteOrchestrationStore
+
+    dsn = _prepare_live_pg_env(monkeypatch, tmp_path)
+    tag = uuid.uuid4().hex[:8]
+    scope = AuthScope(issuer="https://pg.stress", tenant_id=f"stress-{tag}", subject="worker")
+    try:
+        settings = SqliteAppSettingsStore(dsn)
+        orch = SqliteOrchestrationStore(dsn)
+        uv = UnifiedCredentialVault(db_path=dsn)
+        runs = AgentRunStateStore(dsn)
+        run_id = f"stress_run_{tag}"
+        runs.register_run(
+            run_id=run_id,
+            bot_id="default_assistant",
+            run_key=f"sk_{tag}",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            user_id=scope.subject,
+            worker_id="stress",
+            user_message="stress",
+            snapshot={"status": "running", "current_step": 1},
+            start_time=10.0,
+        )
+
+        def _worker(idx: int) -> int:
+            settings.set(
+                f"stress.{tag}.{idx}",
+                {"idx": idx},
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                updated_by="stress-thread",
+            )
+            orch.append(
+                {"idx": idx},
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=scope.subject,
+            )
+            uv.upsert_service_environment(
+                service_id=f"stress_svc_{tag}",
+                env_id=f"env_{idx % 4}",
+                protocol_id="custom_http_rpc",
+                name=f"Env {idx}",
+                endpoint=f"https://stress-{idx}.example.com",
+                auth_scheme="bearer",
+                auth_secrets={"token": f"tok-{idx}"},
+                scope=scope,
+            )
+            return runs.enqueue_command(
+                run_id=run_id,
+                bot_id="default_assistant",
+                command_type="ping",
+                target_id=str(idx),
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            cmd_ids = list(pool.map(_worker, range(24)))
+
+        assert len(cmd_ids) == 24
+        assert len(set(cmd_ids)) == 24
+        claimed = runs.claim_pending_commands(run_id)
+        assert len(claimed) == 24
+    finally:
+        close_postgres_pools()

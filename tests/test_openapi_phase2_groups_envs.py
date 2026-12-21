@@ -19,7 +19,7 @@ from core.agent.durable_approvals import compute_action_digest, execute_approved
 from core.agent.tool_cloud import CloudCallTool
 from core.cloud_policy import CloudAccessPolicy
 from core.env_vault import VaultKeyring
-from core.openapi_client import OpenApiClient
+from core.cloud_client import UniversalCloudClient
 from core.openapi_store import OpenApiServiceStore, reset_openapi_schema_cache
 from core.registry import registry
 from core.runtime_context import (
@@ -362,14 +362,14 @@ def test_openapi_phase2_groups_multi_env_routes_and_per_service_apis(tmp_path, m
             assert b"dev-secret-token-222" not in raw_bytes
             assert b"staging-secret-token-333" not in raw_bytes
 
-            # 4. Invoke active PROD env via OpenApiClient
+            # 4. Invoke active PROD env via UniversalCloudClient
             t1 = runtime_auth_scope.set(AuthScope())
             t2 = runtime_is_operator.set(True)
             try:
                 api_meta = registry.get_api("billing_oa_getOrder")
                 assert api_meta is not None
-                oa_client = OpenApiClient()
-                res_prod = oa_client.invoke(api_meta, {"orderId": "ORD-1"})
+                oa_client = UniversalCloudClient()
+                res_prod = oa_client.invoke_api(api_meta, {"orderId": "ORD-1"})
                 assert res_prod["ActionStatus"] == "OK"
                 assert captured[-1]["path"] == "/prod/orders/ORD-1"
                 assert captured[-1]["auth"] == "Bearer prod-secret-token-111"
@@ -388,7 +388,7 @@ def test_openapi_phase2_groups_multi_env_routes_and_per_service_apis(tmp_path, m
             try:
                 api_meta = registry.get_api("billing_oa_getOrder")
                 assert api_meta is not None
-                res_dev = OpenApiClient().invoke(api_meta, {"orderId": "ORD-2"})
+                res_dev = UniversalCloudClient().invoke_api(api_meta, {"orderId": "ORD-2"})
                 assert res_dev["ActionStatus"] == "OK"
                 assert captured[-1]["path"] == "/dev/orders/ORD-2"
                 assert captured[-1]["auth"] == "Bearer dev-secret-token-222"
@@ -547,7 +547,7 @@ def test_openapi_per_run_pinning_and_durable_approval_environment_isolation(tmp_
 
             # 1. Per-run pin isolates execution even if active env in DB is PROD ('default')
             with openapi_env_pins({"pin_oa": "dev"}):
-                res = OpenApiClient().invoke(get_meta, {"orderId": "O-PIN-1"})
+                res = UniversalCloudClient().invoke_api(get_meta, {"orderId": "O-PIN-1"})
                 assert res["ActionStatus"] == "OK"
                 assert res["_env_id"] == "dev"
                 assert res["_env_tag"] == "DEV"
@@ -577,8 +577,8 @@ def test_openapi_per_run_pinning_and_durable_approval_environment_isolation(tmp_
 
             # 3. Missing/deleted pinned env fails closed (NEVER silently falls back to PROD)
             with openapi_env_pins({"pin_oa": "deleted_env_id"}):
-                with pytest.raises(ValueError, match="fail-closed"):
-                    OpenApiClient().invoke(get_meta, {"orderId": "O-MISS"})
+                with pytest.raises((ValueError, KeyError), match=r"fail-closed|不存在环境"):
+                    UniversalCloudClient().invoke_api(get_meta, {"orderId": "O-MISS"})
 
             # 4. Resuming a DEV durable approval while active env is PROD still executes on DEV
             approval_record = {

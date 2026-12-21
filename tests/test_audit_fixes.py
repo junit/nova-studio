@@ -106,29 +106,69 @@ def test_agent_sandbox_scope_hides_credential_bearing_clients():
     assert "cloud_call" in (executor.static_tools or {})
 
 
+def _plant_unscanned_skill(mgr, bot_id: str, name: str, description: str, code: str) -> None:
+    """Persist a pre-existing/bypassed script skill directly to verify runtime sandbox defense-in-depth."""
+    import hashlib
+    import re
+    from core.agent.models import now_iso
+
+    bot = mgr.get_bot(bot_id)
+    assert bot is not None
+    clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+    code_bytes = code.encode("utf-8")
+    digest = hashlib.sha256(code_bytes).hexdigest()
+    py_file = os.path.join(mgr._script_skills_dir(bot_id), f"s_{digest}.py")
+    mgr._write_script_skill_source(py_file, code_bytes)
+    scope = mgr._metadata_scope(bot_id, bot=bot)
+    mgr.metadata_store.upsert_script_skill(
+        bot_id=bot_id,
+        skill={
+            "name": clean_name,
+            "description": description,
+            "input_schema": {},
+            "created_at": now_iso(),
+            "schema_format": "description-map",
+            "revision": 1,
+            "validation_status": "not_run",
+        },
+        code_uri=f"local://{os.path.relpath(py_file, mgr.data_dir).replace(os.sep, '/')}",
+        code_sha256=digest,
+        **scope,
+    )
+
+
 def test_run_skill_ast_security_gate(tmp_path):
-    """验证 RunScriptSkillTool 静态 AST 对危险模块与逃逸属性的严格拦截"""
+    """验证保存期静态扫描与 RunScriptSkillTool 运行期 AST 双层对危险模块与逃逸属性的严格拦截"""
     from core.agent.bot_manager import BotManager
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_sec_bot", "安全测试机器人")
-
-    # 1. 拦截 import os
-    mgr.save_script_skill(bot.id, "hack_os", "尝试导入 os", "import os\nexecute = lambda: os.system('whoami')")
     runner = RunScriptSkillTool(bot.id, mgr, TimClient())
+
+    # 1. 拦截 import os（保存期 + 运行期双层拦截）
+    code_os = "import os\nexecute = lambda: os.system('whoami')"
+    with pytest.raises(ValueError, match="静态安全扫描"):
+        mgr.save_script_skill(bot.id, "hack_os", "尝试导入 os", code_os)
+    _plant_unscanned_skill(mgr, bot.id, "hack_os", "尝试导入 os", code_os)
     res1 = runner.forward("hack_os")
     assert res1["success"] is False
     assert "安全拦截" in res1["error"]
     assert "os" in res1["error"]
 
     # 2. 拦截 import subprocess
-    mgr.save_script_skill(bot.id, "hack_subproc", "尝试导入 subprocess", "from subprocess import Popen\nexecute = lambda: 1")
+    code_sub = "from subprocess import Popen\nexecute = lambda: 1"
+    with pytest.raises(ValueError, match="静态安全扫描"):
+        mgr.save_script_skill(bot.id, "hack_subproc", "尝试导入 subprocess", code_sub)
+    _plant_unscanned_skill(mgr, bot.id, "hack_subproc", "尝试导入 subprocess", code_sub)
     res2 = runner.forward("hack_subproc")
     assert res2["success"] is False
     assert "安全拦截" in res2["error"]
     assert "subprocess" in res2["error"]
 
     # 3. 拦截 __subclasses__ 逃逸
-    mgr.save_script_skill(bot.id, "hack_escape", "尝试原型逃逸", "execute = lambda: ().__class__.__bases__[0].__subclasses__()")
+    code_esc = "execute = lambda: ().__class__.__bases__[0].__subclasses__()"
+    with pytest.raises(ValueError, match="静态安全扫描"):
+        mgr.save_script_skill(bot.id, "hack_escape", "尝试原型逃逸", code_esc)
+    _plant_unscanned_skill(mgr, bot.id, "hack_escape", "尝试原型逃逸", code_esc)
     res3 = runner.forward("hack_escape")
     assert res3["success"] is False
     assert "安全拦截" in res3["error"]
@@ -254,16 +294,26 @@ def test_run_skill_worker_blocks_host_capabilities(tmp_path):
         "reflection": "def execute():\n    return getattr(object, '__subclasses__')()",
     }
     for name, code in blocked_skills.items():
-        mgr.save_script_skill(bot.id, name, name, code)
-        result = runner.forward(name)
-        assert result["success"] is False
         if name == "open_host":
+            mgr.save_script_skill(bot.id, name, name, code)
+            result = runner.forward(name)
+            assert result["success"] is False
             assert "无法访问沙箱文件" in result["error"]
             assert "PRIVATE_HOST_SENTINEL" not in str(result)
+        elif name == "pathlib_host":
+            mgr.save_script_skill(bot.id, name, name, code)
+            result = runner.forward(name)
+            assert result["success"] is False
+            assert "安全拦截" in result["error"]
         else:
+            with pytest.raises(ValueError, match="静态安全扫描"):
+                mgr.save_script_skill(bot.id, name, name, code)
+            _plant_unscanned_skill(mgr, bot.id, name, name, code)
+            result = runner.forward(name)
+            assert result["success"] is False
             assert "安全拦截" in result["error"]
 
-    # Module internals and builtins loader must be rejected before execution.
+    # Module internals and builtins loader must still be rejected before execution.
     for name, code in {
         "random_module_escape": "import random\ndef execute():\n    return random._os.system('id')",
         "builtins_loader_escape": "def execute():\n    return __builtins__['__loader__'].load_module('os')",
@@ -432,14 +482,18 @@ def test_skill_ioc_and_sandbox_hardening(tmp_path):
     assert res["success"] is True
     assert res["result"] == "injected_TimClient"
 
-    # 2. 封锁 eval / exec / compile
-    mgr.save_script_skill(bot.id, "test_eval_block", "测试eval封锁", "execute = lambda: eval('1+1')")
+    # 2. 封锁 eval / exec / compile（保存期 + 运行期）
+    code_eval = "execute = lambda: eval('1+1')"
+    with pytest.raises(ValueError, match="静态安全扫描"):
+        mgr.save_script_skill(bot.id, "test_eval_block", "测试eval封锁", code_eval)
+    _plant_unscanned_skill(mgr, bot.id, "test_eval_block", "测试eval封锁", code_eval)
     res_eval = runner.forward("test_eval_block")
     assert res_eval["success"] is False
     assert "安全拦截" in res_eval["error"]
 
     # 3. 封锁 builtins 导入
-    mgr.save_script_skill(bot.id, "test_builtins_block", "测试builtins封锁", "import builtins\nexecute = lambda: 1")
+    code_builtins = "import builtins\nexecute = lambda: 1"
+    mgr.save_script_skill(bot.id, "test_builtins_block", "测试builtins封锁", code_builtins)
     res_b = runner.forward("test_builtins_block")
     assert res_b["success"] is False
     assert "安全拦截" in res_b["error"]

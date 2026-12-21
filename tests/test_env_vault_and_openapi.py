@@ -21,8 +21,9 @@ from core.env_vault import EnvVaultConfigurationError, EnvVaultPermissionError, 
 from core.extensions.network import NetworkPolicyError
 from core.mcp_server.policy import CloudMcpPolicy
 from core.mcp_server.server import CloudMcpGateway
-from core.openapi_client import OpenApiClient, build_openapi_network_policy
+from core.cloud_client import UniversalCloudClient
 from core.openapi_importer import build_openapi_catalog, parse_spec_text
+from core.protocols.transport import build_guarded_network_policy
 from core.openapi_store import OpenApiServiceStore
 from core.registry import registry
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_is_operator
@@ -536,7 +537,7 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
 
     try:
         # First check SSRF blocks unapproved loopback & cloud metadata IPs
-        policy_strict = build_openapi_network_policy()
+        policy_strict = build_guarded_network_policy()
         with pytest.raises(NetworkPolicyError):
             policy_strict.check_resolved("http://169.254.169.254/latest/meta-data", "169.254.169.254")
         with pytest.raises(NetworkPolicyError):
@@ -598,14 +599,14 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
             catalog=built["endpoints"],
         )
 
-        client = OpenApiClient(store=store)
+        client = UniversalCloudClient()
         with _scoped("https://idp.example.com", "t-exec", "alice"):
             api_create = registry.get_api("local_ord_createTenantOrder")
             assert api_create is not None
 
             # Path traversal attempt in path parameter must be rejected
             with pytest.raises(ValueError, match="非法路径"):
-                client.invoke(api_create, {"tenantCode": "../admin", "sku": "A"})
+                client.invoke_api(api_create, {"tenantCode": "../admin", "sku": "A"})
 
             # Preview must NEVER expose plaintext bearer token
             preview = client.generate_preview(
@@ -614,11 +615,11 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
             )
             assert "top-secret-bearer-token" not in preview["curl_command"]
             assert "<redacted>" in preview["curl_command"]
-            assert preview["headers"]["Authorization"] == "<redacted>"
+            assert "<redacted>" in preview["headers"]["Authorization"]
             assert "/api/tenants/acme%20corp/orders?dryMode=fast" in preview["preview_url"]
 
             # Live invoke hits the local HTTP server with real Bearer header
-            res = client.invoke(
+            res = client.invoke_api(
                 api_create,
                 {"tenantCode": "acme corp", "dryMode": "fast", "X-Trace-Id": "tr-1", "sku": "SKU-9"},
             )
@@ -631,7 +632,7 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
             assert received_requests[0]["body"] == {"sku": "SKU-9"}
 
             # Connectivity test succeeds
-            conn_res = client.test_connection("local_ord")
+            conn_res = client.test_connection("local_ord", protocol_id="openapi_http")
             assert conn_res["ActionStatus"] == "OK"
 
             # Agent CloudCallTool high-risk gate denies without approval requester

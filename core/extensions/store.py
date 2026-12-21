@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS extension_leases (
     issuer TEXT NOT NULL, tenant_id TEXT NOT NULL, owner_subject TEXT NOT NULL,
     resource TEXT NOT NULL, purpose TEXT NOT NULL, lease_id TEXT NOT NULL,
     generation INTEGER NOT NULL, expires_at REAL NOT NULL,
+    queue_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(issuer,tenant_id,owner_subject,resource,purpose)
 );
 CREATE INDEX IF NOT EXISTS idx_extension_mcp_budget_leases ON extension_leases(purpose,expires_at,issuer,tenant_id,owner_subject,resource);
@@ -207,6 +208,14 @@ class ExtensionStore:
                 file_key = (self.path, stat.st_dev, stat.st_ino)
             if file_key not in _initialized_files:
                 connection.executescript(SCHEMA)
+                lease_cols = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(extension_leases)").fetchall()
+                }
+                if "queue_seq" not in lease_cols:
+                    connection.execute(
+                        "ALTER TABLE extension_leases ADD COLUMN queue_seq INTEGER NOT NULL DEFAULT 0"
+                    )
                 from .build_schema import SCHEMA as BUILD_SCHEMA
                 connection.executescript(BUILD_SCHEMA)
                 initialize_accounting(connection)

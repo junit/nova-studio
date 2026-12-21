@@ -1109,10 +1109,10 @@ class SqliteOrchestrationStore:
         connection.execute(
             """
             DELETE FROM orchestration_events
-            WHERE rowid NOT IN (
-                SELECT rowid
+            WHERE event_id NOT IN (
+                SELECT event_id
                 FROM orchestration_events
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY created_at DESC, event_id DESC
                 LIMIT ?
             )
             """,
@@ -1167,7 +1167,7 @@ class SqliteOrchestrationStore:
                     SELECT record_json
                     FROM orchestration_events
                     WHERE issuer = ? AND tenant_id = ?
-                    ORDER BY created_at DESC, rowid DESC
+                    ORDER BY created_at DESC, event_id DESC
                     LIMIT ?
                     """,
                     (str(issuer or ""), str(tenant_id or ""), bounded_limit),
@@ -1179,7 +1179,7 @@ class SqliteOrchestrationStore:
                     FROM orchestration_events
                     WHERE issuer = ? AND tenant_id = ?
                       AND owner_subject = ?
-                    ORDER BY created_at DESC, rowid DESC
+                    ORDER BY created_at DESC, event_id DESC
                     LIMIT ?
                     """,
                     (

@@ -528,7 +528,7 @@ class PackageBuilds:
             if not 256 * 1024**2 <= maximum <= 64 * 1024**3:
                 raise BuildStateError("构建缓存容量必须为 256 MiB–64 GiB")
             used = connection.execute(
-                "SELECT coalesce(sum(json_extract(manifest_json,'$.expanded_bytes')),0) FROM extension_build_artifacts"
+                "SELECT coalesce(sum(CAST(json_extract(manifest_json,'$.expanded_bytes') AS BIGINT)),0) FROM extension_build_artifacts"
             ).fetchone()[0]
             if used + manifest.get("expanded_bytes", 0) > maximum:
                 raise BuildStateError("构建缓存容量已满，请管理员清理不用的运行环境后重试")

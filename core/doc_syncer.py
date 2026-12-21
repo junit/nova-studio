@@ -607,7 +607,20 @@ class DocSyncManager:
             })
 
         service_type = api_meta.get("service_type", "im") or "im"
-        if api_meta.get("protocol") == "openapi":
+        raw_proto = str(api_meta.get("protocol_id") or api_meta.get("protocol") or "").strip().lower()
+        proto_id = {
+            "openapi": "openapi_http",
+            "openapi_http": "openapi_http",
+            "custom_http_rpc": "openapi_http",
+            "rest": "tc_im_v4",
+            "tc_im_v4": "tc_im_v4",
+            "api3": "tc_api3",
+            "tc_api3": "tc_api3",
+            "aliyun": "aliyun_acs3",
+            "aliyun_acs3": "aliyun_acs3",
+        }.get(raw_proto) or ("tc_im_v4" if service_type == "im" else "tc_api3")
+
+        if proto_id == "openapi_http":
             import re
 
             http_method = str(api_meta.get("http_method") or "POST").strip().upper() or "POST"
@@ -627,7 +640,7 @@ class DocSyncManager:
 
             for f in fields:
                 fname = f.get("name") or ""
-                loc = str(param_locations.get(fname) or "").lower()
+                loc = str(param_locations.get(fname) or f.get("location") or "").lower()
                 if not loc:
                     if fname in template_vars:
                         loc = "path"
@@ -635,21 +648,43 @@ class DocSyncManager:
                         loc = "query"
                     else:
                         loc = "body"
-                if loc in {"path", "query", "header"}:
+                if loc in {"path", "query", "header", "cookie"}:
                     seen_param_names.add(fname)
                     req_tag = "必填" if (f.get("required") or loc == "path") else "选填"
                     desc_text = f.get("help_text") or f.get("label") or ""
+                    enum_vals = f.get("enum")
+                    if isinstance(enum_vals, list) and enum_vals:
+                        desc_text = f"{desc_text}（可选值: {', '.join(str(x) for x in enum_vals)}）".strip()
                     url_params.append({
                         "name": fname,
                         "description": f"[{loc.upper()} · {req_tag}] {desc_text}".strip(),
                     })
                 else:
+                    desc_text = f.get("help_text") or f.get("label") or ""
+                    enum_vals = f.get("enum")
+                    if isinstance(enum_vals, list) and enum_vals:
+                        desc_text = f"{desc_text}（可选值: {', '.join(str(x) for x in enum_vals)}）".strip()
                     openapi_body_fields.append({
                         "name": fname,
                         "type": f.get("type", "string"),
                         "required": "必填" if f.get("required") else "选填",
-                        "description": f.get("help_text") or f.get("label") or "",
+                        "description": desc_text,
                     })
+
+            if not openapi_body_fields and api_meta.get("request_body_mode") == "binary":
+                openapi_body_fields.append({
+                    "name": "<binary>",
+                    "type": "binary",
+                    "required": "必填",
+                    "description": f"二进制文件流（{api_meta.get('request_content_type') or 'application/octet-stream'}）",
+                })
+            elif not openapi_body_fields and api_meta.get("request_body_schema_type") == "array":
+                openapi_body_fields.append({
+                    "name": "<array>",
+                    "type": "array",
+                    "required": "必填",
+                    "description": f"JSON 数组请求体（{api_meta.get('request_content_type') or 'application/json'}）",
+                })
 
             for tv in template_vars:
                 if tv not in seen_param_names:
@@ -659,13 +694,72 @@ class DocSyncManager:
                     })
 
             openapi_req_examples = []
-            if sample_payload:
-                payload_str = json.dumps(sample_payload, ensure_ascii=False, indent=2)
+            example_source = api_meta.get("request_body_sample") if api_meta.get("request_body_sample") is not None else sample_payload
+            if example_source:
+                payload_str = (
+                    example_source
+                    if isinstance(example_source, str)
+                    else json.dumps(example_source, ensure_ascii=False, indent=2)
+                )
                 openapi_req_examples.append({
-                    "title": "OpenAPI 请求示例",
+                    "title": f"OpenAPI 请求示例（{api_meta.get('request_content_type') or 'JSON'}）",
                     "content": payload_str,
-                    "clean_json": payload_str,
+                    "clean_json": payload_str if not isinstance(example_source, str) else "",
                 })
+
+            response_specs = api_meta.get("response_specs") or []
+            openapi_resp_fields = []
+            openapi_resp_examples = []
+            declared_error_codes = []
+
+            primary_resp = next(
+                (rs for rs in response_specs if isinstance(rs, dict) and str(rs.get("status_code") or "").startswith("2")),
+                next((rs for rs in response_specs if isinstance(rs, dict) and str(rs.get("status_code") or "") == "default"), None),
+            )
+            if isinstance(primary_resp, dict):
+                for rf in primary_resp.get("fields") or []:
+                    if not isinstance(rf, dict):
+                        continue
+                    openapi_resp_fields.append({
+                        "name": rf.get("name", ""),
+                        "type": rf.get("type", "string"),
+                        "required": "必填" if rf.get("required") else "选填",
+                        "description": rf.get("help_text") or rf.get("label") or "",
+                    })
+
+            for rs in response_specs:
+                if not isinstance(rs, dict):
+                    continue
+                r_code = str(rs.get("status_code") or "").strip()
+                r_desc = str(rs.get("description") or "").strip()
+                r_sample = rs.get("sample")
+                if r_sample is not None:
+                    sample_str = (
+                        r_sample
+                        if isinstance(r_sample, str)
+                        else json.dumps(r_sample, ensure_ascii=False, indent=2)
+                    )
+                    openapi_resp_examples.append({
+                        "title": f"HTTP {r_code}" + (f" · {r_desc}" if r_desc else ""),
+                        "content": sample_str,
+                        "clean_json": sample_str if not isinstance(r_sample, str) else "",
+                    })
+                if r_code and not r_code.startswith("2"):
+                    declared_error_codes.append({
+                        "code": r_code,
+                        "description": r_desc or f"HTTP {r_code}",
+                        "solution": "请核对请求参数、鉴权配置或服务端返回详情",
+                    })
+
+            fallback_error_codes = [
+                {"code": "200 / 201 / 204", "description": "HTTP 请求成功", "solution": "目标服务已正常返回结果"},
+                {"code": "400", "description": "Bad Request（请求参数或格式错误）", "solution": "核对 Path / Query 参数与 JSON Body 字段类型"},
+                {"code": "401 / 403", "description": "Unauthorized / Forbidden（鉴权失败或无权限）", "solution": "检查当前服务环境的鉴权配置（Bearer / API Key / Basic / Headers）"},
+                {"code": "404", "description": "Not Found（接口路径或资源不存在）", "solution": "核对环境 Base URL、路径模板与 Path 参数取值"},
+                {"code": "422", "description": "Unprocessable Entity（语义校验未通过）", "solution": "检查目标服务端返回体中的字段校验错误详情"},
+                {"code": "429", "description": "Too Many Requests（触发目标服务限流）", "solution": "降低并发或稍后重试"},
+                {"code": "500 / 502 / 504", "description": "服务端内部异常或网关超时", "solution": "查看目标服务日志或确认网络连通性"},
+            ]
 
             return {
                 "doc_id": doc_id or 0,
@@ -681,22 +775,79 @@ class DocSyncManager:
                 "url_params": url_params,
                 "request_body_fields": openapi_body_fields,
                 "request_examples": openapi_req_examples,
-                "response_body_fields": [],
-                "response_examples": [],
+                "response_body_fields": openapi_resp_fields,
+                "response_examples": openapi_resp_examples,
+                "error_codes": declared_error_codes or fallback_error_codes,
+                "callbacks": [],
+                "notes": [],
+            }
+
+        if proto_id == "aliyun_acs3":
+            http_method = str(api_meta.get("http_method") or "POST").strip().upper() or "POST"
+            raw_path = str(api_meta.get("path_template") or "/").strip()
+            if not raw_path.startswith("/"):
+                raw_path = "/" + raw_path
+            endpoint = str(api_meta.get("endpoint") or f"{service_type}.aliyuncs.com").strip().rstrip("/")
+            action_name = api_meta.get("action") or api_meta.get("command") or ""
+            version_val = api_meta.get("version") or ""
+            acs_url_params = [
+                {"name": "x-acs-action", "description": f"阿里云接口 Action 名称 (如 {action_name})"},
+                {"name": "x-acs-version", "description": f"阿里云 API 版本号 (如 {version_val})"},
+                {"name": "x-acs-date", "description": "UTC 时间戳 (YYYY-MM-DDTHH:MM:SSZ)"},
+                {"name": "x-acs-signature-nonce", "description": "防重放随机唯一字符串"},
+                {"name": "x-acs-content-sha256", "description": "请求体 SHA-256 小写摘要"},
+                {"name": "Authorization", "description": "ACS3-HMAC-SHA256 签名串（含 Credential/SignedHeaders/Signature）"},
+            ]
+            param_locations = dict(api_meta.get("param_locations") or {})
+            acs_body_fields = []
+            for f in fields:
+                fname = f.get("name") or ""
+                loc = str(param_locations.get(fname) or f.get("location") or "").lower()
+                if loc in {"path", "query", "header"}:
+                    acs_url_params.append({
+                        "name": fname,
+                        "description": f"[{loc.upper()}] {f.get('help_text') or f.get('label') or ''}".strip(),
+                    })
+                else:
+                    acs_body_fields.append({
+                        "name": fname,
+                        "type": f.get("type", "string"),
+                        "required": "必填" if f.get("required") else "选填",
+                        "description": f.get("help_text") or f.get("label") or "",
+                    })
+            return {
+                "doc_id": doc_id or 0,
+                "api_id": api_id,
+                "title": name,
+                "doc_url": doc_url,
+                "sync_time": "Aliyun OpenAPI Meta",
+                "status": "synced",
+                "source_mode": "aliyun_acs3",
+                "overview": desc,
+                "rate_limit": "",
+                "request_url_sample": f"{http_method} https://{endpoint}{raw_path}".strip(),
+                "url_params": acs_url_params,
+                "request_body_fields": acs_body_fields,
+                "request_examples": req_examples,
+                "response_body_fields": [
+                    {"name": "RequestId", "type": "String", "description": "阿里云唯一请求 ID，用于工单与日志排查"},
+                ],
+                "response_examples": [{
+                    "title": "标准阿里云 ACS3 成功响应示例",
+                    "content": '{\n  "RequestId": "4C467B38-3910-447D-87BC-AC049166F216"\n}',
+                    "clean_json": '{\n  "RequestId": "4C467B38-3910-447D-87BC-AC049166F216"\n}',
+                }],
                 "error_codes": [
-                    {"code": "200 / 201 / 204", "description": "HTTP 请求成功", "solution": "目标服务已正常返回结果"},
-                    {"code": "400", "description": "Bad Request（请求参数或格式错误）", "solution": "核对 Path / Query 参数与 JSON Body 字段类型"},
-                    {"code": "401 / 403", "description": "Unauthorized / Forbidden（鉴权失败或无权限）", "solution": "检查当前服务环境的鉴权配置（Bearer / API Key / Basic / Headers）"},
-                    {"code": "404", "description": "Not Found（接口路径或资源不存在）", "solution": "核对环境 Base URL、路径模板与 Path 参数取值"},
-                    {"code": "422", "description": "Unprocessable Entity（语义校验未通过）", "solution": "检查目标服务端返回体中的字段校验错误详情"},
-                    {"code": "429", "description": "Too Many Requests（触发目标服务限流）", "solution": "降低并发或稍后重试"},
-                    {"code": "500 / 502 / 504", "description": "服务端内部异常或网关超时", "solution": "查看目标服务日志或确认网络连通性"},
+                    {"code": "Throttling / Throttling.User", "description": "触发阿里云接口流控限流", "solution": "降低并发或开启退避重试"},
+                    {"code": "InvalidAccessKeyId.NotFound", "description": "AccessKeyId 不存在或已禁用", "solution": "核对阿里云凭据档案配置"},
+                    {"code": "SignatureDoesNotMatch", "description": "ACS3-HMAC-SHA256 签名不匹配", "solution": "检查 AccessKeySecret、Endpoint 与参数编码"},
+                    {"code": "Forbidden.RAM", "description": "RAM 子账号缺少对应接口授权策略", "solution": "在阿里云 RAM 控制台授予所需 Action 权限"},
                 ],
                 "callbacks": [],
                 "notes": [],
             }
 
-        if service_type == "im":
+        if proto_id == "tc_im_v4":
             default_url_params = [
                 {"name": "sdkappid", "description": "创建应用时分配的 SDKAppID"},
                 {"name": "identifier", "description": "必须为 App 管理员账号"},

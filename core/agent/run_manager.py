@@ -1514,9 +1514,9 @@ class AgentRunManager:
         root_bot_token = runtime_root_bot_id.set(run.bot_id)
         pins_snapshot: dict[str, str] = {}
         with suppress(Exception):
-            from ..openapi_store import OpenApiServiceStore
+            from ..protocols import UnifiedCredentialVault
 
-            pins_snapshot = OpenApiServiceStore().snapshot_active_env_pins(runtime_auth_scope.get())
+            pins_snapshot = UnifiedCredentialVault().snapshot_active_env_pins(runtime_auth_scope.get())
         rec_svc = str(record.get("service") or "").strip().lower()
         rec_env = str(record.get("environment_id") or "").strip()
         if rec_svc and rec_env:
@@ -1639,9 +1639,9 @@ class AgentRunManager:
         root_bot_token = runtime_root_bot_id.set(run.bot_id)
         pins_snapshot: dict[str, str] = {}
         with suppress(Exception):
-            from ..openapi_store import OpenApiServiceStore
+            from ..protocols import UnifiedCredentialVault
 
-            pins_snapshot = OpenApiServiceStore().snapshot_active_env_pins(runtime_auth_scope.get())
+            pins_snapshot = UnifiedCredentialVault().snapshot_active_env_pins(runtime_auth_scope.get())
         openapi_pins_token = runtime_openapi_env_pins.set(pins_snapshot or None)
         stream_gen = None
         stop_watcher = self._start_remote_control_watcher(run)

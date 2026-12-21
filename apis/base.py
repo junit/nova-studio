@@ -47,7 +47,7 @@ class Field:
         self,
         name: str,
         label: str,
-        type: str = "string",  # string, number, boolean, json, list
+        type: str = "string",  # string, number, boolean, json, list, file
         required: bool = True,
         default: Any = None,
         placeholder: str = "",
@@ -55,7 +55,20 @@ class Field:
         aliases: list[str] | None = None,  # 用于 Excel/CSV 自动列匹配
         struct_name: str | None = None,
         sub_fields: list[dict] | None = None,
-        item_schema: dict | None = None
+        item_schema: dict | None = None,
+        enum: list[Any] | None = None,
+        format: str = "",
+        location: str = "",
+        style: str = "",
+        explode: bool | None = None,
+        nullable: bool = False,
+        read_only: bool = False,
+        write_only: bool = False,
+        deprecated: bool = False,
+        additional_properties: bool | dict[str, Any] | None = None,
+        constraints: dict[str, Any] | None = None,
+        variants: list[dict[str, Any]] | None = None,
+        discriminator: dict[str, Any] | None = None,
     ):
         self.name = name
         self.label = label
@@ -68,6 +81,23 @@ class Field:
         self.struct_name = struct_name
         self.sub_fields = sub_fields
         self.item_schema = item_schema
+        self.enum = list(enum) if isinstance(enum, list) and enum else None
+        self.format = str(format or "")
+        self.location = str(location or "")
+        self.style = str(style or "")
+        self.explode = explode if isinstance(explode, bool) else None
+        self.nullable = bool(nullable)
+        self.read_only = bool(read_only)
+        self.write_only = bool(write_only)
+        self.deprecated = bool(deprecated)
+        self.additional_properties = (
+            additional_properties
+            if isinstance(additional_properties, (bool, dict))
+            else None
+        )
+        self.constraints = dict(constraints) if isinstance(constraints, dict) and constraints else None
+        self.variants = list(variants) if isinstance(variants, list) and variants else None
+        self.discriminator = dict(discriminator) if isinstance(discriminator, dict) and discriminator else None
 
     def to_dict(self) -> dict:
         d = {
@@ -86,17 +116,56 @@ class Field:
             d["sub_fields"] = self.sub_fields
         if self.item_schema:
             d["item_schema"] = self.item_schema
+        if self.enum:
+            d["enum"] = self.enum
+        if self.format:
+            d["format"] = self.format
+        if self.location:
+            d["location"] = self.location
+        if self.style:
+            d["style"] = self.style
+        if self.explode is not None:
+            d["explode"] = self.explode
+        if self.nullable:
+            d["nullable"] = True
+        if self.read_only:
+            d["read_only"] = True
+        if self.write_only:
+            d["write_only"] = True
+        if self.deprecated:
+            d["deprecated"] = True
+        if self.additional_properties is not None:
+            d["additional_properties"] = self.additional_properties
+        if self.constraints:
+            d["constraints"] = self.constraints
+        if self.variants:
+            d["variants"] = self.variants
+        if self.discriminator:
+            d["discriminator"] = self.discriminator
         return d
 
 
 class BaseTimApi:
     api_id: str = ""
     name: str = ""
-    service_type: str = "im"  # "im" 或 "live" 等 API 3.0 / openapi 云服务标识
+    service_type: str = "im"  # "im" 或 "live" 等 API 3.0 / openapi / aliyun_acs3 云服务标识
     protocol: str = ""
+    style: str = ""
     http_method: str = ""
     path_template: str = ""
     param_locations: dict[str, str] = {}
+    request_content_type: str = ""
+    request_body_mode: str = ""
+    request_body_schema_type: str = ""
+    request_body_sample: Any = None
+    request_body_item_schema: dict[str, Any] | None = None
+    request_body_additional_properties: bool | dict[str, Any] | None = None
+    request_body_variants: list[dict[str, Any]] | None = None
+    request_body_discriminator: dict[str, Any] | None = None
+    request_media_types: list[dict[str, Any]] = []
+    response_media_types: list[str] = []
+    response_specs: list[dict[str, Any]] = []
+    security_requirements: list[dict[str, Any]] = []
     access_level: str | None = None
     category: str = "通用"
     subcategory: str = ""
@@ -225,12 +294,15 @@ class BaseTimApi:
                 self.service_name or service_type
             )
 
+        from core.protocols.adapters import protocol_id_for_api
+
         meta = {
             "api_id": self.api_id,
             "service_type": service_type,
+            "protocol_id": protocol_id_for_api(self),
             "name": self.name,
             "category": self.category,
-            "subcategory": self.subcategory or "常规",
+            "subcategory": self.subcategory if openapi_proto else (self.subcategory or "常规"),
             "path": getattr(self, "path", []) or ([self.category, self.subcategory] if self.subcategory else [self.category]),
             "doc_id": getattr(self, "doc_id", 0),
             "service_name": self.service_name,
@@ -253,6 +325,53 @@ class BaseTimApi:
             meta["http_method"] = getattr(self, "http_method", "")
             meta["path_template"] = getattr(self, "path_template", "")
             meta["param_locations"] = dict(getattr(self, "param_locations", {}) or {})
+            meta["request_content_type"] = getattr(self, "request_content_type", "")
+            meta["request_body_mode"] = getattr(self, "request_body_mode", "")
+            meta["request_body_schema_type"] = getattr(self, "request_body_schema_type", "")
+            if getattr(self, "request_body_sample", None) is not None:
+                meta["request_body_sample"] = getattr(self, "request_body_sample")
+            if getattr(self, "request_body_item_schema", None) is not None:
+                meta["request_body_item_schema"] = getattr(self, "request_body_item_schema")
+            if getattr(self, "request_body_additional_properties", None) is not None:
+                meta["request_body_additional_properties"] = getattr(self, "request_body_additional_properties")
+            if getattr(self, "request_body_variants", None):
+                meta["request_body_variants"] = list(getattr(self, "request_body_variants") or [])
+            if getattr(self, "request_body_discriminator", None):
+                meta["request_body_discriminator"] = dict(getattr(self, "request_body_discriminator") or {})
+            if getattr(self, "request_media_types", None):
+                meta["request_media_types"] = list(getattr(self, "request_media_types") or [])
+            if getattr(self, "response_media_types", None):
+                meta["response_media_types"] = list(getattr(self, "response_media_types") or [])
+            if getattr(self, "response_specs", None):
+                meta["response_specs"] = list(getattr(self, "response_specs") or [])
+            if getattr(self, "security_requirements", None):
+                meta["security_requirements"] = list(getattr(self, "security_requirements") or [])
+        elif getattr(self, "protocol", ""):
+            meta["protocol"] = getattr(self, "protocol", "")
+            if getattr(self, "style", ""):
+                meta["style"] = getattr(self, "style", "")
+            if getattr(self, "http_method", ""):
+                meta["http_method"] = getattr(self, "http_method", "")
+            if getattr(self, "path_template", ""):
+                meta["path_template"] = getattr(self, "path_template", "")
+            if getattr(self, "param_locations", None):
+                meta["param_locations"] = dict(getattr(self, "param_locations", {}) or {})
+            if getattr(self, "request_content_type", ""):
+                meta["request_content_type"] = getattr(self, "request_content_type", "")
+            if getattr(self, "request_body_mode", ""):
+                meta["request_body_mode"] = getattr(self, "request_body_mode", "")
+            if getattr(self, "request_body_item_schema", None) is not None:
+                meta["request_body_item_schema"] = getattr(self, "request_body_item_schema")
+            if getattr(self, "request_body_additional_properties", None) is not None:
+                meta["request_body_additional_properties"] = getattr(self, "request_body_additional_properties")
+            if getattr(self, "request_body_variants", None):
+                meta["request_body_variants"] = list(getattr(self, "request_body_variants") or [])
+            if getattr(self, "request_body_discriminator", None):
+                meta["request_body_discriminator"] = dict(getattr(self, "request_body_discriminator") or {})
+            if getattr(self, "rpc_profile", None):
+                meta["rpc_profile"] = dict(getattr(self, "rpc_profile") or {})
+            if getattr(self, "response_specs", None):
+                meta["response_specs"] = list(getattr(self, "response_specs") or [])
         if getattr(self, "access_level", None) is not None:
             meta["access_level"] = self.access_level
         if getattr(self, "risk_level", None) is not None:

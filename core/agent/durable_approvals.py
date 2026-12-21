@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import hashlib
 import json
 import time
@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.cloud_policy import CloudAccessPolicy, evaluate_api_access, resolve_cloud_api
 from core.db_backend import is_postgres_url
 from core.namespace import get_env
-from core.runtime_context import openapi_env_pins
+from core.protocols import ExecutionContext, protocol_id_for_api
+from core.runtime_context import runtime_auth_scope
 from core.persistence import (
     SqliteAppSettingsStore,
     SqliteAuditStore,
@@ -796,23 +797,43 @@ def execute_approved_cloud_action(
         if not policy_decision.allowed:
             raise PermissionError(policy_decision.reason)
 
-    from core.config import load_config, load_config_for_env
-    from core.cloud_client import UniversalCloudClient
+    from core.config import load_config
+    from core.cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 
-    is_openapi = getattr(api_meta, "protocol", "") == "openapi"
-    # OpenAPI 的环境归属独立存储在 openapi_services 中，由 openapi_env_pins +
-    # OpenApiServiceStore 做 fail-closed 校验，不查腾讯云全局环境配置。
-    cfg = load_config() if is_openapi else load_config_for_env(env_id or None)
+    proto_id = protocol_id_for_api(api_meta)
+    is_tencent_legacy = proto_id in {"tc_im_v4", "tc_api3"}
+    service_id = str(getattr(api_meta, "service_type", None) or record.get("service") or "").strip().lower()
+    # 非腾讯云体系（OpenAPI / 阿里云等）的环境归属与凭据由 UnifiedCredentialVault +
+    # ExecutionContext 做 fail-closed 校验，不查腾讯云全局环境配置。
+    cfg = (
+        resolve_legacy_config_for_service(
+            service_id or "im",
+            proto_id,
+            env_id=env_id or None,
+            scope=runtime_auth_scope.get(),
+        )
+        if is_tencent_legacy
+        else load_config()
+    )
+    exec_ctx: ExecutionContext | None = None
+    if not is_tencent_legacy:
+        exec_ctx = ExecutionContext(
+            auth_scope=runtime_auth_scope.get(),
+            actor_subject=str(record.get("owner_subject") or runtime_auth_scope.get().subject or "local"),
+            is_operator=True,
+            service_env_bindings=({service_id: env_id} if env_id and service_id else {}),
+        )
     client = (
         cloud_client_factory(cfg)
         if cloud_client_factory is not None
         else UniversalCloudClient(config=cfg)
     )
+    if exec_ctx is not None and hasattr(client, "execution_context"):
+        client.execution_context = exec_ctx
     built_payload = api_meta.build_payload(payload)
-    oa_service_id = str(getattr(api_meta, "service_type", None) or record.get("service") or "").strip().lower()
-    pin_map = {oa_service_id: env_id} if is_openapi and env_id and oa_service_id else None
     try:
-        with openapi_env_pins(pin_map):
+        cm = exec_ctx.activate() if exec_ctx is not None else nullcontext()
+        with cm:
             result = client.invoke_api(api_meta, built_payload)
         with suppress(Exception):
             SqliteAuditStore(db_path).append(

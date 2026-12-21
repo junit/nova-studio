@@ -15,6 +15,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.agent.automations import AUTOMATION_SCHEMA_SQL
+from core.agent.delegations import DELEGATION_SCHEMA_SQL
+from core.agent.run_state_store import RUN_STATE_SCHEMA_SQL
+from core.blob_store import BLOB_STORE_SCHEMA_SQL
 from core.db_backend import (
     is_postgres_url,
     mask_postgres_url,
@@ -24,14 +28,17 @@ from core.db_backend import (
 from core.env_vault import ENV_VAULT_SCHEMA_SQL
 from core.extensions.build_schema import SCHEMA as EXTENSION_BUILD_SCHEMA
 from core.extensions.package_pins import SCHEMA as EXTENSION_PACKAGE_PIN_SCHEMA
+from core.extensions.quotas import SCHEMA as EXTENSION_QUOTAS_SCHEMA
 from core.extensions.quotas import initialize_accounting as initialize_quota_accounting
 from core.extensions.store import SCHEMA as EXTENSION_STORE_SCHEMA
 from core.openapi_store import OPENAPI_STORE_SCHEMA_SQL
 from core.persistence import SCHEMA_SQL
+from core.protocols.catalogs.service_store import PROTOCOL_CATALOG_SCHEMA_SQL
+from core.protocols.vault import UNIFIED_VAULT_SCHEMA_SQL
 
 # Trigger-maintained summary tables are recomputed by initialize_accounting on PostgreSQL.
 SKIP_TABLES = frozenset({"extension_storage_usage", "extension_storage_meta"})
-SERIAL_ID_TABLES = ("audit_events", "orchestration_events", "extension_audit")
+SERIAL_ID_TABLES = ("extension_audit", "agent_run_commands")
 
 
 def _validate_identifier(name: str) -> str:
@@ -82,17 +89,27 @@ def discover_sqlite_tables_in_order(sqlite_conn: sqlite3.Connection) -> list[str
 def _bootstrap_postgres_schemas(pg_conn: Any) -> None:
     for script in (
         SCHEMA_SQL,
+        BLOB_STORE_SCHEMA_SQL,
         ENV_VAULT_SCHEMA_SQL,
         OPENAPI_STORE_SCHEMA_SQL,
+        UNIFIED_VAULT_SCHEMA_SQL,
+        PROTOCOL_CATALOG_SCHEMA_SQL,
+        RUN_STATE_SCHEMA_SQL,
+        DELEGATION_SCHEMA_SQL,
+        AUTOMATION_SCHEMA_SQL,
         EXTENSION_STORE_SCHEMA,
+        EXTENSION_QUOTAS_SCHEMA,
         EXTENSION_BUILD_SCHEMA,
         EXTENSION_PACKAGE_PIN_SCHEMA,
     ):
         pg_conn.executescript(script)
-    # Match initialize_database() migration column check
+    # Match initialize_database() & ExtensionStore migration column checks
     cols = {row[1] for row in pg_conn.execute("PRAGMA table_info(batch_tasks)").fetchall()}
     if "delay_sec" not in cols:
         pg_conn.execute("ALTER TABLE batch_tasks ADD COLUMN delay_sec REAL")
+    lease_cols = {row[1] for row in pg_conn.execute("PRAGMA table_info(extension_leases)").fetchall()}
+    if "queue_seq" not in lease_cols:
+        pg_conn.execute("ALTER TABLE extension_leases ADD COLUMN queue_seq INTEGER NOT NULL DEFAULT 0")
     pg_conn.commit()
 
 

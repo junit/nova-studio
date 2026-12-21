@@ -83,7 +83,7 @@ _QUERY_SECRET_MASK_RE = re.compile(
     re.IGNORECASE,
 )
 _HEADER_SECRET_LINE_RE = re.compile(
-    r'(-H\s*["\']?(?:Authorization|X-API-Key|X-Api-Key|Api-Key)\s*:\s*)([^"\']*)(["\']?)',
+    r'(-H\s*["\']?(?:Authorization|X-API-Key|X-Api-Key|Api-Key|X-Acs-Security-Token)\s*:\s*)([^"\']*)(["\']?)',
     re.IGNORECASE,
 )
 
@@ -124,7 +124,7 @@ def resolve_cloud_api(target_name: str, service: str | None = None) -> Any | Non
     svc_hint = str(service or "").strip().lower()
 
     if svc_hint:
-        scoped = registry.get_api(f"{svc_hint}_{clean}")
+        scoped = registry.get_api(clean, service_type=svc_hint)
         if scoped is not None:
             return scoped
 
@@ -144,15 +144,9 @@ def resolve_cloud_api(target_name: str, service: str | None = None) -> Any | Non
                 if item.get("id")
             }
             if prefix_lower in registered_services:
-                prefixed = registry.get_api(f"{prefix_lower}_{rest_clean}")
-                if prefixed is not None:
-                    return prefixed
-                candidate = registry.get_api(rest_clean)
-                if (
-                    candidate is not None
-                    and str(getattr(candidate, "service_type", "") or "").lower() == prefix_lower
-                ):
-                    return candidate
+                scoped = registry.get_api(rest_clean, service_type=prefix_lower)
+                if scoped is not None:
+                    return scoped
 
     return direct
 
@@ -386,7 +380,7 @@ def redact_cloud_preview(preview: dict[str, Any]) -> dict[str, Any]:
         clean_headers = dict(headers)
         for h_name in list(clean_headers):
             lower = str(h_name).lower()
-            if lower in {"authorization", "x-api-key", "api-key"} or any(
+            if lower in {"authorization", "x-api-key", "api-key", "x-acs-security-token"} or any(
                 suffix in lower for suffix in ("token", "secret", "key", "auth")
             ):
                 if lower == "authorization" and isinstance(clean_headers[h_name], str):

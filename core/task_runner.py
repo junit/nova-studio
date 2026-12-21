@@ -18,7 +18,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
-from .cloud_client import UniversalCloudClient
+from .cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 from .config import load_config
 from .persistence import (
     BATCH_TASK_LEASE_SECONDS,
@@ -27,9 +27,15 @@ from .persistence import (
     database_path,
     open_database,
 )
+from .protocols import (
+    ExecutionContext,
+    UnifiedCredentialVault,
+    protocol_id_for_api,
+)
 from .registry import registry
 from .agent.risk import is_high_risk_api
 from .namespace import get_env
+from .runtime_context import AuthScope, runtime_auth_scope, runtime_openapi_env_pins
 
 _DEFAULT_STORAGE_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "storage")
@@ -341,19 +347,67 @@ def _release_idempotency(
 
 
 def _is_rate_limited_response(response: Any) -> bool:
-    """Return whether a normalized Tencent response represents rate limiting.
-
-    IM uses numeric ``ErrorCode: 90001`` while HTTP-level throttling is
-    normalized by the clients to ``ErrorCode: 429``.  Keep the message check
-    as a compatibility fallback for clients that preserve only HTTP text.
-    """
+    """Return whether a normalized cloud response represents transient rate limiting."""
     if not isinstance(response, dict):
         return False
+    if response.get("_retryable") is True:
+        return True
     code = response.get("ErrorCode")
-    if str(code).strip().lower() in RATE_LIMIT_ERROR_CODES:
+    code_lower = str(code).strip().lower()
+    if code_lower in RATE_LIMIT_ERROR_CODES or code_lower.startswith(("throttling", "flowcontrol")):
         return True
     info = str(response.get("ErrorInfo", ""))
     return bool(re.search(r"(?:^|\b)HTTP\s*429(?:\b|$)", info, re.IGNORECASE))
+
+
+def _resolve_batch_env_binding(
+    api_meta: Any | None,
+    cfg: dict[str, Any],
+    scope: AuthScope,
+) -> tuple[str, dict[str, str]]:
+    """Resolve locked environment ID & service bindings for any protocol."""
+    if api_meta is None:
+        return str(cfg.get("active_env_id") or ""), {}
+
+    proto_id = protocol_id_for_api(api_meta)
+    service_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+    if proto_id in {"tc_im_v4", "tc_api3"}:
+        if service_id:
+            try:
+                profile = UnifiedCredentialVault(IDEMPOTENCY_DB_PATH).resolve_credential_profile(
+                    service_id,
+                    proto_id,
+                    env_id=None,
+                    scope=scope,
+                    include_secrets=False,
+                )
+                if profile.env_id:
+                    return profile.env_id, {service_id: profile.env_id}
+            except Exception:
+                pass
+        return str(cfg.get("active_env_id") or ""), {}
+
+    if not service_id:
+        return "", {}
+
+    pins = runtime_openapi_env_pins.get() or {}
+    pinned = str(pins.get(service_id) or "").strip()
+    if pinned:
+        return pinned, {service_id: pinned}
+
+    try:
+        profile = UnifiedCredentialVault(IDEMPOTENCY_DB_PATH).resolve_credential_profile(
+            service_id,
+            proto_id,
+            env_id=None,
+            scope=scope,
+            include_secrets=False,
+        )
+        if profile.env_id:
+            return profile.env_id, {service_id: profile.env_id}
+    except Exception:
+        pass
+    return "", {}
 
 
 def _normalise_history_status(value: Any) -> str:
@@ -850,6 +904,7 @@ class BatchTask:
         issuer: str | None = None,
         tenant_id: str | None = None,
         persistent: bool = True,
+        execution_context: ExecutionContext | None = None,
     ):
 
         self.task_id = task_id
@@ -865,6 +920,7 @@ class BatchTask:
         self.replay_only = replay_only
         self.environment_id = environment_id
         self.persistent = persistent
+        self.execution_context = execution_context
         self._store = (
             SqliteTaskStore(database_path_override)
             if persistent
@@ -1146,14 +1202,49 @@ class TaskRunner:
             else replay_only
         )
         items = self._decode_task_items(record.get("items_json"))
-        from .config import load_config_for_env
+        task_scope = AuthScope(
+            issuer=str(record.get("issuer") or ""),
+            tenant_id=str(record.get("tenant_id") or ""),
+            subject=str(record.get("owner_subject") or "local"),
+        )
+        recorded_env_id = str(record.get("environment_id") or "").strip()
+        bootstrap_ctx = ExecutionContext(
+            auth_scope=task_scope,
+            actor_subject=task_scope.subject,
+            is_operator=True,
+        )
+        with bootstrap_ctx.activate():
+            api_meta = registry.get_api(str(record["api_id"]))
+        proto_id = protocol_id_for_api(api_meta) if api_meta is not None else "tc_im_v4"
 
-        try:
-            config_snapshot = load_config_for_env(record.get("environment_id"))
-        except RuntimeError:
-            if not is_replay_only:
-                raise
+        env_bindings: dict[str, str] = {}
+        if proto_id in {"tc_im_v4", "tc_api3"}:
+            svc_id = str(getattr(api_meta, "service_type", "") or "im").strip().lower()
+            try:
+                config_snapshot = resolve_legacy_config_for_service(
+                    svc_id,
+                    proto_id,
+                    env_id=record.get("environment_id"),
+                    scope=task_scope,
+                    db_path=IDEMPOTENCY_DB_PATH,
+                )
+            except (KeyError, RuntimeError, ValueError):
+                if not is_replay_only:
+                    raise
+                config_snapshot = {}
+        else:
             config_snapshot = {}
+            svc_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+            if svc_id and recorded_env_id:
+                env_bindings[svc_id] = recorded_env_id
+
+        exec_ctx = ExecutionContext(
+            auth_scope=task_scope,
+            actor_subject=task_scope.subject,
+            is_operator=True,
+            service_env_bindings=env_bindings,
+        )
+
         recorded_delay = record.get("delay_sec")
         effective_delay = (
             float(recorded_delay)
@@ -1174,6 +1265,7 @@ class TaskRunner:
             replay_only=is_replay_only,
             database_path_override=IDEMPOTENCY_DB_PATH,
             environment_id=record.get("environment_id"),
+            execution_context=exec_ctx,
         )
         task.status = status
         task.current = int(record.get("current_index") or 0)
@@ -1269,15 +1361,51 @@ class TaskRunner:
 
         self._maybe_cleanup_orphan_results()
         self._maybe_cleanup_expired_idempotency()
-        api_meta = registry.get_api(api_id)
-        if not dry_run and api_meta:
-            from .agent.risk import get_configured_high_risk_keywords
-            if is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()) and not allow_high_risk:
-                raise ValueError("高危批处理接口必须经过显式确认")
 
-        cfg = load_config()
+        current_scope = runtime_auth_scope.get()
+        task_scope = AuthScope(
+            issuer=issuer if issuer is not None else current_scope.issuer,
+            tenant_id=tenant_id if tenant_id is not None else current_scope.tenant_id,
+            subject=owner_id if owner_id is not None else current_scope.subject,
+        )
+        with ExecutionContext(
+            auth_scope=task_scope,
+            actor_subject=task_scope.subject,
+            is_operator=True,
+        ).activate():
+            api_meta = registry.get_api(api_id)
+            if not dry_run and api_meta:
+                from .agent.risk import get_configured_high_risk_keywords
+                if is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()) and not allow_high_risk:
+                    raise ValueError("高危批处理接口必须经过显式确认")
+
+            cfg = load_config()
+            locked_env_id, env_bindings = _resolve_batch_env_binding(api_meta, cfg, task_scope)
+
+        exec_ctx = ExecutionContext(
+            auth_scope=task_scope,
+            actor_subject=task_scope.subject,
+            is_operator=True,
+            service_env_bindings=env_bindings,
+        )
+
         if delay_sec is None:
-            delay_sec = float(cfg.get("delay_sec", 0.05))
+            vault_delay = None
+            if api_meta is not None:
+                _proto_id = protocol_id_for_api(api_meta)
+                _svc_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+                if _proto_id in {"tc_im_v4", "tc_api3"} and _svc_id:
+                    with suppress(Exception):
+                        _prof = UnifiedCredentialVault(IDEMPOTENCY_DB_PATH).resolve_credential_profile(
+                            _svc_id,
+                            _proto_id,
+                            env_id=env_bindings.get(_svc_id),
+                            scope=task_scope,
+                            include_secrets=False,
+                        )
+                        if isinstance(_prof.extra, dict) and _prof.extra.get("delay_sec") is not None:
+                            vault_delay = float(_prof.extra["delay_sec"])
+            delay_sec = vault_delay if vault_delay is not None else float(cfg.get("delay_sec", 0.05))
         from .config import validate_delay_sec
 
         delay_sec = validate_delay_sec(delay_sec)
@@ -1305,7 +1433,7 @@ class TaskRunner:
                 delay_sec,
                 dry_run,
                 items_json,
-                str(cfg.get("active_env_id") or ""),
+                locked_env_id,
             )
             if not created and existing is not None:
                 # Only reuse an object already owned by this runner.  Loading
@@ -1329,7 +1457,8 @@ class TaskRunner:
                         idempotent_replay=True,
                         replay_only=True,
                         database_path_override=IDEMPOTENCY_DB_PATH,
-                        environment_id=str(cfg.get("active_env_id") or ""),
+                        environment_id=locked_env_id,
+                        execution_context=exec_ctx,
                     )
                     deleted_task.status = "DELETED"
                     self._cache_task(deleted_task)
@@ -1359,7 +1488,8 @@ class TaskRunner:
             issuer=issuer,
             tenant_id=tenant_id,
             database_path_override=IDEMPOTENCY_DB_PATH,
-            environment_id=str(cfg.get("active_env_id") or ""),
+            environment_id=locked_env_id,
+            execution_context=exec_ctx,
         )
 
         task._finalize_callback = lambda task=task: self._finalize_task(task, None, "任务在启动前被取消")
@@ -1377,7 +1507,7 @@ class TaskRunner:
                         "dry_run": dry_run,
                         "request_hash": request_hash,
                         "items_json": items_json,
-                        "environment_id": str(cfg.get("active_env_id") or ""),
+                        "environment_id": locked_env_id,
                         "delay_sec": float(delay_sec),
                     }
                 )
@@ -1680,135 +1810,166 @@ class TaskRunner:
             print(f"[WARN] Failed to save batch history: {exc}")
 
     def _worker(self, task: BatchTask):
-        with task._lock:
-            if task._finalized:
-                return
-            if task._stop_event.is_set() or task.status == "CANCELLED":
-                cancelled_before_start = True
-                api_meta = None
-            else:
-                cancelled_before_start = False
-                task.status = "RUNNING"
-                task.start_time = time.time()
-                api_meta = registry.get_api(task.api_id)
-                task._local_execution = True
-                task.heartbeat()
-        if cancelled_before_start:
-            self._finalize_task(task, None)
-            return
-        if not api_meta:
-            self._finalize_task(task, None, f"API {task.api_id} 未注册")
-            return
-
-        lease_thread = threading.Thread(
-            target=self._lease_heartbeat_loop,
-            args=(task,),
-            name=f"batch-lease-{task.task_id}",
-            daemon=True,
+        exec_ctx = task.execution_context or ExecutionContext(
+            auth_scope=AuthScope(
+                issuer=task.issuer,
+                tenant_id=task.tenant_id,
+                subject=task.owner_id or "local",
+            ),
+            actor_subject=task.owner_id or "local",
+            is_operator=True,
         )
-        lease_thread.start()
-        try:
-            # 使用该任务创建时固化的独立配置快照实例化统一云客户端
-            client = UniversalCloudClient(config=task.config_snapshot)
-            task.emit("start", {
-                "task_id": task.task_id,
-                "api_id": task.api_id,
-                "api_name": api_meta.name,
-                "total": task.total,
-            })
-
-            for idx, row in enumerate(task.items, start=1):
-                task.refresh_from_store()
-                if task._stop_event.is_set():
-                    break
-                last_pause_refresh = time.monotonic()
-                last_pause_heartbeat = time.monotonic()
-                while not task._pause_event.wait(timeout=0.25):
-                    if task._stop_event.is_set():
-                        break
-                    now_mono = time.monotonic()
-                    if now_mono - last_pause_refresh >= 1.0:
-                        task.refresh_from_store()
-                        last_pause_refresh = now_mono
-                    if task._stop_event.is_set():
-                        break
-                    if now_mono - last_pause_heartbeat >= max(
-                        2.0, BATCH_TASK_LEASE_SECONDS / 3
-                    ):
-                        task.heartbeat()
-                        last_pause_heartbeat = now_mono
-                if task._stop_event.is_set():
-                    break
-                task.current = idx
-                task.heartbeat()
-
-                try:
-                    payload = api_meta.build_payload(row)
-                    if task.dry_run:
-                        action_status = "OK"
-                        err_code = 0
-                        err_info = "【预览演练】参数结构构建成功 (未发起真实网络请求)"
-                        cost_ms = 0
-                    else:
-                        resp = self._invoke_with_rate_limit_retry(
-                            client,
-                            api_meta,
-                            payload,
-                            stop_event=task._stop_event,
-                        )
-                        action_status = resp.get("ActionStatus", "FAIL")
-                        err_code = resp.get("ErrorCode", -1)
-                        err_info = resp.get("ErrorInfo", "")
-                        cost_ms = resp.get("_cost_ms", 0)
-                except Exception as item_err:
-                    action_status = "FAIL"
-                    err_code = -999
-                    err_info = f"参数转换或执行异常: {item_err!s}"
-                    cost_ms = 0
-
-                is_ok = action_status == "OK" and err_code == 0
-                if is_ok:
-                    task.success += 1
+        with exec_ctx.activate():
+            with task._lock:
+                if task._finalized:
+                    return
+                if task._stop_event.is_set() or task.status == "CANCELLED":
+                    cancelled_before_start = True
+                    api_meta = None
                 else:
-                    task.failed += 1
+                    cancelled_before_start = False
+                    task.status = "RUNNING"
+                    task.start_time = time.time()
+                    api_meta = registry.get_api(task.api_id)
+                    task._local_execution = True
+                    task.heartbeat()
+            if cancelled_before_start:
+                self._finalize_task(task, None)
+                return
+            if not api_meta:
+                self._finalize_task(task, None, f"API {task.api_id} 未注册")
+                return
 
-                result_item = {
-                    **row,
-                    "_status": action_status,
-                    "_err_code": err_code,
-                    "_err_info": err_info,
-                    "_cost_ms": cost_ms,
-                }
-                task.results.append(result_item)
-                append_task_result(task.task_id, result_item)
-                persisted = True
-                if persisted and len(task.results) > MAX_INLINE_HISTORY_RESULTS:
-                    del task.results[:-MAX_INLINE_HISTORY_RESULTS]
-                task.last_heartbeat = time.time()
-                task._persist_progress()
-                task.emit("progress", {
-                    "index": idx,
+            if (
+                task.environment_id
+                and protocol_id_for_api(api_meta) not in {"tc_im_v4", "tc_api3"}
+            ):
+                svc_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+                if svc_id and svc_id not in exec_ctx.service_env_bindings:
+                    exec_ctx = ExecutionContext(
+                        auth_scope=exec_ctx.auth_scope,
+                        actor_subject=exec_ctx.actor_subject,
+                        is_operator=exec_ctx.is_operator,
+                        is_admin=exec_ctx.is_admin,
+                        service_env_bindings={
+                            **exec_ctx.service_env_bindings,
+                            svc_id: str(task.environment_id),
+                        },
+                        credential_profiles=exec_ctx.credential_profiles,
+                    )
+
+            lease_thread = threading.Thread(
+                target=self._lease_heartbeat_loop,
+                args=(task,),
+                name=f"batch-lease-{task.task_id}",
+                daemon=True,
+            )
+            lease_thread.start()
+            try:
+                # 使用该任务创建时固化的独立配置快照与 ExecutionContext 实例化统一云客户端
+                client = UniversalCloudClient(config=task.config_snapshot)
+                if hasattr(client, "execution_context"):
+                    client.execution_context = exec_ctx
+                task.emit("start", {
+                    "task_id": task.task_id,
+                    "api_id": task.api_id,
+                    "api_name": api_meta.name,
                     "total": task.total,
-                    "current": idx,
-                    "success": task.success,
-                    "failed": task.failed,
-                    "percent": round(idx / task.total * 100, 1),
-                    "is_ok": is_ok,
-                    "err_code": err_code,
-                    "err_info": err_info,
-                    "cost_ms": cost_ms,
-                    "item": result_item,
                 })
 
-                if task.delay_sec > 0 and task._stop_event.wait(task.delay_sec):
-                    break
-            task.refresh_from_store()
-        except Exception as global_err:
-            self._finalize_task(task, api_meta, f"批处理工作线程异常中断: {global_err!s}")
-            return
-        finally:
-            task._lease_stop_event.set()
-        self._finalize_task(task, api_meta)
+                for idx, row in enumerate(task.items, start=1):
+                    task.refresh_from_store()
+                    if task._stop_event.is_set():
+                        break
+                    last_pause_refresh = time.monotonic()
+                    last_pause_heartbeat = time.monotonic()
+                    while not task._pause_event.wait(timeout=0.25):
+                        if task._stop_event.is_set():
+                            break
+                        now_mono = time.monotonic()
+                        if now_mono - last_pause_refresh >= 1.0:
+                            task.refresh_from_store()
+                            last_pause_refresh = now_mono
+                        if task._stop_event.is_set():
+                            break
+                        if now_mono - last_pause_heartbeat >= max(
+                            2.0, BATCH_TASK_LEASE_SECONDS / 3
+                        ):
+                            task.heartbeat()
+                            last_pause_heartbeat = now_mono
+                    if task._stop_event.is_set():
+                        break
+                    task.current = idx
+                    task.heartbeat()
+
+                    try:
+                        payload = api_meta.build_payload(row)
+                        if task.dry_run:
+                            action_status = "OK"
+                            err_code = 0
+                            err_info = "【预览演练】参数结构构建成功 (未发起真实网络请求)"
+                            cost_ms = 0
+                        else:
+                            with exec_ctx.activate():
+                                resp = self._invoke_with_rate_limit_retry(
+                                    client,
+                                    api_meta,
+                                    payload,
+                                    stop_event=task._stop_event,
+                                )
+                            action_status = resp.get("ActionStatus", "FAIL")
+                            err_code = resp.get("ErrorCode", -1)
+                            err_info = resp.get("ErrorInfo", "")
+                            cost_ms = resp.get("_cost_ms", 0)
+                    except Exception as item_err:
+                        action_status = "FAIL"
+                        err_code = -999
+                        err_info = f"参数转换或执行异常: {item_err!s}"
+                        cost_ms = 0
+
+                    is_ok = action_status == "OK" and err_code == 0
+                    if is_ok:
+                        task.success += 1
+                    else:
+                        task.failed += 1
+
+                    result_item = {
+                        **row,
+                        "_status": action_status,
+                        "_err_code": err_code,
+                        "_err_info": err_info,
+                        "_cost_ms": cost_ms,
+                    }
+                    task.results.append(result_item)
+                    append_task_result(task.task_id, result_item)
+                    persisted = True
+                    if persisted and len(task.results) > MAX_INLINE_HISTORY_RESULTS:
+                        del task.results[:-MAX_INLINE_HISTORY_RESULTS]
+                    task.last_heartbeat = time.time()
+                    task._persist_progress()
+                    task.emit("progress", {
+                        "index": idx,
+                        "total": task.total,
+                        "current": idx,
+                        "success": task.success,
+                        "failed": task.failed,
+                        "percent": round(idx / task.total * 100, 1),
+                        "is_ok": is_ok,
+                        "err_code": err_code,
+                        "err_info": err_info,
+                        "cost_ms": cost_ms,
+                        "item": result_item,
+                    })
+
+                    if task.delay_sec > 0 and task._stop_event.wait(task.delay_sec):
+                        break
+                task.refresh_from_store()
+            except Exception as global_err:
+                self._finalize_task(task, api_meta, f"批处理工作线程异常中断: {global_err!s}")
+                return
+            finally:
+                task._lease_stop_event.set()
+            self._finalize_task(task, api_meta)
 
     def _lease_heartbeat_loop(self, task: BatchTask) -> None:
         interval = max(1.0, BATCH_TASK_LEASE_SECONDS / 3)

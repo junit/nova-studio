@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,7 +24,7 @@ LANGUAGE sql
 IMMUTABLE STRICT
 AS $$
   SELECT CASE
-    WHEN doc IS NULL OR path IS NULL OR substr(path, 1, 2) <> '$.' THEN NULL
+    WHEN doc IS NULL OR btrim(doc) = '' OR path IS NULL OR substr(path, 1, 2) <> '$.' THEN NULL
     ELSE doc::jsonb #>> string_to_array(substr(path, 3), '.')
   END
 $$;
@@ -551,6 +552,7 @@ def _acquire_pg_connection(dsn: str) -> tuple[Any, Any | None]:
                     conninfo=norm,
                     min_size=min_size,
                     max_size=max_size,
+                    open=True,
                     kwargs={"autocommit": True},
                 )
                 _PG_POOLS[norm] = pool
@@ -574,3 +576,59 @@ def close_postgres_pools() -> None:
     for pool in pools:
         with suppress(Exception):
             pool.close()
+
+
+def check_database_health(target: str | None) -> dict[str, Any]:
+    """Probe PostgreSQL or SQLite database liveness and collect safe read-only pool metrics."""
+    clean_target = str(target or "").strip()
+    is_pg = is_postgres_url(clean_target)
+    backend = "postgresql" if is_pg else "sqlite"
+    started = time.monotonic()
+    try:
+        if is_pg:
+            norm = normalize_postgres_url(clean_target)
+            psycopg = _import_psycopg()
+            raw_conn = psycopg.connect(norm, connect_timeout=2, autocommit=True)
+            try:
+                row = raw_conn.execute("SELECT 1").fetchone()
+                ok = row is not None and int(row[0]) == 1
+            finally:
+                raw_conn.close()
+            pool_stats: dict[str, Any] | None = None
+            with _PG_POOL_LOCK:
+                pool = _PG_POOLS.get(norm)
+            if pool is not None and hasattr(pool, "get_stats"):
+                with suppress(Exception):
+                    pool_stats = dict(pool.get_stats())
+            latency_ms = max(0, int((time.monotonic() - started) * 1000))
+            payload: dict[str, Any] = {
+                "ok": bool(ok),
+                "backend": backend,
+                "latency_ms": latency_ms,
+            }
+            if pool_stats is not None:
+                payload["pool_stats"] = pool_stats
+            return payload
+
+        if not clean_target:
+            raise ValueError("empty database path")
+        conn = sqlite3.connect(clean_target, timeout=2.0)
+        try:
+            row = conn.execute("SELECT 1").fetchone()
+            ok = row is not None and int(row[0]) == 1
+        finally:
+            conn.close()
+        latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        return {
+            "ok": bool(ok),
+            "backend": backend,
+            "latency_ms": latency_ms,
+        }
+    except Exception as exc:
+        latency_ms = max(0, int((time.monotonic() - started) * 1000))
+        return {
+            "ok": False,
+            "backend": backend,
+            "latency_ms": latency_ms,
+            "error": type(exc).__name__,
+        }
