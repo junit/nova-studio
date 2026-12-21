@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from core.auth import CurrentUser, require_admin, require_operator
-from core.openapi_client import OpenApiClient
+from core.cloud_client import UniversalCloudClient
 from core.openapi_importer import (
     build_openapi_catalog,
     fetch_openapi_spec,
@@ -18,6 +19,7 @@ from core.openapi_importer import (
 )
 from core.openapi_store import OpenApiServiceStore
 from core.persistence import SqliteAuditStore
+from core.protocols import ExecutionContext, UnifiedCredentialVault
 
 router = APIRouter(prefix="/api/openapi", tags=["openapi"])
 _audit_store = SqliteAuditStore()
@@ -55,6 +57,11 @@ class OpenApiSyncRequest(BaseModel):
 
 class OpenApiRiskUpdateRequest(BaseModel):
     api_id: str = Field(..., min_length=1)
+    access_level: Literal["read", "write", "high_risk"]
+
+
+class OpenApiRiskBatchUpdateRequest(BaseModel):
+    api_ids: list[str] = Field(..., min_length=1)
     access_level: Literal["read", "write", "high_risk"]
 
 
@@ -124,6 +131,8 @@ def preview_openapi_spec(
             service_id=candidate_id,
             service_name=req.service_name,
             base_url=req.base_url,
+            spec_url=req.spec_url,
+            allow_missing_base_url=True,
         )
     except HTTPException:
         raise
@@ -139,11 +148,25 @@ def preview_openapi_spec(
             "http_method": ep["http_method"],
             "path_template": ep["path_template"],
             "category": ep["category"],
+            "subcategory": ep.get("subcategory", ""),
+            "path": ep.get("path") or [ep["category"]],
             "access_level": ep["access_level"],
             "is_destructive": ep["is_destructive"],
             "field_count": len(ep.get("fields") or []),
+            "request_body_mode": ep.get("request_body_mode", "none"),
+            "request_content_type": ep.get("request_content_type", ""),
+            "request_media_types": [
+                m.get("media_type", "")
+                for m in (ep.get("request_media_types") or [])
+                if isinstance(m, dict) and m.get("media_type")
+            ],
+            "security_schemes": [
+                s.get("name", "")
+                for s in (ep.get("security_requirements") or [])
+                if isinstance(s, dict) and s.get("name")
+            ],
         }
-        for ep in endpoints[:100]
+        for ep in endpoints
     ]
     return {
         "status": "success",
@@ -153,10 +176,14 @@ def preview_openapi_spec(
             "short_name": built["short_name"],
             "description": built["description"],
             "base_url": built["base_url"],
+            "server_url_hint": built.get("server_url_hint", ""),
+            "base_url_required": not bool(built["base_url"]),
             "spec_hash": built["spec_hash"],
+            "tags": built.get("tags") or [],
+            "security_schemes": built.get("security_schemes") or [],
             "stats": built["stats"],
             "endpoints": preview_items,
-            "truncated": len(endpoints) > 100,
+            "truncated": False,
         },
     }
 
@@ -205,8 +232,9 @@ def import_openapi_service(
             include_secrets=False,
             include_catalog=True,
         )
+        effective_spec_url = req.spec_url.strip() or (existing or {}).get("spec_url", "")
         doc, _ = _resolve_doc_and_candidate_id(
-            spec_url=req.spec_url or (existing or {}).get("spec_url", ""),
+            spec_url=effective_spec_url,
             spec_content=req.spec_content,
             service_id=clean_id,
             service_name=req.name or (existing or {}).get("name", ""),
@@ -217,6 +245,7 @@ def import_openapi_service(
             service_id=clean_id,
             service_name=req.name or (existing or {}).get("name", ""),
             base_url=req.base_url or (existing or {}).get("base_url", ""),
+            spec_url=effective_spec_url,
             existing_catalog=(existing or {}).get("catalog"),
             risk_overrides=(existing or {}).get("risk_overrides"),
         )
@@ -294,6 +323,7 @@ def sync_openapi_service(
             service_id=existing["service_id"],
             service_name=body.name or existing["name"],
             base_url=body.base_url or existing["base_url"],
+            spec_url=spec_url,
             existing_catalog=existing.get("catalog") or [],
             risk_overrides=existing.get("risk_overrides") or {},
         )
@@ -355,6 +385,39 @@ def update_openapi_endpoint_risk(
         issuer=user.issuer,
         tenant_id=user.tenant_id,
         metadata={"api_id": req.api_id, "access_level": req.access_level},
+    )
+    return {"status": "success", "data": updated}
+
+
+@router.patch("/services/{service_id}/risk/batch")
+def update_openapi_endpoints_risk_batch(
+    service_id: str,
+    req: OpenApiRiskBatchUpdateRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """Persist batch admin risk overrides for multiple OpenAPI endpoints."""
+    store = OpenApiServiceStore()
+    try:
+        updated = store.update_risk_overrides_batch(
+            service_id,
+            req.api_ids,
+            req.access_level,
+            scope=user.auth_scope,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _audit_store.append(
+        action="openapi.risk_override_batch",
+        resource_type="openapi_service",
+        resource_id=service_id,
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        metadata={
+            "api_count": len(req.api_ids),
+            "access_level": req.access_level,
+        },
     )
     return {"status": "success", "data": updated}
 
@@ -423,6 +486,11 @@ def upsert_openapi_service_environment(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    with suppress(Exception):
+        UnifiedCredentialVault().sync_openapi_service_environments(
+            updated["service_id"], scope=user.auth_scope
+        )
+
     _audit_store.append(
         action="openapi_env_upserted",
         resource_type="openapi_service",
@@ -454,6 +522,11 @@ def activate_openapi_service_environment(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    with suppress(Exception):
+        UnifiedCredentialVault().sync_openapi_service_environments(
+            updated["service_id"], scope=user.auth_scope
+        )
+
     _audit_store.append(
         action="openapi_env_activated",
         resource_type="openapi_service",
@@ -484,6 +557,11 @@ def delete_openapi_service_environment(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    with suppress(Exception):
+        UnifiedCredentialVault().sync_openapi_service_environments(
+            updated["service_id"], scope=user.auth_scope
+        )
+
     _audit_store.append(
         action="openapi_env_deleted",
         resource_type="openapi_service",
@@ -505,6 +583,10 @@ def delete_openapi_service(
     store = OpenApiServiceStore()
     if not store.delete_service(service_id, scope=user.auth_scope):
         raise HTTPException(status_code=404, detail=f"OpenAPI 服务 '{service_id}' 不存在")
+    with suppress(Exception):
+        UnifiedCredentialVault().sync_openapi_service_environments(
+            service_id, scope=user.auth_scope
+        )
     _audit_store.append(
         action="openapi.service_delete",
         resource_type="openapi_service",
@@ -520,14 +602,25 @@ def delete_openapi_service(
 def test_openapi_service(
     service_id: str,
     req: OpenApiTestRequest | None = Body(default=None),
-    _user: CurrentUser = Depends(require_admin),
+    user: CurrentUser = Depends(require_admin),
 ):
     """Run an SSRF-guarded HTTP connectivity check against the active or specified environment."""
     target_env_id = req.env_id if req is not None else None
     try:
-        res = OpenApiClient().test_connection(service_id, env_id=target_env_id)
+        client = UniversalCloudClient(
+            execution_context=ExecutionContext(
+                auth_scope=user.auth_scope,
+                actor_subject=user.subject,
+                is_operator=user.is_operator,
+                is_admin=user.is_admin,
+            )
+        )
+        res = client.test_connection(service_id, protocol_id="openapi_http", env_id=target_env_id)
+    except KeyError as exc:
+        detail = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail=str(detail)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     is_ok = res.get("ActionStatus") == "OK"
     return {
         "status": "success" if is_ok else "fail",

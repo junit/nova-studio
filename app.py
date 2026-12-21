@@ -23,7 +23,7 @@ import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -32,9 +32,12 @@ from apis.agent import router as agent_router
 from apis.extensions import router as extensions_router
 from apis.mcp_server_routes import router as mcp_server_router, set_mcp_policy_refresh_hook
 from apis.openapi_routes import router as openapi_router
+from apis.protocol_routes import router as protocol_router
+from apis.unified_config_routes import router as unified_config_router
 from core.cloud_policy import redact_cloud_preview
 from core.mcp_server.policy import load_policy
 from core.mcp_server.server import build_mcp_server
+from core.protocols import ExecutionContext, protocol_id_for_api
 from core.runtime_context import runtime_auth_scope
 from core.auth import (
     AuthenticationMiddleware,
@@ -44,12 +47,13 @@ from core.auth import (
     require_admin,
     require_operator,
 )
-from core.cloud_client import UniversalCloudClient
+from core.cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 from core.common_specs_syncer import common_specs_manager
 from core.config import (
     delete_environment,
     get_environments_payload,
     load_config,
+    load_config_for_env,
     save_environment,
     switch_environment,
     validate_delay_sec,
@@ -339,6 +343,8 @@ app.include_router(agent_router)
 app.include_router(extensions_router)
 app.include_router(mcp_server_router)
 app.include_router(openapi_router)
+app.include_router(protocol_router)
+app.include_router(unified_config_router)
 app.mount("/mcp", _mounted_mcp_asgi)
 
 # Both catalog operations rewrite files consumed by the shared registry. Keep
@@ -440,6 +446,36 @@ def healthz():
         "stateless_cluster_ready": is_pg,
         "blob_store_mode": "db" if is_db_blob_store_enabled(db_target) else "local",
     }
+
+
+@app.get("/readyz")
+def readyz():
+    """Cluster readiness probe checking real DB connectivity, master key, and protocol registry."""
+    from core.blob_store import is_db_blob_store_enabled
+    from core.db_backend import check_database_health, is_postgres_url
+    from core.persistence import database_path
+    from core.protocols import protocol_registry
+
+    db_target = database_path()
+    is_pg = is_postgres_url(db_target)
+    db_health = check_database_health(db_target)
+    vault_master_key_configured = bool(
+        os.environ.get("TC_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+        or os.environ.get("TC_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+    )
+    registered_protocols = len(protocol_registry.list_capabilities())
+    body = {
+        "status": "ready" if db_health.get("ok") else "not_ready",
+        "storage_backend": "postgresql" if is_pg else "sqlite",
+        "stateless_cluster_ready": is_pg,
+        "blob_store_mode": "db" if is_db_blob_store_enabled(db_target) else "local",
+        "vault_master_key_configured": vault_master_key_configured,
+        "registered_protocols": registered_protocols,
+        "database": db_health,
+    }
+    if not db_health.get("ok"):
+        return JSONResponse(status_code=503, content=body)
+    return body
 
 
 # ---------------- 静态资源路由 ----------------
@@ -653,7 +689,8 @@ def get_registered_apis(service: str | None = None):
     apis = registry.list_apis(service_type=service)
     for item in apis:
         api_id = str(item.get("api_id") or "")
-        api_meta = registry.get_api(api_id)
+        svc_type = str(item.get("service_type") or "") or None
+        api_meta = registry.get_api(api_id, service_type=svc_type)
         item["is_high_risk"] = is_high_risk_api(api_id, api_meta, keywords=keywords)
     return {"status": "success", "data": apis}
 
@@ -671,18 +708,36 @@ class LiveSignUrlRequest(BaseModel):
 def api_generate_live_url(req: LiveSignUrlRequest):
     """生成腾讯云直播推流与播放防盗链鉴权地址 (txSecret & txTime)"""
     cfg = load_config()
+    live_extra: dict[str, Any] = {}
+    live_secrets: dict[str, Any] = {}
+    try:
+        from core.protocols import UnifiedCredentialVault
+
+        _live_env = UnifiedCredentialVault().get_service_environment(
+            "live", scope=None, include_secrets=True
+        )
+        if _live_env:
+            if isinstance(_live_env.get("extra"), dict):
+                live_extra = _live_env["extra"]
+            if isinstance(_live_env.get("auth_secrets"), dict):
+                live_secrets = _live_env["auth_secrets"]
+    except Exception:
+        live_extra = {}
+        live_secrets = {}
     push_domain = (
         req.domain
+        or live_extra.get("live_push_domain")
         or cfg.get("live_push_domain")
         or get_env("LIVE_DEFAULT_PUSH_DOMAIN", default="push.yourdomain.com")
     )
     play_domain = (
         req.domain
+        or live_extra.get("live_play_domain")
         or cfg.get("live_play_domain")
         or get_env("LIVE_DEFAULT_PLAY_DOMAIN", default="play.yourdomain.com")
     )
-    push_key = req.key or cfg.get("live_push_key")
-    play_key = req.key or cfg.get("live_play_key")
+    push_key = req.key or live_secrets.get("live_push_key") or live_extra.get("live_push_key") or cfg.get("live_push_key")
+    play_key = req.key or live_secrets.get("live_play_key") or live_extra.get("live_play_key") or cfg.get("live_play_key")
 
     push_info = generate_live_push_url(
         domain=push_domain,
@@ -733,44 +788,101 @@ def _redact_preview_credentials(preview_data: dict[str, Any]) -> dict[str, Any]:
 
 
 class ApiInvokeRequest(BaseModel):
-    payload: dict[str, Any]
+    payload: dict[str, Any] = Field(default_factory=dict)
     dry_run: bool | None = False
     confirm_high_risk: bool = False
     approved_high_risk_paths: list[str] = Field(default_factory=list)
+    request_options: dict[str, Any] | None = None
+    env_id: str | None = None
 
 
-@app.post("/api/apis/{api_id}/invoke")
-def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = Depends(require_operator)):
-    api_meta = registry.get_api(api_id)
+_PROTO_ID_TO_LEGACY_LABEL = {
+    "openapi_http": "openapi",
+    "tc_im_v4": "rest",
+    "tc_api3": "api3",
+}
+
+
+def _execute_single_api_invoke(
+    api_id: str,
+    req: ApiInvokeRequest,
+    user: CurrentUser,
+    *,
+    service_id: str | None = None,
+):
+    api_meta = (
+        registry.get_api(api_id, service_type=service_id)
+        if service_id is not None
+        else registry.get_api(api_id)
+    )
     if not api_meta:
         _write_audit(
             user,
             action="api.invoke",
             resource_type="api",
-            resource_id=api_id,
+            resource_id=f"{service_id}/{api_id}" if service_id else api_id,
             outcome="REJECTED",
             metadata={"reason": "api_not_registered"},
         )
         raise HTTPException(status_code=404, detail=f"API {api_id} 未注册")
 
-    client = UniversalCloudClient()
-    try:
-        payload = api_meta.build_payload(req.payload)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=f"入参不合法: {exc}") from exc
+    proto_id = protocol_id_for_api(api_meta)
+    resolved_protocol = _PROTO_ID_TO_LEGACY_LABEL.get(proto_id, proto_id)
+    resolved_service_id = str(getattr(api_meta, "service_type", "") or service_id or "im").strip().lower()
+    canonical_api_id = str(getattr(api_meta, "api_id", "") or api_id)
 
-    if not req.dry_run and is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()):
+    client_cfg = None
+    exec_ctx = None
+    req_env_id = str(req.env_id or "").strip() or None
+    if req_env_id:
+        if proto_id in {"tc_im_v4", "tc_api3"}:
+            try:
+                client_cfg = resolve_legacy_config_for_service(
+                    resolved_service_id,
+                    proto_id,
+                    env_id=req_env_id,
+                    scope=user.auth_scope,
+                )
+            except (KeyError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"环境配置不合法: {exc}") from exc
+        else:
+            exec_ctx = ExecutionContext(
+                auth_scope=user.auth_scope,
+                actor_subject=user.subject,
+                is_operator=user.is_operator,
+                is_admin=user.is_admin,
+                service_env_bindings={resolved_service_id: req_env_id},
+            )
+    elif proto_id not in {"tc_im_v4", "tc_api3"}:
+        exec_ctx = ExecutionContext(
+            auth_scope=user.auth_scope,
+            actor_subject=user.subject,
+            is_operator=user.is_operator,
+            is_admin=user.is_admin,
+        )
+
+    client = UniversalCloudClient(config=client_cfg, execution_context=exec_ctx)
+    use_request_options = proto_id not in {"tc_im_v4", "tc_api3"} and isinstance(req.request_options, dict) and bool(req.request_options)
+    if use_request_options:
+        payload = dict(req.payload or {})
+    else:
+        try:
+            payload = api_meta.build_payload(req.payload)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"入参不合法: {exc}") from exc
+
+    if not req.dry_run and is_high_risk_api(canonical_api_id, api_meta, keywords=get_configured_high_risk_keywords()):
         approved = {
             str(path).strip().lower()
             for path in req.approved_high_risk_paths
             if str(path).strip()
         }
-        if not req.confirm_high_risk or not (approved & matching_confirmation_paths(api_id, api_meta)):
+        if not req.confirm_high_risk or not (approved & matching_confirmation_paths(canonical_api_id, api_meta)):
             _write_audit(
                 user,
                 action="api.high_risk_confirmation",
                 resource_type="api",
-                resource_id=api_id,
+                resource_id=canonical_api_id,
                 outcome="REJECTED",
                 metadata={"dry_run": bool(req.dry_run), "reason": "confirmation_missing_or_mismatched"},
             )
@@ -780,18 +892,22 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
             )
 
     try:
-        preview_data = client.generate_preview(api_meta, payload)
-    except ValueError as exc:
+        effective_request_options = req.request_options if use_request_options else None
+        preview_data = (
+            client.generate_preview(
+                api_meta,
+                payload,
+                request_options=effective_request_options,
+            )
+            if effective_request_options is not None
+            else client.generate_preview(api_meta, payload)
+        )
+    except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=400, detail=f"接口配置或端点不合法: {exc}") from exc
     credentials_redacted = not user.is_admin
     if credentials_redacted:
         preview_data = _redact_preview_credentials(preview_data)
 
-    resolved_protocol = (
-        "openapi"
-        if is_openapi_protocol(api_meta)
-        else ("rest" if is_rest_protocol(getattr(api_meta, "service_type", "im")) else "api3")
-    )
     resolved_http_method = (
         str(getattr(api_meta, "http_method", "") or "POST").strip().upper() or "POST"
     )
@@ -802,32 +918,33 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
             user,
             action="api.invoke",
             resource_type="api",
-            resource_id=api_id,
-            metadata={"dry_run": True},
+            resource_id=canonical_api_id,
+            metadata={"dry_run": True, "protocol_id": proto_id, "env_id": req_env_id},
         )
         dry_run_msg = (
             (
-                "【预览模式】未向目标服务端发起真实网络请求。请求入参校验通过，报文结构与鉴权配置已成功生成。"
-                if not credentials_redacted
-                else "【预览模式】未向目标服务端发起真实网络请求。入参校验通过；鉴权凭证已脱敏，完整凭证预览需管理员权限。"
-            )
-            if resolved_protocol == "openapi"
-            else (
                 "【预览模式】未向腾讯云发起真实网络请求。请求入参校验通过，报文结构与签名凭据已成功生成。"
                 if not credentials_redacted
                 else "【预览模式】未向腾讯云发起真实网络请求。入参校验通过；签名凭证已脱敏，完整签名预览需管理员权限。"
+            )
+            if proto_id in {"tc_im_v4", "tc_api3"}
+            else (
+                "【预览模式】未向目标服务端发起真实网络请求。请求入参校验通过，报文结构与鉴权配置已成功生成。"
+                if not credentials_redacted
+                else "【预览模式】未向目标服务端发起真实网络请求。入参校验通过；鉴权凭证已脱敏，完整凭证预览需管理员权限。"
             )
         )
         return {
             "status": "success",
             "dry_run": True,
-            "api_id": api_id,
+            "api_id": canonical_api_id,
             "service_name": api_meta.service_name,
-            "service_type": getattr(api_meta, "service_type", "im"),
+            "service_type": resolved_service_id,
             "protocol": resolved_protocol,
+            "protocol_id": proto_id,
             "http_method": resolved_http_method,
             "command": api_meta.command,
-            "sent_payload": payload,
+            "sent_payload": preview_data.get("payload", payload) if use_request_options else payload,
             "preview_url": preview_data.get("preview_url", ""),
             "curl_command": preview_data.get("curl_command", ""),
             "headers": preview_data.get("headers", {}),
@@ -839,41 +956,76 @@ def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = De
                 "_dry_run": True,
                 "_message": dry_run_msg,
             },
-            "cost_ms": 1
+            "cost_ms": 1,
         }
 
+    invocation_payload: dict[str, Any] | None = None
     try:
-        resp = client.invoke_api(api_meta, payload)
-    except ValueError as exc:
+        if proto_id not in {"tc_im_v4", "tc_api3"}:
+            inv_result = client.invoke_operation_result(
+                api_meta,
+                payload,
+                request_options=req.request_options if use_request_options else None,
+            )
+            resp = inv_result.to_legacy_dict()
+            invocation_payload = inv_result.to_dict()
+        else:
+            resp = client.invoke_api(
+                api_meta,
+                payload,
+                request_options=req.request_options if use_request_options else None,
+            )
+    except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=400, detail=f"接口配置或端点不合法: {exc}") from exc
     _write_audit(
         user,
         action="api.invoke",
         resource_type="api",
-        resource_id=api_id,
+        resource_id=canonical_api_id,
         outcome="SUCCESS" if resp.get("ActionStatus") == "OK" else "FAILED",
         metadata={
             "dry_run": False,
+            "protocol_id": proto_id,
+            "env_id": req_env_id,
             "error_code": resp.get("ErrorCode"),
         },
     )
-    return {
+    out_payload: dict[str, Any] = {
         "status": "success",
         "dry_run": False,
-        "api_id": api_id,
+        "api_id": canonical_api_id,
         "service_name": api_meta.service_name,
-        "service_type": getattr(api_meta, "service_type", "im"),
+        "service_type": resolved_service_id,
         "protocol": resolved_protocol,
+        "protocol_id": proto_id,
         "http_method": resolved_http_method,
         "command": api_meta.command,
-        "sent_payload": payload,
+        "sent_payload": preview_data.get("payload", payload) if use_request_options else payload,
         "preview_url": preview_data.get("preview_url", ""),
         "curl_command": preview_data.get("curl_command", ""),
         "headers": preview_data.get("headers", {}),
         "credentials_redacted": credentials_redacted,
         "response": resp,
-        "cost_ms": resp.get("_cost_ms", 0)
+        "cost_ms": resp.get("_cost_ms", 0),
     }
+    if invocation_payload is not None:
+        out_payload["invocation"] = invocation_payload
+    return out_payload
+
+
+@app.post("/api/apis/{api_id}/invoke")
+def invoke_single_api(api_id: str, req: ApiInvokeRequest, user: CurrentUser = Depends(require_operator)):
+    return _execute_single_api_invoke(api_id, req, user)
+
+
+@app.post("/api/apis/{service_id}/{operation_id:path}/invoke")
+def invoke_scoped_api(
+    service_id: str,
+    operation_id: str,
+    req: ApiInvokeRequest,
+    user: CurrentUser = Depends(require_operator),
+):
+    return _execute_single_api_invoke(operation_id, req, user, service_id=service_id)
 
 
 # ---------------- 官方结构化文档与异步批量同步 ----------------

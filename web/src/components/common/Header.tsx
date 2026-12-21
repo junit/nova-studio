@@ -26,14 +26,14 @@ import {
   Search,
   X,
   Link2,
+  Cloud,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { useConfigStore, Environment } from '@/stores/configStore'
 import { useApiStore, CLOUD_SERVICES, CloudService } from '@/stores/apiStore'
 import { useThemeStore } from '@/stores/themeStore'
 import { getServiceBadgeClasses } from '@/lib/defaults'
-import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import { UnifiedEnvSwitcher } from '@/components/common/UnifiedEnvSwitcher'
 
 export function isProductionEnvTag(tag?: string, name?: string): boolean {
   const upperTag = (tag || '').trim().toUpperCase()
@@ -77,53 +77,31 @@ export const getTagBadgeStyle = (tag: string) => {
 
 export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefetchTab }) => {
   const {
-    environments,
-    activeEnvId,
-    activeEnv,
-    fetchEnvironments,
-    switchEnvironment,
-    isTesting,
-    testResult,
-    testConnection,
-  } = useConfigStore()
-
-  const { apis, activeServiceId, setActiveServiceId, showToast, cloudServices, fetchServices, fetchApis, loadedServices } = useApiStore()
+    apis,
+    activeServiceId,
+    setActiveServiceId,
+    showToast,
+    cloudServices,
+    loadedServices,
+    fetchUnifiedEnvironments,
+    protocolCapabilities,
+    fetchProtocolCapabilities,
+  } = useApiStore()
   const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
   const { isDark, toggleTheme } = useThemeStore()
-  const [isEnvMenuOpen, setIsEnvMenuOpen] = useState(false)
-  const [isOpenApiEnvMenuOpen, setIsOpenApiEnvMenuOpen] = useState(false)
-  const [isSwitchingOpenApiEnv, setIsSwitchingOpenApiEnv] = useState(false)
   const [isServiceMenuOpen, setIsServiceMenuOpen] = useState(false)
   const [serviceSearch, setServiceSearch] = useState('')
   const [openApiGroupFilter, setOpenApiGroupFilter] = useState<string>('__all__')
-  const [isTestingOpenApi, setIsTestingOpenApi] = useState(false)
-  const [openApiTestResults, setOpenApiTestResults] = useState<Record<string, { is_ok: boolean; cost_ms?: number }>>({})
-  const [isSyncingOpenApi, setIsSyncingOpenApi] = useState(false)
-  const [pendingProdSwitch, setPendingProdSwitch] = useState<{
-    kind: 'tencent' | 'openapi'
-    service?: CloudService
-    envId: string
-    envName: string
-    envTag?: string
-    detail?: string
-  } | null>(null)
-  const envMenuRef = useRef<HTMLDivElement>(null)
-  const openApiEnvMenuRef = useRef<HTMLDivElement>(null)
   const serviceMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    fetchEnvironments()
-  }, [fetchEnvironments])
+    fetchProtocolCapabilities()
+    fetchUnifiedEnvironments()
+  }, [fetchProtocolCapabilities, fetchUnifiedEnvironments])
 
   // Close dropdowns on outside click
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (envMenuRef.current && !envMenuRef.current.contains(event.target as Node)) {
-        setIsEnvMenuOpen(false)
-      }
-      if (openApiEnvMenuRef.current && !openApiEnvMenuRef.current.contains(event.target as Node)) {
-        setIsOpenApiEnvMenuOpen(false)
-      }
       if (serviceMenuRef.current && !serviceMenuRef.current.contains(event.target as Node)) {
         setIsServiceMenuOpen(false)
         setServiceSearch('')
@@ -140,11 +118,15 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
   }
 
   const activeService = availableServices.find((s) => s.id === activeServiceId) || availableServices[0]
-  const isOpenApiActive = activeService.protocol === 'openapi'
+  const activeProtocol = activeService.protocol || 'rest'
+  const isOpenApiActive = activeProtocol === 'openapi'
+  const isCustomRpcActive = activeProtocol === 'custom_http_rpc'
+  const isAliyunActive = activeProtocol === 'aliyun_acs3' || activeService.provider === 'alibaba_cloud'
+  const activeProtoCaps = protocolCapabilities[activeProtocol] || activeService.capabilities
   const serviceApisCount = getServiceApiCount(activeService)
-  const openApiTestStatus = openApiTestResults[activeService.id]
 
-  const allOpenApiServices = availableServices.filter((s) => s.protocol === 'openapi')
+  const isInternalOrCustomSvc = (s: CloudService) => s.protocol === 'openapi' || s.protocol === 'custom_http_rpc'
+  const allOpenApiServices = availableServices.filter(isInternalOrCustomSvc)
   const openApiGroups = Array.from(
     new Set(allOpenApiServices.map((s) => (s.businessGroup || '').trim()).filter(Boolean))
   )
@@ -161,13 +143,16 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
       service.description,
       service.baseUrl,
       service.businessGroup,
+      service.provider,
       ...(service.tags || []),
     ]
       .filter(Boolean)
       .some((val) => String(val).toLowerCase().includes(q))
   })
-  const tencentServices = filteredServices.filter((s) => s.protocol !== 'openapi')
-  const openApiServicesMatched = filteredServices.filter((s) => s.protocol === 'openapi')
+  const isAliyunSvc = (s: CloudService) => s.protocol === 'aliyun_acs3' || s.provider === 'alibaba_cloud'
+  const tencentServices = filteredServices.filter((s) => !isInternalOrCustomSvc(s) && !isAliyunSvc(s))
+  const aliyunServices = filteredServices.filter(isAliyunSvc)
+  const openApiServicesMatched = filteredServices.filter(isInternalOrCustomSvc)
   const openApiServices = openApiServicesMatched.filter((s) => {
     if (openApiGroupFilter === '__all__') return true
     const grp = (s.businessGroup || '').trim()
@@ -176,60 +161,6 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
   })
   const hasAnyOpenApi = allOpenApiServices.length > 0
   const showServiceSearch = availableServices.length >= 4 || hasAnyOpenApi
-
-  const commitOpenApiEnvSwitch = async (service: CloudService, envId: string) => {
-    if (isSwitchingOpenApiEnv) return
-    setIsSwitchingOpenApiEnv(true)
-    try {
-      const res = await fetch(
-        `/api/openapi/services/${encodeURIComponent(service.id)}/environments/${encodeURIComponent(envId)}/activate`,
-        { method: 'POST' }
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        showToast({ type: 'error', message: data.detail || '切换内部服务环境失败' }, 4000)
-        return
-      }
-      await fetchServices()
-      setOpenApiTestResults((prev) => {
-        const next = { ...prev }
-        delete next[service.id]
-        return next
-      })
-      const targetEnv = service.environments?.find((e) => e.id === envId)
-      setIsOpenApiEnvMenuOpen(false)
-      showToast({
-        type: 'success',
-        message: `已切换「${service.shortName || service.name}」环境至「${targetEnv?.name || envId}」`,
-      }, 3500)
-    } catch (e: any) {
-      showToast({ type: 'error', message: e?.message || '切换环境请求失败' }, 4000)
-    } finally {
-      setIsSwitchingOpenApiEnv(false)
-    }
-  }
-
-  const handleSelectOpenApiEnv = async (service: CloudService, envId: string) => {
-    if (isSwitchingOpenApiEnv) return
-    if (envId === (service.activeEnvId || 'default')) {
-      setIsOpenApiEnvMenuOpen(false)
-      return
-    }
-    const targetEnv = service.environments?.find((e) => e.id === envId)
-    if (isProductionEnvTag(targetEnv?.tag, targetEnv?.name)) {
-      setIsOpenApiEnvMenuOpen(false)
-      setPendingProdSwitch({
-        kind: 'openapi',
-        service,
-        envId,
-        envName: targetEnv?.name || envId,
-        envTag: targetEnv?.tag || 'PROD',
-        detail: targetEnv?.base_url ? getBaseUrlHost(targetEnv.base_url) : undefined,
-      })
-      return
-    }
-    await commitOpenApiEnvSwitch(service, envId)
-  }
 
   const handleSelectService = (serviceId: string) => {
     setIsServiceMenuOpen(false)
@@ -245,104 +176,6 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
     }, 3000)
   }
 
-  const handleTestOpenApiConnection = async (service: CloudService) => {
-    if (isTestingOpenApi) return
-    setIsTestingOpenApi(true)
-    try {
-      const res = await fetch(`/api/openapi/services/${encodeURIComponent(service.id)}/test`, {
-        method: 'POST',
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        setOpenApiTestResults((prev) => ({ ...prev, [service.id]: { is_ok: false } }))
-        showToast({ type: 'error', message: data.detail || data.message || '连通性测试失败' }, 4000)
-        return
-      }
-      const ok = Boolean(data.is_ok)
-      const costMs = typeof data.cost_ms === 'number' ? data.cost_ms : undefined
-      setOpenApiTestResults((prev) => ({ ...prev, [service.id]: { is_ok: ok, cost_ms: costMs } }))
-      showToast({
-        type: ok ? 'success' : 'error',
-        message: ok
-          ? `${service.name} 连通正常${costMs !== undefined ? ` (${costMs}ms)` : ''}`
-          : `${service.name} 连通异常：${data.message || `HTTP ${data.http_status || '未知'}`}`,
-      }, 4000)
-    } catch (e: any) {
-      setOpenApiTestResults((prev) => ({ ...prev, [service.id]: { is_ok: false } }))
-      showToast({ type: 'error', message: e?.message || '网络异常，无法测试连通性' }, 4000)
-    } finally {
-      setIsTestingOpenApi(false)
-    }
-  }
-
-  const handleSyncOpenApiSpec = async (service: CloudService) => {
-    if (isSyncingOpenApi) return
-    if (!service.docUrl) {
-      showToast({
-        type: 'info',
-        message: '该服务通过本地文件导入，请前往「环境配置」上传新文档更新。',
-        actionLabel: '前往配置',
-        onAction: () => setActiveTab('settings'),
-      }, 5000)
-      return
-    }
-    setIsSyncingOpenApi(true)
-    try {
-      const res = await fetch(`/api/openapi/services/${encodeURIComponent(service.id)}/sync`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        showToast({ type: 'error', message: data.detail || 'OpenAPI 同步失败' }, 4000)
-        return
-      }
-      await Promise.all([fetchServices(), fetchApis()])
-      const diff = data.diff || {}
-      showToast({
-        type: 'success',
-        message: `${service.name} Spec 同步完成：新增 ${diff.added ?? 0} / 更新 ${diff.updated ?? 0}，保留高危标记 ${diff.preserved_high_risk ?? 0} 条`,
-      }, 4500)
-    } catch (e: any) {
-      showToast({ type: 'error', message: e?.message || 'OpenAPI 同步失败' }, 4000)
-    } finally {
-      setIsSyncingOpenApi(false)
-    }
-  }
-
-  const commitTencentEnvSwitch = async (envId: string, envName: string) => {
-    const ok = await switchEnvironment(envId)
-    setIsEnvMenuOpen(false)
-    if (ok) {
-      showToast({
-        type: 'success',
-        message: `已切换全局运行环境至「${envName}」`,
-      }, 3500)
-    }
-  }
-
-  const handleSelectEnv = async (envId: string) => {
-    if (envId === activeEnvId) {
-      setIsEnvMenuOpen(false)
-      return
-    }
-    const target = environments.find((e) => e.id === envId)
-    const envName = target?.name || '指定环境'
-    if (isProductionEnvTag(target?.tag, target?.name)) {
-      setIsEnvMenuOpen(false)
-      setPendingProdSwitch({
-        kind: 'tencent',
-        envId,
-        envName,
-        envTag: target?.tag || 'PROD',
-        detail: target?.sdkappid ? `AppID: ${target.sdkappid}` : undefined,
-      })
-      return
-    }
-    await commitTencentEnvSwitch(envId, envName)
-  }
-
   return (
     <header className="sticky top-0 z-40 flex h-14 w-full items-center justify-between border-b border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-3 sm:px-5 backdrop-blur-md transition-colors gap-2">
       {/* Brand logo & Workspace/Service Switcher Dropdown */}
@@ -355,20 +188,24 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             if (!next) setServiceSearch('')
           }}
           className="group flex items-center gap-2 sm:gap-2.5 px-2 py-1 -ml-1 rounded-xl hover:bg-slate-100/90 dark:hover:bg-slate-800/80 transition-all cursor-pointer text-left border border-transparent hover:border-slate-200/80 dark:hover:border-slate-750"
-          title="点击切换当前业务工作台（腾讯云原生服务 / OpenAPI 内部业务）"
+            title="点击切换当前业务工作台（腾讯云 / 阿里云 ACS3 / OpenAPI 内部业务）"
         >
           {/* Logo App Icon with dynamic gradient */}
           <div
             className={`flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl text-white shadow-md shrink-0 transition-transform group-hover:scale-105 ${
-              isOpenApiActive || activeService.badgeColor === 'purple'
+              isOpenApiActive || isCustomRpcActive || activeService.badgeColor === 'purple'
                 ? 'bg-gradient-to-tr from-purple-600 to-violet-600 shadow-purple-500/20'
+                : isAliyunActive
+                ? 'bg-gradient-to-tr from-orange-500 to-amber-500 shadow-orange-500/20'
                 : activeService.badgeColor === 'emerald'
                 ? 'bg-gradient-to-tr from-emerald-600 to-teal-600 shadow-emerald-500/20'
                 : 'bg-gradient-to-tr from-blue-600 to-indigo-600 shadow-blue-500/20'
             }`}
           >
-            {isOpenApiActive ? (
+            {isOpenApiActive || isCustomRpcActive ? (
               <Globe className="h-4 w-4 sm:h-5 sm:w-5" />
+            ) : isAliyunActive ? (
+              <Cloud className="h-4 w-4 sm:h-5 sm:w-5" />
             ) : activeService.iconName === 'video' ? (
               <Video className="h-4 w-4 sm:h-5 sm:w-5" />
             ) : (
@@ -399,7 +236,11 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             </div>
             <p className="hidden xl:block text-[10px] text-slate-400 dark:text-slate-500 font-medium leading-none mt-0.5">
               {isOpenApiActive
-                ? `OpenAPI 3.0 内部服务 · ${serviceApisCount} 项接口`
+                ? `OpenAPI 内部服务 · ${serviceApisCount} 项接口`
+                : isCustomRpcActive
+                ? `自定义 HTTP / RPC · ${serviceApisCount} 项接口`
+                : isAliyunActive
+                ? `${activeProtoCaps?.display_name || '阿里云 ACS3'} · ${serviceApisCount} 项接口`
                 : activeService.protocol === 'api3'
                 ? `API 3.0 ${serviceApisCount} 项官方树型全量覆盖 · 调试与签名引擎`
                 : `REST API ${serviceApisCount} 项官方树型全量覆盖 · 调试与批处理引擎`}
@@ -521,10 +362,60 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
                     </div>
                   )}
 
+                  {aliyunServices.length > 0 && (
+                    <div className="space-y-0.5 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                      <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-orange-600 dark:text-orange-400 flex items-center justify-between">
+                        <span>☁️ 阿里云服务 (ACS3)</span>
+                        <span className="font-mono">{aliyunServices.length}</span>
+                      </div>
+                      {aliyunServices.map((service) => {
+                        const isActive = service.id === activeServiceId
+                        const count = getServiceApiCount(service)
+                        return (
+                          <button
+                            key={service.id}
+                            type="button"
+                            onClick={() => handleSelectService(service.id)}
+                            className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              isActive
+                                ? 'bg-orange-50/90 dark:bg-orange-950/40 text-orange-950 dark:text-orange-200 border-l-2 border-l-orange-500 font-medium'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              <div className="w-4 shrink-0 flex items-center justify-center">
+                                {isActive && <Check className="h-4 w-4 text-orange-600 dark:text-orange-400" />}
+                              </div>
+                              <div className="h-7 w-7 rounded-lg flex items-center justify-center shrink-0 bg-orange-100 dark:bg-orange-950/80 text-orange-600 dark:text-orange-400">
+                                <Cloud className="h-3.5 w-3.5" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-semibold truncate text-slate-800 dark:text-slate-200">
+                                    {service.name}
+                                  </span>
+                                  <span className="px-1 py-0.2 rounded text-[9px] font-mono font-bold border bg-orange-50 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300 border-orange-200 dark:border-orange-800">
+                                    {service.tag}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-400 dark:text-slate-500 line-clamp-1 mt-0.5">
+                                  {service.description}
+                                </p>
+                              </div>
+                              <Badge variant="outline" className="font-mono text-[10px] shrink-0 ml-1 border-orange-200 dark:border-orange-800 text-orange-700 dark:text-orange-300">
+                                {count} APIs
+                              </Badge>
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
                   {openApiServicesMatched.length > 0 && (
                     <div className="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-800/80">
                       <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-purple-600 dark:text-purple-400 flex items-center justify-between">
-                        <span>🔌 内部服务 (OpenAPI)</span>
+                        <span>🔌 内部与自定义服务</span>
                         <span className="font-mono">{openApiServices.length}</span>
                       </div>
 
@@ -654,7 +545,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
               >
                 <span className="flex items-center gap-1.5">
                   <Link2 className="h-3.5 w-3.5" />
-                  <span>管理 / 导入 OpenAPI 内部服务</span>
+                  <span>管理服务配置与共享凭据</span>
                 </span>
                 <span className="text-[10px] text-slate-400">设置页 →</span>
               </button>
@@ -739,288 +630,12 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
 
       {/* Right status & tools */}
       <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-        {isOpenApiActive ? (
-          <div className="relative" ref={openApiEnvMenuRef}>
-            <div className="flex items-center rounded-xl border border-purple-200/80 dark:border-purple-900/60 bg-purple-50/50 dark:bg-purple-950/20 p-0.5 shadow-2xs">
-              <button
-                type="button"
-                onClick={() => setIsOpenApiEnvMenuOpen(!isOpenApiEnvMenuOpen)}
-                title={`当前环境：${activeService.activeEnvName || '默认环境'} (${activeService.baseUrl || '未配置'})`}
-                className="flex items-center gap-1.5 rounded-lg px-2 sm:px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer"
-              >
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    openApiTestStatus?.is_ok === false ? 'bg-rose-500' : 'bg-emerald-500'
-                  }`}
-                />
-                <span
-                  className={`px-1 sm:px-1.5 py-0.2 rounded text-[9px] sm:text-[10px] font-mono font-bold border ${getTagBadgeStyle(
-                    activeService.activeEnvTag || 'PROD'
-                  )}`}
-                >
-                  {activeService.activeEnvTag || 'PROD'}
-                </span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200 max-w-[70px] sm:max-w-[95px] truncate">
-                  {activeService.activeEnvName || '默认环境'}
-                </span>
-                <span className="hidden md:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 max-w-[140px] truncate">
-                  {getBaseUrlHost(activeService.baseUrl)}
-                </span>
-                <ChevronDown
-                  className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-200 ${
-                    isOpenApiEnvMenuOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              <div className="hidden sm:block h-4 w-px bg-purple-200/80 dark:bg-purple-800/60 mx-0.5" />
-
-              <button
-                type="button"
-                onClick={() => void handleTestOpenApiConnection(activeService)}
-                disabled={isTestingOpenApi}
-                title={`探测 ${activeService.name} 当前环境连通性`}
-                className="hidden sm:flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-purple-600 dark:hover:text-purple-400 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-50 transition-all cursor-pointer"
-              >
-                <RefreshCw className={`h-3 w-3 ${isTestingOpenApi ? 'animate-spin text-purple-600 dark:text-purple-400' : ''}`} />
-                <span>
-                  {isTestingOpenApi
-                    ? '探测中...'
-                    : openApiTestStatus?.cost_ms !== undefined
-                    ? `${openApiTestStatus.cost_ms}ms`
-                    : '测连通'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleSyncOpenApiSpec(activeService)}
-                disabled={isSyncingOpenApi}
-                title={activeService.docUrl ? `从 ${activeService.docUrl} 增量同步最新 OpenAPI Spec` : '前往配置页上传最新 OpenAPI 文档'}
-                className="hidden md:flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-purple-700 dark:text-purple-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-50 transition-all cursor-pointer"
-              >
-                <Globe className={`h-3 w-3 ${isSyncingOpenApi ? 'animate-spin' : ''}`} />
-                <span>{isSyncingOpenApi ? '同步中' : '同步'}</span>
-              </button>
-            </div>
-
-            {isOpenApiEnvMenuOpen && (
-              <div className="absolute right-0 top-full mt-2 w-80 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xl shadow-slate-900/10 dark:shadow-slate-950/60 z-50 animate-in fade-in zoom-in-95 duration-150">
-                <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 dark:border-slate-800">
-                  <span className="text-xs font-bold text-slate-700 dark:text-slate-300 truncate">
-                    切换环境 · {activeService.shortName || activeService.name}
-                  </span>
-                  <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500 shrink-0">
-                    {(activeService.environments?.length || 1)} 套环境
-                  </span>
-                </div>
-
-                <div className="max-h-64 overflow-y-auto py-1 space-y-0.5">
-                  {(activeService.environments && activeService.environments.length > 0
-                    ? activeService.environments
-                    : [
-                        {
-                          id: activeService.activeEnvId || 'default',
-                          name: activeService.activeEnvName || '默认环境',
-                          tag: activeService.activeEnvTag || 'PROD',
-                          base_url: activeService.baseUrl || '',
-                          auth_type: 'none',
-                          is_active: true,
-                        },
-                      ]
-                  ).map((env) => {
-                    const isActive = env.id === (activeService.activeEnvId || 'default') || Boolean(env.is_active)
-                    return (
-                      <button
-                        key={env.id}
-                        type="button"
-                        disabled={isSwitchingOpenApiEnv}
-                        onClick={() => void handleSelectOpenApiEnv(activeService, env.id)}
-                        className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                          isActive
-                            ? 'bg-purple-50/90 dark:bg-purple-950/40 text-purple-950 dark:text-purple-200 border-l-2 border-l-purple-500 font-medium'
-                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          <div className="w-4 shrink-0 flex items-center justify-center">
-                            {isActive && <Check className="h-4 w-4 text-purple-600 dark:text-purple-400" />}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-xs font-semibold truncate text-slate-800 dark:text-slate-200">
-                                {env.name}
-                              </span>
-                              <span className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold border ${getTagBadgeStyle(env.tag)}`}>
-                                {env.tag}
-                              </span>
-                            </div>
-                            <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate mt-0.5">
-                              {getBaseUrlHost(env.base_url)}
-                            </div>
-                          </div>
-                        </div>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                <div className="border-t border-slate-100 dark:border-slate-800 pt-1 mt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsOpenApiEnvMenuOpen(false)
-                      setActiveTab('settings')
-                    }}
-                    className="w-full flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-purple-600 dark:text-purple-400 hover:bg-purple-50/60 dark:hover:bg-purple-950/40 transition-colors cursor-pointer"
-                  >
-                    <Sliders className="h-3.5 w-3.5" />
-                    <span>管理多环境、分组与加密凭据</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        ) : (
-        /* Postman / Apifox 风格环境快速切换器 */
-        <div className="relative" ref={envMenuRef}>
-          <div className="flex items-center rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-850 p-0.5 shadow-2xs hover:border-slate-300 dark:hover:border-slate-600 transition-colors">
-            {/* Quick Environment Dropdown Trigger */}
-            <button
-              onClick={() => setIsEnvMenuOpen(!isEnvMenuOpen)}
-              className="flex items-center gap-1.5 sm:gap-2 rounded-lg px-2 sm:px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-750 transition-all cursor-pointer"
-              title="切换当前工作环境"
-            >
-              <span
-                className={`h-2 w-2 rounded-full shrink-0 ${
-                  testResult?.is_ok === true
-                    ? 'bg-emerald-500 shadow-xs shadow-emerald-500/50'
-                    : testResult?.is_ok === false
-                    ? 'bg-rose-500'
-                    : 'bg-emerald-500'
-                }`}
-              />
-
-              {activeEnv?.tag && (
-                <span
-                  className={`px-1 sm:px-1.5 py-0.2 rounded text-[9px] sm:text-[10px] font-mono font-bold border ${getTagBadgeStyle(
-                    activeEnv.tag
-                  )}`}
-                >
-                  {activeEnv.tag}
-                </span>
-              )}
-
-              <span className="font-semibold text-slate-800 dark:text-slate-200 max-w-[70px] sm:max-w-[110px] truncate">
-                {activeEnv?.name || '默认环境'}
-              </span>
-
-              <span className="hidden sm:inline font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                {activeEnv?.sdkappid ? `${activeEnv.sdkappid}` : '未配置'}
-              </span>
-
-              <ChevronDown
-                className={`h-3.5 w-3.5 text-slate-400 dark:text-slate-500 transition-transform duration-200 ${
-                  isEnvMenuOpen ? 'rotate-180' : ''
-                }`}
-              />
-            </button>
-
-            <div className="hidden sm:block h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
-
-            {/* Test Connectivity Button */}
-            <button
-              onClick={() => testConnection(undefined, activeServiceId)}
-              disabled={isTesting}
-              title={`测试当前环境的${activeService.name}通信与鉴权连接`}
-              className="hidden sm:flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-white dark:hover:bg-slate-750 disabled:opacity-50 transition-all cursor-pointer"
-            >
-              <RefreshCw className={`h-3 w-3 ${isTesting ? 'animate-spin text-orange-600 dark:text-orange-400' : ''}`} />
-              <span>
-                {isTesting
-                  ? '测速中...'
-                  : testResult?.cost_ms !== undefined
-                  ? `${testResult.cost_ms}ms`
-                  : '测速'}
-              </span>
-            </button>
-          </div>
-
-          {/* Dropdown Menu Popup */}
-          {isEnvMenuOpen && (
-            <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xl shadow-slate-900/10 dark:shadow-slate-950/60 z-50 animate-in fade-in zoom-in-95 duration-150">
-              <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 dark:border-slate-800">
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">切换工作环境</span>
-                <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                  {environments.length} 个可用环境
-                </span>
-              </div>
-
-              <div className="max-h-64 overflow-y-auto py-1 space-y-0.5">
-                {environments.map((env) => {
-                  const isActive = env.id === activeEnvId
-                  return (
-                    <button
-                      key={env.id}
-                      onClick={() => handleSelectEnv(env.id)}
-                      className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-950 dark:text-blue-200 border-l-2 border-l-blue-500 font-medium'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <div className="w-4 shrink-0 flex items-center justify-center">
-                          {isActive && <Check className="h-4 w-4 text-blue-600 dark:text-blue-400" />}
-                        </div>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-semibold truncate text-slate-800 dark:text-slate-200">
-                              {env.name}
-                            </span>
-                            {env.tag && (
-                              <span
-                                className={`px-1 py-0.2 rounded text-[9px] font-mono font-bold border ${getTagBadgeStyle(
-                                  env.tag
-                                )}`}
-                              >
-                                {env.tag}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 font-mono">
-                            <span>AppID: {env.sdkappid || '未设'}</span>
-                            {env.remark && (
-                              <span className="text-slate-400 dark:text-slate-500 truncate max-w-[130px] font-sans">
-                                · {env.remark}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </button>
-                  )
-                })}
-              </div>
-
-              <div className="border-t border-slate-100 dark:border-slate-800 pt-1 mt-1">
-                <button
-                  onClick={() => {
-                    setIsEnvMenuOpen(false)
-                    setActiveTab('settings')
-                  }}
-                  className="w-full flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50/60 dark:hover:bg-blue-950/40 transition-colors cursor-pointer"
-                >
-                  <Sliders className="h-3.5 w-3.5" />
-                  <span>管理多环境配置 & 标签</span>
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-        )}
+        <UnifiedEnvSwitcher
+          activeService={activeService}
+          onNavigateSettings={() => setActiveTab('settings')}
+          getTagBadgeStyle={getTagBadgeStyle}
+          isProductionEnvTag={isProductionEnvTag}
+        />
 
         {/* Theme Mode Toggle Button */}
         <button
@@ -1036,45 +651,20 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           )}
         </button>
 
-        {/* Official Doc Link (大屏可见) */}
-        <a
-          href={activeService.docUrl || 'https://cloud.tencent.com/document'}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="hidden lg:flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
-        >
-          <span>官方文档</span>
-          <ExternalLink className="h-3 w-3" />
-        </a>
+        {/* Official / OpenAPI Spec Doc Link (大屏可见；本地导入无 URL 的 OpenAPI 服务隐藏) */}
+        {((!isOpenApiActive && !isCustomRpcActive) || Boolean(activeService.docUrl)) && (
+          <a
+            href={activeService.docUrl || (isAliyunActive ? 'https://next.api.aliyun.com' : 'https://cloud.tencent.com/document')}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden lg:flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
+          >
+            <span>{isOpenApiActive ? 'OpenAPI 规范' : isAliyunActive ? '阿里云文档' : '官方文档'}</span>
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        )}
       </div>
 
-      {pendingProdSwitch && (
-        <ConfirmationDialog
-          title="确认切换到生产环境"
-          description={
-            pendingProdSwitch.kind === 'openapi' && pendingProdSwitch.service
-              ? `即将把内部服务「${pendingProdSwitch.service.name}」的激活环境切换至 [${pendingProdSwitch.envTag || 'PROD'}] ${pendingProdSwitch.envName}${
-                  pendingProdSwitch.detail ? `（${pendingProdSwitch.detail}）` : ''
-                }。\n\n切换后，后续单步调试、批量任务与智能体新发起的会话都将请求该生产环境。已在运行中的智能体会话仍会保持其启动时锁定的环境。`
-              : `即将把腾讯云全局运行环境切换至 [${pendingProdSwitch.envTag || 'PROD'}] ${pendingProdSwitch.envName}${
-                  pendingProdSwitch.detail ? `（${pendingProdSwitch.detail}）` : ''
-                }。\n\n切换后，后续单步调试、批量任务与智能体新发起的会话都将使用该生产环境凭据。`
-          }
-          confirmLabel="确认切至生产"
-          destructive={true}
-          busy={isSwitchingOpenApiEnv}
-          onCancel={() => setPendingProdSwitch(null)}
-          onConfirm={() => {
-            const pending = pendingProdSwitch
-            setPendingProdSwitch(null)
-            if (pending.kind === 'openapi' && pending.service) {
-              void commitOpenApiEnvSwitch(pending.service, pending.envId)
-            } else {
-              void commitTencentEnvSwitch(pending.envId, pending.envName)
-            }
-          }}
-        />
-      )}
     </header>
   )
 }

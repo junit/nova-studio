@@ -15,7 +15,7 @@ export interface ServiceAppearanceMeta {
   iconName: 'message' | 'video' | 'cloud'
   badgeColor: string
   docUrl?: string
-  protocol?: 'rest' | 'api3' | 'openapi'
+  protocol?: 'rest' | 'api3' | 'openapi' | 'aliyun_acs3' | 'custom_http_rpc' | string
   default_version?: string
   api_count?: number
 }

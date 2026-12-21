@@ -20,7 +20,6 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
-import { useConfigStore } from '@/stores/configStore'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
 import { inferApiAccessLevel } from '@/lib/mcp-policy'
@@ -135,9 +134,40 @@ const ACCESS_BADGE: Record<string, { label: string; className: string }> = {
 }
 
 export const McpServerSettingsCard: React.FC = () => {
-  const { showToast, apis, cloudServices, ensureAllApisLoaded } = useApiStore()
-  const { environments } = useConfigStore()
+  const {
+    showToast,
+    apis,
+    cloudServices,
+    ensureAllApisLoaded,
+    unifiedServiceEnvs,
+    fetchUnifiedEnvironments,
+  } = useApiStore()
   const services = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
+  const mcpEnvOptions = useMemo(() => {
+    const svcNameMap = new Map(services.map((s) => [s.id.toLowerCase(), s.shortName || s.name || s.id]))
+    const byId = new Map<string, { id: string; name: string; tag: string; services: string[] }>()
+    for (const env of unifiedServiceEnvs) {
+      const eid = (env.env_id || '').trim()
+      if (!eid) continue
+      const svcLabel = svcNameMap.get((env.service_id || '').toLowerCase()) || env.service_id
+      const existing = byId.get(eid)
+      if (existing) {
+        if (svcLabel && !existing.services.includes(svcLabel)) existing.services.push(svcLabel)
+      } else {
+        byId.set(eid, {
+          id: eid,
+          name: env.name || eid,
+          tag: env.tag || 'ENV',
+          services: svcLabel ? [svcLabel] : [],
+        })
+      }
+    }
+    return Array.from(byId.values()).map((item) => ({
+      id: item.id,
+      name: item.services.length > 0 ? `${item.name} · ${item.services.join(' / ')}` : item.name,
+      tag: item.tag,
+    }))
+  }, [unifiedServiceEnvs, services])
 
   const [policy, setPolicy] = useState<CloudMcpPolicy>(DEFAULT_POLICY)
   const [savedPolicyJson, setSavedPolicyJson] = useState<string>(JSON.stringify(DEFAULT_POLICY))
@@ -197,6 +227,7 @@ export const McpServerSettingsCard: React.FC = () => {
   useEffect(() => {
     void loadPolicy()
     void ensureAllApisLoaded()
+    void fetchUnifiedEnvironments()
     return () => {
       loadAbortRef.current?.abort()
       previewAbortRef.current?.abort()
@@ -371,7 +402,7 @@ export const McpServerSettingsCard: React.FC = () => {
           <div className="flex items-center gap-2">
             <Server className="h-4 w-4 text-blue-600 dark:text-blue-400" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              腾讯云调用 MCP Server（独立进程 + /mcp 挂载网关）
+              云能力 MCP 网关（独立进程 + /mcp 挂载网关）
             </h3>
             <Badge
               variant="outline"
@@ -385,7 +416,7 @@ export const McpServerSettingsCard: React.FC = () => {
             </Badge>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            脱离内置 smolagents 运行时，直接向 Claude Code / Cursor / Codex 等任意本地智能体开放受控腾讯云调用能力。
+            脱离内置 smolagents 运行时，直接向 Claude Code / Cursor / Codex 等任意本地智能体开放受控多云与业务 API 调用能力。
           </p>
         </div>
 
@@ -612,7 +643,7 @@ export const McpServerSettingsCard: React.FC = () => {
                 className="w-full h-9 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-xs text-slate-800 dark:text-slate-200"
               >
                 <option value="">跟随系统当前全局生效环境</option>
-                {environments.map((env) => (
+                {mcpEnvOptions.map((env) => (
                   <option key={env.id} value={env.id}>
                     {env.name} [{env.tag || 'ENV'}] ({env.id})
                   </option>
@@ -623,7 +654,7 @@ export const McpServerSettingsCard: React.FC = () => {
                   允许调用方按需切换的环境白名单（留空 = 仅限上述默认环境或全局环境）
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {environments.map((env) => {
+                  {mcpEnvOptions.map((env) => {
                     const selected = policy.allowed_env_ids.includes(env.id)
                     return (
                       <button

@@ -301,7 +301,7 @@ export function PlatformGovernancePanel({
 
   if (loading) {
     return (
-      <div className="mx-auto max-w-4xl p-6 flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400" role="status">
+      <div className="w-full p-6 flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400" role="status">
         <Loader2 className="h-4 w-4 animate-spin" />
         <span>正在加载全局平台配置…</span>
       </div>
@@ -314,7 +314,7 @@ export function PlatformGovernancePanel({
         <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">仅管理员可管理全局平台策略</h3>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          模型引擎连接、网络安全与代理例外、以及全平台风控策略仅对管理员开放。如需调整联系系统管理员处理。
+          模型引擎连接、网络代理例外、以及全平台风控策略仅对管理员开放。如需调整联系系统管理员处理。
         </p>
       </div>
     )
@@ -322,7 +322,7 @@ export function PlatformGovernancePanel({
 
   if (!model || !catalog || !draft) {
     return (
-      <div className="mx-auto max-w-3xl p-6 space-y-3">
+      <div className="w-full p-6 space-y-3">
         <p role="alert" className="text-sm text-rose-600 dark:text-rose-400">
           {error || '未能载入全局配置'}
         </p>
@@ -336,8 +336,8 @@ export function PlatformGovernancePanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-3xl space-y-6 rounded-xl border border-slate-200/90 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="w-full space-y-6 rounded-xl border border-slate-200/90 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
           {section === 'model' && (
             <section aria-label="全局模型引擎配置" className="space-y-5">
               <div>
@@ -608,8 +608,8 @@ export function PlatformGovernancePanel({
       </div>
 
       {/* 底部统一状态与保存条 */}
-      <div className="shrink-0 border-t border-slate-200 bg-white px-6 py-3.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3">
+      <div className="shrink-0 border-t border-slate-200 bg-white px-4 sm:px-6 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex w-full flex-wrap items-center justify-between gap-3">
           <div aria-live="polite" className="min-w-0 flex-1 text-sm">
             {saving ? (
               <span className="inline-flex items-center gap-2 text-slate-500 dark:text-slate-400">
