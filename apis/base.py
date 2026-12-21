@@ -258,13 +258,18 @@ class BaseTimApi:
 
         # 合并未匹配的标准扩展字段，跳过已由别名/模糊匹配消费的原键以及内部/UI注解列
         service_type = getattr(self, "service_type", "im") or "im"
+        raw_proto = str(getattr(self, "protocol", "") or "").strip().lower()
+        is_dynamic_multi_proto = (
+            raw_proto in {"openapi", "openapi_http", "aliyun_acs3", "custom_http_rpc"}
+            or is_openapi_protocol(self)
+        )
         known_field_names = {f.name for f in self.fields}
         for k, v in input_data.items():
             if k in payload or k in consumed_keys or k.startswith("_"):
                 continue
             if (
                 not is_rest_protocol(service_type)
-                and not is_openapi_protocol(self)
+                and not is_dynamic_multi_proto
                 and known_field_names
                 and not (k in known_field_names or (isinstance(k, str) and k[:1].isupper()))
             ):
@@ -274,11 +279,17 @@ class BaseTimApi:
 
     def to_metadata(self) -> dict:
         service_type = getattr(self, "service_type", "im") or "im"
-        openapi_proto = getattr(self, "protocol", "") == "openapi"
-        rest_proto = False if openapi_proto else is_rest_protocol(service_type)
+        raw_proto = str(getattr(self, "protocol", "") or "").strip().lower()
+        openapi_proto = raw_proto in {"openapi", "openapi_http", "custom_http_rpc"}
+        aliyun_proto = raw_proto == "aliyun_acs3"
+        is_dynamic_multi_proto = openapi_proto or aliyun_proto
+        rest_proto = False if is_dynamic_multi_proto else is_rest_protocol(service_type)
         if openapi_proto:
             full_cmd = self.command
             resolved_version = getattr(self, "version", "") or "1.0.0"
+        elif aliyun_proto:
+            full_cmd = self.command
+            resolved_version = getattr(self, "version", "")
         elif rest_proto:
             full_cmd = (
                 f"v4/{self.service_name}/{self.command}"
@@ -302,7 +313,7 @@ class BaseTimApi:
             "protocol_id": protocol_id_for_api(self),
             "name": self.name,
             "category": self.category,
-            "subcategory": self.subcategory if openapi_proto else (self.subcategory or "常规"),
+            "subcategory": self.subcategory if is_dynamic_multi_proto else (self.subcategory or "常规"),
             "path": getattr(self, "path", []) or ([self.category, self.subcategory] if self.subcategory else [self.category]),
             "doc_id": getattr(self, "doc_id", 0),
             "service_name": self.service_name,

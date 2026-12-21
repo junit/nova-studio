@@ -24,7 +24,7 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { useHistoryStore, HistoryItem } from '@/stores/historyStore'
 import { useBatchStore } from '@/stores/batchStore'
-import { useApiStore, CLOUD_SERVICES } from '@/stores/apiStore'
+import { useApiStore, DEFAULT_CLOUD_SERVICES } from '@/stores/apiStore'
 import { downloadWithAuth } from '@/lib/auth'
 import { getServiceBadgeClasses, getServiceMeta } from '@/lib/defaults'
 
@@ -43,8 +43,6 @@ const ExportDropdown: React.FC<ExportDropdownProps> = ({ taskId, total, failed }
   const [isOpen, setIsOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const showToast = useApiStore((state) => state.showToast)
-  const cloudServices = useApiStore((state) => state.cloudServices)
-  const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -125,7 +123,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   const showToast = useApiStore((state) => state.showToast)
   const cloudServices = useApiStore((state) => state.cloudServices)
-  const availableServices = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
+  const availableServices = cloudServices.length > 0 ? cloudServices : DEFAULT_CLOUD_SERVICES
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([])
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
 

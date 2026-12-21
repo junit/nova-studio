@@ -66,6 +66,23 @@ def _build_target_summary(
                 seen_keys.add(key)
                 summary.append(_format_summary_value(label or key, payload[key]))
 
+    if service_type:
+        with suppress(Exception):
+            from ..protocols import UnifiedCredentialVault
+
+            ui_meta = UnifiedCredentialVault().get_service_ui_metadata(
+                service_type, scope=runtime_auth_scope.get()
+            )
+            svc_summary_fields = ui_meta.get("summary_fields") if isinstance(ui_meta, dict) else None
+            if isinstance(svc_summary_fields, (list, tuple)):
+                for pair in svc_summary_fields:
+                    if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                        continue
+                    key, label = str(pair[0] or "").strip(), str(pair[1] or "").strip()
+                    if key and key in payload and key not in seen_keys and payload[key] not in (None, ""):
+                        seen_keys.add(key)
+                        summary.append(_format_summary_value(label or key, payload[key]))
+
     descriptors = (
         [get_service_descriptor(service_type)]
         if service_type
@@ -617,7 +634,8 @@ class CloudSearchApisTool(Tool):
 class CloudGetDocTool(Tool):
     name = "cloud_get_doc"
     description = (
-        "获取指定业务接口的完整入参字段定义、类型规范、默认值与示例请求体（同时支持腾讯云与已导入的 OpenAPI 内部服务）。"
+        "获取指定业务接口的完整入参字段定义、参数位置、类型规范、默认值与示例请求体"
+        "（统一支持腾讯云、阿里云 ACS3、OpenAPI 及自定义 HTTP RPC 服务）。"
         "支持传入 Action 名称、IM 路径、OpenAPI operationId 或 api_id。"
     )
     inputs = {
@@ -627,7 +645,7 @@ class CloudGetDocTool(Tool):
         },
         "service": {
             "type": "string",
-            "description": "可选服务标识（如 'live', 'im' 或已导入 OpenAPI 的 service_id）",
+            "description": "可选服务标识（如 'live', 'im' 或已接入的 OpenAPI / 阿里云 / 自定义 service_id）",
             "nullable": True,
         },
     }
@@ -667,6 +685,11 @@ class CloudGetDocTool(Tool):
             "api_id": api.api_id,
             "service": resolved_svc,
             "protocol": str(getattr(api, "protocol", "") or ""),
+            "http_method": str(getattr(api, "http_method", "") or "POST"),
+            "path_template": str(getattr(api, "path_template", "") or ""),
+            "param_locations": dict(getattr(api, "param_locations", None) or {}),
+            "request_content_type": str(getattr(api, "request_content_type", "") or ""),
+            "request_body_mode": str(getattr(api, "request_body_mode", "") or ""),
             "name": api.name,
             "action_or_command": getattr(api, "action", "") or api.command,
             "category": getattr(api, "category", ""),

@@ -28,6 +28,7 @@ import {
 } from '@/lib/defaults'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { useApiStore } from '@/stores/apiStore'
+import { getServiceProtocolMeta } from '@/lib/protocol-ui-adapters'
 import { copyText } from '@/lib/clipboard'
 import { LLMConfigData } from './types'
 
@@ -562,21 +563,28 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                           <div className="flex items-start gap-2">
                             <span className="text-emerald-500 font-bold shrink-0">1.</span>
                             <div>
-                              <strong>统一业务接口网关</strong>：通过 <code>cloud_call</code>、<code>cloud_search_apis</code>、<code>cloud_get_doc</code> 与 <code>cloud_preview</code> 动态适配腾讯云及已导入 OpenAPI 内部业务服务。
+                              <strong>统一业务接口网关</strong>：通过 <code>cloud_call</code>、<code>cloud_search_apis</code>、<code>cloud_get_doc</code> 与 <code>cloud_preview</code> 动态适配腾讯云、阿里云 ACS3、OpenAPI 及自定义 HTTP RPC 服务。
                               {visibleServices.length > 0 && (
                                 <div className="flex flex-wrap gap-1.5 mt-1.5">
-                                  {visibleServices.map((svc) => (
-                                    <span
-                                      key={svc.id}
-                                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${
-                                        svc.protocol === 'openapi'
-                                          ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
-                                          : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                                      }`}
-                                    >
-                                      {svc.id} · {svc.short_name || svc.name} ({svc.api_count})
-                                    </span>
-                                  ))}
+                                  {visibleServices.map((svc) => {
+                                    const tone = getServiceProtocolMeta(svc).badgeTone
+                                    const badgeClass =
+                                      tone === 'purple'
+                                        ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
+                                        : tone === 'amber'
+                                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                        : tone === 'indigo'
+                                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                        : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                                    return (
+                                      <span
+                                        key={svc.id}
+                                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${badgeClass}`}
+                                      >
+                                        {svc.id} · {svc.short_name || svc.name} ({svc.api_count})
+                                      </span>
+                                    )
+                                  })}
                                 </div>
                               )}
                             </div>

@@ -19,7 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
+import { DEFAULT_CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
 import { inferApiAccessLevel } from '@/lib/mcp-policy'
@@ -142,7 +142,7 @@ export const McpServerSettingsCard: React.FC = () => {
     unifiedServiceEnvs,
     fetchUnifiedEnvironments,
   } = useApiStore()
-  const services = cloudServices.length > 0 ? cloudServices : CLOUD_SERVICES
+  const services = cloudServices.length > 0 ? cloudServices : DEFAULT_CLOUD_SERVICES
   const mcpEnvOptions = useMemo(() => {
     const svcNameMap = new Map(services.map((s) => [s.id.toLowerCase(), s.shortName || s.name || s.id]))
     const byId = new Map<string, { id: string; name: string; tag: string; services: string[] }>()

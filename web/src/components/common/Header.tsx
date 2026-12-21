@@ -30,7 +30,8 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { useApiStore, CLOUD_SERVICES, CloudService } from '@/stores/apiStore'
+import { useApiStore, DEFAULT_CLOUD_SERVICES, CloudService } from '@/stores/apiStore'
+import { getServiceProtocolMeta } from '@/lib/protocol-ui-adapters'
 import { useThemeStore } from '@/stores/themeStore'
 import { getServiceBadgeClasses } from '@/lib/defaults'
 import { UnifiedEnvSwitcher } from '@/components/common/UnifiedEnvSwitcher'
@@ -87,7 +88,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
     protocolCapabilities,
     fetchProtocolCapabilities,
   } = useApiStore()
-  const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : CLOUD_SERVICES
+  const availableServices = (cloudServices && cloudServices.length > 0) ? cloudServices : DEFAULT_CLOUD_SERVICES
   const { isDark, toggleTheme } = useThemeStore()
   const [isServiceMenuOpen, setIsServiceMenuOpen] = useState(false)
   const [serviceSearch, setServiceSearch] = useState('')
@@ -651,15 +652,23 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           )}
         </button>
 
-        {/* Official / OpenAPI Spec Doc Link (大屏可见；本地导入无 URL 的 OpenAPI 服务隐藏) */}
-        {((!isOpenApiActive && !isCustomRpcActive) || Boolean(activeService.docUrl)) && (
+        {/* Official / Spec Doc Link (仅在存在 docUrl 或阿里云内置文档入口时展示) */}
+        {(Boolean(activeService.docUrl) || isAliyunActive) && (
           <a
-            href={activeService.docUrl || (isAliyunActive ? 'https://next.api.aliyun.com' : 'https://cloud.tencent.com/document')}
+            href={activeService.docUrl || 'https://next.api.aliyun.com'}
             target="_blank"
             rel="noopener noreferrer"
             className="hidden lg:flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
           >
-            <span>{isOpenApiActive ? 'OpenAPI 规范' : isAliyunActive ? '阿里云文档' : '官方文档'}</span>
+            <span>
+              {isOpenApiActive
+                ? 'OpenAPI 规范'
+                : isAliyunActive
+                ? '阿里云文档'
+                : getServiceProtocolMeta(activeService).isExternal
+                ? '外部文档'
+                : '官方文档'}
+            </span>
             <ExternalLink className="h-3 w-3" />
           </a>
         )}

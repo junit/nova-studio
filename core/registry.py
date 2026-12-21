@@ -522,6 +522,9 @@ class ApiRegistry:
                     "environments": env_summaries,
                 }
             )
+            svc_summary_fields = (
+                svc.get("summary_fields") if isinstance(svc.get("summary_fields"), list) else []
+            )
             for item in catalog:
                 if not isinstance(item, dict):
                     continue
@@ -531,6 +534,8 @@ class ApiRegistry:
                     "protocol": proto_id,
                     "endpoint": active_base_url or item.get("endpoint", ""),
                 }
+                if not enriched.get("summary_fields") and svc_summary_fields:
+                    enriched["summary_fields"] = svc_summary_fields
                 inst = DynamicTimApi(enriched)
                 ordered.append(inst)
                 _bind_local(inst.api_id, inst)

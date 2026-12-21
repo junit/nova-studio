@@ -257,8 +257,6 @@ export const DEFAULT_CLOUD_SERVICES: CloudService[] = [
   },
 ]
 
-export const CLOUD_SERVICES = DEFAULT_CLOUD_SERVICES
-
 export interface InvokeHistoryItem {
   id: string
   timeStr: string

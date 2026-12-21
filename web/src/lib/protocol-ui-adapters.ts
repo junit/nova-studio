@@ -473,3 +473,29 @@ export function resolveProtocolUiAdapter(
 ): ProtocolUiAdapter {
   return ADAPTER_REGISTRY.find((item) => item.matches(protocol, caps)) || openapiHttpAdapter
 }
+
+export interface ServiceProtocolMeta {
+  label: string
+  isExternal: boolean
+  badgeTone: 'purple' | 'amber' | 'indigo' | 'blue'
+}
+
+export function getServiceProtocolMeta(
+  service?: Pick<CloudService, 'protocol' | 'provider'> | null
+): ServiceProtocolMeta {
+  const proto = String(service?.protocol || '').trim().toLowerCase()
+  const provider = String(service?.provider || '').trim().toLowerCase()
+  if (proto === 'openapi' || proto === 'openapi_http') {
+    return { label: 'OpenAPI', isExternal: true, badgeTone: 'purple' }
+  }
+  if (proto === 'aliyun_acs3' || provider === 'alibaba_cloud') {
+    return { label: '阿里云', isExternal: true, badgeTone: 'amber' }
+  }
+  if (proto === 'custom_http_rpc') {
+    return { label: '自定义服务', isExternal: true, badgeTone: 'indigo' }
+  }
+  if (!proto || proto === 'rest' || proto === 'api3' || proto === 'tc_im_v4' || proto === 'tc_api3') {
+    return { label: '腾讯云', isExternal: false, badgeTone: 'blue' }
+  }
+  return { label: proto.toUpperCase(), isExternal: true, badgeTone: 'indigo' }
+}

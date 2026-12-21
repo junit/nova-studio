@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveProtocolUiAdapter } from '../src/lib/protocol-ui-adapters.ts'
+import { getServiceProtocolMeta, resolveProtocolUiAdapter } from '../src/lib/protocol-ui-adapters.ts'
 
 test('resolveProtocolUiAdapter routes all known protocols and falls back cleanly', () => {
   assert.equal(resolveProtocolUiAdapter('rest').id, 'tc_im_v4')
@@ -139,4 +139,32 @@ test('getDocConfig accurately maps capabilities across all 5 protocols without h
   assert.equal(customCfg.supportsDocScraper, false)
   assert.equal(customCfg.supportsSpecSync, false)
   assert.equal(customCfg.supportsTreeSync, null)
+})
+
+test('getServiceProtocolMeta labels all protocols accurately without binary Tencent fallback', () => {
+  assert.deepEqual(getServiceProtocolMeta({ protocol: 'openapi' }), {
+    label: 'OpenAPI',
+    isExternal: true,
+    badgeTone: 'purple',
+  })
+  assert.deepEqual(getServiceProtocolMeta({ protocol: 'aliyun_acs3' }), {
+    label: '阿里云',
+    isExternal: true,
+    badgeTone: 'amber',
+  })
+  assert.deepEqual(getServiceProtocolMeta({ protocol: 'custom_http_rpc' }), {
+    label: '自定义服务',
+    isExternal: true,
+    badgeTone: 'indigo',
+  })
+  assert.deepEqual(getServiceProtocolMeta({ protocol: 'api3' }), {
+    label: '腾讯云',
+    isExternal: false,
+    badgeTone: 'blue',
+  })
+  assert.deepEqual(getServiceProtocolMeta({ protocol: 'rest' }), {
+    label: '腾讯云',
+    isExternal: false,
+    badgeTone: 'blue',
+  })
 })

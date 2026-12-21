@@ -461,11 +461,20 @@ class AgentEngine:
             services_summary = registry.get_services_summary(allowed_services=allowed_svcs)
             visible_services = services_summary.get("services") or []
             visible_ids = {str(s.get("id") or "").strip().lower() for s in visible_services}
-            has_tencent_native = any(
-                str(s.get("protocol") or "").lower() != "openapi" for s in visible_services
-            )
-            has_openapi = any(
-                str(s.get("protocol") or "").lower() == "openapi" for s in visible_services
+            _proto_label_map = {
+                "openapi": "OpenAPI 服务",
+                "openapi_http": "OpenAPI 服务",
+                "aliyun_acs3": "阿里云 ACS3 服务",
+                "custom_http_rpc": "自定义 HTTP RPC 服务",
+                "rest": "腾讯云原生服务",
+                "tc_im_v4": "腾讯云原生服务",
+                "api3": "腾讯云原生服务",
+                "tc_api3": "腾讯云原生服务",
+            }
+            has_tencent_common_specs = "live" in visible_ids
+            has_dynamic_services = any(
+                str(s.get("protocol") or "").strip().lower() not in {"rest", "tc_im_v4", "api3", "tc_api3"}
+                for s in visible_services
             )
 
             service_roster_lines = []
@@ -474,7 +483,8 @@ class AgentEngine:
                 if not sid:
                     continue
                 sname = str(svc.get("name") or sid)
-                proto_tag = "OpenAPI 内部服务" if svc.get("protocol") == "openapi" else "腾讯云原生服务"
+                raw_proto = str(svc.get("protocol") or "").strip().lower()
+                proto_tag = _proto_label_map.get(raw_proto) or (f"{raw_proto} 协议服务" if raw_proto else "业务服务")
                 cnt = int(svc.get("api_count", 0) or 0)
                 alias_base = _re.sub(r"-+", "_", sid).strip("_")
                 alias_hint = f"，沙箱快捷函数 `{alias_base}_call(...)`" if alias_base else ""
@@ -488,7 +498,7 @@ class AgentEngine:
             )
 
             sandbox_shortcut_lines = [
-                "   - `cloud_call(action_or_path, payload, service=None)`：统一协议网关（自动路由腾讯云与 OpenAPI 内部服务）；",
+                "   - `cloud_call(action_or_path, payload, service=None)`：统一协议网关（自动路由腾讯云、阿里云 ACS3、OpenAPI 及自定义业务服务）；",
             ]
             if "live" in visible_ids:
                 sandbox_shortcut_lines.append(
@@ -502,13 +512,13 @@ class AgentEngine:
                 sandbox_shortcut_lines.append(
                     "   - `im_call(path, payload=None)`：即时通信 IM REST 快捷调用（如 `im_call('openim/sendmsg', {...})`）；"
                 )
-            if has_openapi:
+            if has_dynamic_services:
                 sandbox_shortcut_lines.append(
-                    "   - **OpenAPI 内部服务自适应调用**：任意已导入的 OpenAPI 服务均可先用 `cloud_search_apis(keyword, service='<service_id>')` 发现接口并用 `cloud_get_doc(api_id, service='<service_id>')` 查看参数，再用 `cloud_call(action_or_path, payload, service='<service_id>')` 或对应 `<service_id>_call` 调用；"
+                    "   - **动态接入服务自适应调用（OpenAPI / 阿里云 ACS3 / 自定义 HTTP RPC）**：任意已接入服务均可先用 `cloud_search_apis(keyword, service='<service_id>')` 发现接口并用 `cloud_get_doc(api_id, service='<service_id>')` 查看 `http_method`、`path_template`、`param_locations` 与 `fields`，再用 `cloud_call(action_or_path, payload, service='<service_id>')` 或对应 `<service_id>_call` 调用；"
                 )
             sandbox_shortcut_lines.append(
                 "   - `search_apis(...)` / `cloud_search_apis(...)`、`get_doc(...)` / `cloud_get_doc(...)`、`preview_api(...)` / `cloud_preview(...)`"
-                + ("、`get_common_specs(...)` / `cloud_get_common_specs(...)`" if has_tencent_native else "")
+                + ("、`get_common_specs(...)` / `cloud_get_common_specs(...)`" if has_tencent_common_specs else "")
                 + "：沙箱内即时检索、查文档与预览；"
             )
             sandbox_shortcut_lines.append(
@@ -517,7 +527,7 @@ class AgentEngine:
 
             common_specs_clause = (
                 "、`cloud_get_common_specs(service, section, query)`（查询公共结构、错误码与附录）"
-                if has_tencent_native
+                if has_tencent_common_specs
                 else ""
             )
             defensive_lines = [

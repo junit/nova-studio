@@ -35,7 +35,14 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { ResizeHandle } from '@/components/ui/resize-handle'
 import { Dropzone } from '@/components/common/Dropzone'
 import { useBatchStore, BatchPreset } from '@/stores/batchStore'
-import { useApiStore, ApiMeta, smartMatchApi, getCleanApiName } from '@/stores/apiStore'
+import {
+  useApiStore,
+  ApiMeta,
+  CloudService,
+  smartMatchApi,
+  getCleanApiName,
+  normalizeApiTreeSegments,
+} from '@/stores/apiStore'
 import { useHistoryStore } from '@/stores/historyStore'
 import { HistoryPanel } from '@/components/panels/HistoryPanel'
 import { downloadWithAuth } from '@/lib/auth'
@@ -57,28 +64,16 @@ const getPresetBadgeColor = (color: string) => {
 }
 
 /**
- * 提取接口层级分类元数据
- * 云直播：剔除冗余顶层 "云直播 (CSS)"，直接以 29 个具体业务模块（直播混流、转码、导播台等）作为一级分类
- * 腾讯IM：保留一级大类（消息相关、群组相关等）与二级子分类（发送消息、历史消息等）
+ * 提取接口层级分类元数据（统一复用 normalizeApiTreeSegments）
  */
-export function getApiCategoryInfo(api: ApiMeta, serviceId: string) {
-  let segments =
-    api.path && api.path.length > 0
-      ? [...api.path]
-      : ([api.category || '其它分类', api.subcategory].filter(Boolean) as string[])
-
-  if (segments.length === 0) {
-    segments = ['其它分类']
-  }
-
-  if (
-    serviceId === 'live' &&
-    segments.length > 1 &&
-    (segments[0] === '云直播 (CSS)' || segments[0] === '云直播')
-  ) {
-    segments = segments.slice(1)
-  }
-
+export function getApiCategoryInfo(
+  api: ApiMeta,
+  serviceId: string,
+  service?: CloudService | null
+) {
+  const effectiveService =
+    service || ({ id: serviceId, name: serviceId, protocol: api.protocol } as CloudService)
+  const segments = normalizeApiTreeSegments(api, effectiveService)
   const l1 = segments[0] || '其它分类'
   const l2 = segments.length > 1 ? segments[1] : undefined
   const fullGroup = l2 && l2 !== l1 ? `${l1} · ${l2}` : l1
@@ -120,7 +115,11 @@ export const BatchCenter: React.FC = () => {
     stopBatch,
   } = useBatchStore()
 
-  const { apis, activeServiceId, showToast, loadingServiceApis } = useApiStore()
+  const { apis, activeServiceId, cloudServices, showToast, loadingServiceApis } = useApiStore()
+  const activeService = useMemo(
+    () => cloudServices.find((s) => s.id === activeServiceId) || null,
+    [cloudServices, activeServiceId]
+  )
   const logContainerRef = useRef<HTMLDivElement>(null)
   const batchGroupRef = useGroupRef()
 
@@ -169,18 +168,18 @@ export const BatchCenter: React.FC = () => {
   const l1Categories = useMemo(() => {
     const map = new Map<string, number>()
     currentServiceApis.forEach((api) => {
-      const { l1 } = getApiCategoryInfo(api, activeServiceId)
+      const { l1 } = getApiCategoryInfo(api, activeServiceId, activeService)
       map.set(l1, (map.get(l1) || 0) + 1)
     })
     return Array.from(map.entries())
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'))
-  }, [currentServiceApis, activeServiceId])
+  }, [currentServiceApis, activeServiceId, activeService])
 
   // 3. 根据所选分类与搜索关键字过滤接口 (支持全词、连续子串、分词交集与拼音/英文智能多维匹配)
   const filteredApis = useMemo(() => {
     return currentServiceApis.filter((api) => {
-      const { l1 } = getApiCategoryInfo(api, activeServiceId)
+      const { l1 } = getApiCategoryInfo(api, activeServiceId, activeService)
 
       if (selectedCategory !== 'all' && l1 !== selectedCategory) {
         return false
@@ -189,19 +188,19 @@ export const BatchCenter: React.FC = () => {
       if (!apiSearchKeyword.trim()) return true
       return smartMatchApi(api, apiSearchKeyword)
     })
-  }, [currentServiceApis, activeServiceId, selectedCategory, apiSearchKeyword])
+  }, [currentServiceApis, activeServiceId, activeService, selectedCategory, apiSearchKeyword])
 
   // 6. 场景预设载入或外部修改 apiId 时：若当前分类非 all 且与该接口不匹配，自动同步分类
   useEffect(() => {
     if (!apiId) return
     const cur = currentServiceApis.find((a) => a.api_id === apiId)
     if (cur) {
-      const { l1 } = getApiCategoryInfo(cur, activeServiceId)
+      const { l1 } = getApiCategoryInfo(cur, activeServiceId, activeService)
       if (selectedCategory !== 'all' && selectedCategory !== l1) {
         setSelectedCategory(l1)
       }
     }
-  }, [apiId, currentServiceApis, activeServiceId])
+  }, [apiId, currentServiceApis, activeServiceId, activeService])
 
   // 子视图切换：批量任务执行 (runner) / 历史执行台账 (history)
   const [batchView, setBatchView] = useState<'runner' | 'history'>('runner')
@@ -577,7 +576,7 @@ export const BatchCenter: React.FC = () => {
                         </span>
 
                         {selectedApi && (() => {
-                          const { l1, l2 } = getApiCategoryInfo(selectedApi, activeServiceId)
+                          const { l1, l2 } = getApiCategoryInfo(selectedApi, activeServiceId, activeService)
                           const catBadge = l2 && l2 !== l1 ? l2 : l1
                           return catBadge ? (
                             <span className="text-[10px] text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-1.5 py-0.2 rounded font-semibold shrink-0">
@@ -660,7 +659,7 @@ export const BatchCenter: React.FC = () => {
                               filteredApis.map((api) => {
                                 const isTarget = api.api_id === apiId
                                 const displayName = getCleanApiName(api.name, api.command, api.action)
-                                const { l1, l2 } = getApiCategoryInfo(api, activeServiceId)
+                                const { l1, l2 } = getApiCategoryInfo(api, activeServiceId, activeService)
                                 const catBadge = l2 && l2 !== l1 ? l2 : l1
 
                                 return (
