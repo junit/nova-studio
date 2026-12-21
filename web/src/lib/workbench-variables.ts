@@ -173,3 +173,59 @@ export function interpolateRequestDraft(
     missingKeys: Array.from(missing),
   }
 }
+
+export interface EffectiveVariableEntry {
+  key: string
+  value: string
+  description?: string
+  source: 'env' | 'global' | 'env_override'
+  varId: string
+  overriddenGlobalValue?: string
+}
+
+/**
+ * Build an ordered preview of effective variables for the active scope,
+ * flagging environment variables that override global variables of the same name.
+ */
+export function buildEffectiveVariableEntries(
+  vars: WorkbenchVariable[],
+  serviceId?: string,
+  envId?: string
+): EffectiveVariableEntry[] {
+  const sid = (serviceId || '').trim().toLowerCase()
+  const eid = (envId || '').trim()
+
+  const globalMap = new Map<string, WorkbenchVariable>()
+  for (const v of vars || []) {
+    if (!v.enabled || v.scope_type !== 'global') continue
+    globalMap.set(v.key, v)
+  }
+
+  const effectiveMap = new Map<string, EffectiveVariableEntry>()
+  for (const [key, g] of globalMap.entries()) {
+    effectiveMap.set(key, {
+      key,
+      value: g.value,
+      description: g.description,
+      source: 'global',
+      varId: g.var_id,
+    })
+  }
+
+  for (const v of vars || []) {
+    if (!v.enabled || v.scope_type !== 'env') continue
+    if (!sid || v.service_id.toLowerCase() !== sid) continue
+    if (eid && v.env_id && v.env_id !== eid) continue
+    const shadowed = globalMap.get(v.key)
+    effectiveMap.set(v.key, {
+      key: v.key,
+      value: v.value,
+      description: v.description || shadowed?.description,
+      source: shadowed ? 'env_override' : 'env',
+      varId: v.var_id,
+      overriddenGlobalValue: shadowed ? shadowed.value : undefined,
+    })
+  }
+
+  return Array.from(effectiveMap.values()).sort((a, b) => a.key.localeCompare(b.key))
+}

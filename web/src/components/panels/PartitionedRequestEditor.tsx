@@ -24,6 +24,11 @@ import {
   ParamGridTable,
   ParamTypePill,
 } from '@/components/panels/workbench/ParamGridTable'
+import {
+  ExpandedJsonParamPanel,
+  inferParamFieldKind,
+  ParamValueControl,
+} from '@/components/panels/workbench/ParamValueEditors'
 import { bulkTextToKvRows, kvRowsToBulkText } from '@/lib/bulk-kv'
 import type { ApiField, ApiMeta, CloudService } from '@/stores/apiStore'
 import {
@@ -149,7 +154,12 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
   const [clearingTokenCache, setClearingTokenCache] = useState(false)
   const [bulkMode, setBulkMode] = useState<Partial<Record<'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', boolean>>>({})
   const [bulkText, setBulkText] = useState<Partial<Record<'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', string>>>({})
+  const [expandedParamRows, setExpandedParamRows] = useState<Record<string, boolean>>({})
   const binaryFileInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    setExpandedParamRows({})
+  }, [api.api_id])
 
   const toggleBulkMode = (section: 'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', prefix: string) => {
     const nextEnabled = !bulkMode[section]
@@ -182,6 +192,18 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
   )
 
   const partitions = useMemo(() => partitionOpenApiFields(api, api.fields || []), [api])
+  const queryFieldsByName = useMemo(
+    () => new Map(partitions.queryFields.map((f) => [f.name, f])),
+    [partitions.queryFields]
+  )
+  const headerFieldsByName = useMemo(
+    () => new Map(partitions.headerFields.map((f) => [f.name, f])),
+    [partitions.headerFields]
+  )
+  const cookieFieldsByName = useMemo(
+    () => new Map(partitions.cookieFields.map((f) => [f.name, f])),
+    [partitions.cookieFields]
+  )
   const httpMethod = getApiHttpMethod(api)
   const activeEnv = useMemo(() => getActiveOpenApiEnv(service), [service])
 
@@ -473,64 +495,25 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
     parsedJsonState.value !== null &&
     typeof parsedJsonState.value === 'object'
 
+  const toggleExpandedParamRow = (rowId: string) => {
+    setExpandedParamRows((prev) => ({ ...prev, [rowId]: !prev[rowId] }))
+  }
+
   const renderKvValueControl = (
     row: OpenApiKvRow,
     onUpdateValue: (val: string) => void,
-    placeholder?: string
-  ) => {
-    if (row.enumValues && row.enumValues.length > 0) {
-      const stringOpts = row.enumValues.map((v) => String(v))
-      const inList = row.value === '' || stringOpts.includes(row.value)
-      return (
-        <select
-          value={row.value}
-          onChange={(e) => onUpdateValue(e.target.value)}
-          className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-mono text-slate-800 dark:text-slate-100"
-        >
-          <option value="">{row.required ? '-- 请选择枚举值 --' : '(未设置)'}</option>
-          {stringOpts.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
-          {!inList && <option value={row.value}>{row.value} (自定义)</option>}
-        </select>
-      )
-    }
-
-    if ((row.type || '').toLowerCase() === 'boolean') {
-      return (
-        <select
-          value={row.value}
-          onChange={(e) => onUpdateValue(e.target.value)}
-          className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-mono text-slate-800 dark:text-slate-100"
-        >
-          <option value="">(未设置)</option>
-          <option value="true">true</option>
-          <option value="false">false</option>
-        </select>
-      )
-    }
-
-    return (
-      <Input
-        value={row.value}
-        onChange={(e) => onUpdateValue(e.target.value)}
-        placeholder={
-          placeholder ||
-          ((row.type || '').toLowerCase().includes('list') ||
-          (row.type || '').toLowerCase().includes('array')
-            ? '多个值用逗号分隔，如 tag1, tag2'
-            : `请输入 ${row.key || '值'}`)
-        }
-        className={`h-7 text-xs font-mono bg-white dark:bg-slate-900 ${
-          row.required && row.enabled && !row.value.trim()
-            ? 'border-amber-300 dark:border-amber-700'
-            : 'border-slate-200 dark:border-slate-700'
-        }`}
-      />
-    )
-  }
+    placeholder?: string,
+    field?: ApiField
+  ) => (
+    <ParamValueControl
+      row={row}
+      field={field}
+      placeholder={placeholder}
+      isJsonExpanded={Boolean(expandedParamRows[row.id])}
+      onToggleJsonExpand={() => toggleExpandedParamRow(row.id)}
+      onChange={onUpdateValue}
+    />
+  )
 
   const renderPathFieldInput = (field: ApiField) => {
     const val = draft.pathParams[field.name] ?? ''
@@ -553,6 +536,25 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
               {opt}
             </option>
           ))}
+        </select>
+      )
+    }
+    const lowerType = (field.type || '').toLowerCase()
+    if (lowerType === 'boolean' || lowerType === 'bool') {
+      return (
+        <select
+          value={val}
+          onChange={(e) =>
+            onChange({
+              ...draft,
+              pathParams: { ...draft.pathParams, [field.name]: e.target.value },
+            })
+          }
+          className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-mono"
+        >
+          <option value="">-- 请选择 --</option>
+          <option value="true">true</option>
+          <option value="false">false</option>
         </select>
       )
     }
@@ -718,71 +720,85 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
               )}
               {draft.queryParams.map((row) => {
                 const desc = row.description || (row.declared ? '—' : '自定义参数')
+                const matchedField = queryFieldsByName.get(row.key)
+                const kind = inferParamFieldKind(row, matchedField)
+                const isJsonParam = kind === 'json_object' || kind === 'json_array'
+                const isExpanded = isJsonParam && Boolean(expandedParamRows[row.id])
+                const onUpdateRowVal = (val: string) =>
+                  updateKvList('queryParams', (rows) =>
+                    rows.map((r) =>
+                      r.id === row.id
+                        ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                        : r
+                    )
+                  )
                 return (
-                  <ParamGridRow
-                    key={row.id}
-                    dimmed={!row.enabled}
-                    enabledSlot={
-                      <input
-                        type="checkbox"
-                        checked={row.enabled}
-                        onChange={(e) =>
-                          updateKvList('queryParams', (rows) =>
-                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
-                          )
-                        }
-                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
-                      />
-                    }
-                    nameSlot={
-                      row.declared ? (
-                        <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
-                          <span className="truncate">{row.key}</span>
-                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
-                        </div>
-                      ) : (
-                        <Input
-                          value={row.key}
+                  <React.Fragment key={row.id}>
+                    <ParamGridRow
+                      dimmed={!row.enabled}
+                      enabledSlot={
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
                           onChange={(e) =>
                             updateKvList('queryParams', (rows) =>
-                              rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                              rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
                             )
                           }
-                          placeholder="参数名"
-                          className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
                         />
-                      )
-                    }
-                    typeSlot={<ParamTypePill type={row.type} />}
-                    valueSlot={renderKvValueControl(row, (val) =>
-                      updateKvList('queryParams', (rows) =>
-                        rows.map((r) =>
-                          r.id === row.id
-                            ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                            : r
+                      }
+                      nameSlot={
+                        row.declared ? (
+                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
+                            <span className="truncate">{row.key}</span>
+                            {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                          </div>
+                        ) : (
+                          <Input
+                            value={row.key}
+                            onChange={(e) =>
+                              updateKvList('queryParams', (rows) =>
+                                rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                              )
+                            }
+                            placeholder="参数名"
+                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                          />
                         )
-                      )
+                      }
+                      typeSlot={<ParamTypePill type={row.type} format={row.format || matchedField?.format} />}
+                      valueSlot={renderKvValueControl(row, onUpdateRowVal, undefined, matchedField)}
+                      descSlot={
+                        <span className="truncate" title={desc}>
+                          {desc}
+                        </span>
+                      }
+                      actionSlot={
+                        !row.declared ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateKvList('queryParams', (rows) => rows.filter((r) => r.id !== row.id))
+                            }
+                            title="删除此 Query 参数"
+                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null
+                      }
+                    />
+                    {isExpanded && (
+                      <ExpandedJsonParamPanel
+                        row={row}
+                        field={matchedField}
+                        kind={kind}
+                        onChange={onUpdateRowVal}
+                        onClose={() => toggleExpandedParamRow(row.id)}
+                      />
                     )}
-                    descSlot={
-                      <span className="truncate" title={desc}>
-                        {desc}
-                      </span>
-                    }
-                    actionSlot={
-                      !row.declared ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateKvList('queryParams', (rows) => rows.filter((r) => r.id !== row.id))
-                          }
-                          title="删除此 Query 参数"
-                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      ) : null
-                    }
-                  />
+                  </React.Fragment>
                 )
               })}
             </ParamGridTable>
@@ -1609,72 +1625,86 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
             <ParamGridTable>
               {draft.headers.map((row) => {
                 const desc = row.description || (row.declared ? '—' : '自定义请求头')
+                const matchedField = headerFieldsByName.get(row.key)
+                const kind = inferParamFieldKind(row, matchedField)
+                const isJsonParam = kind === 'json_object' || kind === 'json_array'
+                const isExpanded = isJsonParam && Boolean(expandedParamRows[row.id])
+                const onUpdateRowVal = (val: string) =>
+                  updateKvList('headers', (rows) =>
+                    rows.map((r) =>
+                      r.id === row.id
+                        ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                        : r
+                    )
+                  )
                 return (
-                  <ParamGridRow
-                    key={row.id}
-                    dimmed={!row.enabled}
-                    enabledSlot={
-                      <input
-                        type="checkbox"
-                        checked={row.enabled}
-                        onChange={(e) =>
-                          updateKvList('headers', (rows) =>
-                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
-                          )
-                        }
-                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
-                      />
-                    }
-                    nameSlot={
-                      row.declared ? (
-                        <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
-                          <span className="truncate">{row.key}</span>
-                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
-                        </div>
-                      ) : (
-                        <Input
-                          list="openapi-common-headers"
-                          value={row.key}
+                  <React.Fragment key={row.id}>
+                    <ParamGridRow
+                      dimmed={!row.enabled}
+                      enabledSlot={
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
                           onChange={(e) =>
                             updateKvList('headers', (rows) =>
-                              rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                              rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
                             )
                           }
-                          placeholder="如 X-Request-Id"
-                          className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
                         />
-                      )
-                    }
-                    typeSlot={<ParamTypePill type={row.type} />}
-                    valueSlot={renderKvValueControl(row, (val) =>
-                      updateKvList('headers', (rows) =>
-                        rows.map((r) =>
-                          r.id === row.id
-                            ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                            : r
+                      }
+                      nameSlot={
+                        row.declared ? (
+                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
+                            <span className="truncate">{row.key}</span>
+                            {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                          </div>
+                        ) : (
+                          <Input
+                            list="openapi-common-headers"
+                            value={row.key}
+                            onChange={(e) =>
+                              updateKvList('headers', (rows) =>
+                                rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                              )
+                            }
+                            placeholder="如 X-Request-Id"
+                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                          />
                         )
-                      )
+                      }
+                      typeSlot={<ParamTypePill type={row.type} format={row.format || matchedField?.format} />}
+                      valueSlot={renderKvValueControl(row, onUpdateRowVal, undefined, matchedField)}
+                      descSlot={
+                        <span className="truncate" title={desc}>
+                          {desc}
+                        </span>
+                      }
+                      actionSlot={
+                        !row.declared ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateKvList('headers', (rows) => rows.filter((r) => r.id !== row.id))
+                            }
+                            title="删除 Header"
+                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null
+                      }
+                    />
+                    {isExpanded && (
+                      <ExpandedJsonParamPanel
+                        row={row}
+                        field={matchedField}
+                        kind={kind}
+                        onChange={onUpdateRowVal}
+                        onClose={() => toggleExpandedParamRow(row.id)}
+                      />
                     )}
-                    descSlot={
-                      <span className="truncate" title={desc}>
-                        {desc}
-                      </span>
-                    }
-                    actionSlot={
-                      !row.declared ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateKvList('headers', (rows) => rows.filter((r) => r.id !== row.id))
-                          }
-                          title="删除 Header"
-                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      ) : null
-                    }
-                  />
+                  </React.Fragment>
                 )
               })}
             </ParamGridTable>
@@ -1782,62 +1812,76 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
           <ParamGridTable>
             {draft.cookies.map((row) => {
               const desc = row.description || (row.declared ? 'OpenAPI Cookie 参数' : '自定义 Cookie')
+              const matchedField = cookieFieldsByName.get(row.key)
+              const kind = inferParamFieldKind(row, matchedField)
+              const isJsonParam = kind === 'json_object' || kind === 'json_array'
+              const isExpanded = isJsonParam && Boolean(expandedParamRows[row.id])
+              const onUpdateRowVal = (val: string) =>
+                updateKvList('cookies', (rows) =>
+                  rows.map((r) =>
+                    r.id === row.id
+                      ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                      : r
+                  )
+                )
               return (
-                <ParamGridRow
-                  key={row.id}
-                  dimmed={!row.enabled}
-                  enabledSlot={
-                    <input
-                      type="checkbox"
-                      checked={row.enabled}
-                      onChange={(e) =>
-                        updateKvList('cookies', (rows) =>
-                          rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
-                        )
-                      }
-                      className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                <React.Fragment key={row.id}>
+                  <ParamGridRow
+                    dimmed={!row.enabled}
+                    enabledSlot={
+                      <input
+                        type="checkbox"
+                        checked={row.enabled}
+                        onChange={(e) =>
+                          updateKvList('cookies', (rows) =>
+                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
+                          )
+                        }
+                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                      />
+                    }
+                    nameSlot={
+                      <Input
+                        value={row.key}
+                        onChange={(e) =>
+                          updateKvList('cookies', (rows) =>
+                            rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                          )
+                        }
+                        placeholder="如 session_id"
+                        className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                      />
+                    }
+                    typeSlot={<ParamTypePill type={row.type} format={row.format || matchedField?.format} />}
+                    valueSlot={renderKvValueControl(row, onUpdateRowVal, undefined, matchedField)}
+                    descSlot={
+                      <span className="truncate" title={desc}>
+                        {desc}
+                      </span>
+                    }
+                    actionSlot={
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateKvList('cookies', (rows) => rows.filter((r) => r.id !== row.id))
+                        }
+                        title="删除 Cookie"
+                        className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    }
+                  />
+                  {isExpanded && (
+                    <ExpandedJsonParamPanel
+                      row={row}
+                      field={matchedField}
+                      kind={kind}
+                      onChange={onUpdateRowVal}
+                      onClose={() => toggleExpandedParamRow(row.id)}
                     />
-                  }
-                  nameSlot={
-                    <Input
-                      value={row.key}
-                      onChange={(e) =>
-                        updateKvList('cookies', (rows) =>
-                          rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
-                        )
-                      }
-                      placeholder="如 session_id"
-                      className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                    />
-                  }
-                  typeSlot={<ParamTypePill type={row.type} />}
-                  valueSlot={renderKvValueControl(row, (val) =>
-                    updateKvList('cookies', (rows) =>
-                      rows.map((r) =>
-                        r.id === row.id
-                          ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                          : r
-                      )
-                    )
                   )}
-                  descSlot={
-                    <span className="truncate" title={desc}>
-                      {desc}
-                    </span>
-                  }
-                  actionSlot={
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateKvList('cookies', (rows) => rows.filter((r) => r.id !== row.id))
-                      }
-                      title="删除 Cookie"
-                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  }
-                />
+                </React.Fragment>
               )
             })}
           </ParamGridTable>

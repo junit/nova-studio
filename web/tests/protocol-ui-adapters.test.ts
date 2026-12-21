@@ -81,3 +81,62 @@ test('tencentImRestAdapter provides MsgBody quick actions and standard query par
     ['sdkappid', 'identifier', 'usersig', 'random', 'contenttype']
   )
 })
+
+test('getDocConfig accurately maps capabilities across all 5 protocols without hardcoding', () => {
+  const baseService = (id: string, protocol: any) => ({
+    id,
+    name: id,
+    protocol,
+    endpoint: '',
+    baseUrl: 'https://api.example.com',
+  }) as any
+
+  const imCfg = resolveProtocolUiAdapter('rest').getDocConfig(null, baseService('im', 'rest'))
+  assert.equal(imCfg.sourceKind, 'tencent_scraper')
+  assert.equal(imCfg.supportsDocScraper, true)
+  assert.equal(imCfg.supportsTreeSync, 'im_tree')
+  assert.equal(imCfg.supportsSpecSync, false)
+  assert.equal(imCfg.supportsCommonSpecs, false)
+
+  const liveCfg = resolveProtocolUiAdapter('api3').getDocConfig(null, baseService('live', 'api3'))
+  assert.equal(liveCfg.sourceKind, 'tencent_scraper')
+  assert.equal(liveCfg.supportsDocScraper, true)
+  assert.equal(liveCfg.supportsTreeSync, 'live_catalog')
+  assert.equal(liveCfg.supportsCommonSpecs, true)
+
+  const otherApi3Cfg = resolveProtocolUiAdapter('api3').getDocConfig(null, baseService('trtc', 'api3'))
+  assert.equal(otherApi3Cfg.supportsDocScraper, true)
+  assert.equal(otherApi3Cfg.supportsTreeSync, null)
+  assert.equal(otherApi3Cfg.supportsCommonSpecs, false)
+
+  const aliyunCfg = resolveProtocolUiAdapter('aliyun_acs3').getDocConfig(
+    null,
+    baseService('ali_ecs', 'aliyun_acs3')
+  )
+  assert.equal(aliyunCfg.sourceKind, 'schema_meta')
+  assert.equal(aliyunCfg.supportsDocScraper, false)
+  assert.equal(aliyunCfg.supportsTreeSync, null)
+  assert.equal(aliyunCfg.supportsSpecSync, false)
+  assert.equal(aliyunCfg.supportsCommonSpecs, false)
+  assert.equal(aliyunCfg.externalDocLabel, '阿里云官方文档')
+
+  const openApiCfg = resolveProtocolUiAdapter('openapi').getDocConfig(
+    null,
+    baseService('petstore', 'openapi')
+  )
+  assert.equal(openApiCfg.sourceKind, 'openapi_spec')
+  assert.equal(openApiCfg.supportsDocScraper, false)
+  assert.equal(openApiCfg.supportsTreeSync, null)
+  assert.equal(openApiCfg.supportsSpecSync, true)
+  assert.equal(openApiCfg.supportsCommonSpecs, false)
+
+  const customCfg = resolveProtocolUiAdapter('custom_http_rpc').getDocConfig(
+    { protocol: 'custom_http_rpc' } as any,
+    baseService('internal_rpc', 'custom_http_rpc')
+  )
+  assert.equal(customCfg.sourceKind, 'schema_meta')
+  assert.equal(customCfg.libraryBadgeLabel, '自定义服务文档库')
+  assert.equal(customCfg.supportsDocScraper, false)
+  assert.equal(customCfg.supportsSpecSync, false)
+  assert.equal(customCfg.supportsTreeSync, null)
+})

@@ -50,6 +50,7 @@ import { DEFAULT_SDK_APP_ID, DEFAULT_TC_REGION, DEFAULT_TIM_DOMAIN } from '@/lib
 import { copyText } from '@/lib/clipboard'
 import { readTcStorage, writeTcStorage } from '@/lib/storage'
 import {
+  buildDocExampleTabPatch,
   buildOpenApiRequestOptions,
   buildOpenApiUrlPreviewFromDraft,
   classifyInvokeResponse,
@@ -198,6 +199,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
   const [requestTab, setRequestTab] = useState<WorkbenchRequestTab>('body')
   const [bodyMode, setBodyMode] = useState<'form' | 'json'>('form')
   const [responseTab, setResponseTab] = useState<WorkbenchResponseTab>('pretty')
+  const [syncedTabKey, setSyncedTabKey] = useState<string>('')
   const [copied, setCopied] = useState(false)
   const [copiedCurl, setCopiedCurl] = useState(false)
   const [showPlainCurl, setShowPlainCurl] = useState(false)
@@ -267,12 +269,27 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
     return envs.find((e) => e.is_active || e.id === activeService?.activeEnvId) || envs[0]
   }, [activeService])
 
+  const currentTabSyncKey = currentTab ? `${currentTab.id}::${currentTab.dataVersion ?? 0}` : ''
+  const isStateSynced = Boolean(currentTab && syncedTabKey === currentTabSyncKey)
+  const effectiveFormData = isStateSynced ? formData : currentTab?.formData || {}
+  const effectiveJsonText = isStateSynced ? jsonText : currentTab?.jsonText || '{}'
+  const effectiveJsonError = isStateSynced ? jsonError : currentTab?.jsonError || null
+  const effectiveRequestTab: WorkbenchRequestTab = isStateSynced
+    ? requestTab
+    : currentTab?.requestTab || (activeApi ? getDefaultRequestTab(activeApi) : 'body')
+  const effectiveBodyMode: 'form' | 'json' = isStateSynced
+    ? bodyMode
+    : currentTab?.bodyMode || 'form'
+  const effectiveResponseTab: WorkbenchResponseTab = isStateSynced
+    ? responseTab
+    : currentTab?.responseTab || 'pretty'
+
   const effectiveFields = useMemo<ApiField[]>(() => {
     const predefined = activeApi?.fields || []
     const existingNames = new Set(predefined.map((f) => f.name))
     const extraFields: ApiField[] = []
-    if (formData && typeof formData === 'object') {
-      Object.entries(formData).forEach(([key, val]) => {
+    if (effectiveFormData && typeof effectiveFormData === 'object') {
+      Object.entries(effectiveFormData).forEach(([key, val]) => {
         if (!existingNames.has(key)) {
           let inferredType = 'string'
           if (typeof val === 'number') inferredType = Number.isInteger(val) ? 'int' : 'number'
@@ -293,7 +310,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
       })
     }
     const normalizedPredefined = predefined.map((f) => {
-      const currentVal = formData?.[f.name] ?? f.default
+      const currentVal = effectiveFormData?.[f.name] ?? f.default
       if (currentVal !== undefined && currentVal !== null && typeof currentVal === 'object') {
         if (Array.isArray(currentVal) && f.type !== 'list') return { ...f, type: 'list' }
         if (!Array.isArray(currentVal) && f.type !== 'json') return { ...f, type: 'json' }
@@ -301,17 +318,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
       return f
     })
     return [...normalizedPredefined, ...extraFields]
-  }, [activeApi?.fields, formData])
+  }, [activeApi?.fields, effectiveFormData])
 
   // Sync local editor state when switching tabs or restoring snapshots
   useEffect(() => {
-    if (!currentTab) return
+    if (!currentTab) {
+      setSyncedTabKey('')
+      return
+    }
     setFormData(currentTab.formData || {})
     setJsonText(currentTab.jsonText || '{}')
     setJsonError(currentTab.jsonError || null)
-    if (currentTab.requestTab) setRequestTab(currentTab.requestTab)
-    if (currentTab.bodyMode) setBodyMode(currentTab.bodyMode)
-    if (currentTab.responseTab) setResponseTab(currentTab.responseTab)
+    setRequestTab(currentTab.requestTab || getDefaultRequestTab(currentTab.api))
+    setBodyMode(currentTab.bodyMode || 'form')
+    setResponseTab(currentTab.responseTab || 'pretty')
     const tabIsAdhoc = Boolean(currentTab.isAdhoc || currentTab.api.service_type === '__adhoc__')
     const tabService = tabIsAdhoc
       ? null
@@ -327,23 +347,19 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         ? currentTab.requestDraft || createInitialOpenApiDraft(currentTab.api)
         : null
     )
+    setSyncedTabKey(`${currentTab.id}::${currentTab.dataVersion ?? 0}`)
   }, [currentTab?.id, currentTab?.dataVersion])
 
-  // ESC closes open workbench modals
+  // ESC closes non-self-managed workbench modals (VariablesModal & CodegenModal manage their own Escape)
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       if (isDocsModalOpen) setIsDocsModalOpen(false)
-      if (isVarsModalOpen) {
-        setIsVarsModalOpen(false)
-        setVarPrefill(null)
-      }
       if (isImportCurlOpen) setIsImportCurlOpen(false)
-      if (isCodegenOpen) setIsCodegenOpen(false)
     }
     window.addEventListener('keydown', handleEsc)
     return () => window.removeEventListener('keydown', handleEsc)
-  }, [isDocsModalOpen, isVarsModalOpen, isImportCurlOpen, isCodegenOpen])
+  }, [isDocsModalOpen, isImportCurlOpen])
 
   // ⌘+Enter / Ctrl+Enter always invokes latest handleSend via ref
   useEffect(() => {
@@ -387,8 +403,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
 
   const effectiveRequestDraft = useMemo(() => {
     if (!usesPartitionedEditor || !activeApi) return null
+    if (!isStateSynced) {
+      return currentTab?.requestDraft || createInitialOpenApiDraft(activeApi)
+    }
     return requestDraft || currentTab?.requestDraft || createInitialOpenApiDraft(activeApi)
-  }, [usesPartitionedEditor, activeApi, requestDraft, currentTab?.requestDraft])
+  }, [usesPartitionedEditor, activeApi, isStateSynced, requestDraft, currentTab?.requestDraft])
 
   const adhocUrlParts = useMemo(() => {
     const trimmed = adhocUrl.trim()
@@ -727,114 +746,29 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
   }
 
   const handleApplyDocExample = (example: any) => {
-    const raw = example.clean_json || example.content
     if (!activeApi || !currentTab) return
-    if (usesPartitionedEditor) {
-      const base = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
-      try {
-        const parsed = JSON.parse(raw)
-        const prettyJson = JSON.stringify(parsed, null, 2)
-        let nextDraft: OpenApiRequestDraft = { ...base }
-        let targetReqTab: WorkbenchRequestTab = getDefaultRequestTab(activeApi)
-
-        if (Array.isArray(parsed) || typeof parsed !== 'object' || parsed === null) {
-          nextDraft = {
-            ...nextDraft,
-            bodyMode: 'json',
-            contentType: nextDraft.contentType || 'application/json',
-            bodyJsonText: prettyJson,
-            bodyJsonError: null,
-            jsonSubMode: 'json',
-          }
-          targetReqTab = 'body'
-        } else {
-          const nextPathParams = { ...nextDraft.pathParams }
-          const pathKeys = new Set(Object.keys(nextPathParams))
-          const queryKeys = new Set(nextDraft.queryParams.map((r) => r.key))
-          const headerKeys = new Set(nextDraft.headers.map((r) => r.key))
-          const cookieKeys = new Set(nextDraft.cookies.map((r) => r.key))
-          const remainingBody: Record<string, any> = {}
-
-          for (const [k, v] of Object.entries(parsed)) {
-            const valStr = Array.isArray(v)
-              ? v.map((item) => String(item ?? '')).join(', ')
-              : typeof v === 'object' && v !== null
-              ? JSON.stringify(v)
-              : String(v ?? '')
-            if (pathKeys.has(k)) {
-              nextPathParams[k] = valStr
-            } else if (queryKeys.has(k)) {
-              nextDraft.queryParams = nextDraft.queryParams.map((r) =>
-                r.key === k ? { ...r, value: valStr, enabled: true } : r
-              )
-            } else if (headerKeys.has(k)) {
-              nextDraft.headers = nextDraft.headers.map((r) =>
-                r.key === k ? { ...r, value: valStr, enabled: true } : r
-              )
-            } else if (cookieKeys.has(k)) {
-              nextDraft.cookies = nextDraft.cookies.map((r) =>
-                r.key === k ? { ...r, value: valStr, enabled: true } : r
-              )
-            } else {
-              remainingBody[k] = v
-            }
-          }
-          nextDraft.pathParams = nextPathParams
-          if (Object.keys(remainingBody).length > 0) {
-            nextDraft.bodyMode = 'json'
-            nextDraft.contentType = nextDraft.contentType || 'application/json'
-            nextDraft.bodyJsonText = JSON.stringify(remainingBody, null, 2)
-            nextDraft.bodyJsonError = null
-            targetReqTab = 'body'
-          } else {
-            targetReqTab = 'params'
-          }
-        }
-
-        setRequestDraft(nextDraft)
-        setRequestTab(targetReqTab)
-        updateTab(currentTab.id, {
-          requestDraft: nextDraft,
-          isModified: true,
-          requestTab: targetReqTab,
-          dataVersion: Date.now(),
-        })
-        showToast({
-          type: 'success',
-          message: `已载入示例「${example.title || '请求示例'}」至请求编辑器`,
-        })
-      } catch {
-        const nextDraft: OpenApiRequestDraft = {
-          ...base,
-          bodyMode: 'raw',
-          bodyRawText: raw,
-        }
-        setRequestDraft(nextDraft)
-        setRequestTab('body')
-        updateTab(currentTab.id, {
-          requestDraft: nextDraft,
-          isModified: true,
-          requestTab: 'body',
-          dataVersion: Date.now(),
-        })
-        showToast({
-          type: 'success',
-          message: `已载入原始示例「${example.title || 'Raw 示例'}」至 Body`,
-        })
-      }
-      return
+    const result = buildDocExampleTabPatch(
+      activeApi,
+      activeService,
+      example,
+      usesPartitionedEditor ? effectiveRequestDraft : null
+    )
+    if (result.nextDraft) {
+      setRequestDraft(result.nextDraft)
+      setRequestTab(result.targetTab)
+      updateTab(currentTab.id, result.patch)
+    } else if (result.patch.formData) {
+      handleTreeFormChange(result.patch.formData)
+      handleSetRequestTab(result.targetTab)
+    } else {
+      setJsonText(result.patch.jsonText ?? '')
+      handleSetRequestTab(result.targetTab)
+      updateTab(currentTab.id, result.patch)
     }
-    try {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        handleTreeFormChange(parsed)
-        handleSetRequestTab('body')
-        showToast({
-          type: 'success',
-          message: `已载入示例「${example.title || '请求示例'}」至请求编辑器`,
-        })
-      }
-    } catch {}
+    showToast({
+      type: result.toastType,
+      message: result.toastMessage,
+    })
   }
 
   const handleApplyPreset = (preset: WorkbenchPreset) => {
@@ -1308,12 +1242,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
             <WorkbenchRequestPane
               activeApi={activeApi}
               activeService={activeService}
-              requestTab={requestTab}
-              bodyMode={bodyMode}
-              formData={formData}
+              requestTab={effectiveRequestTab}
+              bodyMode={effectiveBodyMode}
+              formData={effectiveFormData}
               bodyFormFields={effectiveFields}
-              jsonText={jsonText}
-              jsonError={jsonError}
+              jsonText={effectiveJsonText}
+              jsonError={effectiveJsonError}
               usesPartitionedEditor={usesPartitionedEditor}
               isAdhocTab={isAdhocTab}
               protocolCaps={protocolCaps}
@@ -1353,7 +1287,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
                   invokeResponse={invokeResponse}
                   responseInfo={responseInfo}
                   responseSize={responseSize}
-                  responseTab={responseTab}
+                  responseTab={effectiveResponseTab}
                   usesPartitionedEditor={usesPartitionedEditor}
                   isPreviewMode={isPreviewMode}
                   isResponseMaximized={isResponseMaximized}

@@ -1198,6 +1198,183 @@ export function createInitialRequestDraft(
   return draft
 }
 
+export interface DocExampleTabPatchResult {
+  patch: Record<string, any>
+  nextDraft?: OpenApiRequestDraft
+  targetTab: 'params' | 'body' | 'headers' | 'cookies' | 'auth' | 'assertions' | 'docs'
+  toastMessage: string
+  toastType: 'success' | 'info'
+}
+
+export function buildDocExampleTabPatch(
+  api: ApiMeta,
+  service: CloudService | null,
+  example: { title?: string; content: string; clean_json?: string },
+  existingDraft?: OpenApiRequestDraft | null
+): DocExampleTabPatchResult {
+  const raw = example.clean_json || example.content || ''
+  const titleLabel = example.title || '请求示例'
+  const protocol = resolveApiProtocol(api, service)
+  const caps = resolveProtocolCapabilities(api, service)
+  const usesPartitioned =
+    caps.supports_path_params || caps.supports_query_params || caps.supports_custom_headers
+
+  if (usesPartitioned) {
+    const base = existingDraft || createInitialOpenApiDraft(api)
+    try {
+      const parsed = JSON.parse(raw)
+      const prettyJson = JSON.stringify(parsed, null, 2)
+      let nextDraft: OpenApiRequestDraft = {
+        ...base,
+        pathParams: { ...base.pathParams },
+        queryParams: [...base.queryParams],
+        headers: [...base.headers],
+        cookies: [...base.cookies],
+      }
+      let targetTab: DocExampleTabPatchResult['targetTab'] = getDefaultRequestTab(api)
+
+      if (Array.isArray(parsed) || typeof parsed !== 'object' || parsed === null) {
+        nextDraft = {
+          ...nextDraft,
+          bodyMode: 'json',
+          contentType: nextDraft.contentType || 'application/json',
+          bodyJsonText: prettyJson,
+          bodyJsonError: null,
+          jsonSubMode: 'json',
+        }
+        targetTab = 'body'
+      } else {
+        const pathKeys = new Set(Object.keys(nextDraft.pathParams))
+        const queryKeys = new Set(nextDraft.queryParams.map((r) => r.key))
+        const headerKeys = new Set(nextDraft.headers.map((r) => r.key))
+        const cookieKeys = new Set(nextDraft.cookies.map((r) => r.key))
+        const remainingBody: Record<string, any> = {}
+
+        for (const [k, v] of Object.entries(parsed)) {
+          const valStr = Array.isArray(v)
+            ? v.map((item) => String(item ?? '')).join(', ')
+            : typeof v === 'object' && v !== null
+            ? JSON.stringify(v)
+            : String(v ?? '')
+          if (pathKeys.has(k)) {
+            nextDraft.pathParams[k] = valStr
+          } else if (queryKeys.has(k)) {
+            nextDraft.queryParams = nextDraft.queryParams.map((r) =>
+              r.key === k ? { ...r, value: valStr, enabled: true } : r
+            )
+          } else if (headerKeys.has(k)) {
+            nextDraft.headers = nextDraft.headers.map((r) =>
+              r.key === k ? { ...r, value: valStr, enabled: true } : r
+            )
+          } else if (cookieKeys.has(k)) {
+            nextDraft.cookies = nextDraft.cookies.map((r) =>
+              r.key === k ? { ...r, value: valStr, enabled: true } : r
+            )
+          } else {
+            remainingBody[k] = v
+          }
+        }
+
+        if (Object.keys(remainingBody).length > 0) {
+          nextDraft.bodyMode = 'json'
+          nextDraft.contentType = nextDraft.contentType || 'application/json'
+          nextDraft.bodyJsonText = JSON.stringify(remainingBody, null, 2)
+          nextDraft.bodyJsonError = null
+          targetTab = 'body'
+        } else {
+          targetTab = 'params'
+        }
+      }
+
+      return {
+        patch: {
+          requestDraft: nextDraft,
+          isModified: true,
+          requestTab: targetTab,
+          dataVersion: Date.now(),
+        },
+        nextDraft,
+        targetTab,
+        toastMessage: `已载入示例「${titleLabel}」至请求编辑器`,
+        toastType: 'success',
+      }
+    } catch {
+      const nextDraft: OpenApiRequestDraft = {
+        ...base,
+        bodyMode: 'raw',
+        bodyRawText: raw,
+      }
+      return {
+        patch: {
+          requestDraft: nextDraft,
+          isModified: true,
+          requestTab: 'body',
+          dataVersion: Date.now(),
+        },
+        nextDraft,
+        targetTab: 'body',
+        toastMessage: `已载入原始示例「${titleLabel}」至 Body`,
+        toastType: 'success',
+      }
+    }
+  }
+
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const nextFormData = { ...parsed }
+      if (
+        protocol === 'rest' &&
+        nextFormData.Text === undefined &&
+        parsed.MsgBody?.[0]?.MsgContent?.Text !== undefined
+      ) {
+        nextFormData.Text = parsed.MsgBody[0].MsgContent.Text
+      }
+      const prettyJson = JSON.stringify(parsed, null, 2)
+      return {
+        patch: {
+          formData: nextFormData,
+          jsonText: prettyJson,
+          jsonError: null,
+          isModified: true,
+          requestTab: 'body',
+          dataVersion: Date.now(),
+        },
+        targetTab: 'body',
+        toastMessage: `已载入示例「${titleLabel}」至请求体，已自动切至 Body 标签`,
+        toastType: 'success',
+      }
+    }
+    const prettyJson = JSON.stringify(parsed, null, 2)
+    return {
+      patch: {
+        jsonText: prettyJson,
+        jsonError: null,
+        isModified: true,
+        requestTab: 'body',
+        bodyMode: 'json',
+        dataVersion: Date.now(),
+      },
+      targetTab: 'body',
+      toastMessage: `已载入示例「${titleLabel}」至请求体 (JSON 模式)`,
+      toastType: 'info',
+    }
+  } catch {
+    return {
+      patch: {
+        jsonText: raw,
+        isModified: true,
+        requestTab: 'body',
+        bodyMode: 'json',
+        dataVersion: Date.now(),
+      },
+      targetTab: 'body',
+      toastMessage: '已将示例文本载入请求体 (JSON Raw 模式)',
+      toastType: 'info',
+    }
+  }
+}
+
 export interface OpenApiKvRow {
   id: string
   enabled: boolean

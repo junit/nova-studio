@@ -67,6 +67,23 @@ export interface ProtocolAdapterContext {
   hasBody: boolean
 }
 
+export type DocSourceKind = 'tencent_scraper' | 'openapi_spec' | 'schema_meta'
+export type DocTreeSyncKind = 'im_tree' | 'live_catalog' | null
+
+export interface ProtocolDocConfig {
+  sourceKind: DocSourceKind
+  libraryBadgeLabel: string
+  protocolDisplayLabel: (httpMethod: string) => string
+  endpointLabel: string
+  formatEndpointPath: (api: ApiMeta, baseUrl: string, pathTemplate: string) => string
+  urlParamsSectionTitle: string
+  supportsDocScraper: boolean
+  supportsTreeSync: DocTreeSyncKind
+  supportsSpecSync: boolean
+  supportsCommonSpecs: boolean
+  externalDocLabel: string
+}
+
 export interface ProtocolUiAdapter {
   id: string
   matches: (protocol: ApiProtocol, caps?: ProtocolCapabilities) => boolean
@@ -76,6 +93,7 @@ export interface ProtocolUiAdapter {
   getParamsEmptyNotice: (ctx: ProtocolAdapterContext) => ProtocolParamsNotice | null
   buildCurl: (ctx: ProtocolAdapterContext) => string
   getFieldQuickActions: (field?: ApiField) => ProtocolFieldQuickAction[]
+  getDocConfig: (api: ApiMeta | null, service: CloudService | null) => ProtocolDocConfig
   getErrorDiagnostic: (params: {
     invokeResponse: any
     isOk: boolean
@@ -164,6 +182,20 @@ const tencentImRestAdapter: ProtocolUiAdapter = {
       },
     ]
   },
+  getDocConfig: (_api, service) => ({
+    sourceKind: 'tencent_scraper',
+    libraryBadgeLabel: 'IM REST 文档库',
+    protocolDisplayLabel: () => 'HTTPS POST (IM REST)',
+    endpointLabel: '请求路径:',
+    formatEndpointPath: (api) =>
+      api.command.startsWith('v4/') ? api.command : `v4/${api.service_name}/${api.command}`,
+    urlParamsSectionTitle: 'URL 查询参数说明 (URL Query Parameters)',
+    supportsDocScraper: true,
+    supportsTreeSync: service?.id === 'im' ? 'im_tree' : null,
+    supportsSpecSync: false,
+    supportsCommonSpecs: false,
+    externalDocLabel: '腾讯云官方文档',
+  }),
   getErrorDiagnostic: () => null,
 }
 
@@ -269,6 +301,19 @@ const tencentApi3Adapter: ProtocolUiAdapter = {
     return `curl -X POST "https://${endpoint}" \\\n  -H "Content-Type: application/json; charset=utf-8" \\\n  -H "X-TC-Action: ${action}" \\\n  -H "X-TC-Version: ${version}" \\\n  -H "X-TC-Region: ${region}" \\\n  -H "X-TC-Timestamp: $(date +%s)" \\\n  -H "Authorization: TC3-HMAC-SHA256 Credential=YOUR_SECRET_ID/..." \\\n  -d '${ctx.jsonText}'`
   },
   getFieldQuickActions: () => [],
+  getDocConfig: (_api, service) => ({
+    sourceKind: 'tencent_scraper',
+    libraryBadgeLabel: 'API 3.0 文档库',
+    protocolDisplayLabel: () => 'HTTPS POST (API 3.0 / TC3)',
+    endpointLabel: 'Action:',
+    formatEndpointPath: (api) => api.action || api.command,
+    urlParamsSectionTitle: '公共请求头与参数规范 (Common Headers & Params)',
+    supportsDocScraper: true,
+    supportsTreeSync: service?.id === 'live' ? 'live_catalog' : null,
+    supportsSpecSync: false,
+    supportsCommonSpecs: service?.id === 'live',
+    externalDocLabel: '腾讯云官方文档',
+  }),
   getErrorDiagnostic: ({ invokeResponse, serviceId }) => {
     const err = invokeResponse?.response?.Response?.Error
     if (!err?.Code) return null
@@ -314,6 +359,20 @@ const aliyunAcs3Adapter: ProtocolUiAdapter = {
         })
       : '',
   getFieldQuickActions: () => [],
+  getDocConfig: () => ({
+    sourceKind: 'schema_meta',
+    libraryBadgeLabel: '阿里云 ACS3 文档库',
+    protocolDisplayLabel: (httpMethod) => `Aliyun ACS3 ${httpMethod}`,
+    endpointLabel: 'Action / 路径:',
+    formatEndpointPath: (api, baseUrl, pathTemplate) =>
+      `${api.action || api.command} · ${baseUrl ? `${baseUrl}${pathTemplate}` : pathTemplate}`,
+    urlParamsSectionTitle: '公共签名头与 Query / Path 参数',
+    supportsDocScraper: false,
+    supportsTreeSync: null,
+    supportsSpecSync: false,
+    supportsCommonSpecs: false,
+    externalDocLabel: '阿里云官方文档',
+  }),
   getErrorDiagnostic: ({ isOk, isDryRun, statusLabel, errorMessage }) => {
     if (isDryRun || isOk) return null
     return {
@@ -348,6 +407,38 @@ const openapiHttpAdapter: ProtocolUiAdapter = {
         })
       : '',
   getFieldQuickActions: () => [],
+  getDocConfig: (api, service) => {
+    const isCustomRpc =
+      api?.protocol === 'custom_http_rpc' || service?.protocol === 'custom_http_rpc'
+    if (isCustomRpc) {
+      return {
+        sourceKind: 'schema_meta',
+        libraryBadgeLabel: '自定义服务文档库',
+        protocolDisplayLabel: (httpMethod) => `HTTP RPC ${httpMethod}`,
+        endpointLabel: '请求路径:',
+        formatEndpointPath: (_a, baseUrl, pathTemplate) => `${baseUrl}${pathTemplate}`,
+        urlParamsSectionTitle: 'Path / Query / Header 参数说明',
+        supportsDocScraper: false,
+        supportsTreeSync: null,
+        supportsSpecSync: false,
+        supportsCommonSpecs: false,
+        externalDocLabel: '外部文档',
+      }
+    }
+    return {
+      sourceKind: 'openapi_spec',
+      libraryBadgeLabel: 'OpenAPI 3.0 文档库',
+      protocolDisplayLabel: (httpMethod) => `OpenAPI ${httpMethod}`,
+      endpointLabel: '请求路径:',
+      formatEndpointPath: (_a, baseUrl, pathTemplate) => `${baseUrl}${pathTemplate}`,
+      urlParamsSectionTitle: 'Path / Query / Header 参数说明',
+      supportsDocScraper: false,
+      supportsTreeSync: null,
+      supportsSpecSync: true,
+      supportsCommonSpecs: false,
+      externalDocLabel: 'OpenAPI Spec',
+    }
+  },
   getErrorDiagnostic: ({ isOk, isDryRun, statusLabel, errorMessage, serviceId }) => {
     if (isDryRun || isOk) return null
     const label = serviceId === '__adhoc__' ? '临时请求' : '接口'

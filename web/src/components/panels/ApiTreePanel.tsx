@@ -240,6 +240,7 @@ export const ApiTreePanel: React.FC<ApiTreePanelProps> = ({
     expandAncestorsForApi,
     cloudServices,
     loadingServiceApis,
+    attemptedServices,
   } = useApiStore()
 
   const { setApiId, apiId: batchApiId } = useBatchStore()
@@ -502,7 +503,7 @@ export const ApiTreePanel: React.FC<ApiTreePanelProps> = ({
 
       {/* 扁平高密度导引线树形列表 */}
       <div className="flex-1 overflow-y-auto py-1">
-        {loadingServiceApis[activeServiceId] && currentServiceApis.length === 0 ? (
+        {(loadingServiceApis[activeServiceId] || !attemptedServices[activeServiceId]) && currentServiceApis.length === 0 ? (
           <div className="flex flex-col items-center justify-center p-8 text-center text-slate-400 dark:text-slate-500">
             <Code2 className="h-7 w-7 mb-2 stroke-1 text-blue-400" />
             <p className="text-xs font-medium text-slate-600 dark:text-slate-400">

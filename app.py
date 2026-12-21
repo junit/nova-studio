@@ -688,12 +688,12 @@ def get_supported_services():
 @app.get("/api/apis")
 def get_registered_apis(service: str | None = None):
     keywords = get_configured_high_risk_keywords()
-    apis = registry.list_apis(service_type=service)
-    for item in apis:
+    apis = []
+    for api_inst in registry.iter_apis(service_type=service):
+        item = api_inst.to_metadata()
         api_id = str(item.get("api_id") or "")
-        svc_type = str(item.get("service_type") or "") or None
-        api_meta = registry.get_api(api_id, service_type=svc_type)
-        item["is_high_risk"] = is_high_risk_api(api_id, api_meta, keywords=keywords)
+        item["is_high_risk"] = is_high_risk_api(api_id, api_inst, keywords=keywords)
+        apis.append(item)
     return {"status": "success", "data": apis}
 
 
