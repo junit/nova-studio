@@ -38,6 +38,7 @@ from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
 from .sandbox_policy import (
     create_local_evaluator,
     harden_static_tools,
+    scrub_worker_environment,
     split_shadowable_tools,
 )
 
@@ -559,6 +560,7 @@ def _spawn_executor_worker(
         expected_parent_pid,
         inherited_liveness_writer,
     )
+    scrub_worker_environment()
     try:
         local = create_local_evaluator(
             additional_authorized_imports,
@@ -650,6 +652,7 @@ def _killable_executor_worker(
             expected_parent_pid,
             inherited_liveness_writer,
         )
+        scrub_worker_environment()
         local = create_local_evaluator(
             executor.additional_authorized_imports,
             max_print_outputs_length=executor.max_print_outputs_length,

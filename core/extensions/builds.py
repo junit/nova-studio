@@ -7,6 +7,7 @@ import os
 import time
 import uuid
 
+from core.db_backend import acquire_tx_lock
 from core.runtime_context import AuthScope
 from .build_specs import RECIPE_VERSION, BuildRequest, PackageBuild, available, fingerprint, profile
 from .config import McpConfig
@@ -168,7 +169,7 @@ class PackageBuilds:
                     raise ExtensionConflict("该扩展包已在队列或已安装，请在对应连接的凭据设置中更新密钥")
                 return self._public(connection, previous)
             counts = connection.execute(
-                "SELECT count(*),sum(issuer=? AND tenant_id=? AND owner_subject=?) FROM extension_build_intents WHERE state='queued'",
+                "SELECT count(*),SUM(CASE WHEN issuer=? AND tenant_id=? AND owner_subject=? THEN 1 ELSE 0 END) FROM extension_build_intents WHERE state='queued'",
                 (issuer, tenant, subject),
             ).fetchone()
             if counts[0] >= 32 or (counts[1] or 0) >= 4:
@@ -426,6 +427,7 @@ class PackageBuilds:
 
     def claim(self):
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_build", "claim")
             now, lease_id = time.time(), uuid.uuid4().hex
             # A lease failure is retryable, with a finite crash budget.
             connection.execute(
@@ -449,10 +451,13 @@ class PackageBuilds:
             ).fetchone()
             if not row:
                 return None
-            connection.execute(
-                "UPDATE extension_package_builds SET state='preparing',generation=generation+1,lease_id=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=?",
-                (lease_id, now + 20, now, row["id"]),
-            )
+            updated = connection.execute(
+                "UPDATE extension_package_builds SET state='preparing',generation=generation+1,lease_id=?,lease_until=?,attempts=attempts+1,updated_at=? "
+                "WHERE id=? AND generation=? AND (state='queued' OR (state IN ('preparing','resolving','installing','packaging') AND lease_until<?))",
+                (lease_id, now + 20, now, row["id"], row["generation"], now),
+            ).rowcount
+            if updated != 1:
+                return None
             scope_row = connection.execute(
                 "SELECT issuer,tenant_id,owner_subject FROM extension_build_intents WHERE build_id=? AND state='queued' LIMIT 1",
                 (row["id"],),
@@ -752,7 +757,7 @@ class PackageBuilds:
             rows = connection.execute(
                 "SELECT * FROM extension_assets WHERE issuer=? AND tenant_id=? AND kind='mcp' "
                 "AND deleted=0 AND json_extract(config_json,'$.stdio_template_id')=? "
-                "AND json_extract(config_json,'$.stdio_template_version')=?",
+                "AND CAST(json_extract(config_json,'$.stdio_template_version') AS INTEGER)=?",
                 (scope.issuer, scope.tenant_id, template["id"], target_version),
             ).fetchall()
             repaired_templates: dict[str, tuple[int, int]] = {}
@@ -787,14 +792,16 @@ class PackageBuilds:
                 (message, time.time(), intent_id),
             )
 
-    def runtime(self, scope, artifact_id):
-        with self.store.connection() as connection:
+    def runtime(self, scope, artifact_id, *, connection=None):
+        if connection is not None:
             return self.require_runtime(connection, scope, artifact_id)
+        with self.store.connection() as conn:
+            return self.require_runtime(conn, scope, artifact_id)
 
-    def public_package(self, scope, artifact_id):
-        with self.store.connection() as connection:
-            self.require_runtime(connection, scope, artifact_id)
-            row = connection.execute(
+    def public_package(self, scope, artifact_id, *, connection=None):
+        def _query(conn):
+            self.require_runtime(conn, scope, artifact_id)
+            row = conn.execute(
                 "SELECT manifest_json FROM extension_build_artifacts WHERE id=?",
                 (artifact_id,),
             ).fetchone()
@@ -806,6 +813,11 @@ class PackageBuilds:
                 "requested_version": package.get("version", ""),
                 "resolved_version": manifest.get("resolved_version", ""),
             }
+
+        if connection is not None:
+            return _query(connection)
+        with self.store.connection() as conn:
+            return _query(conn)
 
     @staticmethod
     def require_runtime(connection, scope, artifact_id):
@@ -827,6 +839,7 @@ class PackageBuilds:
 
     def reserve_collection(self, *, now=None):
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_build", "collect")
             now = time.time() if now is None else now
             connection.execute("DELETE FROM extension_build_inputs WHERE expires_at<?", (now,))
             row = connection.execute(
@@ -836,10 +849,13 @@ class PackageBuilds:
             if not row:
                 return None
             lease_id = uuid.uuid4().hex
-            connection.execute(
-                "UPDATE extension_package_builds SET state='collecting',lease_id=?,lease_until=?,updated_at=? WHERE id=?",
-                (lease_id, now + 120, now, row["id"]),
-            )
+            updated = connection.execute(
+                "UPDATE extension_package_builds SET state='collecting',lease_id=?,lease_until=?,updated_at=? "
+                "WHERE id=? AND ((state IN ('succeeded','failed','cancelled') AND updated_at<?) OR (state='collecting' AND lease_until<?))",
+                (lease_id, now + 120, now, row["id"], now - 24 * 3600, now),
+            ).rowcount
+            if updated != 1:
+                return None
             artifacts = connection.execute(
                 "SELECT runtime_json,manifest_json FROM extension_build_artifacts WHERE build_id=?",
                 (row["id"],),

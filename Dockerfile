@@ -31,14 +31,14 @@ COPY apis/ ./apis/
 COPY core/ ./core/
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES/ ./LICENSES/
-COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/backup_sqlite.py scripts/restore_sqlite.py ./scripts/
+COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/check_deployment.py scripts/migrate_sqlite_to_postgres.py scripts/backup_sqlite.py scripts/restore_sqlite.py ./scripts/
 COPY --from=web-builder /static/ ./static/
 
 RUN groupadd --system --gid 10001 tcstudio \
     && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent \
        --shell /usr/sbin/nologin tcstudio \
     && mkdir -p /var/lib/tc-studio/data /var/lib/tc-studio/storage \
-    && chown -R tcstudio:tcstudio /app /var/lib/tc-studio
+    && chown -R tcstudio:tcstudio /var/lib/tc-studio
 
 ENV TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3 \
     TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json \
@@ -53,6 +53,6 @@ USER tcstudio
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).read()"
 
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

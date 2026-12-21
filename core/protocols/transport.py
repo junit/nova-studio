@@ -150,8 +150,11 @@ class GuardedHttpTransport(HttpTransport):
         except RuntimeError:
             return asyncio.run(self._send_async(**coro_kwargs))
 
+        import contextvars
+
+        captured_ctx = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(lambda: asyncio.run(self._send_async(**coro_kwargs)))
+            future = pool.submit(captured_ctx.run, lambda: asyncio.run(self._send_async(**coro_kwargs)))
             return future.result(timeout=float(timeout) + 5.0)
 
 

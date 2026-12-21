@@ -373,21 +373,36 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [])
 
+  const loadVariablesEpochRef = useRef(0)
+  const loadVariablesAbortRef = useRef<AbortController | null>(null)
   const loadVariables = async () => {
     const sid = isAdhocTab ? '' : (activeService?.id || activeServiceId || '').trim()
     const eid = isAdhocTab ? '' : (activeServiceEnv?.id || '').trim()
+    loadVariablesAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadVariablesAbortRef.current = controller
+    const epoch = ++loadVariablesEpochRef.current
     try {
       const res = await fetch(
-        `/api/workbench/variables?service_id=${encodeURIComponent(sid)}&env_id=${encodeURIComponent(eid)}`
+        `/api/workbench/variables?service_id=${encodeURIComponent(sid)}&env_id=${encodeURIComponent(eid)}`,
+        { signal: controller.signal }
       )
-      if (!res.ok) return
+      if (!res.ok || epoch !== loadVariablesEpochRef.current || controller.signal.aborted) return
       const data = await res.json()
+      if (epoch !== loadVariablesEpochRef.current || controller.signal.aborted) return
       setVariables(Array.isArray(data?.data) ? data.data : [])
-    } catch {}
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        // Keep current variable list on transient read failure
+      }
+    }
   }
 
   useEffect(() => {
     void loadVariables()
+    return () => {
+      loadVariablesAbortRef.current?.abort()
+    }
   }, [isAdhocTab, activeService?.id, activeServiceEnv?.id])
 
   const currentVarMap = useMemo(
@@ -887,9 +902,6 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         detail: typeof res.detail === 'string' ? res.detail : undefined,
       })
       return
-    }
-    if (currentTab && currentTab.apiId === targetApi.api_id) {
-      updateTab(currentTab.id, { invokeResponse: res })
     }
   }
 

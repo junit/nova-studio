@@ -65,6 +65,8 @@ export const PresetsPopover: React.FC<PresetsPopoverProps> = ({
 
   const triggerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+  const loadEpochRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
 
   const updatePosition = useCallback(() => {
     const el = triggerRef.current
@@ -93,21 +95,30 @@ export const PresetsPopover: React.FC<PresetsPopoverProps> = ({
 
   const loadPresets = useCallback(async () => {
     if (!serviceId || !apiId) return
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
+    const epoch = ++loadEpochRef.current
     setLoading(true)
     setError(null)
     try {
       const res = await fetch(
-        `/api/workbench/presets?service_id=${encodeURIComponent(serviceId)}&api_id=${encodeURIComponent(apiId)}`
+        `/api/workbench/presets?service_id=${encodeURIComponent(serviceId)}&api_id=${encodeURIComponent(apiId)}`,
+        { signal: controller.signal }
       )
       if (!res.ok) {
         throw new Error(await extractApiError(res, '加载用例失败'))
       }
       const data = await res.json()
+      if (epoch !== loadEpochRef.current || controller.signal.aborted) return
       setPresets(Array.isArray(data?.data) ? data.data : [])
     } catch (e: any) {
+      if (e?.name === 'AbortError' || epoch !== loadEpochRef.current) return
       setError(e?.message || '加载用例失败')
     } finally {
-      setLoading(false)
+      if (epoch === loadEpochRef.current) {
+        setLoading(false)
+      }
     }
   }, [serviceId, apiId])
 
@@ -118,6 +129,9 @@ export const PresetsPopover: React.FC<PresetsPopoverProps> = ({
     setSearch('')
     setError(null)
     void loadPresets()
+    return () => {
+      loadAbortRef.current?.abort()
+    }
   }, [loadPresets])
 
   useLayoutEffect(() => {

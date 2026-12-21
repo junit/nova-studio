@@ -860,15 +860,14 @@ class RagManager:
             raise ValueError(
                 f"知识库检索问题不能超过 {MAX_RAG_QUERY_CHARS} 个字符"
             )
-        with self._storage_lock(bot_id):
-            if not self._bot_scope_matches_runtime(bot_id):
-                return []
-            return self._search_unlocked(
-                bot_id,
-                query,
-                top_k=top_k,
-                min_score=min_score,
-            )
+        if not self._bot_scope_matches_runtime(bot_id):
+            return []
+        return self._search_unlocked(
+            bot_id,
+            query,
+            top_k=top_k,
+            min_score=min_score,
+        )
 
     def _search_unlocked(
         self,

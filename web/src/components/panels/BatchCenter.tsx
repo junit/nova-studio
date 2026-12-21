@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { motion } from 'framer-motion'
 import { Panel, Group, useGroupRef } from 'react-resizable-panels'
 import {
@@ -151,6 +152,7 @@ export const BatchCenter: React.FC = () => {
   // 接口分类过滤与关键字搜索
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [apiSearchKeyword, setApiSearchKeyword] = useState<string>('')
+  const [showStopConfirm, setShowStopConfirm] = useState(false)
 
   // 1. 服务切换：重置搜索与分类，且若当前 apiId 不属于新服务，自动切换到首个可用接口
   useEffect(() => {
@@ -1030,7 +1032,7 @@ export const BatchCenter: React.FC = () => {
                             size="sm"
                             onClick={(e) => {
                               e.stopPropagation()
-                              stopBatch()
+                              setShowStopConfirm(true)
                             }}
                             className="h-7 gap-1 px-3 text-xs cursor-pointer"
                           >
@@ -1279,6 +1281,19 @@ export const BatchCenter: React.FC = () => {
           </div>
         )}
       </div>
+      )}
+      {showStopConfirm && (
+        <ConfirmationDialog
+          title="终止批处理任务"
+          description="确定要终止当前批处理任务吗？已发出的请求可能无法撤回。"
+          confirmLabel="确认终止"
+          destructive
+          onConfirm={() => {
+            setShowStopConfirm(false)
+            void stopBatch()
+          }}
+          onCancel={() => setShowStopConfirm(false)}
+        />
       )}
     </div>
   )

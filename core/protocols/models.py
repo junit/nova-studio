@@ -272,6 +272,7 @@ class ResolvedCredentialProfile:
     auth_secrets: dict[str, Any] = field(default_factory=dict)
     default_params: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+    service_id: str = ""
 
 
 @dataclass(frozen=True)

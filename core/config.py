@@ -147,9 +147,9 @@ def mask_secret(secret: str) -> str:
 
 def is_secret_masked(secret: str) -> bool:
     """检查是否为脱敏字符串，用于防止前端提交的脱敏掩码覆盖真实密钥"""
-    if not secret:
-        return False
-    return "*" in secret or "•" in secret or secret.startswith("...")
+    from core.protocols.vault import is_masked_secret_placeholder
+
+    return is_masked_secret_placeholder(secret)
 
 
 def _use_vault_store() -> bool:

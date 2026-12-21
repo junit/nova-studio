@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { safeHttpUrl } from '@/lib/safe-url'
 import {
   BookOpen,
   ExternalLink,
@@ -371,18 +372,22 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
             </Button>
           )}
 
-          {currentService.docUrl && (
+          {(() => {
+            const safeDocUrl = safeHttpUrl(currentService.docUrl)
+            if (!safeDocUrl) return null
+            return (
             <a
-              href={currentService.docUrl}
+              href={safeDocUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 text-xs font-medium transition-colors shrink-0"
               title={`在新窗口打开${docConfig.externalDocLabel}`}
             >
               <span className="hidden lg:inline">{docConfig.externalDocLabel}</span>
               <ExternalLink className="h-3.5 w-3.5 opacity-80" />
             </a>
-          )}
+            )
+          })()}
         </div>
       </header>
 

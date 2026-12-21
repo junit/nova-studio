@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from core.db_backend import acquire_tx_lock
 from core.runtime_context import AuthScope
 from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, ExtensionStore, encode, scope_values
 
@@ -71,6 +72,7 @@ class SkillValidations:
         # recorded at the metadata limit. It contains no user cases or secrets.
         reservation = encode({"reservation": " " * RESERVATION_BYTES})
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_validation", "begin")
             now = time.time()
             connection.execute(
                 "UPDATE extension_jobs SET state='failed',result_json=NULL,error_code='worker_lost',updated_at=? "
@@ -154,6 +156,7 @@ class SkillValidations:
         # including time spent resolving/fingerprinting after the first check.
         lease = uuid.uuid4().hex
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_validation", "begin")
             now = time.time()
             claimed = connection.execute(
                 "UPDATE extension_jobs SET state='running',lease_id=?,lease_until=?,updated_at=? WHERE id=? "

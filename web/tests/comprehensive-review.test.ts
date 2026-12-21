@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import * as markdownSanitize from '../src/lib/markdown-sanitize.ts'
 import { Marked, marked } from 'marked'
 import hljs from 'highlight.js'
 import bash from 'highlight.js/lib/languages/bash'
@@ -59,6 +60,7 @@ test('MarkdownView blocks protocol-relative slash/backslash hrefs at render time
     '@/components/agent/EChartsViewer': { EChartsViewer: 'EChartsViewer' },
     '@/components/common/LazyBoundary': { LazyBoundary: 'LazyBoundary', lazyComponent: () => () => null },
     '@/lib/clipboard': { copyText: async () => true },
+    '@/lib/markdown-sanitize': markdownSanitize,
     '@/lib/auth': { fetchAuthenticatedBlob: async () => new Blob() },
   }
   const mod = { exports: {} as Record<string, (...args: unknown[]) => unknown> }
@@ -104,6 +106,7 @@ test('AgentMessageCards treats self-healed code parsing retries as non-fatal and
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'lucide-react': new Proxy({}, { get: (_t, name) => String(name) }),
     '@/components/common/MarkdownView': { MarkdownView: 'MarkdownView' },
+    '@/components/common/LazyBoundary': { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'AgentTopologyViewer' },
     '@/components/agent/AgentTopologyViewer': { AgentTopologyViewer: 'AgentTopologyViewer' },
   }
   const mod = { exports: {} as Record<string, (...args: unknown[]) => any> }

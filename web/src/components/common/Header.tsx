@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react'
+import { safeHttpUrl } from '@/lib/safe-url'
 import {
   Terminal,
   Layers,
@@ -653,9 +654,12 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
         </button>
 
         {/* Official / Spec Doc Link (仅在存在 docUrl 或阿里云内置文档入口时展示) */}
-        {(Boolean(activeService.docUrl) || isAliyunActive) && (
+        {(() => {
+          const safeDocUrl = safeHttpUrl(activeService.docUrl || (isAliyunActive ? 'https://next.api.aliyun.com' : ''))
+          if (!safeDocUrl) return null
+          return (
           <a
-            href={activeService.docUrl || 'https://next.api.aliyun.com'}
+            href={safeDocUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="hidden lg:flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
@@ -671,7 +675,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             </span>
             <ExternalLink className="h-3 w-3" />
           </a>
-        )}
+          )
+        })()}
       </div>
 
     </header>

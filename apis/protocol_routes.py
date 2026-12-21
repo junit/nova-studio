@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 import json
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -202,19 +203,41 @@ def upsert_provider_profile(
     user: CurrentUser = Depends(require_admin),
 ):
     """Create or update a Tier 1 provider-shared credential profile."""
+    vault = UnifiedCredentialVault()
+    eff_auth_config = dict(req.auth_config or {})
+    eff_auth_secrets = req.auth_secrets
+    eff_extra = dict(req.extra or {})
+    eff_region = req.region
+    eff_endpoint = req.endpoint
+    clone_src_id = str(req.clone_from_env_id or "").strip()
     try:
-        saved = UnifiedCredentialVault().upsert_provider_profile(
+        if clone_src_id:
+            src_prof = vault.get_provider_profile(
+                clone_src_id, scope=user.auth_scope, include_secrets=True
+            )
+            if src_prof is not None:
+                eff_auth_config = {**(src_prof.get("auth_config") or {}), **eff_auth_config}
+                merged_clone_sec = dict(src_prof.get("auth_secrets") or {})
+                if eff_auth_secrets:
+                    for k, v in eff_auth_secrets.items():
+                        if v is not None and (not isinstance(v, str) or v.strip()):
+                            merged_clone_sec[k] = v
+                eff_auth_secrets = merged_clone_sec or None
+                eff_extra = {**(src_prof.get("extra") or {}), **eff_extra}
+                eff_region = eff_region or str(src_prof.get("region") or "")
+                eff_endpoint = eff_endpoint or str(src_prof.get("endpoint") or "")
+        saved = vault.upsert_provider_profile(
             profile_id=req.profile_id,
             provider=req.provider,
             name=req.name,
             auth_scheme=req.auth_scheme,
             tag=req.tag,
             visibility=req.visibility,
-            region=req.region,
-            endpoint=req.endpoint,
-            auth_config=req.auth_config,
-            auth_secrets=req.auth_secrets,
-            extra=req.extra,
+            region=eff_region,
+            endpoint=eff_endpoint,
+            auth_config=eff_auth_config,
+            auth_secrets=eff_auth_secrets,
+            extra=eff_extra,
             activate=req.activate,
             scope=user.auth_scope,
         )
@@ -483,7 +506,11 @@ def import_aliyun_product_catalog(
         else:
             if not req.version.strip():
                 raise ValueError("在线拉取阿里云元数据时必须指定版本号 version (如 2014-05-26)")
-            meta_doc = fetch_aliyun_metadata(req.product.strip(), req.version.strip())
+            meta_doc = fetch_aliyun_metadata(
+                req.product.strip(),
+                req.version.strip(),
+                ctx=ExecutionContext(auth_scope=user.auth_scope, actor_subject=user.subject),
+            )
 
         built = parse_aliyun_metadata_catalog(
             meta_doc,
@@ -563,19 +590,70 @@ def list_service_preset_templates(_user: CurrentUser = Depends(require_operator)
     return {"status": "success", "data": SERVICE_PRESET_TEMPLATES}
 
 
+def _origin_key(url: str) -> tuple[str, str] | None:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ("invalid", raw)
+    scheme = (parsed.scheme or "").lower()
+    netloc = (parsed.netloc or "").lower()
+    if not scheme or not netloc:
+        return ("relative", raw)
+    return (scheme, netloc)
+
+
+def _assert_no_origin_override_with_stored_secrets(
+    *,
+    persisted_config: dict[str, Any],
+    persisted_endpoint: str,
+    caller_config: dict[str, Any],
+    caller_endpoint: str,
+    caller_secrets: dict[str, str],
+) -> None:
+    """Prevent reusing stored secrets against caller-overridden target origins/tenants."""
+    for url_key in ("token_url", "token_uri"):
+        new_val = str(caller_config.get(url_key) or "").strip()
+        old_val = str(persisted_config.get(url_key) or "").strip()
+        if new_val and old_val and _origin_key(new_val) != _origin_key(old_val):
+            raise HTTPException(
+                status_code=400,
+                detail="修改目标地址时请重新提供鉴权密钥，禁止复用已保存凭据",
+            )
+    new_ep = str(caller_endpoint or "").strip()
+    old_ep = str(persisted_endpoint or "").strip()
+    if new_ep and old_ep and _origin_key(new_ep) != _origin_key(old_ep):
+        raise HTTPException(
+            status_code=400,
+            detail="修改目标地址时请重新提供鉴权密钥，禁止复用已保存凭据",
+        )
+    new_tenant = str(caller_config.get("tenant_id") or "").strip()
+    old_tenant = str(persisted_config.get("tenant_id") or "").strip()
+    if new_tenant and old_tenant and new_tenant != old_tenant and not caller_secrets:
+        raise HTTPException(
+            status_code=400,
+            detail="修改 tenant_id 时请重新提供鉴权密钥，禁止复用已保存凭据",
+        )
+
+
 @router.post("/auth/test-token")
 def test_auth_configuration_route(
     req: AuthTestTokenRequest,
-    user: CurrentUser = Depends(require_operator),
+    user: CurrentUser = Depends(require_admin),
 ):
     """Test endpoint login, OAuth2 exchange, HMAC template, or static auth config immediately."""
-    merged_config = dict(req.auth_config or {})
-    merged_secrets = {
+    caller_config = dict(req.auth_config or {})
+    caller_secrets = {
         str(k): str(v)
         for k, v in (req.auth_secrets or {}).items()
         if str(k).strip() and v is not None and str(v) != ""
     }
-    endpoint = str(req.endpoint or "").strip()
+    caller_endpoint = str(req.endpoint or "").strip()
+    merged_config = dict(caller_config)
+    merged_secrets = dict(caller_secrets)
+    endpoint = caller_endpoint
     provider = str(req.provider or "").strip()
     region = str(req.region or "").strip()
 
@@ -584,34 +662,58 @@ def test_auth_configuration_route(
     clean_eid = str(req.env_id or "").strip()
     clean_pid = str(req.provider_profile_id or "").strip()
 
-    if clean_pid:
-        prof = vault.get_provider_profile(clean_pid, scope=user.auth_scope, include_secrets=True)
-        if prof is not None:
-            merged_config = {**(prof.get("auth_config") or {}), **merged_config}
-            merged_secrets = {**(prof.get("auth_secrets") or {}), **merged_secrets}
-            endpoint = endpoint or str(prof.get("endpoint") or "")
-            provider = provider or str(prof.get("provider") or "")
-            region = region or str(prof.get("region") or "")
+    try:
+        if clean_pid:
+            prof = vault.get_provider_profile(clean_pid, scope=user.auth_scope, include_secrets=True)
+            if prof is not None:
+                _assert_no_origin_override_with_stored_secrets(
+                    persisted_config=prof.get("auth_config") or {},
+                    persisted_endpoint=str(prof.get("endpoint") or ""),
+                    caller_config=caller_config,
+                    caller_endpoint=caller_endpoint,
+                    caller_secrets=caller_secrets,
+                )
+                merged_config = {**(prof.get("auth_config") or {}), **merged_config}
+                merged_secrets = {**(prof.get("auth_secrets") or {}), **merged_secrets}
+                endpoint = endpoint or str(prof.get("endpoint") or "")
+                provider = provider or str(prof.get("provider") or "")
+                region = region or str(prof.get("region") or "")
 
-    if clean_sid:
-        env = vault.get_service_environment(
-            clean_sid,
-            env_id=clean_eid or None,
-            scope=user.auth_scope,
-            include_secrets=True,
-        )
-        if env is not None:
-            merged_config = {**(env.get("auth_config") or {}), **merged_config}
-            merged_secrets = {**(env.get("auth_secrets") or {}), **merged_secrets}
-            endpoint = endpoint or str(env.get("endpoint") or "")
-            region = region or str(env.get("region") or "")
-            bound_pid = str(env.get("provider_profile_id") or "").strip()
-            if bound_pid and not clean_pid:
-                prof = vault.get_provider_profile(bound_pid, scope=user.auth_scope, include_secrets=True)
-                if prof is not None:
-                    merged_config = {**(prof.get("auth_config") or {}), **merged_config}
-                    merged_secrets = {**(prof.get("auth_secrets") or {}), **merged_secrets}
-                    provider = provider or str(prof.get("provider") or "")
+        if clean_sid:
+            env = vault.get_service_environment(
+                clean_sid,
+                env_id=clean_eid or None,
+                scope=user.auth_scope,
+                include_secrets=True,
+            )
+            if env is not None:
+                _assert_no_origin_override_with_stored_secrets(
+                    persisted_config=env.get("auth_config") or {},
+                    persisted_endpoint=str(env.get("endpoint") or ""),
+                    caller_config=caller_config,
+                    caller_endpoint=caller_endpoint,
+                    caller_secrets=caller_secrets,
+                )
+                merged_config = {**(env.get("auth_config") or {}), **merged_config}
+                merged_secrets = {**(env.get("auth_secrets") or {}), **merged_secrets}
+                endpoint = endpoint or str(env.get("endpoint") or "")
+                region = region or str(env.get("region") or "")
+                bound_pid = str(env.get("provider_profile_id") or "").strip()
+                if bound_pid and not clean_pid:
+                    prof = vault.get_provider_profile(bound_pid, scope=user.auth_scope, include_secrets=True)
+                    if prof is not None:
+                        _assert_no_origin_override_with_stored_secrets(
+                            persisted_config=prof.get("auth_config") or {},
+                            persisted_endpoint=str(prof.get("endpoint") or ""),
+                            caller_config=caller_config,
+                            caller_endpoint=caller_endpoint,
+                            caller_secrets=caller_secrets,
+                        )
+                        merged_config = {**(prof.get("auth_config") or {}), **merged_config}
+                        merged_secrets = {**(prof.get("auth_secrets") or {}), **merged_secrets}
+                        provider = provider or str(prof.get("provider") or "")
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     ctx = ExecutionContext(auth_scope=user.auth_scope, actor_subject=user.subject)
     res = test_auth_configuration(
@@ -647,6 +749,8 @@ def preview_universal_api_import(
     try:
         raw_text = str(req.raw_content or "").strip()
         clean_spec_url = str(req.spec_url or "").strip()
+        if clean_spec_url and not clean_spec_url.lower().startswith(("http://", "https://")):
+            raise ValueError("spec_url 仅支持 http:// 或 https:// 协议")
         if not raw_text and clean_spec_url:
             raw_text = fetch_openapi_spec(clean_spec_url, scope=user.auth_scope)
         detected = detect_and_convert_to_openapi_spec(
@@ -717,6 +821,8 @@ def import_universal_api_service(
     try:
         raw_text = str(req.raw_content or "").strip()
         clean_spec_url = str(req.spec_url or "").strip()
+        if clean_spec_url and not clean_spec_url.lower().startswith(("http://", "https://")):
+            raise ValueError("spec_url 仅支持 http:// 或 https:// 协议")
         if not raw_text and clean_spec_url:
             raw_text = fetch_openapi_spec(clean_spec_url, scope=user.auth_scope)
         detected = detect_and_convert_to_openapi_spec(
@@ -770,7 +876,14 @@ def import_universal_api_service(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"导入服务失败: {exc}") from exc
 
-    with suppress(Exception):
+    oa_store = OpenApiServiceStore()
+    existed_before = (
+        oa_store.get_service(
+            built["service_id"], scope=user.auth_scope, include_secrets=False, include_catalog=False
+        )
+        is not None
+    )
+    try:
         clean_provider_pid = req.provider_profile_id.strip()
         extra_payload = {"default_params": dict(req.default_params)} if req.default_params else {}
         if resolved_auth_type not in legacy_oa_auth or clean_provider_pid or extra_payload:
@@ -793,6 +906,11 @@ def import_universal_api_service(
             UnifiedCredentialVault().sync_openapi_service_environments(
                 saved["service_id"], scope=user.auth_scope
             )
+    except Exception as exc:
+        if not existed_before:
+            with suppress(Exception):
+                oa_store.delete_service(saved["service_id"], scope=user.auth_scope)
+        raise HTTPException(status_code=500, detail=f"写入统一凭据库失败: {exc}") from exc
     stats = built.get("stats") or {}
     _record_audit(
         user,

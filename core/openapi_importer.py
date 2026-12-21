@@ -1417,11 +1417,15 @@ def build_openapi_catalog(
                         request_body_discriminator = primary_media.get("discriminator")
                         body_fields = primary_media.get("fields") or []
                         if body_fields:
-                            seen_names = {f["name"] for f in fields}
+                            seen_loc_names = {
+                                (str(f.get("location") or "").lower(), str(f.get("name") or ""))
+                                for f in fields
+                            }
                             for bf in body_fields:
-                                if bf["name"] not in seen_names:
+                                loc_key = (str(bf.get("location") or "body").lower(), str(bf.get("name") or ""))
+                                if loc_key not in seen_loc_names:
                                     fields.append(bf)
-                                    seen_names.add(bf["name"])
+                                    seen_loc_names.add(loc_key)
                                 param_locations.setdefault(bf["name"], "body")
                             if isinstance(request_body_sample, dict):
                                 for bk, bv in request_body_sample.items():

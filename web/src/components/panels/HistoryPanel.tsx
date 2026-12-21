@@ -20,6 +20,7 @@ import {
   Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { useHistoryStore, HistoryItem } from '@/stores/historyStore'
@@ -164,46 +165,63 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     setDetailPage(1)
   }, [selectedTask?.task_id, filterStatus, searchTerm])
 
+  const [pendingConfirm, setPendingConfirm] = useState<null | { kind: 'single'; taskId: string } | { kind: 'all' } | { kind: 'batch'; count: number }>(null)
+  const [isConfirmBusy, setIsConfirmBusy] = useState(false)
+
   // 删除单条历史记录
-  const handleDeleteTask = async (e: React.MouseEvent, taskId: string) => {
+  const handleDeleteTask = (e: React.MouseEvent, taskId: string) => {
     e.stopPropagation()
-    if (!confirm(`确定要删除历史记录 [${taskId}] 吗？`)) return
-    const ok = await deleteHistory(taskId)
-    if (!ok) {
-      showToast({ type: 'error', message: `删除历史记录 [${taskId}] 失败` })
-    }
+    setPendingConfirm({ kind: 'single', taskId })
   }
 
   // 清空全部历史
-  const handleClearAll = async () => {
+  const handleClearAll = () => {
     if (historyList.length === 0) return
-    if (!confirm('确定要清空所有历史归档台账吗？此操作不可恢复。')) return
-    const ok = await clearAllHistory()
-    if (!ok) {
-      showToast({ type: 'error', message: '清空历史记录失败，请稍后重试' })
-    }
+    setPendingConfirm({ kind: 'all' })
   }
 
-  const handleBatchDelete = async () => {
+  const handleBatchDelete = () => {
     if (selectedTaskIds.length === 0) return
-    if (!confirm(`确定要批量删除选中的 ${selectedTaskIds.length} 条历史记录吗？`)) return
-    setIsBatchDeleting(true)
+    setPendingConfirm({ kind: 'batch', count: selectedTaskIds.length })
+  }
+
+  const executePendingConfirm = async () => {
+    if (!pendingConfirm) return
+    setIsConfirmBusy(true)
     try {
-      const res = await batchDeleteHistory(selectedTaskIds)
-      if (!res) {
-        showToast({ type: 'error', message: '批量删除历史记录失败' })
-        return
+      if (pendingConfirm.kind === 'single') {
+        const ok = await deleteHistory(pendingConfirm.taskId)
+        if (!ok) {
+          showToast({ type: 'error', message: `删除历史记录 [${pendingConfirm.taskId}] 失败` })
+        }
+      } else if (pendingConfirm.kind === 'all') {
+        const ok = await clearAllHistory()
+        if (!ok) {
+          showToast({ type: 'error', message: '清空历史记录失败，请稍后重试' })
+        }
+      } else if (pendingConfirm.kind === 'batch') {
+        setIsBatchDeleting(true)
+        try {
+          const res = await batchDeleteHistory(selectedTaskIds)
+          if (!res) {
+            showToast({ type: 'error', message: '批量删除历史记录失败' })
+            return
+          }
+          setSelectedTaskIds([])
+          showToast({
+            type: 'success',
+            message:
+              res.skippedActiveIds.length > 0
+                ? `已删除 ${res.deletedIds.length} 条历史记录（跳过 ${res.skippedActiveIds.length} 条运行中任务）`
+                : `已批量删除 ${res.deletedIds.length} 条历史记录`,
+          })
+        } finally {
+          setIsBatchDeleting(false)
+        }
       }
-      setSelectedTaskIds([])
-      showToast({
-        type: 'success',
-        message:
-          res.skippedActiveIds.length > 0
-            ? `已删除 ${res.deletedIds.length} 条历史记录（跳过 ${res.skippedActiveIds.length} 条运行中任务）`
-            : `已批量删除 ${res.deletedIds.length} 条历史记录`,
-      })
+      setPendingConfirm(null)
     } finally {
-      setIsBatchDeleting(false)
+      setIsConfirmBusy(false)
     }
   }
 
@@ -865,6 +883,31 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {pendingConfirm && (
+        <ConfirmationDialog
+          title={
+            pendingConfirm.kind === 'single'
+              ? '删除历史记录'
+              : pendingConfirm.kind === 'all'
+              ? '清空历史归档台账'
+              : '批量删除历史记录'
+          }
+          description={
+            pendingConfirm.kind === 'single'
+              ? `确定要删除历史记录 [${pendingConfirm.taskId}] 吗？`
+              : pendingConfirm.kind === 'all'
+              ? '确定要清空所有历史归档台账吗？此操作不可恢复。'
+              : `确定要批量删除选中的 ${pendingConfirm.count} 条历史记录吗？`
+          }
+          confirmLabel={pendingConfirm.kind === 'all' ? '确认清空' : '确认删除'}
+          destructive
+          busy={isConfirmBusy}
+          onConfirm={() => void executePendingConfirm()}
+          onCancel={() => {
+            if (!isConfirmBusy) setPendingConfirm(null)
+          }}
+        />
       )}
     </div>
   )

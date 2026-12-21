@@ -17,6 +17,7 @@ from mcp import StdioServerParameters, stdio_client
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.runtime_context import AuthScope
+from .bundles import extension_instance_label
 from .secrets import SecretVault
 from .store import ExtensionConflict, ExtensionNotFound, ExtensionStore
 
@@ -130,11 +131,11 @@ class MarketPackage(BaseModel):
 StdioTemplate.model_rebuild()
 
 
-def resolve_stdio(store, scope, template_id="", artifact_id=""):
+def resolve_stdio(store, scope, template_id="", artifact_id="", *, connection=None):
     if artifact_id:
         from .builds import PackageBuilds
-        return StdioTemplate.model_validate(PackageBuilds(store).runtime(scope, artifact_id))
-    asset = store.get_asset(scope, template_id)
+        return StdioTemplate.model_validate(PackageBuilds(store).runtime(scope, artifact_id, connection=connection))
+    asset = store.get_asset(scope, template_id, connection=connection) if connection is not None else store.get_asset(scope, template_id)
     if asset["kind"] != "stdio_template" or asset["visibility"] != "shared" or not asset["enabled"]:
         raise ValueError("stdio 执行模板不可用")
     return StdioTemplate.model_validate(asset["config"])
@@ -188,10 +189,11 @@ async def open_stdio(store: ExtensionStore, vault: SecretVault | None, scope: Au
                 ) from None
         raise
     name = "tc-studio-mcp-" + uuid.uuid4().hex
-    instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
+    instance = extension_instance_label(store.path)
     env = {**client_env, "LANG": "C.UTF-8"}
     args = [
-        "run", "--rm", "--pull=never", "--init", "--name", name, "--label", "tc-studio.extension=mcp",
+        "run", "--rm", "--pull=never", "--init", "--no-healthcheck", "--log-driver=none", "--ipc=none",
+        "--name", name, "--label", "tc-studio.extension=mcp",
         "--label", "tc-studio.instance=" + instance,
         "--label", "tc-studio.expires-at=" + str(time.time() + operation_timeout + _CLEANUP_SECONDS),
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=32",
@@ -234,7 +236,7 @@ async def reap_expired_containers(store: ExtensionStore) -> int:
     if not docker:
         return 0
     client_env = docker_client_environment()
-    instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
+    instance = extension_instance_label(store.path)
     count = 0
     with anyio.move_on_after(15):
         listed = await anyio.run_process([

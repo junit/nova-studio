@@ -6,6 +6,7 @@ import time
 
 import anyio
 
+from core.db_backend import is_db_error
 from .observation_store import McpActivities
 from .store import ExtensionPermissionError
 
@@ -84,7 +85,9 @@ async def tracked_activity(store, scope, asset_id, kind, name, context):
                 await anyio.to_thread.run_sync(lambda: activities.check(scope, job_id, renew=renew))
                 if renew:
                     last_renew = time.monotonic()
-            except (PermissionError, ValueError, sqlite3.Error, OSError):
+            except Exception as exc:
+                if not isinstance(exc, (PermissionError, ValueError, sqlite3.Error, OSError)) and not is_db_error(exc):
+                    raise
                 cancel_scope.cancel()
                 return
 
@@ -107,7 +110,10 @@ async def tracked_activity(store, scope, asset_id, kind, name, context):
     finally:
         if job_id is not None:
             with anyio.CancelScope(shield=True):
-                with suppress(sqlite3.Error, OSError):
+                try:
                     await _settled_local(lambda: activities.finish(
                         scope, job_id, succeeded=completed and not status["remote_error"],
                         error_code="remote_error" if status["remote_error"] else None if completed else "interrupted"))
+                except Exception as exc:
+                    if not isinstance(exc, (sqlite3.Error, OSError)) and not is_db_error(exc):
+                        raise

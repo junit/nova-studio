@@ -112,6 +112,16 @@ def _close_agent_stream(stream) -> None:
         stream.close()
 
 
+_active_child_terminators_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "active_child_terminators",
+    default=None,
+)
+_active_commit_guard_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "active_commit_guard",
+    default=None,
+)
+
+
 def _close_model_client(model: Any) -> None:
     """Close underlying httpx2 client(s) created by AgentEngine.create_model."""
     if model is None:
@@ -881,7 +891,7 @@ class AgentEngine:
             if admission is not None
             else None
         )
-        commit_guard = getattr(self._local, "active_commit_guard", None) or (lambda: nullcontext(True))
+        commit_guard = _active_commit_guard_var.get() or (lambda: nullcontext(True))
         user_recorded = False
         agent: Any | None = None
         try:
@@ -937,7 +947,7 @@ class AgentEngine:
             )
             if executor is not None:
                 resources.callback(executor.close)
-            child_terminators = getattr(self._local, "active_child_terminators", None)
+            child_terminators = _active_child_terminators_var.get()
             if child_terminators is not None:
                 def terminate_subtask():
                     try:
@@ -1077,8 +1087,7 @@ class AgentEngine:
         # The resource scope includes setup and every generator suspension point.
         # Even a CodeAgent constructor error or disconnected SSE closes files.
         commit_guard = commit_guard or (lambda: nullcontext(True))
-        previous_commit_guard = getattr(self._local, "active_commit_guard", None)
-        self._local.active_commit_guard = commit_guard
+        commit_guard_token = _active_commit_guard_var.set(commit_guard)
         pins_to_bind: dict[str, str] | None = None
         if runtime_openapi_env_pins.get() is None:
             with suppress(Exception):
@@ -1108,7 +1117,7 @@ class AgentEngine:
                 self.manager.append_history(bot_id, "assistant", f"[异常] {error}")
             yield {"event": "error", "data": {"error": error}}
         finally:
-            self._local.active_commit_guard = previous_commit_guard
+            _active_commit_guard_var.reset(commit_guard_token)
 
     def _run_agent_stream(
         self,
@@ -1303,9 +1312,8 @@ class AgentEngine:
         )
 
         child_terminators = (threading.Lock(), [], threading.Event())
-        previous_child_terminators = getattr(self._local, "active_child_terminators", None)
-        self._local.active_child_terminators = child_terminators
-        resources.callback(setattr, self._local, "active_child_terminators", previous_child_terminators)
+        child_terminators_token = _active_child_terminators_var.set(child_terminators)
+        resources.callback(_active_child_terminators_var.reset, child_terminators_token)
         if execution_controller:
             def terminate_run():
                 with child_terminators[0]:

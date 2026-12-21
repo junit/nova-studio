@@ -363,9 +363,16 @@ def evaluate_api_access(
     )
 
 
-def redact_cloud_preview(preview: dict[str, Any]) -> dict[str, Any]:
-    """Strip live signatures, credentials, API keys, and UserSig tokens from preview payloads."""
+def redact_cloud_preview(
+    preview: dict[str, Any],
+    *,
+    secret_header_names: set[str] | frozenset[str] | None = None,
+    secret_query_names: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Strip live signatures, credentials, API keys, cookies, and UserSig tokens from previews."""
     sanitized = dict(preview)
+    extra_secret_headers = {str(n).strip().lower() for n in (secret_header_names or ()) if str(n).strip()}
+    extra_secret_queries = {str(n).strip().lower() for n in (secret_query_names or ()) if str(n).strip()}
     for key in ("preview_url", "curl_command"):
         val = sanitized.get(key)
         if isinstance(val, str):
@@ -374,14 +381,35 @@ def redact_cloud_preview(preview: dict[str, Any]) -> dict[str, Any]:
             val = _SIGNATURE_MASK_RE.sub(r"\1<redacted>", val)
             val = _CREDENTIAL_MASK_RE.sub(r"\1<redacted>", val)
             val = _HEADER_SECRET_LINE_RE.sub(r"\1<redacted>\3", val)
+            for qname in extra_secret_queries:
+                import re as _re
+
+                val = _re.sub(
+                    rf"([?&]{_re.escape(qname)}=)[^&\s'\"]+",
+                    r"\1<redacted>",
+                    val,
+                    flags=_re.IGNORECASE,
+                )
             sanitized[key] = val
     headers = sanitized.get("headers")
     if isinstance(headers, dict):
         clean_headers = dict(headers)
+        static_secret_headers = {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "api-key",
+            "x-acs-security-token",
+            "x-amz-security-token",
+            "x-signature",
+            "x-tc-token",
+        } | extra_secret_headers
         for h_name in list(clean_headers):
             lower = str(h_name).lower()
-            if lower in {"authorization", "x-api-key", "api-key", "x-acs-security-token"} or any(
-                suffix in lower for suffix in ("token", "secret", "key", "auth")
+            if lower in static_secret_headers or any(
+                suffix in lower for suffix in ("token", "secret", "key", "auth", "signature")
             ):
                 if lower == "authorization" and isinstance(clean_headers[h_name], str):
                     auth = _SIGNATURE_MASK_RE.sub(r"\1<redacted>", clean_headers[h_name])

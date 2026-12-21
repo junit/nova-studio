@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -44,6 +44,9 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
   const { showToast, fetchServiceApis, fetchApis } = useApiStore()
   const [detail, setDetail] = useState<UnifiedConfigService | null>(null)
   const [isLoading, setIsLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const loadEpochRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
   const [innerTab, setInnerTab] = useState<'envs' | 'endpoints' | 'basics'>('envs')
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [testingEnvId, setTestingEnvId] = useState<string | null>(null)
@@ -53,22 +56,45 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
 
   const loadDetail = async () => {
     if (!serviceId) return
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
+    const epoch = ++loadEpochRef.current
     setIsLoading(true)
+    setLoadError(null)
     try {
-      const res = await fetch(`/api/config/services/${encodeURIComponent(serviceId)}`)
+      const res = await fetch(`/api/config/services/${encodeURIComponent(serviceId)}`, {
+        signal: controller.signal,
+      })
       const json = await res.json().catch(() => ({}))
+      if (epoch !== loadEpochRef.current || controller.signal.aborted) return
       if (res.ok && json.status === 'success' && json.data) {
-        setDetail(json.data as UnifiedConfigService)
+        const nextDetail = json.data as UnifiedConfigService
+        if (nextDetail.service_id === serviceId) {
+          setDetail(nextDetail)
+        }
+      } else {
+        setLoadError(json.detail || json.message || `加载服务配置失败（HTTP ${res.status}）`)
       }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || epoch !== loadEpochRef.current) return
+      setLoadError(err?.message || '加载服务配置失败，请重试')
     } finally {
-      setIsLoading(false)
+      if (epoch === loadEpochRef.current) {
+        setIsLoading(false)
+      }
     }
   }
 
   useEffect(() => {
     setBanner(null)
+    setLoadError(null)
     setInnerTab('envs')
+    setDetail((prev) => (prev?.service_id === serviceId ? prev : null))
     void loadDetail()
+    return () => {
+      loadAbortRef.current?.abort()
+    }
   }, [serviceId])
 
   const refreshAll = async () => {
@@ -136,11 +162,18 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
     }
   }
 
-  if (!detail || (isLoading && detail.service_id !== serviceId)) {
-    return <div className="py-12 text-center text-xs text-slate-400">正在加载统一服务配置...</div>
+  if (loadError && (!detail || detail.service_id !== serviceId)) {
+    return (
+      <div className="py-12 text-center space-y-3">
+        <p className="text-xs text-rose-600 dark:text-rose-400">{loadError}</p>
+        <Button size="sm" variant="outline" onClick={() => void loadDetail()}>
+          重试
+        </Button>
+      </div>
+    )
   }
-  if (!detail) {
-    return <div className="py-12 text-center text-xs text-slate-400">请选择左侧服务查看配置</div>
+  if (!detail || detail.service_id !== serviceId) {
+    return <div className="py-12 text-center text-xs text-slate-400">{isLoading ? '正在加载统一服务配置...' : '请选择左侧服务查看配置'}</div>
   }
 
   const badge = protocolBadgeMeta(detail.protocol_id)

@@ -160,11 +160,14 @@ class CustomHttpRpcDriver(OpenApiHttpDriver):
             and str(rpc_cfg.get("action_in") or "").strip().lower() == "body"
             and bool(action_name)
         )
-        if (should_wrap or inject_action_in_body) and str(next_body_mode or "auto").lower() in {
-            "auto",
-            "json",
-        }:
-            raw_payload = next_body_json if next_body_json is not None else {}
+        if (should_wrap or inject_action_in_body) and (
+            str(next_body_mode or "auto").lower() in {"auto", "json"}
+            or (
+                str(next_body_mode or "").lower() == "none"
+                and http_method.upper() not in {"GET", "HEAD", "OPTIONS"}
+            )
+        ):
+            raw_payload = dict(next_body_json) if isinstance(next_body_json, dict) else (next_body_json if next_body_json is not None else {})
             if isinstance(envelope, dict) and (
                 envelope.get("wrapper_key") or envelope.get("static_fields")
             ):
@@ -225,7 +228,11 @@ class CustomHttpRpcDriver(OpenApiHttpDriver):
 
         rpc_cfg = self._merge_rpc_profile(op, profile)
         resp_rule = rpc_cfg.get("response_rule")
-        if not isinstance(resp_rule, dict) or str(resp_rule.get("mode") or "http_status").strip().lower() != "json_field":
+        if not isinstance(resp_rule, dict):
+            return base_result
+        raw_mode = str(resp_rule.get("mode") or "").strip().lower()
+        effective_mode = raw_mode or ("json_field" if str(resp_rule.get("success_field") or "").strip() else "http_status")
+        if effective_mode != "json_field":
             return base_result
 
         success_field = str(resp_rule.get("success_field") or "code").strip() or "code"

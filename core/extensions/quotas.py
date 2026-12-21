@@ -8,7 +8,7 @@ import re
 import sqlite3
 from typing import Any
 
-from core.db_backend import PostgresConnection
+from core.db_backend import PostgresConnection, acquire_tx_lock
 
 
 class ExtensionQuotaExceeded(ValueError):
@@ -352,6 +352,7 @@ def offending_usage(connection: sqlite3.Connection, policy: QuotaPolicy) -> dict
 
 
 def enforce_quotas(connection: sqlite3.Connection, policy: QuotaPolicy, before: dict) -> None:
+    acquire_tx_lock(connection, "extension_quota", "global")
     for key, value in offending_usage(connection, policy).items():
         for metric, maximum in policy.limits(key[0]).items():
             if value[metric] > maximum and value[metric] > before.get(key, {}).get(metric, 0):

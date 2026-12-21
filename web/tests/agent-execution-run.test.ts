@@ -64,6 +64,7 @@ function renderExecutionRun(initialProps: Record<string, unknown>) {
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'lucide-react': new Proxy({}, { get: (_t, name) => String(name) }),
     '@/components/common/MarkdownView': { MarkdownView: 'MarkdownView' },
+    '@/components/common/LazyBoundary': { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'AgentTopologyViewer' },
     '@/components/agent/AgentTopologyViewer': { AgentTopologyViewer: 'AgentTopologyViewer' },
   }
 

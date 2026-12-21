@@ -71,6 +71,8 @@ class TencentApi3Driver(BaseHttpProtocolDriver):
         profile: ResolvedCredentialProfile,
         *,
         include_secrets: bool = True,
+        transport: HttpTransport | None = None,
+        ctx: ExecutionContext | None = None,
     ) -> CompiledHttpRequest:
         op_meta = op.protocol_meta or {}
         service = str(op_meta.get("service") or op.ref.service_id).strip().lower()
@@ -206,11 +208,15 @@ class TencentApi3Driver(BaseHttpProtocolDriver):
         probe_version = str(profile.extra.get("probe_version") or "").strip()
         probe_payload = profile.extra.get("probe_payload")
 
+        probe_profile = profile
         if not probe_action:
             probe_service = "cvm"
             probe_action = "DescribeZones"
             probe_version = probe_version or "2017-03-12"
             probe_payload = {}
+            from dataclasses import replace as _dc_replace
+
+            probe_profile = _dc_replace(profile, endpoint=f"{probe_service}.tencentcloudapi.com")
 
         probe_op = OperationSpec(
             ref=OperationRef(service_id=probe_service, operation_id=probe_action),
@@ -229,14 +235,14 @@ class TencentApi3Driver(BaseHttpProtocolDriver):
             body_mode="json",
             body_json=dict(probe_payload) if isinstance(probe_payload, dict) else {},
         )
-        res = self.execute(probe_op, req, profile, transport, ctx=ctx, timeout=timeout)
+        res = self.execute(probe_op, req, probe_profile, transport, ctx=ctx, timeout=timeout)
         cost_ms = res.cost_ms or int((time.monotonic() - t0) * 1000)
         return HealthCheckResult(
             ok=res.ok,
             protocol_id=self.protocol_id,
             env_id=profile.env_id,
             env_name=profile.env_name,
-            endpoint=profile.endpoint or f"{probe_service}.tencentcloudapi.com",
+            endpoint=probe_profile.endpoint or f"{probe_service}.tencentcloudapi.com",
             http_status=res.http_status,
             error_code=0 if res.ok else (res.error.code if res.error else -1),
             error_message="" if res.ok else (res.error.message if res.error else res.status.label),

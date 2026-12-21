@@ -175,7 +175,7 @@ def test_dry_run_redacts_credentials_for_non_admin(monkeypatch):
         "headers": {"Content-Type": "application/json"},
     }
     monkeypatch.setattr(app_module.registry, "get_api", lambda _api_id: api_meta)
-    monkeypatch.setattr(app_module.UniversalCloudClient, "generate_preview", lambda self, meta, payload: preview)
+    monkeypatch.setattr(app_module.UniversalCloudClient, "generate_preview", lambda self, meta, payload, **_kwargs: preview)
     request = app_module.ApiInvokeRequest(payload={"k": "v"}, dry_run=True)
 
     operator_result = app_module.invoke_single_api(
@@ -208,7 +208,7 @@ def test_dry_run_redacts_tc3_authorization_header_for_non_admin(monkeypatch):
         "headers": {"Authorization": "TC3-HMAC-SHA256 Credential=AKID..., Signature=SIG123", "Host": "cvm.tencentcloudapi.com"},
     }
     monkeypatch.setattr(app_module.registry, "get_api", lambda _api_id: api_meta)
-    monkeypatch.setattr(app_module.UniversalCloudClient, "generate_preview", lambda self, meta, payload: preview)
+    monkeypatch.setattr(app_module.UniversalCloudClient, "generate_preview", lambda self, meta, payload, **_kwargs: preview)
     request = app_module.ApiInvokeRequest(payload={}, dry_run=True)
 
     result = app_module.invoke_single_api(

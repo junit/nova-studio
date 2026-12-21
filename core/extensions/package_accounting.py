@@ -9,7 +9,7 @@ import re
 import stat
 import time
 
-from .bundles import BundleStore, MAX_EXPANDED, MAX_MEMBER, MAX_MEMBERS
+from .bundles import BundleStore, MAX_EXPANDED, MAX_MEMBER, MAX_MEMBERS, extension_inventory_key
 from .store import ExtensionStore
 
 BLOB_INVENTORY_KEY = "blob-inventory-v1"
@@ -29,13 +29,13 @@ def manifest_size(value: object) -> int:
     return size
 
 
-def referenced_sql(key: str, *, owner: bool = False) -> str:
+def referenced_sql(key: str, *, owner: bool = False, cutoff_param: str = ":cutoff") -> str:
     # Callers supply only internal aliases. Keep the predicates identical to
     # referenced_blob_digests; personal charges may end while another owner
     # keeps the same physical object alive.
     identity = " AND a.issuer=o.issuer AND a.tenant_id=o.tenant_id AND a.owner_subject=o.owner_subject" if owner else ""
     return (f"(EXISTS(SELECT 1 FROM extension_versions v JOIN extension_assets a ON a.id=v.asset_id "
-            f"WHERE v.digest={key} AND (a.deleted=0 OR a.updated_at>=:cutoff){identity}) "
+            f"WHERE v.digest={key} AND (a.deleted=0 OR a.updated_at>={cutoff_param}){identity}) "
             "OR EXISTS(SELECT 1 FROM extension_jobs j JOIN extension_assets a ON a.id=j.asset_id "
             "WHERE a.deleted=0 AND j.operation='import' AND j.state IN ('queued','running') AND j.cancel_requested=0 "
             f"AND json_extract(j.payload_json,'$.digest')={key}{identity}))")
@@ -60,11 +60,12 @@ class PackageAccounting:
         self.store, self.blobs = store, blobs
 
     def ensure_accounted(self) -> None:
+        inventory_key = extension_inventory_key(self.store.path, self.blobs.root)
         with self.blobs.locked():
             with self.store.connection() as connection:
                 current = connection.execute("SELECT value FROM extension_storage_meta WHERE key=?", (BLOB_INVENTORY_KEY,)).fetchone()
                 if current:
-                    if current[0] != str(self.blobs.root):
+                    if current[0] != inventory_key:
                         raise ValueError("扩展数据库与技能包目录不匹配，已停止写入和回收")
                     return
                 versions = connection.execute(
@@ -116,7 +117,7 @@ class PackageAccounting:
                         "SELECT object_key,?,?,?,size_bytes,? FROM extension_blob_objects WHERE object_key=?",
                         (issuer, tenant, subject, now, digest),
                     )
-                connection.execute("INSERT INTO extension_storage_meta(key,value) VALUES(?,?)", (BLOB_INVENTORY_KEY, str(self.blobs.root)))
+                connection.execute("INSERT INTO extension_storage_meta(key,value) VALUES(?,?)", (BLOB_INVENTORY_KEY, inventory_key))
 
     def reserve(self, identity: tuple[str, str, str], digest: str, size: int) -> None:
         self.ensure_accounted()
@@ -139,12 +140,17 @@ class PackageAccounting:
         global inventory until normal bounded GC removes them.
         """
         with self.store.connection(write=True, accounting_only=True) as connection:
-            connection.execute(
-                "DELETE FROM extension_blob_owners WHERE rowid IN (SELECT o.rowid FROM extension_blob_owners o "
-                "WHERE o.object_key=:digest AND o.issuer=:issuer AND o.tenant_id=:tenant AND o.owner_subject=:subject "
-                "AND NOT " + referenced_sql("o.object_key", owner=True) + ")",
-                {"digest": digest, "issuer": identity[0], "tenant": identity[1], "subject": identity[2], "cutoff": 0},
-            )
+            stale_owners = connection.execute(
+                "SELECT o.object_key,o.issuer,o.tenant_id,o.owner_subject FROM extension_blob_owners o "
+                "WHERE o.object_key=? AND o.issuer=? AND o.tenant_id=? AND o.owner_subject=? "
+                "AND NOT " + referenced_sql("o.object_key", owner=True, cutoff_param="?"),
+                (digest, identity[0], identity[1], identity[2], 0),
+            ).fetchall()
+            for r in stale_owners:
+                connection.execute(
+                    "DELETE FROM extension_blob_owners WHERE object_key=? AND issuer=? AND tenant_id=? AND owner_subject=?",
+                    (r[0], r[1], r[2], r[3]),
+                )
 
     def release_collected(self, protected: set[str], *, cutoff: float, collected: list[str], limit: int) -> dict:
         """Called after physical deletion under the publication lock.
@@ -155,10 +161,15 @@ class PackageAccounting:
         removed_keys = set(collected)
         removed_keys.update(name.removeprefix(".stage-") for name in collected if re.fullmatch(r"\.stage-[0-9a-f]{64}", name))
         with self.store.connection() as connection:
-            keys = {row[0] for row in connection.execute(
-                "SELECT object_key FROM extension_blob_objects WHERE object_key IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted(removed_keys)),),
-            )}
+            if removed_keys:
+                sorted_removed = sorted(removed_keys)
+                ph = ",".join("?" for _ in sorted_removed)
+                keys = {row[0] for row in connection.execute(
+                    f"SELECT object_key FROM extension_blob_objects WHERE object_key IN ({ph})",
+                    tuple(sorted_removed),
+                )}
+            else:
+                keys = set()
             # Reconcile pre-I/O crash reservations in bounded batches. Objects
             # actually removed this round release immediately, even if their
             # legacy inventory row was only created during this collection.
@@ -186,10 +197,16 @@ class PackageAccounting:
                                (BLOB_SCAN_CURSOR_KEY, json.dumps(next_cursor)))
             for key in absent:
                 connection.execute("DELETE FROM extension_blob_objects WHERE object_key=?", (key,))
-            released = connection.execute(
-                "DELETE FROM extension_blob_owners WHERE rowid IN (SELECT o.rowid FROM extension_blob_owners o "
-                "WHERE o.created_at<:cutoff AND NOT " + referenced_sql("o.object_key", owner=True)
-                + " ORDER BY o.created_at,o.rowid LIMIT :limit)",
-                {"cutoff": cutoff, "limit": max(0, limit - len(absent))},
-            ).rowcount
+            stale_rows = connection.execute(
+                "SELECT o.object_key,o.issuer,o.tenant_id,o.owner_subject FROM extension_blob_owners o "
+                "WHERE o.created_at<? AND NOT " + referenced_sql("o.object_key", owner=True, cutoff_param="?")
+                + " ORDER BY o.created_at,o.object_key,o.issuer,o.tenant_id,o.owner_subject LIMIT ?",
+                (cutoff, cutoff, max(0, limit - len(absent))),
+            ).fetchall()
+            released = 0
+            for r in stale_rows:
+                released += connection.execute(
+                    "DELETE FROM extension_blob_owners WHERE object_key=? AND issuer=? AND tenant_id=? AND owner_subject=?",
+                    (r[0], r[1], r[2], r[3]),
+                ).rowcount
         return {"released_reservations": len(absent), "released_owner_charges": released}

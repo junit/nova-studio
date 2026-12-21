@@ -322,8 +322,24 @@ def transfer_bot_ownership(
         raise HTTPException(status_code=404, detail="智能体不存在")
     if bot.visibility == "public":
         raise HTTPException(status_code=400, detail="公共智能体无需设置 owner")
-    bot.owner_id = payload.owner_id.strip()
+    previous_owner = str(bot.owner_id or "")
+    new_owner = payload.owner_id.strip()
+    bot.owner_id = new_owner
     agent_dependencies.bot_manager.save_bot(bot)
+    if previous_owner and previous_owner != new_owner:
+        try:
+            from core.agent.automations import AutomationStore
+
+            db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+            AutomationStore(db_path).disable_for_bot(
+                bot_id,
+                issuer=bot.issuer,
+                tenant_id=bot.tenant_id,
+                owner_subject=previous_owner,
+                delete=False,
+            )
+        except Exception:
+            pass
     agent_dependencies._write_agent_audit(
         user,
         action="agent.bot.ownership_transfer",

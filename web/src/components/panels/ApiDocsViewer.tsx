@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { safeHttpUrl } from '@/lib/safe-url'
 import {
   AlertCircle,
   ArrowRight,
@@ -374,9 +375,12 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
               </Button>
             )}
 
-            {api.doc_url && (
+            {(() => {
+              const safeDocUrl = safeHttpUrl(api.doc_url)
+              if (!safeDocUrl) return null
+              return (
               <a
-                href={api.doc_url}
+                href={safeDocUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-medium text-xs transition-colors"
@@ -385,7 +389,8 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
                 <span>{docConfig.externalDocLabel}</span>
                 <ExternalLink className="h-3 w-3" />
               </a>
-            )}
+              )
+            })()}
 
             {docConfig.supportsDocScraper && (
               <>

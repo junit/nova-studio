@@ -496,7 +496,6 @@ export function useAgentChat({
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
     if (!isCurrentBotRequest(botId, requestEpoch) || historyDeleteControllerRef.current) return
-    if (!confirm('确定清空当前智能体的会话历史吗？记忆和技能将被保留。')) return
     const controller = new AbortController()
     historyDeleteControllerRef.current = controller
     setIsClearingHistory(true)

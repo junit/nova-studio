@@ -169,11 +169,10 @@ def test_fetch_models_non_admin_masked_key_cannot_exfiltrate_global_key(tmp_path
 
     sent_requests = []
 
-    def fake_get(url, headers=None, **kwargs):
-        sent_requests.append((url, headers))
+    def fake_guarded_client(**_kwargs):
         raise AssertionError("Must not send global key to custom URL for non-admin")
 
-    monkeypatch.setattr(agent_runtime_routes.requests, "get", fake_get)
+    monkeypatch.setattr("core.agent.model_url_guard.create_guarded_httpx_client", fake_guarded_client)
     regular_user = CurrentUser("bob", frozenset({"operator"}), {"iss": "https://idp.test", "tenant_id": "t1"})
     payload = agent_schemas.FetchModelsPayload(
         provider="deepseek",

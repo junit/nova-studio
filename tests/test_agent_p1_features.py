@@ -510,11 +510,21 @@ def test_automation_store_encryption_atomic_claim_reentrancy_and_trigger(tmp_pat
         )
     )
     fake_rm = _FakeRunManager(fake_run)
+    bm = BotManager(data_dir=str(tmp_path))
+    bm.create_bot(
+        "bot_ops",
+        name="OpsBot",
+        service_scope="none",
+        visibility="private",
+        owner_id="alice",
+        issuer="iss-1",
+        tenant_id="t-1",
+    )
     outcome = trigger_automation(
         cron_rec["automation_id"],
         store=store,
         trigger_source="cron",
-        bot_manager=BotManager(data_dir=str(tmp_path)),
+        bot_manager=bm,
         engine=object(),
         run_manager=fake_rm,
         http_client=mock_http,
@@ -726,6 +736,7 @@ def test_webhook_bypasses_auth_middleware_and_scrubs_query_string(tmp_path, monk
     monkeypatch.setattr("core.auth._settings", fake_settings)
 
     manager = BotManager(data_dir=str(tmp_path))
+    manager.create_bot("bot_mw", name="MwBot", service_scope="none", visibility="private", owner_id="alice")
     store = AutomationStore(manager.metadata_store.path)
     rec, secret = store.create(
         bot_id="bot_mw",

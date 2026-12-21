@@ -94,6 +94,8 @@ class TencentImV4Driver(BaseHttpProtocolDriver):
         profile: ResolvedCredentialProfile,
         *,
         include_secrets: bool = True,
+        transport: HttpTransport | None = None,
+        ctx: ExecutionContext | None = None,
     ) -> CompiledHttpRequest:
         domain = clean_tim_domain(profile.endpoint or DEFAULT_TIM_DOMAIN)
         op_meta = op.protocol_meta or {}

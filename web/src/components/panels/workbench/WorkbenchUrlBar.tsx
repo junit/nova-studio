@@ -1,4 +1,5 @@
 import React from 'react'
+import { safeHttpUrl } from '@/lib/safe-url'
 import {
   Code,
   Copy,
@@ -232,9 +233,12 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
             </Button>
           )}
 
-          {!isAdhocTab && activeApi.doc_url && (
+          {!isAdhocTab && (() => {
+            const safeDocUrl = safeHttpUrl(activeApi.doc_url)
+            if (!safeDocUrl) return null
+            return (
             <a
-              href={activeApi.doc_url}
+              href={safeDocUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-750 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shadow-2xs transition-colors shrink-0"
@@ -243,7 +247,8 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
               <span>文档</span>
               <ExternalLink className="h-3 w-3" />
             </a>
-          )}
+            )
+          })()}
         </div>
       </div>
 

@@ -368,13 +368,18 @@ class UniversalCloudClient:
         payload: dict,
         *,
         request_options: Optional[dict] = None,
+        redact_secrets: bool | None = None,
     ) -> dict:
         """
         统一预览模式生成器 (返回 cURL、请求头与预览地址)
         """
         if isinstance(api_meta, OperationSpec):
             req = request_options_to_canonical_request(api_meta, payload, request_options)
-            redact = api_meta.protocol_id in {"openapi_http", "custom_http_rpc"}
+            redact = (
+                True
+                if api_meta.protocol_id in {"openapi_http", "custom_http_rpc"}
+                else bool(redact_secrets)
+            )
             prev = self.preview_operation(api_meta, req, redact_secrets=redact)
             return {
                 "service_type": api_meta.ref.service_id,
@@ -390,7 +395,11 @@ class UniversalCloudClient:
         if proto_id not in _LEGACY_CLIENT_PROTOCOLS:
             op = api_meta_to_operation_spec(api_meta)
             req = request_options_to_canonical_request(op, payload, request_options)
-            redact = proto_id in {"openapi_http", "custom_http_rpc"}
+            redact = (
+                True
+                if proto_id in {"openapi_http", "custom_http_rpc"}
+                else bool(redact_secrets)
+            )
             prev = self.preview_operation(op, req, redact_secrets=redact)
             return {
                 "service_type": op.ref.service_id,
@@ -411,15 +420,20 @@ class UniversalCloudClient:
                 from urllib.parse import quote
                 from .tim_client import clean_tim_domain
 
-                sdkappid = self.config.get("sdkappid", DEFAULT_SDK_APP_ID)
-                admin_user = self.config.get("admin_user", DEFAULT_ADMIN_USER)
-                domain = clean_tim_domain(self.config.get("domain", DEFAULT_TIM_DOMAIN))
+                eff_cfg = self._legacy_config_for(service_type, "tc_im_v4")
+                tim_drv = self.tim_client if self._custom_config is not None else TimClient(eff_cfg)
+                sdkappid = eff_cfg.get("sdkappid", DEFAULT_SDK_APP_ID)
+                admin_user = eff_cfg.get("admin_user", DEFAULT_ADMIN_USER)
+                domain = clean_tim_domain(eff_cfg.get("domain", DEFAULT_TIM_DOMAIN))
                 rand = random.randint(10000000, 99999999)
                 usersig = "eJx1j...mock_usersig_for_preview"
-                try:
-                    usersig = self.tim_client.get_usersig()
-                except Exception:
-                    pass
+                if not redact_secrets:
+                    try:
+                        usersig = tim_drv.get_usersig()
+                    except Exception:
+                        pass
+                else:
+                    usersig = "<redacted>"
 
                 full_cmd = (
                     api_meta.command
@@ -431,10 +445,12 @@ class UniversalCloudClient:
                     f"?sdkappid={sdkappid}&identifier={quote(str(admin_user), safe='')}&usersig={quote(str(usersig), safe='')}&random={rand}&contenttype=json"
                 )
 
+                import shlex
+
                 curl_cmd = (
-                    f'curl -X POST "{preview_url}" \\\n'
-                    f'  -H "Content-Type: application/json;charset=utf-8" \\\n'
-                    f"  -d '{json.dumps(payload, ensure_ascii=False, indent=2)}'"
+                    f"curl -X POST {shlex.quote(preview_url)} \\\n"
+                    f"  -H 'Content-Type: application/json;charset=utf-8' \\\n"
+                    f"  -d {shlex.quote(json.dumps(payload, ensure_ascii=False, indent=2))}"
                 )
 
                 return {
@@ -448,10 +464,14 @@ class UniversalCloudClient:
                 service = getattr(api_meta, "service_name", "") or service_type
                 action = getattr(api_meta, "action", "") or api_meta.command
                 version = getattr(api_meta, "version", "") or default_version_for_service(service)
-                endpoint = self.resolve_endpoint(service, api_meta)
-                region = getattr(api_meta, "region", None) or self.config.get("tc_region", DEFAULT_TC_REGION)
+                eff_cfg = self._legacy_config_for(service, "tc_api3")
+                tc3_drv = self.tc3_client if self._custom_config is not None else TencentCloudApi3Client(eff_cfg)
+                meta_ep = getattr(api_meta, "endpoint", None)
+                ep = meta_ep or eff_cfg.get(f"tc_{service}_endpoint") or (eff_cfg.get("tc_endpoint") if service == "live" else "") or f"{service}.tencentcloudapi.com"
+                endpoint = tc3_drv.clean_endpoint(str(ep), service=service)
+                region = getattr(api_meta, "region", None) or eff_cfg.get("tc_region", DEFAULT_TC_REGION)
 
-                tc3_prev = self.tc3_client.generate_preview(
+                tc3_prev = tc3_drv.generate_preview(
                     service=service,
                     action=action,
                     version=version,

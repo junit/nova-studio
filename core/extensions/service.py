@@ -10,7 +10,7 @@ from typing import Any
 
 from core.db_backend import DbIntegrityError
 from core.runtime_context import AuthScope
-from .bundles import BundleStore, inspect_zip
+from .bundles import BundleStore, inspect_zip, resolve_extension_blob_root
 from .config import McpConfig, PERSONAL_CLIENT_FIELDS
 from .mcp_runtime import McpRuntime
 from .package_accounting import PackageAccounting
@@ -31,7 +31,7 @@ class ExtensionService:
             vault = SecretVault(store)
         except SecretConfigurationError:
             vault = None
-        result = cls(store, BundleStore(Path(store.path).parent / "extension-blobs"), vault)
+        result = cls(store, BundleStore(resolve_extension_blob_root(store.path), db_path=store.path), vault)
         from .sampling import ConfiguredSampler
         result.mcp.sampler_factory = lambda: ConfiguredSampler(manager.get_llm_config)
         return result
@@ -51,10 +51,10 @@ class ExtensionService:
             value["catalog"] = {"stale": snapshot["stale"], "synced_at": snapshot["synced_at"], "tool_count": len((snapshot["catalog"] or {}).get("tools", []))}
             if asset["config"].get("build_artifact_id"):
                 from .stdio import resolve_stdio
-                runtime = resolve_stdio(self.store, scope, artifact_id=asset["config"]["build_artifact_id"])
+                runtime = resolve_stdio(self.store, scope, artifact_id=asset["config"]["build_artifact_id"], connection=connection)
                 value["runtime_environment"] = runtime.secret_env_names
                 from .builds import PackageBuilds
-                value["runtime_package"] = PackageBuilds(self.store).public_package(scope, asset["config"]["build_artifact_id"])
+                value["runtime_package"] = PackageBuilds(self.store).public_package(scope, asset["config"]["build_artifact_id"], connection=connection)
         if asset["kind"] == "skill_package":
             try:
                 value["install"] = self.store.get_install(scope, asset["id"], connection=connection)

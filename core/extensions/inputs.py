@@ -201,11 +201,28 @@ class McpInputs:
             raise SecretConfigurationError("MCP 用户输入完整性检查失败") from None
 
     @staticmethod
+    def _strip_prompt_sealed(raw: str | None) -> str:
+        try:
+            parsed = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            return raw or "{}"
+        if isinstance(parsed, dict) and "prompt_sealed" in parsed:
+            parsed.pop("prompt_sealed", None)
+            return encode(parsed)
+        return raw or "{}"
+
+    @staticmethod
     def _expire(connection, now: float) -> None:
-        connection.execute(
-            "UPDATE extension_jobs SET state='failed',result_json=NULL,payload_json=json_remove(payload_json,'$.prompt_sealed'),error_code='expired',updated_at=? "
-            "WHERE operation='mcp-input' AND state IN ('queued','running') AND lease_until<=?", (now, now),
-        )
+        rows = connection.execute(
+            "SELECT id,payload_json FROM extension_jobs "
+            "WHERE operation='mcp-input' AND state IN ('queued','running') AND lease_until<=?", (now,),
+        ).fetchall()
+        for row in rows:
+            connection.execute(
+                "UPDATE extension_jobs SET state='failed',result_json=NULL,payload_json=?,error_code='expired',updated_at=? "
+                "WHERE id=? AND operation='mcp-input' AND state IN ('queued','running') AND lease_until<=?",
+                (McpInputs._strip_prompt_sealed(row["payload_json"]), now, row["id"], now),
+            )
 
     def _active(self, scope: AuthScope, job: dict) -> None:
         asset = self.store.get_asset(scope, job["asset_id"])
@@ -358,11 +375,16 @@ class McpInputs:
             current = self.store._get(connection, scope, job["asset_id"])
             if not current["enabled"] or current["version"] != job["payload"]["asset_version"] or current["config"].get("auth_type") not in OAUTH_TYPES and current["credential_version"] != job["payload"]["credential_version"]:
                 raise ExtensionConflict("等待期间 MCP 连接或授权已变更")
+            current_job = connection.execute(
+                "SELECT payload_json FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-input'",
+                (input_id, *scope_values(scope)),
+            ).fetchone()
+            stripped_payload = self._strip_prompt_sealed(current_job["payload_json"]) if current_job else encode(job["payload"])
             changed = connection.execute(
-                "UPDATE extension_jobs SET state=?,result_json=NULL,payload_json=json_remove(payload_json,'$.prompt_sealed'),error_code=?,updated_at=? "
+                "UPDATE extension_jobs SET state=?,result_json=NULL,payload_json=?,error_code=?,updated_at=? "
                 "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-input' AND state='running' "
                 "AND lease_id=? AND cancel_requested=0 AND lease_until>?",
-                ("succeeded" if answer["action"] == "accept" else "cancelled", {"accept": "accepted", "decline": "declined", "cancel": "cancelled"}[answer["action"]],
+                ("succeeded" if answer["action"] == "accept" else "cancelled", stripped_payload, {"accept": "accepted", "decline": "declined", "cancel": "cancelled"}[answer["action"]],
                  time.time(), input_id, *scope_values(scope), owner, time.time()),
             ).rowcount
             if not changed:
@@ -373,8 +395,15 @@ class McpInputs:
         if reason not in {"cancelled", "expired", "revoked", "failed"}:
             raise ValueError("MCP 输入结束原因无效")
         with self.store.connection(write=True) as connection:
+            current_job = connection.execute(
+                "SELECT payload_json FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-input'",
+                (input_id, *scope_values(scope)),
+            ).fetchone()
+            if not current_job:
+                return
+            stripped_payload = self._strip_prompt_sealed(current_job["payload_json"])
             connection.execute(
-                "UPDATE extension_jobs SET state=?,result_json=NULL,payload_json=json_remove(payload_json,'$.prompt_sealed'),error_code=?,updated_at=? "
+                "UPDATE extension_jobs SET state=?,result_json=NULL,payload_json=?,error_code=?,updated_at=? "
                 "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-input' AND state IN ('queued','running') AND lease_id=?",
-                ("cancelled" if reason == "cancelled" else "failed", reason, time.time(), input_id, *scope_values(scope), owner),
+                ("cancelled" if reason == "cancelled" else "failed", stripped_payload, reason, time.time(), input_id, *scope_values(scope), owner),
             )

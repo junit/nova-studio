@@ -203,7 +203,9 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                     <button
                       type="button"
                       onClick={() => {
-                        void downloadWithAuth(att.url!, att.name)
+                        void downloadWithAuth(att.url!, att.name).catch((err) => {
+                          console.error('Failed to download attachment:', err)
+                        })
                       }}
                       className="p-1 rounded-lg hover:bg-white/20 text-white/80 hover:text-white transition-colors cursor-pointer"
                       title="查看或下载文件"
@@ -418,7 +420,9 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                             <button
                               type="button"
                               onClick={() => {
-                                void downloadWithAuth(dlUrl, att.name)
+                                void downloadWithAuth(dlUrl, att.name).catch((err) => {
+                                  console.error('Failed to download attachment:', err)
+                                })
                               }}
                               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium shadow-xs transition-colors cursor-pointer"
                               title="点击立即下载该文件"

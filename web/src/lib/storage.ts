@@ -16,7 +16,11 @@ export function readTcStorage(storage: Storage, suffix: string): string | null {
 }
 
 export function writeTcStorage(storage: Storage, suffix: string, value: string): void {
-  storage.setItem(key(CANONICAL_PREFIX, suffix), value)
+  try {
+    storage.setItem(key(CANONICAL_PREFIX, suffix), value)
+  } catch {
+    // Storage quota or privacy mode errors should not break runtime state updates.
+  }
 }
 
 export function removeTcStorage(storage: Storage, suffix: string): void {

@@ -326,12 +326,12 @@ async def complete_authorization(store: ExtensionStore, vault: SecretVault, *, s
             current = connection.execute("SELECT * FROM extension_oauth_states WHERE state_hash=?", (digest,)).fetchone()
             if current is None or current["consumed_at"] is not None or current["expires_at"] <= time.time():
                 raise ExtensionConflict("授权已过期或已使用，请重新授权")
-            connection.execute(
+            upd = connection.execute(
                 "UPDATE extension_oauth_states SET consumed_at=?,status='exchanging' "
                 "WHERE state_hash=? AND consumed_at IS NULL AND status='pending'",
                 (time.time(), digest),
             )
-            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            if upd.rowcount != 1:
                 raise ExtensionConflict("授权已过期或已使用，请重新授权")
         exchanging = True
         if error or not code:

@@ -11,6 +11,7 @@ import time
 
 import anyio
 
+from .bundles import extension_instance_label
 from .builds import BuildCancelled, PackageBuilds
 from .build_recipes import BuildFailure, docker_command
 
@@ -24,9 +25,7 @@ async def collect_build_cache(store):
     if reserved:
         for runtime, manifest in reserved["artifacts"]:
             tag = manifest.get("image_tag", "")
-            instance = hashlib.sha256(
-                os.path.realpath(store.path).encode()
-            ).hexdigest()[:12]
+            instance = extension_instance_label(store.path)[:12]
             if not re.fullmatch(
                 r"tc-studio-mcp-build-" + instance + r":[0-9a-f]{32}", tag
             ):
@@ -41,7 +40,7 @@ async def collect_build_cache(store):
         await anyio.to_thread.run_sync(builds.collected, reserved)
     # A crash between commit and SQL publication can leave a tag without a DB
     # artifact. Labels + the absolute build deadline make those identifiable.
-    instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
+    instance = extension_instance_label(store.path)
     listed = await docker_command(
         [
             "image",

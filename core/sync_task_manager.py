@@ -757,12 +757,24 @@ class SyncTaskManager:
 
             def heartbeat_loop() -> None:
                 interval = max(1.0, SYNC_JOB_LEASE_SECONDS / 3)
+                consecutive_errors = 0
                 while not heartbeat_stop.wait(interval):
-                    if self._store and not self._store.heartbeat(
-                        job.task_id,
-                        self.worker_id,
-                        lease_seconds=SYNC_JOB_LEASE_SECONDS,
-                    ):
+                    if not self._store:
+                        return
+                    try:
+                        renewed = self._store.heartbeat(
+                            job.task_id,
+                            self.worker_id,
+                            lease_seconds=SYNC_JOB_LEASE_SECONDS,
+                        )
+                        consecutive_errors = 0
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        print(f"[WARN] sync heartbeat transient failure ({consecutive_errors}): {exc}")
+                        if consecutive_errors < 3:
+                            continue
+                        renewed = False
+                    if not renewed:
                         heartbeat_lost.set()
                         with self._lock:
                             job.status = "UNKNOWN"
@@ -770,11 +782,14 @@ class SyncTaskManager:
                                 "同步任务租约丢失，外部同步结果未知，需要人工核对"
                             )
                         if self._store:
-                            self._store.mark_unknown(
-                                job.task_id,
-                                worker_id=self.worker_id,
-                                error_message=job.error,
-                            )
+                            try:
+                                self._store.mark_unknown(
+                                    job.task_id,
+                                    worker_id=self.worker_id,
+                                    error_message=job.error,
+                                )
+                            except Exception as exc:
+                                print(f"[WARN] sync mark_unknown failed: {exc}")
                         return
 
             threading.Thread(

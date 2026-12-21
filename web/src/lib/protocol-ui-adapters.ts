@@ -1,5 +1,6 @@
 import type { ApiField, ApiMeta, CloudService, OpenApiEnvSummary } from '../stores/apiStore'
 import type { ApiProtocol, OpenApiRequestDraft, ProtocolCapabilities } from './workbench-protocol'
+import { quoteShellSingle } from './safe-url.ts'
 import {
   buildAliyunAcs3CurlFromDraft,
   buildAliyunAcs3Headers,
@@ -164,8 +165,8 @@ const tencentImRestAdapter: ProtocolUiAdapter = {
   buildCurl: (ctx) => {
     const sdkappid = ctx.activeEnv?.auth_config?.sdkappid || ctx.defaultSdkAppId
     const admin = ctx.activeEnv?.auth_config?.admin_user || 'administrator'
-    const queryUrl = `${ctx.fullUrl}?sdkappid=${sdkappid}&identifier=${admin}&usersig=USER_SIG_HERE&random=99999999&contenttype=json`
-    return `curl -X POST "${queryUrl}" \\\n  -H "Content-Type: application/json;charset=utf-8" \\\n  -d '${ctx.jsonText}'`
+    const queryUrl = `${ctx.fullUrl}?sdkappid=${encodeURIComponent(String(sdkappid))}&identifier=${encodeURIComponent(String(admin))}&usersig=USER_SIG_HERE&random=99999999&contenttype=json`
+    return `curl -X POST ${quoteShellSingle(queryUrl)} \\\n  -H 'Content-Type: application/json;charset=utf-8' \\\n  -d ${quoteShellSingle(ctx.jsonText)}`
   },
   getFieldQuickActions: (field) => {
     if (field?.name !== 'MsgBody') return []
@@ -298,7 +299,16 @@ const tencentApi3Adapter: ProtocolUiAdapter = {
     const action = ctx.api.action || ctx.api.command
     const version = ctx.api.version || ''
     const region = ctx.activeEnv?.region || ctx.defaultRegion
-    return `curl -X POST "https://${endpoint}" \\\n  -H "Content-Type: application/json; charset=utf-8" \\\n  -H "X-TC-Action: ${action}" \\\n  -H "X-TC-Version: ${version}" \\\n  -H "X-TC-Region: ${region}" \\\n  -H "X-TC-Timestamp: $(date +%s)" \\\n  -H "Authorization: TC3-HMAC-SHA256 Credential=YOUR_SECRET_ID/..." \\\n  -d '${ctx.jsonText}'`
+    return [
+      `curl -X POST ${quoteShellSingle(`https://${endpoint}`)}`,
+      `  -H 'Content-Type: application/json; charset=utf-8'`,
+      `  -H ${quoteShellSingle(`X-TC-Action: ${action}`)}`,
+      `  -H ${quoteShellSingle(`X-TC-Version: ${version}`)}`,
+      `  -H ${quoteShellSingle(`X-TC-Region: ${region}`)}`,
+      `  -H "X-TC-Timestamp: $(date +%s)"`,
+      `  -H 'Authorization: TC3-HMAC-SHA256 Credential=YOUR_SECRET_ID/...'`,
+      `  -d ${quoteShellSingle(ctx.jsonText)}`,
+    ].join(' \\\n')
   },
   getFieldQuickActions: () => [],
   getDocConfig: (_api, service) => ({

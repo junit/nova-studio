@@ -1,1 +1,0 @@
-var e=`tc_studio_`;function t(e,t){return`${e}${t}`}function n(n,r){try{return n.getItem(t(e,r))}catch{return null}}function r(n,r,i){n.setItem(t(e,r),i)}function i(n,r){try{n.removeItem(t(e,r))}catch{}}export{i as n,r,n as t};

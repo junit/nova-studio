@@ -12,6 +12,7 @@ from typing import Callable
 import anyio
 from mcp import types
 
+from core.db_backend import is_db_error
 from core.runtime_context import AuthScope
 from .inputs import INPUT_TTL, McpInputs
 from .network import NetworkPolicy
@@ -132,8 +133,11 @@ class McpInteraction:
                 # Cleanup must survive task cancellation without retaining
                 # encrypted form values or a false successful continuation.
                 with anyio.CancelScope(shield=True):
-                    with suppress(ExtensionConflict, ValueError, PermissionError, sqlite3.Error, OSError):
+                    try:
                         self.inputs.close(self.scope, request["id"], owner)
+                    except Exception as exc:
+                        if not isinstance(exc, (ExtensionConflict, ValueError, PermissionError, sqlite3.Error, OSError)) and not is_db_error(exc):
+                            raise
 
     def preflight(self, request):
         if isinstance(request, types.ElicitRequest):

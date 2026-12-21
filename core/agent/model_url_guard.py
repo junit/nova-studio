@@ -130,8 +130,8 @@ def _local_model_allowed_ports() -> set[int]:
     return ports or set(LOCAL_MODEL_ALLOWED_PORTS)
 
 
-def validate_model_base_url(base_url: str) -> str:
-    """允许公网模型端点与 Ollama 本地白名单端口，拒绝 SSRF 目标。"""
+def resolve_safe_model_target(base_url: str) -> tuple[str, str, int, str]:
+    """Validate a model URL and return (normalized_url, host, port, pinned_ip)."""
     try:
         parsed = urlparse(base_url)
         host = parsed.hostname
@@ -145,7 +145,6 @@ def validate_model_base_url(base_url: str) -> str:
 
     host = host.lower().rstrip(".")
     if host in LOCAL_MODEL_HOSTS:
-        # The implicit Ollama port obeys the same allowlist as an explicit one.
         effective_port = 11434 if port is None else port
         allowed = _local_model_allowed_ports()
         if effective_port not in allowed:
@@ -153,52 +152,108 @@ def validate_model_base_url(base_url: str) -> str:
             raise UnsafeModelUrlError(
                 f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置"
             )
+        normalized = base_url.rstrip("/")
         if port is None:
             netloc = parsed.hostname
             if ":" in netloc and not netloc.startswith("["):
                 netloc = f"[{netloc}]"
-            return urlunparse(parsed._replace(netloc=f"{netloc}:11434")).rstrip("/")
-        return base_url.rstrip("/")
+            normalized = urlunparse(parsed._replace(netloc=f"{netloc}:11434")).rstrip("/")
+        try:
+            literal_local = ipaddress.ip_address(host)
+            pinned_ip = str(literal_local)
+        except ValueError:
+            pinned_ip = "127.0.0.1"
+        return normalized, host, effective_port, pinned_ip
 
+    effective_port = (443 if parsed.scheme == "https" else 80) if port is None else port
     try:
         literal_address = ipaddress.ip_address(host)
     except ValueError:
         literal_address = None
 
     try:
-        addresses = {literal_address} if literal_address is not None else {
-            ipaddress.ip_address(info[4][0])
-            for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        }
+        if literal_address is not None:
+            ordered_addresses = [literal_address]
+        else:
+            ordered_addresses = [
+                ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+                for info in socket.getaddrinfo(host, effective_port, type=socket.SOCK_STREAM)
+            ]
+        addresses = set(ordered_addresses)
     except (OSError, ValueError) as exc:
         raise UnsafeModelUrlError("Base URL 域名无法安全解析") from exc
 
+    if not addresses:
+        raise UnsafeModelUrlError("Base URL 域名无法安全解析")
+
     if _is_configured_private_host(host, addresses):
-        return base_url.rstrip("/")
+        return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
     if _is_trusted_official_model_host(host, addresses):
-        return base_url.rstrip("/")
+        return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
-    if not addresses or any(_is_blocked_public_address(address) for address in addresses):
+    if any(_is_blocked_public_address(address) for address in addresses):
         raise UnsafeModelUrlError("禁止访问内网、环回、链路本地或保留地址")
-    return base_url.rstrip("/")
+    return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
+
+
+def validate_model_base_url(base_url: str) -> str:
+    """允许公网模型端点与 Ollama 本地白名单端口，拒绝 SSRF 目标。"""
+    normalized, _host, _port, _pinned_ip = resolve_safe_model_target(base_url)
+    return normalized
 
 
 def _is_blocked_public_address(address: ipaddress._BaseAddress) -> bool:
     return is_blocked_public_ip(address)
 
 
+class _PinnedModelTransport(httpx2.BaseTransport):
+    """Validate URL + DNS once and pin connection IP with matching Host/SNI."""
+
+    def __init__(self) -> None:
+        self._transports: dict[tuple[str, str, int, str], httpx2.HTTPTransport] = {}
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        _normalized, host, port, pinned_ip = resolve_safe_model_target(str(request.url))
+        scheme = request.url.scheme.lower()
+        default_port = 443 if scheme == "https" else 80
+        if ":" in host:
+            host_header = f"[{host}]" + (f":{port}" if port != default_port else "")
+        else:
+            host_header = host if port == default_port else f"{host}:{port}"
+        pool_key = (scheme, host, port, pinned_ip)
+        transport = self._transports.get(pool_key)
+        if transport is None:
+            if len(self._transports) >= 16:
+                oldest_key = next(iter(self._transports))
+                old_transport = self._transports.pop(oldest_key)
+                old_transport.close()
+            transport = httpx2.HTTPTransport(trust_env=False, retries=0, http2=False)
+            self._transports[pool_key] = transport
+        headers = httpx2.Headers(request.headers)
+        headers["Host"] = host_header
+        pinned_req = httpx2.Request(
+            request.method,
+            request.url.copy_with(host=pinned_ip, port=port),
+            headers=headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        return transport.handle_request(pinned_req)
+
+    def close(self) -> None:
+        transports, self._transports = self._transports, {}
+        for transport in transports.values():
+            transport.close()
+
+
 def create_guarded_httpx_client(*, timeout: Any) -> httpx2.Client:
-    """Create a redirect-disabled HTTP client that re-validates the target URL on send."""
-
-    def _validate_outbound_request(request: httpx2.Request) -> None:
-        validate_model_base_url(str(request.url))
-
+    """Create a redirect-disabled, IP-pinned HTTP client that re-validates on send."""
     return httpx2.Client(
         follow_redirects=False,
         trust_env=False,
         timeout=timeout,
-        event_hooks={"request": [_validate_outbound_request]},
+        transport=_PinnedModelTransport(),
     )
 
 

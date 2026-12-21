@@ -34,6 +34,7 @@ from .sandbox_policy import (
     BLOCKED_INTROSPECTION_ATTRIBUTES,
     SKILL_IMPORTS,
     SKILL_MODULE_ATTRIBUTES,
+    scrub_worker_environment,
 )
 from .tool_cloud import (
     CloudCallTool,
@@ -456,15 +457,28 @@ def _safe_skill_type(*args):
     return _SafeTypeView(type(args[0]).__name__)
 
 
+_SKILL_SAFE_BUILTIN_NAMES = frozenset({
+    "abs", "all", "any", "bool", "bytes", "bytearray", "callable", "chr",
+    "complex", "dict", "divmod", "enumerate", "filter", "float", "frozenset",
+    "hex", "int", "isinstance", "issubclass", "iter", "len", "list", "map",
+    "max", "min", "next", "oct", "ord", "pow", "print", "range", "repr",
+    "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple",
+    "zip", "bin",
+    "Exception", "BaseException", "ValueError", "TypeError", "KeyError",
+    "IndexError", "AttributeError", "RuntimeError", "ZeroDivisionError",
+    "StopIteration", "LookupError", "ArithmeticError", "AssertionError",
+    "True", "False", "None",
+})
+
+
 def _skill_safe_builtins() -> dict:
     import builtins
 
-    safe = {
-        name: value
-        for name, value in builtins.__dict__.items()
-        if name not in _SKILL_BLOCKED_NAMES and name not in {"__import__", "open", "type"} and not name.startswith("_")
+    return {
+        name: builtins.__dict__[name]
+        for name in _SKILL_SAFE_BUILTIN_NAMES
+        if name in builtins.__dict__
     }
-    return safe
 
 
 def _safe_rpc_value(value: Any) -> Any:
@@ -593,18 +607,7 @@ def _invoke_skill_callable(execute, args: dict, scope: dict):
 
 def _scrub_worker_environment() -> None:
     """Remove host secrets and control-plane config variables from skill workers."""
-    if multiprocessing.current_process().name == "MainProcess":
-        return
-    sensitive_tokens = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH")
-    for key in list(os.environ.keys()):
-        upper = key.upper()
-        if (
-            upper.startswith("TC_STUDIO_")
-            or upper.startswith("TIM_")
-            or upper.startswith("OIDC_")
-            or any(token in upper for token in sensitive_tokens)
-        ):
-            os.environ.pop(key, None)
+    scrub_worker_environment()
 
 
 def _skill_worker_entry(conn, code: str, args: dict, function_names: list, constants: dict, cloud_enabled: bool):
@@ -761,6 +764,17 @@ class PythonScriptRunner:
 
 
     def _run_script_skill_process(self, skill_code, args, caller_tool, session, broker):
+        from ..namespace import get_env as _ns_get_env
+        import sys as _sys
+
+        _exec_mode = (_ns_get_env("CODE_EXECUTOR_MODE", default="fork") or "fork").strip().lower()
+        _app_env = (_ns_get_env("APP_ENV", default="development") or "development").strip().lower()
+        _allow_unconfined = (_ns_get_env("ALLOW_UNCONFINED_CODE_EXECUTOR", default="") or "").strip().lower() in {"1", "true", "yes", "on"}
+        if _exec_mode == "nsjail" and _app_env in {"production", "prod", "staging"} and os.name == "posix" and _sys.platform.startswith("linux") and not _allow_unconfined:
+            return {
+                "success": False,
+                "error": "生产环境启用了 TC_STUDIO_CODE_EXECUTOR_MODE=nsjail，脚本技能进程隔离尚未绑定 nsjail；请显式配置受控策略或使用受限技能包容器运行时",
+            }
         functions = [name for name, value in session.scope.items() if callable(value)]
         constants = {name: value for name, value in session.scope.items() if not callable(value)}
 
@@ -885,6 +899,11 @@ class ScriptSkillRunner(PythonScriptRunner):
                     f"{skill.integrity_error or skill.integrity_status}"
                 ),
             }
+        if getattr(skill, "validation_status", "") == "pending_review":
+            return {
+                "success": False,
+                "error": "该脚本技能包含高危操作线索，当前处于待管理员审核（pending_review）状态，审核通过前禁止运行",
+            }
 
         args = {} if kwargs is None else kwargs
         if isinstance(args, str):
@@ -912,15 +931,23 @@ class ScriptSkillRunner(PythonScriptRunner):
         except Exception as exc:
             return {"success": False, "error": f"技能代码语法解析失败: {exc}"}
 
+        from .capabilities import _scope_capability_snapshot_for_bot, bot_allowed_services
+
+        bot = bot_manager.get_bot(bot_id) if bot_manager is not None else None
+        allowed_services = bot_allowed_services(bot) if bot is not None else None
         caller_tool = CloudCallTool(
             approval_requester=_get_tool_dep(self, "approval_requester"),
             bot_manager=bot_manager,
             tim_client=_get_tool_dep(self, "tim_client"),
             cloud_client=_get_tool_dep(self, "cloud_client"),
+            allowed_services=allowed_services,
+            allow_durable_approval=False,
         )
 
         def approved_call_guard():
             current = load_capability_snapshot(bot_manager)
+            if bot is not None:
+                current = _scope_capability_snapshot_for_bot(current, bot)
             current.validate_scope(bot_manager)
             if not current.enabled("script_skills") or not current.enabled("cloud", "script_skill"):
                 raise PermissionError("技能库或云 API 能力已停用")

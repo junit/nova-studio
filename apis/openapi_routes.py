@@ -233,6 +233,8 @@ def import_openapi_service(
             include_catalog=True,
         )
         effective_spec_url = req.spec_url.strip() or (existing or {}).get("spec_url", "")
+        if effective_spec_url and not effective_spec_url.lower().startswith(("http://", "https://")):
+            raise ValueError("spec_url 仅支持 http:// 或 https:// 协议")
         doc, _ = _resolve_doc_and_candidate_id(
             spec_url=effective_spec_url,
             spec_content=req.spec_content,
@@ -275,6 +277,12 @@ def import_openapi_service(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    from core.protocols import UnifiedCredentialVault
+
+    UnifiedCredentialVault().sync_openapi_service_environments(
+        saved["service_id"], scope=user.auth_scope
+    )
+
     _audit_store.append(
         action="openapi.service_import",
         resource_type="openapi_service",
@@ -310,6 +318,8 @@ def sync_openapi_service(
 
     body = req or OpenApiSyncRequest()
     spec_url = body.spec_url.strip() or existing.get("spec_url", "")
+    if spec_url and not spec_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="spec_url 仅支持 http:// 或 https:// 协议")
     try:
         doc, _ = _resolve_doc_and_candidate_id(
             spec_url=spec_url,
@@ -346,6 +356,12 @@ def sync_openapi_service(
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    from core.protocols import UnifiedCredentialVault
+
+    UnifiedCredentialVault().sync_openapi_service_environments(
+        saved["service_id"], scope=user.auth_scope
+    )
 
     _audit_store.append(
         action="openapi.service_sync",

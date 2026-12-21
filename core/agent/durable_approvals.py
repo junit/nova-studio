@@ -349,7 +349,7 @@ class SqliteDurableApprovalStore:
                     resumed_run_id = COALESCE(?, resumed_run_id),
                     execution_result_json = COALESCE(execution_result_json, '{"mode":"inline"}'),
                     updated_at = ?
-                WHERE approval_id = ? AND status IN ('PENDING', 'SUSPENDED')
+                WHERE approval_id = ? AND status = 'PENDING'
                 """,
                 (
                     target_status,

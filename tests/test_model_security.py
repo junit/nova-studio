@@ -20,7 +20,10 @@ def test_non_admin_can_probe_allowed_local_ollama_without_key():
 
     response = MagicMock(status_code=200)
     response.json.return_value = {"models": [{"name": "llama3"}]}
-    with patch("apis.agent_runtime_routes.requests.get", return_value=response):
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.get.return_value = response
+    with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=fake_client):
         result = fetch_available_models(
             FetchModelsPayload(provider="ollama", base_url="http://localhost:11434"),
             CurrentUser("user-1"),
@@ -42,7 +45,7 @@ def test_official_model_probe_does_not_bypass_dns_ssrf_guard(monkeypatch):
         "core.agent.model_url_guard.socket.getaddrinfo",
         lambda host, port=None, **_: [(2, 1, 6, "", ("127.0.0.1", port or 443))],
     )
-    with patch("apis.agent_runtime_routes.requests.get") as request:
+    with patch("core.agent.model_url_guard.create_guarded_httpx_client") as make_client:
         with pytest.raises(HTTPException) as exc_info:
             fetch_available_models(
                 FetchModelsPayload(
@@ -52,7 +55,7 @@ def test_official_model_probe_does_not_bypass_dns_ssrf_guard(monkeypatch):
                 CurrentUser("user-1"),
             )
     assert exc_info.value.status_code == 422
-    request.assert_not_called()
+    make_client.assert_not_called()
 
 
 def test_persistence_rejects_private_model_base_url():
@@ -304,7 +307,11 @@ def test_non_admin_cannot_forward_global_api_key_via_models_probe_or_bot_overrid
         captured_headers[url] = dict(headers or {})
         return _Resp()
 
-    with patch("apis.agent_runtime_routes.requests.get", side_effect=fake_get):
+    from unittest.mock import MagicMock
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.get.side_effect = fake_get
+    with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=fake_client):
         fetch_available_models(
             FetchModelsPayload(provider="deepseek", base_url="http://127.0.0.1:8080/v1"),
             CurrentUser("user-1", frozenset({"operator"})),

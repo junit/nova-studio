@@ -36,6 +36,7 @@ SERVICE_PRESET_TEMPLATES: list[dict[str, Any]] = [
         "rpc_profile": {
             "dispatch_mode": "rest",
             "response_rule": {
+                "mode": "json_field",
                 "success_field": "errcode",
                 "success_values": [0],
                 "error_message_field": "errmsg",
@@ -119,6 +120,7 @@ SERVICE_PRESET_TEMPLATES: list[dict[str, Any]] = [
         "rpc_profile": {
             "dispatch_mode": "rest",
             "response_rule": {
+                "mode": "json_field",
                 "success_field": "code",
                 "success_values": [0],
                 "error_message_field": "msg",
@@ -179,7 +181,7 @@ SERVICE_PRESET_TEMPLATES: list[dict[str, Any]] = [
             "token_response_path": "accessToken",
             "expires_in_path": "expireIn",
             "token_in": "header",
-            "token_header_name": "x-acs-dingtalk-access-token",
+            "token_header": "x-acs-dingtalk-access-token",
             "token_prefix": "",
         },
         "secret_fields": [

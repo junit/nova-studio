@@ -24,8 +24,37 @@ from typing import Any, Iterable, Iterator
 
 import strictyaml
 
+from core.blob_store import SharedBlobStore, is_db_blob_store_enabled
+from core.db_backend import is_postgres_url, mask_postgres_url
 from core.file_storage import fcntl
+from core.runtime_paths import runtime_storage_dir
 from .store import ExtensionConflict, encode
+
+
+def resolve_extension_blob_root(db_path: str | os.PathLike[str]) -> Path:
+    """Resolve local bundle cache directory without ever passing a PostgreSQL DSN to Path()."""
+    raw = str(db_path or "")
+    if is_postgres_url(raw):
+        override = str(os.environ.get("TC_STUDIO_EXTENSION_BLOBS_DIR") or "").strip()
+        if override:
+            return Path(override)
+        return runtime_storage_dir() / "extension-blobs"
+    return Path(raw).parent / "extension-blobs"
+
+
+def extension_instance_label(db_path: str | os.PathLike[str]) -> str:
+    """Return a stable, credential-free SHA-256 instance label for Docker resources."""
+    raw = str(db_path or "")
+    identity = mask_postgres_url(raw) if is_postgres_url(raw) else os.path.realpath(raw)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def extension_inventory_key(db_path: str | os.PathLike[str], blobs_root: Path) -> str:
+    """Return credential-free inventory key stored in extension_storage_meta."""
+    raw = str(db_path or "")
+    if is_postgres_url(raw):
+        return f"pg-shared-blobs:{mask_postgres_url(raw)}"
+    return str(blobs_root)
 
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_EXPANDED = 32 * 1024 * 1024
@@ -290,12 +319,18 @@ def inspect_zip(data: bytes) -> tuple[dict[str, Any], dict[str, bytes]]:
 
 
 class BundleStore:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, db_path: str | None = None):
         self.root = Path(root).absolute()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink():
             raise ValueError("技能存储根目录不能是链接")
         self.root = self.root.resolve()
+        self.db_path = str(db_path) if db_path else None
+
+    def _shared_blob_store(self) -> SharedBlobStore | None:
+        if self.db_path and is_db_blob_store_enabled(self.db_path):
+            return SharedBlobStore(self.db_path)
+        return None
 
     @contextmanager
     def locked(self, *, timeout: float = 5) -> Iterator[None]:
@@ -383,6 +418,15 @@ class BundleStore:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
+            shared = self._shared_blob_store()
+            if shared is not None:
+                for name, content in files.items():
+                    rel = safe_path(name)
+                    shared.put_bytes(
+                        f"extension-bundle/{digest}/{rel}",
+                        content,
+                        sha256=descriptor[rel],
+                    )
             return digest
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -420,6 +464,11 @@ class BundleStore:
                     os.fsync(directory_fd)
                 finally:
                     os.close(directory_fd)
+                shared = self._shared_blob_store()
+                if shared is not None:
+                    for entry in entries:
+                        if entry["kind"] == "bundle":
+                            shared.delete_prefix(f"extension-bundle/{entry['name']}/")
             eligible_bytes = sum(entry["bytes"] for entry in entries)
             return {"dry_run": dry_run, "candidates": len(entries), "removed": 0 if dry_run else len(entries),
                     "eligible_bytes": eligible_bytes, "removed_bytes": 0 if dry_run else eligible_bytes,
@@ -458,6 +507,14 @@ class BundleStore:
         if not isinstance(entry, dict) or entry.get("size", MAX_MEMBER + 1) > limit:
             raise ValueError("技能资源不存在或超过读取限制")
         path = self.root / digest / name
+        if not os.path.lexists(path):
+            shared = self._shared_blob_store()
+            if shared is not None:
+                shared.hydrate_to_path(
+                    f"extension-bundle/{digest}/{name}",
+                    str(path),
+                    expected_sha256=str(entry.get("sha256") or ""),
+                )
         if any(component.is_symlink() for component in (path, *path.parents)) or not path.is_file():
             raise ValueError("技能资源不能是链接或特殊文件")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))

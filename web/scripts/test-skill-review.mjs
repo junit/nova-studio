@@ -87,6 +87,7 @@ function mountPanel(t, overrides = {}) {
     ['@/components/common/CodeEditor', { CodeEditor: 'CodeEditor' }],
     ['@/components/common/ConfirmationDialog', { ConfirmationDialog: 'ConfirmationDialog' }],
     ['./ScriptSkillEditor', { ScriptSkillDirectTest: 'ScriptSkillDirectTest' }],
+    ['./SkillSecurityReportView', { SkillSecurityReportView: 'SkillSecurityReportView' }],
     ['@/lib/auth', { getAccessToken: () => 'synthetic-review-identity' }],
   ])
   const exports = {}

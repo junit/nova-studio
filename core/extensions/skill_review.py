@@ -62,6 +62,17 @@ def script_skill_version(manager, bot_id: str, name: str, revision: int) -> tupl
     if version is None:
         raise ExtensionNotFound("技能历史版本不存在")
     path = Path(manager._script_skill_source_path(bot_id, version))
+    if not path.exists():
+        blob_store_fn = getattr(manager, "_shared_blob_store", None)
+        blob_uri_fn = getattr(manager, "_script_skill_blob_uri", None)
+        if callable(blob_store_fn) and callable(blob_uri_fn):
+            blob_store = blob_store_fn()
+            if blob_store is not None and getattr(blob_store, "enabled", False):
+                blob_store.hydrate_to_path(
+                    blob_uri_fn(bot_id, version["code_sha256"]),
+                    str(path),
+                    expected_sha256=version["code_sha256"],
+                )
     skills_dir_fn = getattr(manager, "_script_skills_dir", None)
     if callable(skills_dir_fn):
         skills_root = Path(skills_dir_fn(bot_id)).resolve()

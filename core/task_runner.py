@@ -18,8 +18,10 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from .blob_store import SharedBlobStore, is_db_blob_store_enabled
 from .cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 from .config import load_config
+from .db_backend import DbIntegrityError, acquire_tx_lock
 from .persistence import (
     BATCH_TASK_LEASE_SECONDS,
     BATCH_TERMINAL_STATUSES,
@@ -75,6 +77,14 @@ class IdempotencyConflict(ValueError):
 
 class InvalidIdempotencyKey(ValueError):
     """The request supplied an invalid Idempotency-Key value."""
+
+
+class BatchValidationError(ValueError):
+    """The batch request violated payload/count/risk validation rules."""
+
+
+class BatchCapacityError(ValueError):
+    """The local batch runner cache is temporarily at capacity."""
 
 
 class ResultPersistenceError(RuntimeError):
@@ -178,6 +188,7 @@ def _reserve_idempotency(
     connection = _open_idempotency_db()
     try:
         connection.execute("BEGIN IMMEDIATE")
+        acquire_tx_lock(connection, "idempotency_batch", f"{issuer_scope}:{tenant_scope}:{owner_scope}:{idempotency_key}")
         row = connection.execute(
             """
             SELECT request_hash, task_id, api_id, total, delay_sec, dry_run,
@@ -316,6 +327,36 @@ def _reserve_idempotency(
         )
         connection.commit()
         return True, None
+    except (sqlite3.IntegrityError, DbIntegrityError):
+        with suppress(Exception):
+            connection.rollback()
+        row = connection.execute(
+            """
+            SELECT request_hash, task_id, api_id, total, delay_sec, dry_run,
+                   created_at, state, lease_until, worker_id
+            FROM idempotency_keys
+            WHERE issuer = ? AND tenant_id = ? AND owner_subject = ?
+              AND operation_kind = 'batch' AND idempotency_key = ?
+            """,
+            (issuer_scope, tenant_scope, owner_scope, idempotency_key),
+        ).fetchone()
+        if row is not None:
+            existing = {
+                "request_hash": row[0],
+                "task_id": row[1],
+                "api_id": row[2],
+                "total": row[3],
+                "delay_sec": row[4],
+                "dry_run": bool(row[5]),
+                "created_at": row[6],
+                "state": row[7],
+                "lease_until": row[8],
+                "worker_id": row[9],
+            }
+            if existing["request_hash"] != request_hash:
+                raise IdempotencyConflict("同一 Idempotency-Key 已用于不同的批处理请求") from None
+            return False, existing
+        raise
     except Exception:
         with suppress(Exception):
             connection.rollback()
@@ -507,8 +548,6 @@ def save_history_item(batch_record: dict):
             "result_location": batch_record.get("results_path"),
         }
     )
-    with suppress(Exception):
-        cleanup_orphan_task_results()
 
 
 def delete_history_item(task_id: str) -> bool:
@@ -527,6 +566,7 @@ def delete_history_item(task_id: str) -> bool:
 
     with suppress(OSError):
         os.remove(task_results_path(task_id))
+    _delete_task_results_blob(task_id)
     return True
 
 
@@ -548,6 +588,7 @@ def clear_history(
     for task_id in terminal_ids:
         with suppress(OSError):
             os.remove(task_results_path(task_id))
+        _delete_task_results_blob(task_id)
     if issuer is None and tenant_id is None:
         with suppress(OSError):
             os.rmdir(RESULTS_DIR)
@@ -556,6 +597,47 @@ def clear_history(
 def task_results_path(task_id: str) -> str:
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id))
     return os.path.join(RESULTS_DIR, f"task_{safe_id}.jsonl")
+
+
+def _task_results_blob_uri(task_id: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id))
+    return f"batch-results/task_{safe_id}.jsonl"
+
+
+def _upload_task_results_blob(task_id: str, path: str) -> None:
+    if not is_db_blob_store_enabled(IDEMPOTENCY_DB_PATH):
+        return
+    if not os.path.isfile(path):
+        return
+    with suppress(Exception):
+        SharedBlobStore(IDEMPOTENCY_DB_PATH).put_file(
+            _task_results_blob_uri(task_id),
+            path,
+            content_type="application/x-ndjson",
+        )
+
+
+def _hydrate_task_results_blob(task_id: str, path: str) -> bool:
+    if os.path.isfile(path):
+        return True
+    if not is_db_blob_store_enabled(IDEMPOTENCY_DB_PATH):
+        return False
+    try:
+        return bool(
+            SharedBlobStore(IDEMPOTENCY_DB_PATH).hydrate_to_path(
+                _task_results_blob_uri(task_id),
+                path,
+            )
+        )
+    except Exception:
+        return False
+
+
+def _delete_task_results_blob(task_id: str) -> None:
+    if not is_db_blob_store_enabled(IDEMPOTENCY_DB_PATH):
+        return
+    with suppress(Exception):
+        SharedBlobStore(IDEMPOTENCY_DB_PATH).delete_blob(_task_results_blob_uri(task_id))
 
 
 def cleanup_orphan_task_results(max_age_seconds: int = ORPHAN_RESULTS_MAX_AGE_SECONDS) -> int:
@@ -702,7 +784,7 @@ def task_result_consistency(task_id: str) -> dict[str, Any]:
     file.
     """
     path = task_results_path(task_id)
-    file_exists = os.path.isfile(path)
+    file_exists = _hydrate_task_results_blob(task_id, path)
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
     try:
         indexed_count = store.count_batch_task_items(
@@ -850,7 +932,7 @@ def task_result_consistency(task_id: str) -> dict[str, Any]:
 
 def iter_task_results(task_id: str, offset: int = 0, limit: int | None = None):
     path = task_results_path(task_id)
-    if not os.path.isfile(path):
+    if not _hydrate_task_results_blob(task_id, path):
         return iter(())
 
     def _iterator():
@@ -877,7 +959,7 @@ def iter_task_results(task_id: str, offset: int = 0, limit: int | None = None):
 
 def count_task_results(task_id: str) -> int:
     path = task_results_path(task_id)
-    if not os.path.isfile(path):
+    if not _hydrate_task_results_blob(task_id, path):
         return 0
     with suppress(Exception):
         return SqliteTaskStore(IDEMPOTENCY_DB_PATH).count_batch_task_items(
@@ -1127,7 +1209,7 @@ class TaskRunner:
             default=str,
         )
         if len(encoded.encode("utf-8")) > MAX_TASK_INPUT_BYTES:
-            raise ValueError(
+            raise BatchValidationError(
                 f"批处理请求体超过 {MAX_TASK_INPUT_BYTES // (1024 * 1024)} MiB 安全上限"
             )
         return encoded
@@ -1177,7 +1259,7 @@ class TaskRunner:
                 for key in foreign_keys[: len(self.tasks) - MAX_CACHED_TASKS + 1]:
                     self.tasks.pop(key, None)
             if len(self.tasks) >= MAX_CACHED_TASKS:
-                raise ValueError("批处理任务缓存已满，请等待现有任务结束")
+                raise BatchCapacityError("批处理任务缓存已满，请等待现有任务结束")
             self.tasks[task.task_id] = task
 
     def _hydrate_task(
@@ -1357,7 +1439,7 @@ class TaskRunner:
     ) -> BatchTask:
 
         if len(items) > MAX_ITEMS_PER_TASK:
-            raise ValueError(f"批处理任务行数超过 {MAX_ITEMS_PER_TASK} 条安全上限")
+            raise BatchValidationError(f"批处理任务行数超过 {MAX_ITEMS_PER_TASK} 条安全上限")
 
         self._maybe_cleanup_orphan_results()
         self._maybe_cleanup_expired_idempotency()
@@ -1377,7 +1459,7 @@ class TaskRunner:
             if not dry_run and api_meta:
                 from .agent.risk import get_configured_high_risk_keywords
                 if is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()) and not allow_high_risk:
-                    raise ValueError("高危批处理接口必须经过显式确认")
+                    raise BatchValidationError("高危批处理接口必须经过显式确认")
 
             cfg = load_config()
             locked_env_id, env_bindings = _resolve_batch_env_binding(api_meta, cfg, task_scope)
@@ -1475,8 +1557,21 @@ class TaskRunner:
                 self._cache_task(task)
                 return task
 
-        # 快照当前激活配置，确保任务执行期间不受全局环境切换影响，彻底做到凭证隔离
+        # 快照当前激活配置：对旧协议按 UnifiedCredentialVault 锁定环境解析，避免读取陈旧 EnvVaultStore
         config_snapshot = dict(cfg)
+        _task_proto = protocol_id_for_api(api_meta) if api_meta is not None else ""
+        if _task_proto in {"tc_im_v4", "tc_api3"} and api_meta is not None:
+            _task_svc = str(getattr(api_meta, "service_type", "") or getattr(api_meta, "service_name", "") or "im").strip().lower()
+            with suppress(Exception):
+                from .cloud_client import resolve_legacy_config_for_service
+
+                config_snapshot = resolve_legacy_config_for_service(
+                    _task_svc,
+                    _task_proto,
+                    env_id=locked_env_id or env_bindings.get(_task_svc),
+                    scope=task_scope,
+                    vault=UnifiedCredentialVault(IDEMPOTENCY_DB_PATH),
+                )
         task = BatchTask(
             task_id,
             api_id,
@@ -1693,6 +1788,8 @@ class TaskRunner:
             failed_count = task.failed
             started_at = task.start_time
         result_path = task_results_path(task.task_id)
+        if os.path.isfile(result_path):
+            _upload_task_results_blob(task.task_id, result_path)
         persisted_result_path = result_path if os.path.isfile(result_path) else None
         skip_local_history = False
         if task._store is not None:
@@ -1867,7 +1964,9 @@ class TaskRunner:
             lease_thread.start()
             try:
                 # 使用该任务创建时固化的独立配置快照与 ExecutionContext 实例化统一云客户端
-                client = UniversalCloudClient(config=task.config_snapshot)
+                _worker_proto = protocol_id_for_api(api_meta) if api_meta is not None else ""
+                _client_cfg = task.config_snapshot if _worker_proto in {"tc_im_v4", "tc_api3"} else None
+                client = UniversalCloudClient(config=_client_cfg)
                 if hasattr(client, "execution_context"):
                     client.execution_context = exec_ctx
                 task.emit("start", {
@@ -1973,14 +2072,25 @@ class TaskRunner:
 
     def _lease_heartbeat_loop(self, task: BatchTask) -> None:
         interval = max(1.0, BATCH_TASK_LEASE_SECONDS / 3)
+        consecutive_errors = 0
         while not task._lease_stop_event.wait(interval):
             if task._stop_event.is_set():
                 return
-            if not task.heartbeat():
+            try:
+                renewed = task.heartbeat()
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                print(f"[WARN] batch heartbeat transient failure ({consecutive_errors}): {exc}")
+                if consecutive_errors < 3:
+                    continue
+                renewed = False
+            if not renewed:
                 # A different process may have cancelled or taken over the
                 # lease.  The current worker must stop at the next safe
                 # polling point instead of publishing a second terminal state.
-                task.status = "UNKNOWN"
+                with task._lock:
+                    task.status = "UNKNOWN"
                 task._stop_event.set()
                 task._pause_event.set()
                 return

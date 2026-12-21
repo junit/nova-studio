@@ -1,4 +1,5 @@
 import { parseCurlCommand } from './curl-parser.ts'
+import { quoteShellSingle } from './safe-url.ts'
 
 export type CodegenLanguage =
   | 'curl'
@@ -112,12 +113,12 @@ export function generateCodeSnippet(
     )
 
   if (lang === 'curl') {
-    const lines = [`curl -X ${method} ${escapeJs(url)}`]
+    const lines = [`curl -X ${method} ${quoteShellSingle(url)}`]
     for (const h of headers) {
-      lines.push(`  -H ${escapeJs(`${h.key}: ${h.value}`)}`)
+      lines.push(`  -H ${quoteShellSingle(`${h.key}: ${h.value}`)}`)
     }
     if (hasBody && input.bodyText) {
-      lines.push(`  -d '${input.bodyText.replace(/'/g, `'\\''`)}'`)
+      lines.push(`  -d ${quoteShellSingle(input.bodyText)}`)
     }
     return lines.join(' \\\n')
   }

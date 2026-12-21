@@ -212,7 +212,9 @@ async def execute_script(service, scope, install: dict, script: str, arguments: 
     payload = execution_payload(service, install, script, arguments, profile)
     launcher = Path(__file__).with_name("script_worker.py").read_text()
     name = "tc-studio-skill-package-" + uuid.uuid4().hex
-    instance = hashlib.sha256(os.path.realpath(service.store.path).encode()).hexdigest()
+    from .bundles import extension_instance_label
+
+    instance = extension_instance_label(service.store.path)
     args = [docker, "run", "--rm", "--pull=never", "--init", "--no-healthcheck", "--log-driver=none", "--ipc=none", "--name", name,
             "--label", "tc-studio.extension=skill_package", "--label", "tc-studio.instance=" + instance,
             "--label", "tc-studio.expires-at=" + str(time.time() + 45), "--read-only", "--cap-drop=ALL",

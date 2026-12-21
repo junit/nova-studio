@@ -7,6 +7,7 @@ import hashlib
 import os
 import threading
 import time
+import uuid
 from typing import Any
 
 from .db_backend import is_postgres_url
@@ -89,7 +90,10 @@ class SharedBlobStore:
             raise ValueError("blob_uri 不能为空")
         if len(data) > MAX_SHARED_BLOB_BYTES:
             raise ValueError(f"共享二进制对象超过 {MAX_SHARED_BLOB_BYTES // (1024 * 1024)} MiB 限制")
-        digest = (sha256 or hashlib.sha256(data).hexdigest()).lower()
+        actual_digest = hashlib.sha256(data).hexdigest().lower()
+        if sha256 and str(sha256).strip().lower() != actual_digest:
+            raise ValueError("共享二进制对象 sha256 校验与内容不一致")
+        digest = actual_digest
         now = time.time()
         conn = _ensure_blob_schema(self.db_path)
         try:
@@ -160,8 +164,18 @@ class SharedBlobStore:
         expected_sha256: str = "",
     ) -> bool:
         """Materialize a DB-backed blob onto local disk safely if not already present."""
+        clean_expected = str(expected_sha256 or "").strip().lower()
         if os.path.lexists(target_path):
-            return os.path.isfile(target_path) and not os.path.islink(target_path)
+            if not (os.path.isfile(target_path) and not os.path.islink(target_path)):
+                return False
+            if not clean_expected:
+                return True
+            try:
+                with open(target_path, "rb") as existing_f:
+                    if hashlib.sha256(existing_f.read()).hexdigest().lower() == clean_expected:
+                        return True
+            except OSError:
+                pass
         loaded = self.get_bytes(blob_uri)
         if loaded is None:
             return False
@@ -169,13 +183,12 @@ class SharedBlobStore:
         actual_sha256 = hashlib.sha256(data).hexdigest().lower()
         if stored_sha256 and actual_sha256 != stored_sha256:
             return False
-        clean_expected = str(expected_sha256 or "").strip().lower()
         if clean_expected and actual_sha256 != clean_expected:
             return False
 
         parent_dir = os.path.dirname(os.path.abspath(target_path))
         os.makedirs(parent_dir, exist_ok=True)
-        temp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        temp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
         try:
             fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as output:
@@ -204,6 +217,28 @@ class SharedBlobStore:
             if getattr(conn, "in_transaction", False):
                 conn.commit()
             return int(cur.rowcount or 0) > 0
+        except BaseException:
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_prefix(self, prefix: str) -> int:
+        clean_prefix = str(prefix or "").strip()
+        if not clean_prefix:
+            return 0
+        upper = clean_prefix[:-1] + chr(ord(clean_prefix[-1]) + 1)
+        conn = _ensure_blob_schema(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM shared_blobs WHERE blob_uri >= ? AND blob_uri < ?",
+                (clean_prefix, upper),
+            )
+            if getattr(conn, "in_transaction", False):
+                conn.commit()
+            return int(cur.rowcount or 0)
         except BaseException:
             if getattr(conn, "in_transaction", False):
                 conn.rollback()

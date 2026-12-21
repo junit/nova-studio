@@ -270,6 +270,22 @@ def test_run_skill_approval_wait_does_not_consume_timeout(tmp_path, monkeypatch)
         "慢审批取消",
         "result = cloud_call('destroy_group', {'GroupId': 'group-test'})",
     )
+    import json
+    conn = mgr.metadata_store._open()
+    try:
+        row = conn.execute(
+            "SELECT skill_id, definition_json FROM bot_script_skills WHERE bot_id = ? AND name = ?",
+            (bot.id, "cancel_after_slow_approval"),
+        ).fetchone()
+        defn = json.loads(row["definition_json"])
+        defn["validation_status"] = "verified"
+        conn.execute(
+            "UPDATE bot_script_skills SET definition_json = ? WHERE skill_id = ?",
+            (json.dumps(defn, ensure_ascii=False), row["skill_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     result = runner.forward("cancel_after_slow_approval")
 
@@ -776,4 +792,7 @@ def test_save_history_item_triggers_orphan_cleanup(tmp_path, monkeypatch):
     os.utime(orphan, (old, old))
 
     task_runner_module.save_history_item({"task_id": "new_task", "status": "completed"})
+    # Orphan cleanup runs via scheduled maintenance rather than synchronously on every save.
+    assert orphan.exists()
+    task_runner_module.cleanup_orphan_task_results()
     assert not orphan.exists()

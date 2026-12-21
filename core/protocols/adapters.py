@@ -133,7 +133,7 @@ def api_meta_to_operation_spec(api_meta: Any) -> OperationSpec:
         fname = str(getattr(f, "name", "") or "")
         if not fname:
             continue
-        raw_loc = str(param_locations.get(fname) or getattr(f, "location", "") or "").strip().lower()
+        raw_loc = str(getattr(f, "location", "") or param_locations.get(fname) or "").strip().lower()
         if not raw_loc:
             if fname in template_vars:
                 raw_loc = "path"
@@ -488,21 +488,42 @@ def test_provider_profile(
             "error_message": str(error_message or ""),
         }
 
-    # Normalize endpoint / auth_config without mutating caller dict
+    # Normalize endpoint / auth_config without mutating caller dict.
+    # STS probes always target the provider's STS endpoint unless explicitly overridden via extra.sts_endpoint.
     probe_auth_config = dict(auth_config)
-    probe_endpoint = endpoint
+    extra_sts_endpoint = str(extra.get("sts_endpoint") or "").strip()
+    probe_endpoint = ""
     probe_region = region
     if provider == "alibaba_cloud" or auth_scheme in {"acs3_hmac_sha256", "aliyun_acs3"}:
-        probe_endpoint = endpoint or "https://sts.aliyuncs.com"
+        if extra_sts_endpoint:
+            probe_endpoint = extra_sts_endpoint
+        elif endpoint and "sts." in endpoint.lower():
+            probe_endpoint = endpoint
+        else:
+            probe_endpoint = "https://sts.aliyuncs.com"
         probe_region = region or "cn-hangzhou"
     elif provider == "tencent_cloud" or auth_scheme == "tc3_hmac_sha256":
-        probe_endpoint = endpoint or "https://sts.tencentcloudapi.com"
+        if extra_sts_endpoint:
+            probe_endpoint = extra_sts_endpoint
+        elif endpoint and "sts." in endpoint.lower():
+            probe_endpoint = endpoint
+        else:
+            probe_endpoint = "https://sts.tencentcloudapi.com"
         probe_region = region or "ap-guangzhou"
     elif provider == "aws" or auth_scheme == "aws_sigv4":
         probe_region = region or str(auth_config.get("region") or "us-east-1").strip() or "us-east-1"
-        probe_endpoint = endpoint or f"https://sts.{probe_region}.amazonaws.com"
+        if extra_sts_endpoint:
+            probe_endpoint = extra_sts_endpoint
+        elif endpoint and "sts." in endpoint.lower():
+            probe_endpoint = endpoint
+        else:
+            probe_endpoint = f"https://sts.{probe_region}.amazonaws.com"
+        if probe_endpoint and not probe_endpoint.lower().startswith(("http://", "https://")):
+            probe_endpoint = f"https://{probe_endpoint}"
         probe_auth_config["service"] = "sts"
         probe_auth_config["region"] = probe_region
+    else:
+        probe_endpoint = endpoint
 
     resolved_profile = ResolvedCredentialProfile(
         env_id=str(profile.get("profile_id") or "default"),
@@ -807,7 +828,7 @@ def test_auth_configuration(
                 },
             )
 
-        signer = default_signer_registry.get(clean_scheme)
+        signer = default_signer_registry().get(clean_scheme)
         if signer is None:
             return _result(
                 ok=False,

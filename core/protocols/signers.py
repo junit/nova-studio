@@ -419,8 +419,10 @@ class AliyunAcs3Signer(AuthSigner):
             path = "/" + path
         if path == "/":
             return "/"
+        from urllib.parse import unquote
+
         segments = path.split("/")
-        encoded_segments = [rfc3986_quote(seg) if seg else "" for seg in segments]
+        encoded_segments = [rfc3986_quote(unquote(seg)) if seg else "" for seg in segments]
         return "/".join(encoded_segments) or "/"
 
     @staticmethod
@@ -548,11 +550,13 @@ class AwsSigV4Signer(AuthSigner):
             path = "/" + path
         if path == "/":
             return "/"
+        from urllib.parse import unquote
+
         segments = path.split("/")
         if single_encode:
-            encoded = [rfc3986_quote(seg) if seg else "" for seg in segments]
+            encoded = [rfc3986_quote(unquote(seg)) if seg else "" for seg in segments]
         else:
-            encoded = [rfc3986_quote(rfc3986_quote(seg)) if seg else "" for seg in segments]
+            encoded = [rfc3986_quote(rfc3986_quote(unquote(seg))) if seg else "" for seg in segments]
         return "/".join(encoded) or "/"
 
     @staticmethod
@@ -780,7 +784,8 @@ class OAuth2ClientCredentialsSigner(AuthSigner):
                 eff_prefix = f"{token.token_type or 'Bearer'} "
             else:
                 eff_prefix = token_prefix
-            set_header_ci(compiled.headers, token_header, f"{eff_prefix}{token.access_token}")
+            header_val = validate_header_text(token_header, f"{eff_prefix}{token.access_token}")
+            set_header_ci(compiled.headers, token_header, header_val)
             compiled.secret_header_names.add(token_header)
 
 
@@ -832,7 +837,8 @@ class GcpServiceAccountSigner(AuthSigner):
 
         active_transport = transport or GuardedHttpTransport()
         token = self._get_provider().acquire(profile, active_transport, ctx=ctx)
-        set_header_ci(compiled.headers, "Authorization", f"Bearer {token.access_token}")
+        validate_header_text("Access Token", token.access_token)
+        set_header_ci(compiled.headers, "Authorization", validate_header_text("Authorization", f"Bearer {token.access_token}"))
         compiled.secret_header_names.add("Authorization")
 
 
@@ -903,7 +909,11 @@ class HmacTemplateSigner(AuthSigner):
         nonce = str(self._nonce_fn())
 
         if key_id_header and key_id:
-            set_header_ci(compiled.headers, validate_header_text("key_id_header", key_id_header), key_id)
+            set_header_ci(
+                compiled.headers,
+                validate_header_text("key_id_header", key_id_header),
+                validate_header_text(key_id_header, key_id),
+            )
         if ts_header:
             set_header_ci(compiled.headers, validate_header_text("timestamp_header", ts_header), timestamp)
         if nonce_header:
@@ -938,7 +948,7 @@ class HmacTemplateSigner(AuthSigner):
         )
         mac = hmac.new(secret_key.encode("utf-8"), string_to_sign.encode("utf-8"), digest_fn)
         sig_value = base64.b64encode(mac.digest()).decode("ascii") if encoding == "base64" else mac.hexdigest()
-        set_header_ci(compiled.headers, sig_header, f"{sig_prefix}{sig_value}")
+        set_header_ci(compiled.headers, sig_header, validate_header_text(sig_header, f"{sig_prefix}{sig_value}"))
         compiled.secret_header_names.add(sig_header)
 
 

@@ -26,7 +26,12 @@ function formatBytes(bytes: number): string {
 }
 
 function base64ToBlob(base64: string, contentType: string): Blob {
-  const binary = atob(base64)
+  let binary = ''
+  try {
+    binary = atob(base64)
+  } catch {
+    throw new Error('响应 Base64 内容格式无效，无法解码下载')
+  }
   const len = binary.length
   const bytes = new Uint8Array(len)
   for (let i = 0; i < len; i++) {

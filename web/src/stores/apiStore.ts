@@ -592,9 +592,18 @@ function getLocalApiHistory(apiId: string): InvokeHistoryItem[] {
   }
 }
 
+import { sanitizeInvokeResponseForStorage } from '@/lib/storage-sanitize'
+export { sanitizeInvokeResponseForStorage }
+
 function saveLocalApiHistory(apiId: string, history: InvokeHistoryItem[]) {
   try {
-    writeTcStorage(localStorage, `api_hist_${apiId}`, JSON.stringify(history.slice(0, 15)))
+    const sanitized = history.slice(0, 15).map((item) => ({
+      ...item,
+      payload: sanitizeInvokeResponseForStorage(item.payload) as Record<string, any>,
+      response: sanitizeInvokeResponseForStorage(item.response),
+      requestDraftSnapshot: sanitizeDraftForStorage(item.requestDraftSnapshot),
+    }))
+    writeTcStorage(localStorage, `api_hist_${apiId}`, JSON.stringify(sanitized))
   } catch (e) {
     console.error('Failed to save api history to localStorage', e)
   }
@@ -1718,6 +1727,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         adhocMethod: sentAdhocMethod,
       }
 
+      if (activeAbortControllers.get(ctrlKey) !== controller) {
+        return data
+      }
       if (activeTabId) {
         const currentTab = get().tabs.find((t) => t.id === activeTabId)
         const prevHistory = currentTab?.invokeHistory || []
@@ -1736,6 +1748,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
       }
       return data
     } catch (e: any) {
+      if (activeAbortControllers.get(ctrlKey) !== controller) {
+        return { status: 'cancelled', message: '请求已被新请求替换' }
+      }
       if (e?.name === 'AbortError') {
         const cancelledRes = { status: 'cancelled', message: '请求已手动取消' }
         if (activeTabId) {

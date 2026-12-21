@@ -139,6 +139,8 @@ class ProtocolDriver(ABC):
         profile: ResolvedCredentialProfile,
         *,
         include_secrets: bool = True,
+        transport: HttpTransport | None = None,
+        ctx: ExecutionContext | None = None,
     ) -> CompiledHttpRequest:
         """Compile an OperationSpec + CanonicalRequest into a signed wire request."""
 
@@ -315,23 +317,20 @@ class BaseHttpProtocolDriver(ProtocolDriver, ABC):
 
         env_snapshot = self._env_snapshot(profile)
         try:
-            try:
-                compiled = self.compile_request(  # type: ignore[call-arg]
-                    op,
-                    req,
-                    profile,
-                    include_secrets=True,
-                    transport=transport,
-                    ctx=ctx,
-                )
-            except TypeError:
-                compiled = self.compile_request(op, req, profile, include_secrets=True)
+            compiled = self.compile_request(
+                op,
+                req,
+                profile,
+                include_secrets=True,
+                transport=transport,
+                ctx=ctx,
+            )
         except (ValueError, KeyError):
             raise
         except Exception as exc:
             cost_ms = int((time.monotonic() - t0) * 1000)
             fallback_compiled = CompiledHttpRequest(
-                method=(req.method or op.http_method or "POST").upper(),
+                method=(op.http_method or "POST").upper(),
                 base_and_path=profile.endpoint or "/",
             )
             return self._map_transport_exception(
@@ -369,7 +368,7 @@ class BaseHttpProtocolDriver(ProtocolDriver, ABC):
             signer = self.signers.get(effective_scheme)
             if signer is not None and signer.invalidate_cached_credentials(profile, ctx=ctx):
                 try:
-                    compiled = self.compile_request(  # type: ignore[call-arg]
+                    compiled = self.compile_request(
                         op,
                         req,
                         profile,
@@ -377,8 +376,21 @@ class BaseHttpProtocolDriver(ProtocolDriver, ABC):
                         transport=transport,
                         ctx=ctx,
                     )
-                except TypeError:
-                    compiled = self.compile_request(op, req, profile, include_secrets=True)
+                except (ValueError, KeyError):
+                    raise
+                except Exception as exc:
+                    cost_ms = int((time.monotonic() - t0) * 1000)
+                    fallback_compiled = CompiledHttpRequest(
+                        method=(op.http_method or "POST").upper(),
+                        base_and_path=profile.endpoint or "/",
+                    )
+                    return self._map_transport_exception(
+                        exc=exc,
+                        compiled=fallback_compiled,
+                        redacted_url=profile.endpoint or op.path_template or "/",
+                        env_snapshot=env_snapshot,
+                        cost_ms=cost_ms,
+                    )
                 redacted_url = compiled.full_url(redact=True)
                 try:
                     raw_resp = transport.send(

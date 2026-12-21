@@ -26,9 +26,20 @@ class BoundAssetRun:
         self.scope = runtime_auth_scope.get()
         self.service = ExtensionService.for_manager(self.context.manager)
         self.assets = {item["id"]: item for item in self.service.store.list_bindings(self.scope, self.context.bot_id) if item["kind"] == self.asset_kind}
-        for template in (self.service.store.list_bot_templates(self.scope, self.context.bot_id) if self.asset_kind == "mcp" else []):
-            if not any(item["kind"] == "mcp" and item["config"].get("template_id") == template["id"] for item in self.assets.values()):
-                self.assets.setdefault(template["id"], template)
+        if self.asset_kind in {"mcp", "skill_package"}:
+            for template in self.service.store.list_bot_templates(self.scope, self.context.bot_id):
+                if template["kind"] != self.asset_kind:
+                    continue
+                if self.asset_kind == "mcp":
+                    if not any(item["kind"] == "mcp" and item["config"].get("template_id") == template["id"] for item in self.assets.values()):
+                        self.assets.setdefault(template["id"], template)
+                else:
+                    try:
+                        install = self.service.store.get_install(self.scope, template["id"])
+                    except ExtensionNotFound:
+                        continue
+                    if install.get("enabled"):
+                        self.assets.setdefault(template["id"], template)
         self.skill_packages = {}
         for asset_id, asset in self.assets.items():
             if asset["kind"] == "skill_package":
@@ -88,10 +99,10 @@ class BoundAssetRun:
         current_bindings = {
             item["id"]: item for item in self.service.store.list_bindings(self.scope, self.context.bot_id)
         }
-        if kind == "mcp":
-            current_bindings.update({
-                item["id"]: item for item in self.service.store.list_bot_templates(self.scope, self.context.bot_id)
-            })
+        if kind in {"mcp", "skill_package"}:
+            for item in self.service.store.list_bot_templates(self.scope, self.context.bot_id):
+                if item["kind"] == kind:
+                    current_bindings.setdefault(item["id"], item)
         values = []
         for asset_id, asset in self.assets.items():
             if asset_id in self.template_origins.values():

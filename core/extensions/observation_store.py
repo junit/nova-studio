@@ -66,7 +66,7 @@ class McpObservations:
         connection.execute(
             "UPDATE extension_jobs SET state='failed',result_json=NULL,error_code='expired',updated_at=? "
             "WHERE operation='mcp-watch' AND state IN ('queued','running','reconnecting') "
-            "AND json_extract(payload_json,'$.expires_at')<=?", (now, now),
+            "AND CAST(json_extract(payload_json,'$.expires_at') AS REAL)<=?", (now, now),
         )
         connection.execute(
             "UPDATE extension_jobs SET state='failed',result_json=NULL,error_code='worker_lost',updated_at=? "
@@ -274,11 +274,26 @@ class McpActivities:
         # Keep the last displayed numbers, but reject callbacks queued before
         # RPC completion while the invocation waits for user input.
         with self.store.connection(write=True) as connection:
-            connection.execute(
-                "UPDATE extension_jobs SET result_json=json_remove(result_json,'$.leg') "
+            row = connection.execute(
+                "SELECT result_json FROM extension_jobs "
                 "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-activity' "
-                "AND state='running' AND json_extract(result_json,'$.leg')=?",
-                (job_id, *scope_values(scope), leg),
+                "AND state='running'",
+                (job_id, *scope_values(scope)),
+            ).fetchone()
+            if row is None:
+                return
+            try:
+                previous = json.loads(row["result_json"] or "{}")
+            except (TypeError, ValueError):
+                return
+            if not isinstance(previous, dict) or previous.get("leg") != leg:
+                return
+            previous.pop("leg", None)
+            connection.execute(
+                "UPDATE extension_jobs SET result_json=? "
+                "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-activity' "
+                "AND state='running'",
+                (encode(previous), job_id, *scope_values(scope)),
             )
 
     def finish(self, scope: AuthScope, job_id: str, *, succeeded: bool, error_code: str | None = None) -> None:

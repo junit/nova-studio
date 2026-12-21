@@ -1,4 +1,5 @@
 import type { ApiField, ApiMeta, CloudService, OpenApiEnvSummary } from '../stores/apiStore'
+import { escapeSingleQuotedShellArg, quoteShellSingle } from './safe-url.ts'
 
 export type ApiProtocol = 'openapi' | 'api3' | 'rest' | 'aliyun_acs3' | 'custom_http_rpc'
 export type ProtocolId =
@@ -581,10 +582,6 @@ export function getOpenApiAuthQueryParam(
   }
 }
 
-function escapeSingleQuotedShellArg(value: string): string {
-  return value.replace(/'/g, `'\\''`)
-}
-
 export function buildAliyunAcs3Headers(
   api?: Pick<ApiMeta, 'action' | 'command' | 'version' | 'endpoint'> | null,
   service?: CloudService | null,
@@ -670,15 +667,15 @@ export function buildAliyunAcs3CurlFromDraft(opts: {
   const action = opts.api?.action || opts.api?.command || 'Action'
   const version = opts.api?.version || ''
   const lines = [
-    `curl -X ${method} "${url}"`,
-    `  -H "x-acs-action: ${action}"`,
-    ...(version ? [`  -H "x-acs-version: ${version}"`] : []),
+    `curl -X ${method} ${quoteShellSingle(url)}`,
+    `  -H ${quoteShellSingle(`x-acs-action: ${action}`)}`,
+    ...(version ? [`  -H ${quoteShellSingle(`x-acs-version: ${version}`)}`] : []),
     `  -H "x-acs-date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"`,
-    `  -H "Authorization: ACS3-HMAC-SHA256 Credential=<ACCESS_KEY_ID>,SignedHeaders=...,Signature=<redacted>"`,
+    `  -H 'Authorization: ACS3-HMAC-SHA256 Credential=<ACCESS_KEY_ID>,SignedHeaders=...,Signature=<redacted>'`,
   ]
   for (const row of opts.draft.headers || []) {
     if (row.enabled && row.key.trim()) {
-      lines.push(`  -H "${row.key.trim()}: ${row.value}"`)
+      lines.push(`  -H ${quoteShellSingle(`${row.key.trim()}: ${row.value}`)}`)
     }
   }
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && opts.draft.bodyMode !== 'none') {
@@ -713,18 +710,18 @@ export function buildOpenApiCurl(opts: {
     payload: opts.payload,
     httpMethod: method,
   })
-  const lines: string[] = [`curl -X ${method} "${preview.fullUrl}"`]
+  const lines: string[] = [`curl -X ${method} ${quoteShellSingle(preview.fullUrl)}`]
 
   const authType = (opts.authType || 'none').toLowerCase()
   const authCfg = opts.authConfig || {}
   if (authType === 'bearer') {
-    lines.push('  -H "Authorization: Bearer <token>"')
+    lines.push(`  -H 'Authorization: Bearer <token>'`)
   } else if (authType === 'basic') {
-    lines.push('  -H "Authorization: Basic <credentials>"')
+    lines.push(`  -H 'Authorization: Basic <credentials>'`)
   } else if (authType === 'api_key' && String(authCfg.in || 'header').toLowerCase() !== 'query') {
-    lines.push(`  -H "${String(authCfg.name || 'X-API-Key')}: <api_key>"`)
+    lines.push(`  -H ${quoteShellSingle(`${String(authCfg.name || 'X-API-Key')}: <api_key>`)}`)
   } else if (authType === 'headers') {
-    lines.push('  -H "X-Custom-Auth: <vault_headers>"')
+    lines.push(`  -H 'X-Custom-Auth: <vault_headers>'`)
   }
 
   const templateVars = new Set(extractPathTemplateVars(opts.pathTemplate))
@@ -738,7 +735,7 @@ export function buildOpenApiCurl(opts: {
     const loc = explicitLoc || (templateVars.has(key) ? 'path' : BODYLESS_METHODS.has(method) ? 'query' : 'body')
     if (loc === 'header') {
       if (String(val) !== '') {
-        lines.push(`  -H "${key}: ${String(val).replace(/"/g, '\\"')}"`)
+        lines.push(`  -H ${quoteShellSingle(`${key}: ${String(val)}`)}`)
       }
     } else if (loc === 'body') {
       bodyPayload[key] = val
@@ -1686,6 +1683,22 @@ export function createInitialOpenApiDraft(api: ApiMeta): OpenApiRequestDraft {
   }
 }
 
+const SENSITIVE_DRAFT_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-auth-token',
+  'x-access-token',
+  'x-tc-token',
+  'x-amz-security-token',
+  'x-acs-security-token',
+  'x-signature',
+])
+
+const SENSITIVE_DRAFT_PARAM_RE = /(?:^|[_-])(token|secret|password|passwd|apikey|api_key|access_key|private_key|signature|usersig|auth|cookie|credential)(?:$|[_-])/i
+
 /**
  * Strip binary file blobs and ephemeral override secrets before saving tab drafts to localStorage.
  */
@@ -1700,6 +1713,18 @@ export function sanitizeDraftForStorage(
       apiKeyIn: draft.auth.apiKeyIn || 'header',
       apiKeyName: draft.auth.apiKeyName || 'X-API-Key',
     },
+    headers: (draft.headers || []).map((row) =>
+      SENSITIVE_DRAFT_HEADER_NAMES.has((row.key || '').trim().toLowerCase()) ||
+      SENSITIVE_DRAFT_PARAM_RE.test((row.key || '').trim())
+        ? { ...row, value: '' }
+        : row
+    ),
+    cookies: (draft.cookies || []).map((row) => ({ ...row, value: '' })),
+    queryParams: (draft.queryParams || []).map((row) =>
+      SENSITIVE_DRAFT_PARAM_RE.test((row.key || '').trim())
+        ? { ...row, value: '' }
+        : row
+    ),
     bodyBinary: null,
     bodyFormData: (draft.bodyFormData || []).map((row) =>
       row.type === 'file'
@@ -1987,7 +2012,7 @@ export function buildOpenApiCurlFromDraft(opts: {
     api: opts.api,
     service: opts.service,
   })
-  const lines: string[] = [`curl -X ${method} "${preview.fullUrl}"`]
+  const lines: string[] = [`curl -X ${method} ${quoteShellSingle(preview.fullUrl)}`]
 
   // Auth header
   const auth = opts.draft.auth || { mode: 'inherit' as const }

@@ -425,6 +425,15 @@ class WorkbenchStore:
                     "updated_at": now,
                 }
 
+            count_row = conn.execute(
+                """
+                SELECT COUNT(1) AS cnt FROM workbench_variables
+                WHERE issuer = ? AND tenant_id = ?
+                """,
+                (scope.issuer, scope.tenant_id),
+            ).fetchone()
+            if int((count_row["cnt"] if count_row else 0) or 0) >= _MAX_VARIABLES_PER_TENANT:
+                raise ValueError(f"当前租户变量数量已达上限（{_MAX_VARIABLES_PER_TENANT}）")
             new_id = f"var_{uuid.uuid4().hex[:16]}"
             conn.execute(
                 """

@@ -169,9 +169,9 @@ def validate_header_text(label: str, value: str) -> str:
 
 
 def _is_masked_secret(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    return "*" in value or "•" in value or value.startswith("...")
+    from core.protocols.vault import is_masked_secret_placeholder
+
+    return is_masked_secret_placeholder(value)
 
 
 def normalize_auth_payload(
@@ -931,9 +931,22 @@ class OpenApiServiceStore:
                     continue
                 if aid in risk_overrides:
                     override = str(risk_overrides[aid]).lower()
-                    ep["risk_level"] = override
-                    ep["is_destructive"] = override in {"high", "high_risk", "destructive"}
-                    ep["access_level"] = "high_risk" if ep["is_destructive"] else ("read" if str(ep.get("http_method") or "").upper() == "GET" else "write")
+                    if override in {"high", "high_risk", "destructive"}:
+                        ep["risk_level"] = "high"
+                        ep["is_destructive"] = True
+                        ep["access_level"] = "high_risk"
+                    elif override in {"medium", "write"}:
+                        ep["risk_level"] = "medium"
+                        ep["is_destructive"] = False
+                        ep["access_level"] = "write"
+                    elif override in {"low", "read"}:
+                        ep["risk_level"] = "low"
+                        ep["is_destructive"] = False
+                        ep["access_level"] = "read"
+                    else:
+                        ep["risk_level"] = override
+                        ep["is_destructive"] = False
+                        ep["access_level"] = "read" if str(ep.get("http_method") or "").upper() == "GET" else "write"
                 if aid in index_by_id:
                     merged_list[index_by_id[aid]] = ep
                 else:

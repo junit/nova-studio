@@ -56,8 +56,8 @@ def mask_webhook_url(url: str) -> str:
     return f"{parsed.scheme}://{host}{port}{masked_path}{query_part}"
 
 
-def validate_notify_webhook_url(url: str, *, allow_http_for_tests: bool = False) -> str:
-    """Validate IM webhook URL and block internal/SSRF destinations."""
+def _resolve_notify_webhook_target(url: str, *, allow_http_for_tests: bool = False) -> tuple[str, str, int, str]:
+    """Validate IM webhook URL, fail closed on DNS errors, and return pinned IP target."""
     raw = str(url or "").strip()
     if not raw or len(raw) > 2048:
         raise ValueError("Webhook 通知地址不能为空且不能超过 2048 个字符")
@@ -76,6 +76,7 @@ def validate_notify_webhook_url(url: str, *, allow_http_for_tests: bool = False)
         raise ValueError("Webhook 通知地址缺少有效主机名")
     if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError("禁止配置本地或内网保留域名作为 Webhook 通知目标")
+    port = parsed.port or (443 if scheme == "https" else 80)
 
     try:
         literal_ip = ipaddress.ip_address(host)
@@ -83,22 +84,71 @@ def validate_notify_webhook_url(url: str, *, allow_http_for_tests: bool = False)
         literal_ip = None
 
     if literal_ip is not None:
-        if not allow_http_for_tests or is_blocked_public_ip(literal_ip):
+        if not allow_http_for_tests and is_blocked_public_ip(literal_ip):
             raise ValueError("禁止将内网或保留 IP 地址配置为 Webhook 通知目标")
-    elif not allow_http_for_tests:
+        return raw, host, port, str(literal_ip)
+    if allow_http_for_tests:
+        return raw, host, port, host
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("Webhook 目标域名无法安全解析") from exc
+    resolved_ips: list[str] = []
+    for info in infos:
+        addr_raw = str(info[4][0]).split("%", 1)[0]
         try:
-            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-        except OSError:
-            infos = []
-        for info in infos:
-            addr_raw = str(info[4][0]).split("%", 1)[0]
-            try:
-                resolved = ipaddress.ip_address(addr_raw)
-            except ValueError:
-                continue
-            if is_blocked_public_ip(resolved):
-                raise ValueError("Webhook 目标域名解析到受限内网地址，已拒绝配置")
+            resolved = ipaddress.ip_address(addr_raw)
+        except ValueError:
+            continue
+        if is_blocked_public_ip(resolved):
+            raise ValueError("Webhook 目标域名解析到受限内网地址，已拒绝配置")
+        resolved_ips.append(str(resolved))
+    if not resolved_ips:
+        raise ValueError("Webhook 目标域名无法安全解析")
+    return raw, host, port, resolved_ips[0]
+
+
+def validate_notify_webhook_url(url: str, *, allow_http_for_tests: bool = False) -> str:
+    """Validate IM webhook URL and block internal/SSRF destinations."""
+    raw, _host, _port, _pinned_ip = _resolve_notify_webhook_target(
+        url, allow_http_for_tests=allow_http_for_tests
+    )
     return raw
+
+
+class _PinnedWebhookTransport(httpx2.BaseTransport):
+    """Pin DNS resolution to the validated IP while preserving Host and TLS SNI."""
+
+    def __init__(self, *, allow_http_for_tests: bool = False) -> None:
+        self._allow_http_for_tests = allow_http_for_tests
+        self._transport = httpx2.HTTPTransport(trust_env=False, retries=0, http2=False)
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        _raw, host, port, pinned_ip = _resolve_notify_webhook_target(
+            str(request.url), allow_http_for_tests=self._allow_http_for_tests
+        )
+        if self._allow_http_for_tests and pinned_ip == host:
+            return self._transport.handle_request(request)
+        scheme = request.url.scheme.lower()
+        default_port = 443 if scheme == "https" else 80
+        if ":" in host:
+            host_header = f"[{host}]" + (f":{port}" if port != default_port else "")
+        else:
+            host_header = host if port == default_port else f"{host}:{port}"
+        headers = httpx2.Headers(request.headers)
+        headers["Host"] = host_header
+        pinned_req = httpx2.Request(
+            request.method,
+            request.url.copy_with(host=pinned_ip, port=port),
+            headers=headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        return self._transport.handle_request(pinned_req)
+
+    def close(self) -> None:
+        self._transport.close()
 
 
 def build_im_payload(
@@ -219,6 +269,8 @@ def send_im_notification(
     client = http_client or httpx2.Client(
         timeout=httpx2.Timeout(timeout_seconds, connect=5.0),
         follow_redirects=False,
+        trust_env=False,
+        transport=_PinnedWebhookTransport(allow_http_for_tests=allow_http_for_tests),
     )
     try:
         response = client.post(target_url, json=body)

@@ -471,7 +471,11 @@ async def observation_worker(store, vault):
                             if owner:
                                 running.add(job_id)
                                 tasks.start_soon(run, scope, job_id, owner)
-                except (sqlite3.Error, OSError, ValueError):
+                except Exception as exc:
+                    from core.db_backend import is_db_error
+
+                    if not isinstance(exc, (sqlite3.Error, OSError, ValueError)) and not is_db_error(exc):
+                        raise
                     # No raw DB path, credentials or remote bodies in logs.
                     pass
                 await anyio.sleep(1)

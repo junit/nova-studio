@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import ssl
+import stat
 import struct
 import tarfile
 import tempfile
@@ -216,14 +217,30 @@ def archive_size(body, url):
             if actual != entries:
                 raise BuildFailure("wheel ZIP 文件数量不一致")
             with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                total_expanded = 0
                 for item in archive.infolist():
+                    if item.orig_filename != item.filename:
+                        raise BuildFailure("wheel ZIP 文件名包含非法字符")
+                    mode_type = (item.external_attr >> 16) & 0o170000
+                    if mode_type not in {0, stat.S_IFDIR, stat.S_IFREG}:
+                        raise BuildFailure("wheel ZIP 包含不允许的特殊文件类型")
                     member(
                         item.filename,
                         item.file_size,
-                        (item.external_attr >> 16) & 0o170000 == 0o120000,
+                        mode_type == stat.S_IFLNK,
                     )
                     if item.file_size > max(1, item.compress_size) * 500:
                         raise BuildFailure("依赖归档压缩比超出限制")
+                    if not item.is_dir():
+                        read_bytes = 0
+                        with archive.open(item, "r") as stream:
+                            while chunk := stream.read(64 * 1024):
+                                read_bytes += len(chunk)
+                                total_expanded += len(chunk)
+                                if read_bytes > item.file_size or total_expanded > 128 * 1024 * 1024:
+                                    raise BuildFailure("wheel 归档展开大小超出限制")
+                        if read_bytes != item.file_size:
+                            raise BuildFailure("wheel 归档文件大小与目录声明不一致")
         else:
             # TarInfo parses extension headers before yielding a member.
             # Bound expansion AND metadata parsing: a small archive can still
@@ -442,7 +459,9 @@ async def docker_command(args, *, input=None, output=False):
 async def build_package(store, builds, job):
     if not shutil.which("docker"):
         raise BuildFailure("部署未安装 Docker 客户端")
-    instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
+    from .bundles import extension_instance_label
+
+    instance = extension_instance_label(store.path)
     name = "tc-studio-build-" + job["id"][:16] + "-" + job["lease_id"]
     tag = "tc-studio-mcp-build-" + instance[:12] + ":" + job["lease_id"]
     selected, registry = job["profile"], job["spec"]["registry_type"]

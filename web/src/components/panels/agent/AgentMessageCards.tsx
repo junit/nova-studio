@@ -13,7 +13,12 @@ import {
   Info,
 } from 'lucide-react'
 import { MarkdownView } from '@/components/common/MarkdownView'
-import { AgentTopologyViewer, OrchestrationEvent } from '@/components/agent/AgentTopologyViewer'
+import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
+import type { OrchestrationEvent } from '@/components/agent/AgentTopologyViewer'
+
+const AgentTopologyViewer = lazyComponent(() =>
+  import('@/components/agent/AgentTopologyViewer').then((mod) => ({ default: mod.AgentTopologyViewer })),
+)
 
 // ==========================================
 // 1. 结构化输出解析器 (Structured Output Parser)
@@ -502,10 +507,12 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
       {/* 多智能体协同流水拓扑卡片 (当该轮对话存在协同调度时展示) */}
       {hasOrchestrations && (
-        <AgentTopologyViewer
-          mode="inline"
-          orchestrations={run.orchestrations || orchestrations}
-        />
+        <LazyBoundary>
+          <AgentTopologyViewer
+            mode="inline"
+            orchestrations={run.orchestrations || orchestrations}
+          />
+        </LazyBoundary>
       )}
 
       {/* ==================================================== */}

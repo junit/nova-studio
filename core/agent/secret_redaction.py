@@ -89,10 +89,16 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+_RASTER_IMAGE_DATA_URL_RE = re.compile(
+    r"^data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+$",
+    re.IGNORECASE,
+)
+
+
 def redact_structured(value: Any) -> Any:
     """Recursively redact secrets in strings within nested dict/list/tuple structures."""
     if isinstance(value, str):
-        if value.startswith("data:"):
+        if _RASTER_IMAGE_DATA_URL_RE.match(value):
             return value
         return redact_secrets(value)
     if isinstance(value, dict):

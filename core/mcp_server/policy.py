@@ -143,17 +143,27 @@ def load_policy_from_store(
     issuer: str = "",
     tenant_id: str = "",
 ) -> CloudMcpPolicy:
-    """Read persisted MCP policy from SqliteAppSettingsStore with safe default fallback."""
+    """Read persisted MCP policy from SqliteAppSettingsStore, failing closed on errors."""
     try:
         from core.persistence import SqliteAppSettingsStore
 
         store = SqliteAppSettingsStore(db_path) if db_path else SqliteAppSettingsStore()
         row = store.get(MCP_POLICY_SETTINGS_KEY, issuer=issuer, tenant_id=tenant_id)
-        if row and isinstance(row.get("value"), dict):
+        if row is None:
+            return CloudMcpPolicy()
+        if isinstance(row.get("value"), dict):
             return CloudMcpPolicy.model_validate(row["value"])
-    except Exception:
-        pass
-    return CloudMcpPolicy()
+        raise ValueError("MCP policy payload must be a JSON object")
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Failed to load MCP policy for issuer=%r tenant_id=%r; failing closed: %s",
+            issuer,
+            tenant_id,
+            type(exc).__name__,
+        )
+        return CloudMcpPolicy(enabled=False)
 
 
 def save_policy_to_store(

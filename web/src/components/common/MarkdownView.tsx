@@ -15,6 +15,12 @@ import 'highlight.js/styles/atom-one-dark.css'
 import { Copy, Check } from 'lucide-react'
 import { fetchAuthenticatedBlob } from '@/lib/auth'
 import { copyText } from '@/lib/clipboard'
+import {
+  escapeHtml,
+  sanitizeHref,
+  sanitizeImageSrc,
+  sanitizeMarkdownTree,
+} from '@/lib/markdown-sanitize'
 import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
 
 const EChartsViewer = lazyComponent(() =>
@@ -43,32 +49,6 @@ interface MarkdownViewProps {
   passive?: boolean
   /** Skip expensive highlight.js auto-detection while tokens are actively streaming. */
   isStreaming?: boolean
-}
-
-const escapeHtml = (value: unknown): string =>
-  String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-
-const sanitizeHref = (value: unknown): string => {
-  const href = String(value ?? '').trim()
-  if (!href || /^[/\\]{2}/.test(href)) return '#'
-  if (/^(https?:|mailto:)/i.test(href)) return href
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return '#'
-  return href.startsWith('/') || href.startsWith('./') || href.startsWith('../') || href.startsWith('#')
-    ? href
-    : '#'
-}
-const sanitizeImageSrc = (value: unknown): string => {
-  const src = String(value ?? '').trim()
-  if (/^data:/i.test(src)) {
-    const isSafeBase64Image = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/]+={0,2}$/i.test(src)
-    return isSafeBase64Image && src.length <= 10 * 1024 * 1024 ? src : '#'
-  }
-  return sanitizeHref(src)
 }
 
 const packageMarkdown = new Marked({
@@ -233,24 +213,7 @@ const SafeMarkdownHtml: React.FC<{ html: string; className?: string }> = ({ html
     const root = parsed.body.firstElementChild
     if (!root) return
 
-    const blockedTags = new Set(['base', 'embed', 'form', 'iframe', 'link', 'meta', 'object', 'script', 'style'])
-    for (const element of Array.from(root.querySelectorAll('*'))) {
-      if (blockedTags.has(element.tagName.toLowerCase())) {
-        element.remove()
-        continue
-      }
-      for (const attribute of Array.from(element.attributes)) {
-        const name = attribute.name.toLowerCase()
-        if (name.startsWith('on') || name === 'srcdoc' || name === 'style') {
-          element.removeAttribute(attribute.name)
-          continue
-        }
-        if (['action', 'formaction', 'href', 'src', 'xlink:href'].includes(name)) {
-          const safeValue = name === 'src' ? sanitizeImageSrc(attribute.value) : sanitizeHref(attribute.value)
-          element.setAttribute(attribute.name, safeValue)
-        }
-      }
-    }
+    sanitizeMarkdownTree(root)
 
     const fragment = document.createDocumentFragment()
     while (root.firstChild) {
@@ -389,7 +352,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
       return activeParser.parse(preprocessedContent) as string
     } catch (e) {
       console.error('Failed to parse markdown:', e)
-      return passive ? escapeHtml(preprocessedContent) : preprocessedContent
+      return escapeHtml(preprocessedContent)
     }
   }, [preprocessedContent, segments, passive, activeParser])
 

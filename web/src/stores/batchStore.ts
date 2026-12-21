@@ -394,13 +394,26 @@ export const useBatchStore = create<BatchState>((set, get) => ({
           })
           if (statusRes.ok) {
             const statusJson = await statusRes.json()
-            const taskStatus = String(statusJson?.data?.status || statusJson?.status || '').toUpperCase()
+            const taskData = statusJson?.data || statusJson || {}
+            const taskStatus = String(taskData?.status || '').toUpperCase()
             if (SSE_TERMINAL_TASK_STATUSES.has(taskStatus)) {
               terminal = true
-              set({ isRunning: false, isPaused: false })
+              const total = Number(taskData?.total ?? get().progress.total ?? 0)
+              const current = Number(taskData?.current ?? taskData?.current_index ?? get().progress.current ?? 0)
+              const success = Number(taskData?.success ?? taskData?.success_count ?? get().progress.success ?? 0)
+              const failed = Number(taskData?.failed ?? taskData?.failed_count ?? get().progress.failed ?? 0)
+              const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : get().progress.percent
+              const errMsg = taskData?.error_message || taskData?.error || (taskStatus === 'FAILED' ? '任务执行失败' : null)
+              set({
+                isRunning: false,
+                isPaused: false,
+                highRiskConfirmed: false,
+                progress: { current, total, percent, success, failed },
+                errorMessage: errMsg,
+              })
               get().addLog(
                 taskStatus === 'COMPLETED' ? 'INFO' : 'WARN',
-                `任务已同步为终态: ${taskStatus}`
+                `任务已同步为终态: ${taskStatus}${errMsg ? ` (${errMsg})` : ''}`
               )
               stopStream()
               return
@@ -540,7 +553,6 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   stopBatch: async () => {
     const { activeTaskId } = get()
     if (!activeTaskId) return
-    if (!confirm('确定要终止当前批处理任务吗？')) return
     try {
       const response = await fetch(`/api/batch/${activeTaskId}/stop`, { method: 'POST', headers: authHeaders() })
       if (!response.ok) {

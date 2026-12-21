@@ -17,6 +17,7 @@ dependencies = [
     "reportlab>=4.4,<5",
     "Pillow>=10,<13",
     "smolagents[openai]>=1.26,<2",
+    "openai>=3,<4",
     "mcp==2.3.0",
     "cryptography>=46,<51",
     "jsonschema>=4.20,<5",

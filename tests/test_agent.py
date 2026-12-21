@@ -1470,7 +1470,11 @@ def test_fetch_available_models_api():
             {"id": "custom-tuned-v1", "object": "model"}
         ]
     }
-    with patch("requests.get", return_value=mock_resp), patch(
+    mock_http_client = MagicMock()
+    mock_http_client.__enter__.return_value = mock_http_client
+    mock_http_client.__exit__.return_value = False
+    mock_http_client.get.return_value = mock_resp
+    with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=mock_http_client), patch(
         "core.agent.model_url_guard.socket.getaddrinfo",
         return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
     ):
@@ -1487,7 +1491,11 @@ def test_fetch_available_models_api():
         assert "custom-tuned-v1" in data2["models"]
 
     # 3. 模拟远程超时/异常时的优雅降级
-    with patch("requests.get", side_effect=Exception("Connection timed out")), patch(
+    mock_fail_client = MagicMock()
+    mock_fail_client.__enter__.return_value = mock_fail_client
+    mock_fail_client.__exit__.return_value = False
+    mock_fail_client.get.side_effect = Exception("Connection timed out")
+    with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=mock_fail_client), patch(
         "core.agent.model_url_guard.socket.getaddrinfo",
         return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
     ):

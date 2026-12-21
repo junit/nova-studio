@@ -13,7 +13,7 @@ import time
 from typing import Any, Iterator
 import uuid
 
-from core.db_backend import DbIntegrityError, is_integrity_error, is_postgres_url
+from core.db_backend import DbIntegrityError, acquire_tx_lock, is_integrity_error, is_postgres_url
 from core.persistence import database_path, open_database
 from core.runtime_context import AuthScope
 from .quotas import QuotaPolicy, enforce_quotas, initialize_accounting, offending_usage
@@ -412,12 +412,27 @@ class ExtensionStore:
                 connection.execute(f"DELETE FROM {table} WHERE asset_id=?", (asset_id,))
             connection.execute("DELETE FROM extension_oauth_states WHERE asset_id=?", (asset_id,))
             connection.execute("DELETE FROM extension_leases WHERE resource=?", (asset_id,))
-            connection.execute(
-                "UPDATE extension_jobs SET state='cancelled',cancel_requested=1,lease_id=NULL,lease_until=NULL,"
-                "result_json=CASE WHEN operation IN ('validation','mcp-input','mcp-watch','mcp-activity') THEN NULL ELSE result_json END,updated_at=? "
-                ",payload_json=CASE WHEN operation='mcp-input' THEN json_remove(payload_json,'$.prompt_sealed') ELSE payload_json END "
-                "WHERE asset_id=? AND state IN ('queued','running','reconnecting')", (time.time(), asset_id),
-            )
+            active_jobs = connection.execute(
+                "SELECT id,operation,payload_json FROM extension_jobs WHERE asset_id=? AND state IN ('queued','running','reconnecting')",
+                (asset_id,),
+            ).fetchall()
+            now_ts = time.time()
+            for active_job in active_jobs:
+                new_payload = active_job["payload_json"]
+                if active_job["operation"] == "mcp-input":
+                    try:
+                        parsed = json.loads(new_payload or "{}")
+                        if isinstance(parsed, dict) and "prompt_sealed" in parsed:
+                            parsed.pop("prompt_sealed", None)
+                            new_payload = encode(parsed)
+                    except (TypeError, ValueError):
+                        pass
+                connection.execute(
+                    "UPDATE extension_jobs SET state='cancelled',cancel_requested=1,lease_id=NULL,lease_until=NULL,"
+                    "result_json=CASE WHEN operation IN ('validation','mcp-input','mcp-watch','mcp-activity') THEN NULL ELSE result_json END,"
+                    "payload_json=?,updated_at=? WHERE id=? AND state IN ('queued','running','reconnecting')",
+                    (new_payload, now_ts, active_job["id"]),
+                )
             self._audit(connection, scope, asset_id, "delete")
 
     def referenced_blob_digests(self, *, deleted_after: float) -> set[str]:
@@ -581,6 +596,7 @@ class ExtensionStore:
         lease_id = uuid.uuid4().hex
         values = (*scope_values(scope), resource, purpose)
         with self.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_lease", ":".join(values))
             now = time.time()
             row = connection.execute(
                 "SELECT * FROM extension_leases WHERE issuer=? AND tenant_id=? AND owner_subject=? "
@@ -589,12 +605,15 @@ class ExtensionStore:
             if row and row["expires_at"] > now:
                 return None
             generation = int(row["generation"]) + 1 if row else 1
-            connection.execute(
+            changed = connection.execute(
                 "INSERT INTO extension_leases(issuer,tenant_id,owner_subject,resource,purpose,lease_id,generation,expires_at) "
                 "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(issuer,tenant_id,owner_subject,resource,purpose) "
-                "DO UPDATE SET lease_id=excluded.lease_id,generation=excluded.generation,expires_at=excluded.expires_at",
-                (*values, lease_id, generation, now + ttl),
-            )
+                "DO UPDATE SET lease_id=excluded.lease_id,generation=excluded.generation,expires_at=excluded.expires_at "
+                "WHERE extension_leases.expires_at<=?",
+                (*values, lease_id, generation, now + ttl, now),
+            ).rowcount
+            if changed != 1:
+                return None
             return {"lease_id": lease_id, "generation": generation, "expires_at": now + ttl}
 
     def release_lease(self, scope: AuthScope, resource: str, purpose: str, lease_id: str) -> bool:
@@ -1053,7 +1072,7 @@ class ExtensionStore:
                 "a.name AS asset_name,a.deleted AS asset_deleted,"
                 "json_extract(j.payload_json,'$.manifest.name') AS imported_name,"
                 "json_extract(j.payload_json,'$.manifest.source.type') AS source_type,"
-                "(SELECT count(*) FROM json_each(j.payload_json,'$.manifest.files')) AS file_count,"
+                "j.payload_json AS payload_json,"
                 "json_extract(j.result_json,'$.version_id') AS version_id,"
                 "json_extract(j.payload_json,'$.digest') AS digest "
                 "FROM extension_jobs j LEFT JOIN extension_assets a ON a.id=j.asset_id "
@@ -1066,7 +1085,13 @@ class ExtensionStore:
             item = {key: row[key] for key in ("id", "asset_id", "asset_name", "operation", "state", "error_code", "created_at", "updated_at")}
             item["asset_name"] = row["imported_name"] or row["asset_name"]
             item["asset_status"] = "deleted" if row["asset_deleted"] else "available" if row["asset_deleted"] == 0 else "unavailable"
-            item.update({key: row[key] for key in ("source_type", "file_count", "version_id", "digest")})
+            item.update({key: row[key] for key in ("source_type", "version_id", "digest")})
+            try:
+                _payload = json.loads(row["payload_json"] or "{}")
+                _files = ((_payload.get("manifest") or {}).get("files") if isinstance(_payload, dict) else None)
+                item["file_count"] = len(_files) if isinstance(_files, (dict, list)) else 0
+            except (TypeError, ValueError):
+                item["file_count"] = 0
             pending = row["state"] in {"queued", "running"} and not row["cancel_requested"]
             item["can_resume"] = bool(pending and row["operation"] == "import" and row["asset_deleted"] == 0
                                       and (row["state"] == "queued" or (row["lease_until"] or 0) <= now))
@@ -1105,23 +1130,38 @@ class ExtensionStore:
                 ("extension_jobs", "j:", "e.operation AS action,e.state,e.error_code,e.lease_until,json_extract(e.payload_json,'$.expires_at') AS expires_at",
                  "coalesce(a.kind,CASE WHEN e.operation='validation' THEN 'skill_package' WHEN e.operation LIKE 'mcp-%' THEN 'mcp' END)"),
             ):
-                key = "'a:'||printf('%020d',e.id)" if prefix == "a:" else "'j:'||e.id"
                 asset_name = "coalesce(e.asset_name,a.name)" if prefix == "a:" else "a.name"
                 params = [*identity]
                 after = ""
                 if timestamp is not None:
-                    after = f" AND (e.created_at<? OR (e.created_at=? AND {key}<?))"
-                    params.extend((timestamp, timestamp, record_id))
+                    if prefix == "a:":
+                        if record_id.startswith("a:"):
+                            after = " AND (e.created_at<? OR (e.created_at=? AND e.id<?))"
+                            params.extend((timestamp, timestamp, int(record_id[2:])))
+                        else:
+                            after = " AND e.created_at<=?"
+                            params.append(timestamp)
+                    else:
+                        if record_id.startswith("j:"):
+                            after = " AND (e.created_at<? OR (e.created_at=? AND e.id<?))"
+                            params.extend((timestamp, timestamp, record_id[2:]))
+                        else:
+                            after = " AND e.created_at<?"
+                            params.append(timestamp)
                 if family:
                     after += f" AND {kind} IN (?,?)"
                     params.extend((family, "source" if family == "skill_package" else "stdio_template"))
-                rows.extend(dict(row) for row in connection.execute(
-                    f"SELECT {key} AS id,e.asset_id,{asset_name} AS asset_name,{kind} AS asset_kind,a.deleted AS asset_deleted,"
+                for row in connection.execute(
+                    f"SELECT e.id AS raw_id,e.asset_id,{asset_name} AS asset_name,{kind} AS asset_kind,a.deleted AS asset_deleted,"
                     f"e.created_at,{fields} FROM {table} e LEFT JOIN extension_assets a ON a.id=e.asset_id "
                     "AND a.issuer=e.issuer AND a.tenant_id=e.tenant_id AND (a.owner_subject=e.owner_subject OR a.visibility='shared') "
                     "WHERE e.issuer=? AND e.tenant_id=? AND e.owner_subject=?" + after +
                     " ORDER BY e.created_at DESC,e.id DESC LIMIT ?", (*params, limit + 1),
-                ))
+                ):
+                    item = dict(row)
+                    raw_id = item.pop("raw_id")
+                    item["id"] = f"a:{int(raw_id):020d}" if prefix == "a:" else f"j:{raw_id}"
+                    rows.append(item)
         rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
         now, records = time.time(), []
         for row in rows[:limit]:
@@ -1205,16 +1245,26 @@ class ExtensionStore:
 
     def cancel_job(self, scope: AuthScope, job_id: str) -> None:
         with self.connection(write=True) as connection:
-            if not connection.execute(
-                "SELECT 1 FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=?",
+            job_row = connection.execute(
+                "SELECT operation,payload_json FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=?",
                 (job_id, *scope_values(scope)),
-            ).fetchone():
+            ).fetchone()
+            if not job_row:
                 raise ExtensionNotFound("扩展任务不存在")
+            new_payload = job_row["payload_json"]
+            if job_row["operation"] == "mcp-input":
+                try:
+                    parsed = json.loads(new_payload or "{}")
+                    if isinstance(parsed, dict) and "prompt_sealed" in parsed:
+                        parsed.pop("prompt_sealed", None)
+                        new_payload = encode(parsed)
+                except (TypeError, ValueError):
+                    pass
             connection.execute(
                 "UPDATE extension_jobs SET cancel_requested=1,state=CASE WHEN state IN ('queued','running','reconnecting') THEN 'cancelled' ELSE state END,"
                 "result_json=CASE WHEN operation IN ('validation','mcp-input') AND state IN ('queued','running') THEN NULL "
-                "WHEN operation IN ('mcp-watch','mcp-activity') AND json_extract(result_json,'$.reservation') IS NOT NULL THEN NULL ELSE result_json END,updated_at=? "
-                ",payload_json=CASE WHEN operation='mcp-input' THEN json_remove(payload_json,'$.prompt_sealed') ELSE payload_json END "
+                "WHEN operation IN ('mcp-watch','mcp-activity') AND json_extract(result_json,'$.reservation') IS NOT NULL THEN NULL ELSE result_json END,"
+                "payload_json=?,updated_at=? "
                 "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND state IN ('queued','running','reconnecting')",
-                (time.time(), job_id, *scope_values(scope)),
+                (new_payload, time.time(), job_id, *scope_values(scope)),
             )

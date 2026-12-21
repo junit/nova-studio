@@ -357,6 +357,8 @@ class BaseTimApi:
                 meta["response_specs"] = list(getattr(self, "response_specs") or [])
             if getattr(self, "security_requirements", None):
                 meta["security_requirements"] = list(getattr(self, "security_requirements") or [])
+            if getattr(self, "rpc_profile", None):
+                meta["rpc_profile"] = dict(getattr(self, "rpc_profile") or {})
         elif getattr(self, "protocol", ""):
             meta["protocol"] = getattr(self, "protocol", "")
             if getattr(self, "style", ""):

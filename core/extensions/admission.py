@@ -12,6 +12,7 @@ import math
 import time
 import uuid
 
+from core.db_backend import acquire_tx_lock
 from core.runtime_context import AuthScope
 from .config import McpConfig
 from .store import ExtensionConflict, ExtensionPermissionError, ExtensionStore, scope_values
@@ -176,6 +177,7 @@ class McpAdmission:
             return ticket.generation
         identity = scope_values(scope)
         with self.store.connection(write=True) as sql:
+            acquire_tx_lock(sql, "extension_mcp_admission", f"{identity[0]}:{identity[1]}:{identity[2]}:{asset['id']}")
             now = time.time()
             self._current(sql, scope, asset)
             row = sql.execute(
@@ -201,17 +203,20 @@ class McpAdmission:
                     raise McpBusy("queue_timeout")
                 return None
             generation = self._grant_health(sql, scope, asset, ticket, health, now)
-            sql.execute(
+            changed = sql.execute(
                 "UPDATE extension_leases SET purpose='mcp-call',generation=?,expires_at=? "
-                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND resource=? AND purpose='mcp-wait' AND lease_id=?",
+                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND resource=? AND purpose='mcp-wait' AND lease_id=? AND expires_at>?",
                 (
                     generation,
                     now + min(ACTIVE_TTL, ticket.duration),
                     *identity,
                     ticket.resource,
                     ticket.token,
+                    now,
                 ),
-            )
+            ).rowcount
+            if changed != 1:
+                raise McpBusy("queue_timeout")
         # Publish local ownership only after the transaction has committed.
         ticket.generation = generation
         ticket.active_until = now + ticket.duration
@@ -247,6 +252,7 @@ class McpAdmission:
         if current["version"] != asset["version"] or current["credential_version"] != asset["credential_version"] + 1:
             raise ExtensionConflict("MCP 授权刷新版本已失效")
         with self.store.connection(write=True) as sql:
+            acquire_tx_lock(sql, "extension_mcp_admission", f"{identity[0]}:{identity[1]}:{identity[2]}:{asset['id']}")
             now = time.time()
             self._current(sql, scope, current)
             for resource, purpose, token in ((ticket.resource, "mcp-call", ticket.token), (asset["id"], "oauth", oauth_lease)):
@@ -266,6 +272,7 @@ class McpAdmission:
     def finish(self, scope, asset, config, ticket, generation, *, outcome=None, retry_after=0):
         identity = scope_values(scope)
         with self.store.connection(write=True) as sql:
+            acquire_tx_lock(sql, "extension_mcp_admission", f"{identity[0]}:{identity[1]}:{identity[2]}:{asset['id']}")
             now = time.time()
             lease = sql.execute(
                 "SELECT purpose,expires_at FROM extension_leases WHERE issuer=? AND tenant_id=? AND owner_subject=? "

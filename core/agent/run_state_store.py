@@ -242,17 +242,16 @@ class AgentRunStateStore:
                 conn.execute(
                     """
                     UPDATE agent_runs
-                    SET last_seq = CASE WHEN last_seq < ? THEN ? ELSE last_seq END,
+                    SET last_seq = ?,
                         snapshot_json = ?,
                         status = COALESCE(?, status),
                         stream_status = COALESCE(?, stream_status),
                         current_step = COALESCE(?, current_step),
                         heartbeat_at = ?,
                         updated_at = ?
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND status = 'running' AND last_seq < ?
                     """,
                     (
-                        int(seq),
                         int(seq),
                         json.dumps(snapshot, ensure_ascii=False),
                         status,
@@ -261,22 +260,22 @@ class AgentRunStateStore:
                         now,
                         now,
                         run_id,
+                        int(seq),
                     ),
                 )
             else:
                 conn.execute(
                     """
                     UPDATE agent_runs
-                    SET last_seq = CASE WHEN last_seq < ? THEN ? ELSE last_seq END,
+                    SET last_seq = ?,
                         status = COALESCE(?, status),
                         stream_status = COALESCE(?, stream_status),
                         current_step = COALESCE(?, current_step),
                         heartbeat_at = ?,
                         updated_at = ?
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND status = 'running' AND last_seq < ?
                     """,
                     (
-                        int(seq),
                         int(seq),
                         status,
                         stream_status,
@@ -284,6 +283,7 @@ class AgentRunStateStore:
                         now,
                         now,
                         run_id,
+                        int(seq),
                     ),
                 )
             self._commit(conn)

@@ -2,6 +2,8 @@
 
 import ast
 import importlib
+import multiprocessing
+import os
 from typing import Any
 from types import (
     AsyncGeneratorType,
@@ -61,6 +63,8 @@ BLOCKED_INTROSPECTION_ATTRIBUTES = frozenset({
     "tb_frame", "tb_next",
     "f_back", "f_builtins", "f_code", "f_globals", "f_locals", "f_trace",
     "co_consts", "func_globals", "func_code", "im_func", "im_self", "im_class",
+    # C-level str.format/format_map traverse arbitrary attributes past AST guards.
+    "format", "format_map",
 })
 
 _BLOCKED_INTROSPECTION_TYPES = (
@@ -260,6 +264,22 @@ def _patch_local_python_executor() -> None:
 
     lpe.evaluate_try = _safe_evaluate_try
     lpe._tim_control_flow_patched = True
+
+
+def scrub_worker_environment() -> None:
+    """Remove host secrets and control-plane config variables from sandbox workers."""
+    if multiprocessing.current_process().name == "MainProcess":
+        return
+    sensitive_tokens = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH", "DATABASE_URL", "DSN")
+    for key in list(os.environ.keys()):
+        upper = key.upper()
+        if (
+            upper.startswith("TC_STUDIO_")
+            or upper.startswith("TIM_")
+            or upper.startswith("OIDC_")
+            or any(token in upper for token in sensitive_tokens)
+        ):
+            os.environ.pop(key, None)
 
 
 def reject_blocked_introspection(code: str) -> None:

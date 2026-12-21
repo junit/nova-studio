@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import time
 import uuid
 
+from core.db_backend import acquire_tx_lock
 from .store import ExtensionConflict, scope_values
 
 
@@ -17,6 +18,7 @@ def work_slot(store, scope, purpose: str, *, ttl: int, global_limit: int = 4, pe
     target = owner if resource is None else resource
     values = scope_values(scope)
     with store.connection(write=True) as connection:
+        acquire_tx_lock(connection, "extension_work_slot", purpose)
         now = time.time()
         connection.execute("DELETE FROM extension_leases WHERE purpose=? AND expires_at<=?", (purpose, now))
         if resource is not None and connection.execute(

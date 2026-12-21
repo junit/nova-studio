@@ -256,8 +256,8 @@ test('buildOpenApiCurl omits -d for GET and escapes single quotes for POST body'
     httpMethod: 'GET',
     authType: 'bearer',
   })
-  assert.ok(getCurl.includes('curl -X GET "http://localhost:9000/pet/42?expand=owner"'))
-  assert.ok(getCurl.includes('-H "Authorization: Bearer <token>"'))
+  assert.ok(getCurl.includes(`curl -X GET 'http://localhost:9000/pet/42?expand=owner'`))
+  assert.ok(getCurl.includes(`-H 'Authorization: Bearer <token>'`))
   assert.equal(getCurl.includes(' -d '), false)
 
   const postCurl = buildOpenApiCurl({
@@ -267,7 +267,7 @@ test('buildOpenApiCurl omits -d for GET and escapes single quotes for POST body'
     payload: { name: "Bob's Pet", 'X-Trace': 'tr-1' },
     httpMethod: 'POST',
   })
-  assert.ok(postCurl.includes('-H "X-Trace: tr-1"'))
+  assert.ok(postCurl.includes(`-H 'X-Trace: tr-1'`))
   assert.ok(postCurl.includes(`-d '{\n  "name": "Bob'\\''s Pet"\n}'`))
 
   const deleteWithBodyCurl = buildOpenApiCurl({
@@ -277,7 +277,7 @@ test('buildOpenApiCurl omits -d for GET and escapes single quotes for POST body'
     payload: { ids: [1, 2] },
     httpMethod: 'DELETE',
   })
-  assert.ok(deleteWithBodyCurl.includes('curl -X DELETE "https://api.example.com/pets"'))
+  assert.ok(deleteWithBodyCurl.includes(`curl -X DELETE 'https://api.example.com/pets'`))
   assert.ok(deleteWithBodyCurl.includes('-H "Content-Type: application/json; charset=utf-8"'))
   assert.ok(deleteWithBodyCurl.includes('"ids": [\n    1,\n    2\n  ]'))
 })

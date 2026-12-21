@@ -46,8 +46,48 @@ _BEGIN_VARIANT_RE = re.compile(r"^\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE|DEFERRED)\s*
 _INSERT_OR_IGNORE_HEAD_RE = re.compile(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
 
 
-class DbIntegrityError(Exception):
+class DbError(Exception):
+    """Base cross-backend database exception."""
+
+
+class DbOperationalError(DbError):
+    """Cross-backend transient/connection/lock operational error."""
+
+
+class DbIntegrityError(DbError):
     """Cross-backend unique/foreign-key/check constraint violation."""
+
+
+def is_db_error(exc: BaseException) -> bool:
+    if isinstance(exc, (sqlite3.Error, DbError)):
+        return True
+    cls = type(exc)
+    return cls.__module__.startswith("psycopg") and "Error" in cls.__name__
+
+
+def is_operational_error(exc: BaseException) -> bool:
+    if isinstance(exc, (sqlite3.OperationalError, DbOperationalError)):
+        return True
+    cls = type(exc)
+    return cls.__module__.startswith("psycopg") and (
+        "Operational" in cls.__name__ or "Interface" in cls.__name__ or "PoolTimeout" in cls.__name__
+    )
+
+
+def is_postgres_connection(conn: Any) -> bool:
+    return isinstance(conn, PostgresConnection)
+
+
+def acquire_tx_lock(conn: Any, namespace: str, key: str = "") -> None:
+    """Acquire a transaction-scoped advisory lock on PostgreSQL (no-op on SQLite BEGIN IMMEDIATE)."""
+    if not is_postgres_connection(conn):
+        return
+    import hashlib
+    import struct
+
+    digest = hashlib.blake2b(f"{namespace}:{key}".encode("utf-8"), digest_size=8).digest()
+    lock_id = struct.unpack(">q", digest)[0]
+    conn.execute("SELECT pg_advisory_xact_lock(?)", (lock_id,))
 
 
 def is_postgres_url(target: str | None) -> bool:
@@ -250,6 +290,13 @@ def _rewrite_code_fragment(code: str, *, escape_percent: bool, translate_ddl: bo
         code = re.sub(r"\bAUTOINCREMENT\b", "", code, flags=re.IGNORECASE)
         code = re.sub(r"\bBLOB\b", "BYTEA", code, flags=re.IGNORECASE)
         code = re.sub(r"\bREAL\b", "DOUBLE PRECISION", code, flags=re.IGNORECASE)
+    else:
+        code = re.sub(
+            r"\bAS\s+REAL\b",
+            "AS DOUBLE PRECISION",
+            code,
+            flags=re.IGNORECASE,
+        )
     if escape_percent:
         code = code.replace("%", "%%")
     code = code.replace("?", "%s")
@@ -431,9 +478,38 @@ class PostgresConnection:
             return int(status) in {2, 3}
         return False
 
-    def execute(self, sql: str, params: Sequence[Any] | None = None) -> Any:
+    def execute(self, sql: str, params: Sequence[Any] | dict[str, Any] | None = None) -> Any:
         has_params = params is not None
-        translated = translate_sqlite_sql_to_postgres(sql, escape_percent=has_params)
+        if isinstance(params, dict):
+            # Rewrite SQLite :named placeholders into positional %s placeholders safely.
+            ordered_vals: list[Any] = []
+            named_re = re.compile(r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)")
+            rebuilt_tokens: list[str] = []
+            raw_translated = translate_sqlite_sql_to_postgres(sql, escape_percent=True)
+            for kind, text in _scan_sql_tokens(raw_translated):
+                if kind == "code":
+                    def _sub(m: re.Match[str]) -> str:
+                        ordered_vals.append(params[m.group(1)])
+                        return "%s"
+
+                    rebuilt_tokens.append(named_re.sub(_sub, text))
+                else:
+                    rebuilt_tokens.append(text)
+            translated = "".join(rebuilt_tokens)
+            pg_params_tuple: tuple[Any, ...] | None = tuple(
+                bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else v
+                for v in ordered_vals
+            )
+        else:
+            translated = translate_sqlite_sql_to_postgres(sql, escape_percent=has_params)
+            pg_params_tuple = (
+                tuple(
+                    bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else v
+                    for v in params
+                )
+                if has_params and params is not None
+                else None
+            )
         if not translated:
             return _NoOpCursor()
 
@@ -446,18 +522,18 @@ class PostgresConnection:
             return _NoOpCursor()
 
         try:
-            if has_params:
-                pg_params = tuple(
-                    bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else v
-                    for v in params
-                )
-                cur = self._conn.execute(translated, pg_params)
+            if pg_params_tuple is not None:
+                cur = self._conn.execute(translated, pg_params_tuple)
             else:
                 cur = self._conn.execute(translated)
             return PostgresCursor(cur)
         except Exception as exc:
             if is_integrity_error(exc):
                 raise DbIntegrityError(str(exc)) from exc
+            if is_operational_error(exc):
+                raise DbOperationalError(str(exc)) from exc
+            if is_db_error(exc):
+                raise DbError(str(exc)) from exc
             raise
 
     def executemany(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> None:
@@ -474,6 +550,10 @@ class PostgresConnection:
         except Exception as exc:
             if is_integrity_error(exc):
                 raise DbIntegrityError(str(exc)) from exc
+            if is_operational_error(exc):
+                raise DbOperationalError(str(exc)) from exc
+            if is_db_error(exc):
+                raise DbError(str(exc)) from exc
             raise
 
     def executescript(self, script: str) -> None:

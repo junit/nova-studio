@@ -40,9 +40,15 @@ def command_catalog(manager, bot_id: str) -> list[dict[str, Any]]:
     scope = runtime_auth_scope.get()
     service = ExtensionService.for_manager(manager)
     commands = []
-    for asset in service.store.list_bindings(scope, bot_id):
-        if not asset["enabled"]:
+    seen_assets = set()
+    candidate_assets = list(service.store.list_bindings(scope, bot_id))
+    for tpl in service.store.list_bot_templates(scope, bot_id):
+        if tpl.get("kind") == "skill_package":
+            candidate_assets.append(tpl)
+    for asset in candidate_assets:
+        if asset["id"] in seen_assets or not asset["enabled"]:
             continue
+        seen_assets.add(asset["id"])
         if asset["kind"] == "skill_package" and policy.enabled("skill_packages", "agent"):
             try:
                 install = service.store.get_install(scope, asset["id"])

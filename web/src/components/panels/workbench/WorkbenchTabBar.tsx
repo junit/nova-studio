@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState, useEffect } from 'react'
+import { safeHttpUrl } from '@/lib/safe-url'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   ChevronDown,
@@ -448,13 +449,13 @@ export const WorkbenchTabBar: React.FC<WorkbenchTabBarProps> = ({
             >
               <span>关闭全部标签页</span>
             </button>
-            {contextMenu.tab.api.doc_url && (
+            {safeHttpUrl(contextMenu.tab.api.doc_url) && (
               <button
                 type="button"
                 onClick={() => {
-                  const docUrl = contextMenu.tab!.api.doc_url
-                  if (/^https?:\/\//i.test(docUrl)) {
-                    window.open(docUrl, '_blank', 'noopener,noreferrer')
+                  const safeDocUrl = safeHttpUrl(contextMenu.tab!.api.doc_url)
+                  if (safeDocUrl) {
+                    window.open(safeDocUrl, '_blank', 'noopener,noreferrer')
                   }
                   setContextMenu((prev) => ({ ...prev, visible: false }))
                 }}

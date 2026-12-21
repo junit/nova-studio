@@ -1125,12 +1125,14 @@ class AgentRunManager:
         if pending.get("durable") or pending.get("durable_supported"):
             from .durable_approvals import SqliteDurableApprovalStore
 
-            SqliteDurableApprovalStore(store.db_path).mark_inline_resolved(
+            resolved_inline = SqliteDurableApprovalStore(store.db_path).mark_inline_resolved(
                 approval_id,
                 decision=normalized,
                 decided_by=str(row["user_id"] or ""),
                 run_id=row["run_id"],
             )
+            if not resolved_inline:
+                return False
         store.enqueue_command(
             run_id=row["run_id"],
             bot_id=bot_id,

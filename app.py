@@ -36,10 +36,12 @@ from apis.protocol_routes import router as protocol_router
 from apis.unified_config_routes import router as unified_config_router
 from apis.workbench_routes import router as workbench_router
 from core.cloud_policy import redact_cloud_preview
-from core.mcp_server.policy import load_policy
+from core.db_backend import DbError, close_postgres_pools
+from core.extensions.bundles import resolve_extension_blob_root
+from core.mcp_server.policy import MCP_POLICY_SETTINGS_KEY, load_policy
 from core.mcp_server.server import build_mcp_server
 from core.protocols import ExecutionContext, protocol_id_for_api
-from core.runtime_context import runtime_auth_scope
+from core.runtime_context import runtime_auth_scope, runtime_is_operator
 from core.auth import (
     AuthenticationMiddleware,
     CurrentUser,
@@ -68,6 +70,8 @@ from core.agent.risk import (
     matching_confirmation_paths,
 )
 from core.task_runner import (
+    BatchCapacityError,
+    BatchValidationError,
     IdempotencyConflict,
     InvalidIdempotencyKey,
     MAX_EVENTS_PER_TASK,
@@ -81,7 +85,7 @@ from core.task_runner import (
     task_results_path,
     task_runner,
 )
-from core.persistence import SqliteAuditStore
+from core.persistence import SqliteAppSettingsStore, SqliteAuditStore
 from core.namespace import get_env, set_default_env
 from core.runtime_paths import official_tree_read_paths
 from core.sync_task_manager import sync_task_manager
@@ -131,6 +135,39 @@ class _MountedMcpEntry:
         )
         self._stop_event: asyncio.Event | None = None
         self._runner_task: asyncio.Task[None] | None = None
+        self._in_flight: int = 0
+        self._closing: bool = False
+        self._closed: bool = False
+        self._policy_version: int = -1
+        self._state_lock = threading.Lock()
+
+    def begin_request(self) -> None:
+        with self._state_lock:
+            self._in_flight += 1
+
+    async def end_request(self) -> None:
+        should_close = False
+        with self._state_lock:
+            if self._in_flight > 0:
+                self._in_flight -= 1
+            if self._closing and self._in_flight == 0 and not self._closed:
+                should_close = True
+        if should_close:
+            await self.aclose()
+
+    def sync_if_stale(self, current_version: int) -> None:
+        if current_version != self._policy_version:
+            self.sync()
+            self._policy_version = current_version
+
+    async def request_close(self) -> None:
+        should_close = False
+        with self._state_lock:
+            self._closing = True
+            if self._in_flight == 0 and not self._closed:
+                should_close = True
+        if should_close:
+            await self.aclose()
 
     async def start(self) -> None:
         """Start the Starlette lifespan inside a dedicated task so enter/exit share one task."""
@@ -155,6 +192,10 @@ class _MountedMcpEntry:
             raise start_error[0]
 
     async def aclose(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
         if self._stop_event is not None:
             self._stop_event.set()
         if self._runner_task is not None:
@@ -201,9 +242,9 @@ class _MountedMcpPool:
                     existing = entry
 
             if duplicate is not None:
-                await duplicate.aclose()
+                await duplicate.request_close()
             if evicted is not None:
-                await evicted.aclose()
+                await evicted.request_close()
             return existing
 
     def refresh_scope(self, issuer: str = "", tenant_id: str = "") -> None:
@@ -212,6 +253,7 @@ class _MountedMcpPool:
             entry = self._entries.get(key)
         if entry is not None:
             entry.sync()
+            entry._policy_version = -1
 
     async def aclose(self) -> None:
         with self._entries_lock:
@@ -224,14 +266,44 @@ class _MountedMcpPool:
 _mounted_mcp_pool = _MountedMcpPool()
 
 
+def _read_mcp_policy_version(issuer: str, tenant_id: str) -> int:
+    try:
+        row = SqliteAppSettingsStore().get(
+            MCP_POLICY_SETTINGS_KEY,
+            issuer=issuer,
+            tenant_id=tenant_id,
+        )
+        return int(row.get("version") or 0) if isinstance(row, dict) else 0
+    except Exception:
+        return -1
+
+
 async def _mounted_mcp_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    if not runtime_is_operator.get():
+        response = JSONResponse(
+            status_code=403,
+            content={"detail": "需要操作员权限访问 MCP 网关"},
+        )
+        await response(scope, receive, send)
+        return
     auth_scope = runtime_auth_scope.get()
     entry = await _mounted_mcp_pool.get_or_create(
         auth_scope.issuer, auth_scope.tenant_id
     )
-    if scope.get("type") == "http" and scope.get("path", "") == "":
-        scope = {**scope, "path": "/"}
-    await entry.http_app(scope, receive, send)
+    entry.begin_request()
+    try:
+        version = await run_in_threadpool(
+            _read_mcp_policy_version,
+            auth_scope.issuer,
+            auth_scope.tenant_id,
+        )
+        if version >= 0:
+            await run_in_threadpool(entry.sync_if_stale, version)
+        if scope.get("type") == "http" and scope.get("path", "") == "":
+            scope = {**scope, "path": "/"}
+        await entry.http_app(scope, receive, send)
+    finally:
+        await entry.end_request()
 
 
 set_mcp_policy_refresh_hook(_mounted_mcp_pool.refresh_scope)
@@ -280,6 +352,7 @@ async def lifespan(_app: FastAPI):
     )
 
     async with AsyncExitStack() as stack:
+        stack.callback(close_postgres_pools)
         stack.callback(close_all_notification_hubs)
         stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())
         await _mounted_mcp_pool.get_or_create("", "")
@@ -288,6 +361,15 @@ async def lifespan(_app: FastAPI):
         gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
         observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
         automation_scheduler_enabled = os.getenv("TC_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
+
+        async def _daily_retention_worker(db_path: str) -> None:
+            while True:
+                await anyio.sleep(24 * 3600)
+                try:
+                    await run_in_threadpool(cleanup_retention_records, db_path)
+                except Exception as exc:
+                    print(f"[WARN] Daily retention cleanup failed: {exc}")
+
         if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled:
             from core.agent.automations import automation_scheduler_worker
             from core.extensions.bundles import BundleStore
@@ -302,12 +384,17 @@ async def lifespan(_app: FastAPI):
             except SecretConfigurationError:
                 vault = None
             async with anyio.create_task_group() as tasks:
+                tasks.start_soon(_daily_retention_worker, bot_manager.metadata_store.path)
                 if automation_scheduler_enabled:
                     tasks.start_soon(automation_scheduler_worker, bot_manager.metadata_store.path)
                 if observation_enabled:
                     tasks.start_soon(observation_worker, store, vault)
                 if gc_enabled:
-                    tasks.start_soon(blob_janitor, store, BundleStore(Path(store.path).parent / "extension-blobs"))
+                    tasks.start_soon(
+                        blob_janitor,
+                        store,
+                        BundleStore(resolve_extension_blob_root(store.path), db_path=store.path),
+                    )
                 if docker_enabled:
                     tasks.start_soon(container_janitor, store)
                     from core.extensions.build_specs import available as builds_available
@@ -321,7 +408,12 @@ async def lifespan(_app: FastAPI):
                 finally:
                     tasks.cancel_scope.cancel()
         else:
-            yield
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(_daily_retention_worker, bot_manager.metadata_store.path)
+                try:
+                    yield
+                finally:
+                    tasks.cancel_scope.cancel()
 
 
 app = FastAPI(title="TC Studio (Nova) - Tencent Cloud Multi-Service Architecture Studio", version="2.0.0", lifespan=lifespan)
@@ -771,20 +863,17 @@ def _execute_single_api_invoke(
                 detail="高危接口需要显式二次确认：confirm_high_risk=true 且 approved_high_risk_paths 包含该接口的 canonical ID 或 command",
             )
 
+    credentials_redacted = (not user.is_admin) or proto_id in {"openapi_http", "custom_http_rpc"}
     try:
         effective_request_options = req.request_options if use_request_options else None
-        preview_data = (
-            client.generate_preview(
-                api_meta,
-                payload,
-                request_options=effective_request_options,
-            )
-            if effective_request_options is not None
-            else client.generate_preview(api_meta, payload)
+        preview_data = client.generate_preview(
+            api_meta,
+            payload,
+            request_options=effective_request_options,
+            redact_secrets=credentials_redacted,
         )
     except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=400, detail=f"接口配置或端点不合法: {exc}") from exc
-    credentials_redacted = not user.is_admin
     if credentials_redacted:
         preview_data = _redact_preview_credentials(preview_data)
 
@@ -1591,6 +1680,24 @@ def create_batch_task(
             metadata={"api_id": req.api_id, "reason": "invalid_idempotency_key"},
         )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except BatchValidationError as exc:
+        _write_audit(
+            user,
+            action="batch.create",
+            resource_type="batch_task",
+            outcome="REJECTED",
+            metadata={"api_id": req.api_id, "reason": str(exc)[:256]},
+        )
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except BatchCapacityError as exc:
+        _write_audit(
+            user,
+            action="batch.create",
+            resource_type="batch_task",
+            outcome="REJECTED",
+            metadata={"api_id": req.api_id, "reason": str(exc)[:256]},
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         _write_audit(
             user,
@@ -1600,7 +1707,7 @@ def create_batch_task(
             metadata={"api_id": req.api_id, "reason": str(exc)[:256]},
         )
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, DbError, OSError) as exc:
         _write_audit(
             user,
             action="batch.create",
@@ -1614,7 +1721,7 @@ def create_batch_task(
         )
         raise HTTPException(
             status_code=503,
-            detail="本地任务持久化暂不可用，请检查 SQLite 权限、磁盘空间和本地文件系统",
+            detail="本地任务持久化暂不可用，请检查数据库状态、权限、磁盘空间和文件系统",
         ) from exc
     _write_audit(
         user,

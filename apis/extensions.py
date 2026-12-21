@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.auth import CurrentUser, current_user, require_admin, require_operator
+from core.db_backend import DbError, DbIntegrityError
 from core.agent.bot_manager import bot_manager
 from core.extensions.bundles import MAX_ARCHIVE, MAX_EXPANDED, MAX_MEMBER, MAX_MEMBERS
 from core.extensions.admission import McpBusy
@@ -116,9 +117,9 @@ def errors():
                             headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"}) from None
     except ExtensionConflict as exc:
         raise HTTPException(409, detail=str(exc)) from None
-    except sqlite3.IntegrityError:
+    except (sqlite3.IntegrityError, DbIntegrityError):
         raise HTTPException(409, detail="扩展或安装状态已变更，或存在同名资源；请重新载入") from None
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, DbError):
         raise HTTPException(503, detail="扩展存储暂不可用，请稍后重试") from None
     except OSError:
         raise HTTPException(503, detail="扩展文件存储暂不可用，请稍后重试") from None
@@ -443,7 +444,12 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
             if set(payload.values) <= metadata.keys():
                 if not extensions.vault:
                     raise SecretConfigurationError("请配置 TC_STUDIO_EXTENSION_MASTER_KEY 后管理个人凭据")
-                updated = extensions.vault.put(user.auth_scope, asset_id, payload.values, expected_version=payload.expected_version)
+                values = dict(payload.values)
+                asset = extensions.store.get_asset(user.auth_scope, asset_id)
+                if asset.get("kind") == "mcp" and (asset.get("config") or {}).get("auth_type") in OAUTH_TYPES:
+                    # Erasing bootstrap credentials must also clear cached OAuth tokens.
+                    values.update({"oauth.tokens": None, "oauth.client": None, "oauth.discovery": None})
+                updated = extensions.vault.put(user.auth_scope, asset_id, values, expected_version=payload.expected_version)
                 return extensions.public_asset(user.auth_scope, updated)
         asset, config = extensions.mcp.asset(user.auth_scope, asset_id)
         allowed = ({"token"} if config.auth_type == "bearer" else {"api_key"} if config.auth_type == "api-key"

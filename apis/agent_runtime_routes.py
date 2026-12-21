@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-import requests
+import httpx2
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
@@ -323,14 +323,20 @@ def test_llm_connection(_user=Depends(require_admin)):
     except Exception as exc:
         return {"success": False, "error": f"连接失败: {exc}"}
     finally:
-        if model is not None and getattr(model, "_owns_client", False):
-            client = getattr(model, "client", None)
-            close_fn = getattr(client, "close", None)
-            if callable(close_fn):
+        if model is not None:
+            if hasattr(model, "fallback_specs") and callable(getattr(model, "close", None)):
                 try:
-                    close_fn()
+                    model.close()
                 except Exception:
                     pass
+            elif getattr(model, "_owns_client", False):
+                client = getattr(model, "client", None)
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
 
 def _validate_model_base_url(base_url: str) -> str:
@@ -444,38 +450,34 @@ def fetch_available_models(
     found_models = []
     last_error = None
 
-    for url in candidates:
-        try:
-            response = requests.get(
-                url,
-                headers=headers,
-                timeout=(3, 6),
-                allow_redirects=False,
-            )
-            if response.status_code == 200:
-                data = response.json()
-                items = []
-                if isinstance(data, dict):
-                    if isinstance(data.get("data"), list):
-                        items = data["data"]
-                    elif isinstance(data.get("models"), list):
-                        items = data["models"]
-                elif isinstance(data, list):
-                    items = data
+    with model_url_guard.create_guarded_httpx_client(timeout=httpx2.Timeout(6.0, connect=3.0)) as client:
+        for url in candidates:
+            try:
+                response = client.get(url, headers=headers)
+                if response.status_code == 200:
+                    data = response.json()
+                    items = []
+                    if isinstance(data, dict):
+                        if isinstance(data.get("data"), list):
+                            items = data["data"]
+                        elif isinstance(data.get("models"), list):
+                            items = data["models"]
+                    elif isinstance(data, list):
+                        items = data
 
-                for item in items:
-                    if isinstance(item, dict):
-                        model_id = item.get("id") or item.get("name") or item.get("model")
-                        if model_id and isinstance(model_id, str):
-                            found_models.append(model_id)
-                    elif isinstance(item, str):
-                        found_models.append(item)
-                if found_models:
-                    break
-            else:
-                last_error = f"HTTP {response.status_code}: {response.text[:100]}"
-        except Exception as exc:
-            last_error = str(exc)
+                    for item in items:
+                        if isinstance(item, dict):
+                            model_id = item.get("id") or item.get("name") or item.get("model")
+                            if model_id and isinstance(model_id, str):
+                                found_models.append(model_id)
+                        elif isinstance(item, str):
+                            found_models.append(item)
+                    if found_models:
+                        break
+                else:
+                    last_error = f"HTTP {response.status_code}: {response.text[:100]}"
+            except Exception as exc:
+                last_error = str(exc)
 
     if found_models:
         seen = set()

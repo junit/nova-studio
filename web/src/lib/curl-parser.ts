@@ -248,6 +248,30 @@ export function parseCurlCommand(raw: string): ParsedCurlRequest {
         authOverride = { mode: 'bearer', token: h.value.replace(/^bearer\s+/i, '').trim() }
         continue
       }
+      if (/^basic\s+/i.test(h.value)) {
+        const b64 = h.value.replace(/^basic\s+/i, '').trim()
+        try {
+          const decoded = atob(b64)
+          const pair = splitFirst(decoded, ':')
+          authOverride = {
+            mode: 'basic',
+            username: pair ? pair[0] : decoded,
+            password: pair ? pair[1] : '',
+          }
+          continue
+        } catch {
+          warnings.push('无法解码 Authorization: Basic 凭据，已保留在原始请求头中')
+        }
+      }
+    }
+    if (lower === 'x-api-key' && !authOverride && h.value) {
+      authOverride = {
+        mode: 'api_key',
+        apiKeyIn: 'header',
+        apiKeyName: h.key,
+        apiKeyValue: h.value,
+      }
+      continue
     }
     filteredHeaders.push(h)
   }

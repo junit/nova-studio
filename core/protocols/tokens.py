@@ -36,12 +36,28 @@ class CachedToken:
         return current >= (self.expires_at - max(0.0, float(skew_seconds)))
 
 
-class TokenCache:
-    """Thread-safe, tenant/profile-scoped in-memory TTL cache for acquired access tokens."""
+MAX_TOKEN_CACHE_ENTRIES = 2048
 
-    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+
+def token_cache_profile_key(profile: ResolvedCredentialProfile) -> str:
+    """Namespace TokenCache entries by service_id:env_id so services never collide on 'default'."""
+    sid = str(getattr(profile, "service_id", "") or "").strip().lower()
+    eid = str(profile.env_id or "").strip()
+    return f"{sid}:{eid}" if sid else eid
+
+
+class TokenCache:
+    """Thread-safe, bounded, tenant/service/profile-scoped in-memory TTL cache for tokens."""
+
+    def __init__(
+        self,
+        clock: Callable[[], float] | None = None,
+        *,
+        max_entries: int = MAX_TOKEN_CACHE_ENTRIES,
+    ) -> None:
         self._clock = clock or time.time
         self._lock = threading.RLock()
+        self._max_entries = max(16, int(max_entries))
         self._entries: dict[tuple[str, str, str, str, str], CachedToken] = {}
 
     @staticmethod
@@ -82,7 +98,20 @@ class TokenCache:
     ) -> None:
         issuer, tenant_id, subject = self._scope_tuple(ctx)
         full_key = (issuer, tenant_id, subject, str(profile_id or ""), cache_key)
+        now = float(self._clock())
         with self._lock:
+            if full_key in self._entries:
+                self._entries.pop(full_key, None)
+            elif len(self._entries) >= self._max_entries:
+                # Sweep expired entries first; if still full, evict oldest insertion.
+                expired_keys = [
+                    k for k, entry in self._entries.items()
+                    if entry.is_expired(now=now, skew_seconds=0.0)
+                ]
+                for ek in expired_keys:
+                    self._entries.pop(ek, None)
+                while len(self._entries) >= self._max_entries:
+                    self._entries.pop(next(iter(self._entries)), None)
             self._entries[full_key] = token
 
     def invalidate(
@@ -254,7 +283,10 @@ def resolve_oauth2_token_settings(auth_config: dict[str, Any] | None) -> dict[st
     token_in = str(merged.get("token_in") or "header").strip().lower()
     if token_in not in {"header", "query", "cookie"}:
         raise ValueError("token_in 仅支持 'header'、'query' 或 'cookie'")
-    token_header = str(merged.get("token_header") or "Authorization").strip() or "Authorization"
+    token_header = (
+        str(merged.get("token_header") or merged.get("token_header_name") or "Authorization").strip()
+        or "Authorization"
+    )
     if "token_prefix" in merged and merged["token_prefix"] is not None:
         token_prefix = str(merged["token_prefix"])
     else:
@@ -408,7 +440,7 @@ class OAuth2ClientCredentialsTokenProvider(TokenProvider):
         *,
         ctx: ExecutionContext | None = None,
     ) -> int:
-        return self._cache.invalidate(profile.env_id, ctx=ctx)
+        return self._cache.invalidate(token_cache_profile_key(profile), ctx=ctx)
 
     @staticmethod
     def _resolve_token_url(profile: ResolvedCredentialProfile) -> str:
@@ -483,7 +515,7 @@ class OAuth2ClientCredentialsTokenProvider(TokenProvider):
         )
         cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
         if not force_refresh:
-            cached = self._cache.get(profile.env_id, cache_key, ctx=ctx)
+            cached = self._cache.get(token_cache_profile_key(profile), cache_key, ctx=ctx)
             if cached is not None:
                 return cached
 
@@ -567,7 +599,7 @@ class OAuth2ClientCredentialsTokenProvider(TokenProvider):
             token_response_cookie=token_resp_cookie,
             expires_in_path=expires_path,
         )
-        self._cache.set(profile.env_id, cache_key, token, ctx=ctx)
+        self._cache.set(token_cache_profile_key(profile), cache_key, token, ctx=ctx)
         return token
 
 
@@ -589,7 +621,7 @@ class JwtAssertionTokenProvider(TokenProvider):
         *,
         ctx: ExecutionContext | None = None,
     ) -> int:
-        return self._cache.invalidate(profile.env_id, ctx=ctx)
+        return self._cache.invalidate(token_cache_profile_key(profile), ctx=ctx)
 
     @staticmethod
     def _build_signed_jwt(
@@ -679,7 +711,7 @@ class JwtAssertionTokenProvider(TokenProvider):
         )
         cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
         if not force_refresh:
-            cached = self._cache.get(profile.env_id, cache_key, ctx=ctx)
+            cached = self._cache.get(token_cache_profile_key(profile), cache_key, ctx=ctx)
             if cached is not None:
                 return cached
 
@@ -712,5 +744,5 @@ class JwtAssertionTokenProvider(TokenProvider):
         active_transport = transport or GuardedHttpTransport()
         raw_resp = active_transport.send(compiled, timeout=15.0, ctx=ctx)
         token = _parse_token_response(raw_resp.status_code, raw_resp.body, now)
-        self._cache.set(profile.env_id, cache_key, token, ctx=ctx)
+        self._cache.set(token_cache_profile_key(profile), cache_key, token, ctx=ctx)
         return token

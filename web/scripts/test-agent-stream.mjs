@@ -63,7 +63,7 @@ async function mount(t, history = [original], network = {}) {
   const modules = new Map([
     ['react', react], ['react/jsx-runtime', { jsx, jsxs: jsx, Fragment: 'Fragment' }],
     ['framer-motion', { motion: viewModule, AnimatePresence: 'AnimatePresence' }],
-    ['@/stores/apiStore', { CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
+    ['@/stores/apiStore', { CLOUD_SERVICES: [], DEFAULT_CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
     ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
     ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
@@ -71,6 +71,8 @@ async function mount(t, history = [original], network = {}) {
     ['@/components/common/LazyBoundary', { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'LazyComponent' }],
     ['./agent/AgentMessageCards', { AgentExecutionRun: 'AgentExecutionRun',
       buildAgentRunFromMessage: message => ({ ...message, steps: message.codeBlocks || [] }) }],
+    ['./agent/AgentPanelModals', { AgentPanelModals: 'AgentPanelModals' }],
+    ['./agent/AgentBotDialogs', { AgentBotDialogs: 'AgentBotDialogs' }],
   ])
   const exports = {}
   function timer(callback, repeat = false) {
@@ -718,6 +720,7 @@ test('a history response from an earlier identity cannot render in the current i
 test('a rejected history deletion preserves messages and never announces success', async t => {
   const panel = await mount(t)
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ detail: 'History deletion denied' }, 403)
   await panel.flush()
   assert.deepEqual(panel.content(), [original.content])
@@ -775,6 +778,7 @@ test('the composer cannot answer a question while history deletion is pending', 
   const panel = await mount(t)
   await waitForQuestion(panel, 'clearing-question')
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.send('A reply during history deletion')
   assert.equal(panel.calls.some(call => call.url.includes('/questions/')), false)
 })
@@ -886,6 +890,7 @@ test('a late history page cannot restore messages after successful deletion', as
   panel.render()
   const page = panel.calls.findLast(call => call.url.includes('before_id='))
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true })
   await panel.flush()
   page.respond({ history: [{ ...original, id: 'earlier', content: 'Earlier deleted answer' }], total: 2 })
@@ -950,6 +955,7 @@ test('rejected deletion preserves a live question, its draft and the continuing 
   const stream = panel.calls.findLast(call => call.url.endsWith('/chat'))
   panel.draft('Answer draft')
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ detail: 'Deletion denied' }, 403)
   await panel.flush()
   assert.equal(stream.options.signal.aborted, false)
@@ -965,6 +971,7 @@ test('accepted deletion invalidates the live reader before any late SSE can rest
   const stream = panel.send('Synthetic task to clear')
   stream.stream([['message', { content: 'Partial result' }]], true); await panel.flush()
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true }); await panel.flush()
   stream.emit('message', { content: 'Deleted result must stay hidden' }); stream.emit('done', {}); stream.finish()
   await panel.flush()
@@ -975,6 +982,7 @@ test('accepted deletion invalidates the live reader before any late SSE can rest
 test('a deletion accepted for the earlier bot cannot clear the new bot answer', async t => {
   const panel = await mount(t)
   panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   const request = panel.calls.findLast(call => call.method === 'DELETE')
   panel.switchBot('Synthetic Beta'); await panel.flush()
   panel.send('Beta task').stream([['message', { content: 'Beta answer' }], ['done', {}]])
@@ -1140,7 +1148,8 @@ for (const action of ['switch', 'unmount', 'clear']) {
     if (action === 'switch') { panel.switchBot('Synthetic Beta'); await panel.flush() }
     else if (action === 'unmount') panel.unmount()
     else {
-      panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick()
+      panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+      panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
       panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true }); await panel.flush()
     }
     const alphaHistoryReads = panel.calls.filter(call => call.url === '/api/agent/bots/default_assistant/history?limit=30').length

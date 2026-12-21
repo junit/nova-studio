@@ -15,7 +15,7 @@ from core.agent.automations import (
     trigger_automation,
 )
 from core.agent.im_notifier import send_im_notification
-from core.auth import CurrentUser, current_user
+from core.auth import CurrentUser, current_user, require_operator
 
 from . import agent_dependencies
 
@@ -96,7 +96,7 @@ def list_automations(
 @router.post("/automations")
 def create_automation(
     payload: AutomationCreatePayload,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     _require_accessible_bot(payload.bot_id)
     store = _automation_store()
@@ -128,7 +128,7 @@ def create_automation(
 def update_automation(
     automation_id: str,
     payload: AutomationUpdatePayload,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     store = _automation_store()
     _require_owned_automation(store, automation_id, user)
@@ -154,7 +154,7 @@ def update_automation(
 @router.post("/automations/{automation_id}/rotate-secret")
 def rotate_automation_secret(
     automation_id: str,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     store = _automation_store()
     record = _require_owned_automation(store, automation_id, user)
@@ -173,7 +173,7 @@ def rotate_automation_secret(
 @router.post("/automations/{automation_id}/run")
 def run_automation_now(
     automation_id: str,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     store = _automation_store()
     _require_owned_automation(store, automation_id, user)
@@ -184,6 +184,7 @@ def run_automation_now(
         bot_manager=agent_dependencies.bot_manager,
         engine=agent_dependencies.agent_engine,
         run_manager=agent_dependencies.agent_run_manager,
+        is_operator=bool(user.is_operator),
     )
     return {"success": True, **outcome}
 

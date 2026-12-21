@@ -1,181 +1,38 @@
-"""Unified two-tier AES-256-GCM credential & environment Vault across all protocols."""
+"""Unified two-tier credential vault with AES-256-GCM encryption and tenant/owner AAD binding."""
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
-import os
-import threading
+import sqlite3
 import time
+import uuid
 from typing import Any
 
-from core.db_backend import is_postgres_url
+from core.db_backend import DbIntegrityError, acquire_tx_lock, is_postgres_url
 from core.env_vault import EnvVaultPermissionError, VaultKeyring
-from core.persistence import database_path, open_database
+from core.persistence import database_path
 from core.runtime_context import AuthScope, runtime_auth_scope
-
-from .models import ExecutionContext, ResolvedCredentialProfile
+from .models import ResolvedCredentialProfile, ExecutionContext
 from .registry import protocol_registry
+from .vault_migration import VaultMigrationMixin
+from .vault_schema import (
+    UNIFIED_VAULT_SCHEMA_SQL,
+    _ALL_MASK_RE,
+    _KNOWN_MASKS,
+    _PARTIAL_MASK_RE,
+    _PREFIX_MASK_RE,
+    _ensure_unified_vault_schema,
+    _has_nonempty_secret,
+    _is_masked_secret,
+    _json_dict,
+    _merge_secrets_preserving_masked,
+    _normalize_visibility,
+    reset_unified_vault_schema_cache,
+    is_masked_secret_placeholder,
+)
 
-UNIFIED_VAULT_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS protocol_credential_profiles (
-    issuer TEXT NOT NULL DEFAULT '',
-    tenant_id TEXT NOT NULL DEFAULT '',
-    profile_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    name TEXT NOT NULL,
-    tag TEXT NOT NULL DEFAULT 'PROD',
-    visibility TEXT NOT NULL DEFAULT 'tenant' CHECK(visibility IN ('tenant', 'personal')),
-    owner_subject TEXT NOT NULL DEFAULT '',
-    region TEXT NOT NULL DEFAULT '',
-    endpoint TEXT NOT NULL DEFAULT '',
-    auth_scheme TEXT NOT NULL DEFAULT 'none',
-    auth_config_json TEXT NOT NULL DEFAULT '{}',
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    secrets_key_id TEXT NOT NULL DEFAULT '',
-    secrets_ciphertext BLOB NOT NULL DEFAULT X'',
-    is_active INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (issuer, tenant_id, profile_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_proto_cred_profiles_scope
-    ON protocol_credential_profiles(issuer, tenant_id, provider, is_active);
-
-CREATE TABLE IF NOT EXISTS protocol_service_environments (
-    issuer TEXT NOT NULL DEFAULT '',
-    tenant_id TEXT NOT NULL DEFAULT '',
-    service_id TEXT NOT NULL,
-    env_id TEXT NOT NULL,
-    protocol_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    tag TEXT NOT NULL DEFAULT 'PROD',
-    provider_profile_id TEXT NOT NULL DEFAULT '',
-    endpoint TEXT NOT NULL DEFAULT '',
-    region TEXT NOT NULL DEFAULT '',
-    auth_scheme TEXT NOT NULL DEFAULT '',
-    auth_config_json TEXT NOT NULL DEFAULT '{}',
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    secrets_key_id TEXT NOT NULL DEFAULT '',
-    secrets_ciphertext BLOB NOT NULL DEFAULT X'',
-    is_active INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (issuer, tenant_id, service_id, env_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_proto_svc_envs_scope
-    ON protocol_service_environments(issuer, tenant_id, service_id, is_active);
-
-CREATE TABLE IF NOT EXISTS protocol_vault_migrations (
-    issuer TEXT NOT NULL DEFAULT '',
-    tenant_id TEXT NOT NULL DEFAULT '',
-    source_kind TEXT NOT NULL,
-    migrated_at REAL NOT NULL,
-    migrated_count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (issuer, tenant_id, source_kind)
-);
-
-CREATE TABLE IF NOT EXISTS service_ui_metadata (
-    issuer TEXT NOT NULL DEFAULT '',
-    tenant_id TEXT NOT NULL DEFAULT '',
-    service_id TEXT NOT NULL,
-    business_group TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    summary_fields_json TEXT NOT NULL DEFAULT '[]',
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (issuer, tenant_id, service_id)
-);
-"""
-
-_schema_lock = threading.RLock()
-_initialized_files: set[tuple[str, int, int]] = set()
-_migrated_scopes: set[tuple[str, str, str]] = set()
-
-
-def reset_unified_vault_schema_cache() -> None:
-    """Clear cached schema and auto-migration stamps (mainly for isolated tests)."""
-    with _schema_lock:
-        _initialized_files.clear()
-        _migrated_scopes.clear()
-
-
-def _ensure_unified_vault_schema(db_path: str) -> Any:
-    connection = open_database(db_path)
-    try:
-        if is_postgres_url(db_path):
-            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
-        else:
-            resolved = os.path.abspath(db_path)
-            stat = os.stat(resolved)
-            stamp = (resolved, stat.st_dev, stat.st_ino)
-        with _schema_lock:
-            if stamp not in _initialized_files:
-                connection.executescript(UNIFIED_VAULT_SCHEMA_SQL)
-                if connection.in_transaction:
-                    connection.execute("COMMIT")
-                _initialized_files.add(stamp)
-        return connection
-    except BaseException:
-        connection.close()
-        raise
-
-
-def _is_masked_secret(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
-        return False
-    return "*" in value or "•" in value or value.startswith("...")
-
-
-def _merge_secrets_preserving_masked(
-    incoming: dict[str, Any] | None,
-    existing: dict[str, Any] | None,
-) -> dict[str, Any]:
-    prev = dict(existing or {})
-    if incoming is None:
-        return prev
-    merged: dict[str, Any] = {}
-    for key, val in incoming.items():
-        if isinstance(val, dict):
-            prev_nested = prev.get(key) if isinstance(prev.get(key), dict) else {}
-            merged[key] = _merge_secrets_preserving_masked(val, prev_nested)
-        elif val is None or (isinstance(val, str) and (not val.strip() or _is_masked_secret(val))):
-            if key in prev:
-                merged[key] = prev[key]
-        else:
-            merged[key] = str(val).strip() if isinstance(val, str) else val
-    return merged
-
-
-def _normalize_visibility(value: Any) -> str:
-    vis = str(value or "tenant").strip().lower()
-    if vis not in {"tenant", "personal"}:
-        raise ValueError("环境 visibility 必须是 'tenant' 或 'personal'")
-    return vis
-
-
-def _has_nonempty_secret(secrets_map: dict[str, Any]) -> bool:
-    for val in (secrets_map or {}).values():
-        if isinstance(val, dict) and _has_nonempty_secret(val):
-            return True
-        if val not in (None, ""):
-            return True
-    return False
-
-
-def _json_dict(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return dict(raw)
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(str(raw))
-        return dict(parsed) if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
-        return {}
-
-
-class UnifiedCredentialVault:
+class UnifiedCredentialVault(VaultMigrationMixin):
     """Two-tier AES-256-GCM encrypted store unifying provider-shared and service-scoped credentials."""
 
     def __init__(self, db_path: str | None = None) -> None:
@@ -264,17 +121,39 @@ class UnifiedCredentialVault:
     ) -> dict[str, Any]:
         service_id = str(row["service_id"])
         env_id = str(row["env_id"])
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+        visibility = _normalize_visibility(row["visibility"]) if "visibility" in row_keys else "tenant"
+        owner_subject = str(row["owner_subject"] or "") if "owner_subject" in row_keys else ""
+        unseal_scope = AuthScope(
+            issuer=t_scope.issuer,
+            tenant_id=t_scope.tenant_id,
+            subject=owner_subject if visibility == "personal" else "",
+        )
         raw_cipher = bytes(row["secrets_ciphertext"] or b"")
         secrets_map: dict[str, Any] = {}
         if include_secrets and raw_cipher:
-            secrets_map = keyring.unseal_json(
-                t_scope,
-                visibility="tenant",
-                record_kind="protocol_service_env",
-                record_id=f"{service_id}:{env_id}",
-                key_id=str(row["secrets_key_id"] or ""),
-                ciphertext=raw_cipher,
-            )
+            try:
+                secrets_map = keyring.unseal_json(
+                    unseal_scope,
+                    visibility=visibility,
+                    record_kind="protocol_service_env",
+                    record_id=f"{service_id}:{env_id}",
+                    key_id=str(row["secrets_key_id"] or ""),
+                    ciphertext=raw_cipher,
+                )
+            except Exception:
+                # Backward-compat fallback for pre-migration rows sealed with tenant-only AAD.
+                if visibility == "personal":
+                    secrets_map = keyring.unseal_json(
+                        t_scope,
+                        visibility="tenant",
+                        record_kind="protocol_service_env",
+                        record_id=f"{service_id}:{env_id}",
+                        key_id=str(row["secrets_key_id"] or ""),
+                        ciphertext=raw_cipher,
+                    )
+                else:
+                    raise
         has_creds = bool(raw_cipher)
         if include_secrets:
             has_creds = _has_nonempty_secret(secrets_map)
@@ -284,6 +163,8 @@ class UnifiedCredentialVault:
             "protocol_id": str(row["protocol_id"]),
             "name": str(row["name"]),
             "tag": str(row["tag"] or "PROD"),
+            "visibility": visibility,
+            "owner_subject": owner_subject,
             "provider_profile_id": str(row["provider_profile_id"] or ""),
             "endpoint": str(row["endpoint"] or ""),
             "region": str(row["region"] or ""),
@@ -382,24 +263,47 @@ class UnifiedCredentialVault:
             else:
                 key_id, ciphertext = "", b""
 
-            sibling_count_row = connection.execute(
-                """
-                SELECT COUNT(*) AS cnt FROM protocol_credential_profiles
-                WHERE issuer=? AND tenant_id=? AND provider=?
-                """,
-                (active_scope.issuer, active_scope.tenant_id, clean_provider),
-            ).fetchone()
+            if vis == "personal":
+                sibling_count_row = connection.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM protocol_credential_profiles
+                    WHERE issuer=? AND tenant_id=? AND provider=?
+                      AND visibility='personal' AND owner_subject=?
+                    """,
+                    (active_scope.issuer, active_scope.tenant_id, clean_provider, active_scope.subject),
+                ).fetchone()
+            else:
+                sibling_count_row = connection.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM protocol_credential_profiles
+                    WHERE issuer=? AND tenant_id=? AND provider=?
+                      AND visibility='tenant'
+                    """,
+                    (active_scope.issuer, active_scope.tenant_id, clean_provider),
+                ).fetchone()
             sibling_count = int(sibling_count_row["cnt"] or 0) if sibling_count_row else 0
             should_activate = bool(activate or was_active or (existing is None and sibling_count == 0))
             if should_activate:
-                connection.execute(
-                    """
-                    UPDATE protocol_credential_profiles
-                    SET is_active=0
-                    WHERE issuer=? AND tenant_id=? AND provider=?
-                    """,
-                    (active_scope.issuer, active_scope.tenant_id, clean_provider),
-                )
+                if vis == "personal":
+                    connection.execute(
+                        """
+                        UPDATE protocol_credential_profiles
+                        SET is_active=0
+                        WHERE issuer=? AND tenant_id=? AND provider=?
+                          AND visibility='personal' AND owner_subject=?
+                        """,
+                        (active_scope.issuer, active_scope.tenant_id, clean_provider, active_scope.subject),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE protocol_credential_profiles
+                        SET is_active=0
+                        WHERE issuer=? AND tenant_id=? AND provider=?
+                          AND visibility='tenant'
+                        """,
+                        (active_scope.issuer, active_scope.tenant_id, clean_provider),
+                    )
 
             connection.execute(
                 """
@@ -560,16 +464,28 @@ class UnifiedCredentialVault:
             ).fetchone()
             if row is None:
                 raise KeyError(f"凭据档案 '{profile_id}' 不存在")
-            if str(row["visibility"] or "tenant") == "personal" and str(row["owner_subject"] or "") != active_scope.subject:
+            row_vis = _normalize_visibility(row["visibility"])
+            if row_vis == "personal" and str(row["owner_subject"] or "") != active_scope.subject:
                 raise EnvVaultPermissionError("无权激活其他用户的个人凭据档案")
             provider = str(row["provider"])
-            connection.execute(
-                """
-                UPDATE protocol_credential_profiles SET is_active=0
-                WHERE issuer=? AND tenant_id=? AND provider=?
-                """,
-                (active_scope.issuer, active_scope.tenant_id, provider),
-            )
+            if row_vis == "personal":
+                connection.execute(
+                    """
+                    UPDATE protocol_credential_profiles SET is_active=0
+                    WHERE issuer=? AND tenant_id=? AND provider=?
+                      AND visibility='personal' AND owner_subject=?
+                    """,
+                    (active_scope.issuer, active_scope.tenant_id, provider, active_scope.subject),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE protocol_credential_profiles SET is_active=0
+                    WHERE issuer=? AND tenant_id=? AND provider=?
+                      AND visibility='tenant'
+                    """,
+                    (active_scope.issuer, active_scope.tenant_id, provider),
+                )
             connection.execute(
                 """
                 UPDATE protocol_credential_profiles SET is_active=1, updated_at=?
@@ -663,6 +579,7 @@ class UnifiedCredentialVault:
         protocol_id: str,
         name: str,
         tag: str = "PROD",
+        visibility: str = "tenant",
         provider_profile_id: str = "",
         endpoint: str = "",
         region: str = "",
@@ -679,6 +596,8 @@ class UnifiedCredentialVault:
         clean_eid = str(env_id or "").strip()
         clean_proto = str(protocol_id or "").strip().lower()
         clean_name = str(name or clean_eid).strip()
+        clean_vis = _normalize_visibility(visibility)
+        owner_subject = active_scope.subject if clean_vis == "personal" else ""
         if not clean_sid or not clean_eid or not clean_proto:
             raise ValueError("service_id、env_id 与 protocol_id 不能为空")
 
@@ -699,24 +618,51 @@ class UnifiedCredentialVault:
             created_at = now
             was_active = False
             if existing is not None:
+                existing_vis = _normalize_visibility(existing["visibility"]) if "visibility" in existing.keys() else "tenant"
+                existing_owner = str(existing["owner_subject"] or "") if "owner_subject" in existing.keys() else ""
+                if existing_vis == "personal" and existing_owner != active_scope.subject:
+                    raise EnvVaultPermissionError("无权修改其他用户的个人服务环境")
                 created_at = float(existing["created_at"])
                 was_active = bool(existing["is_active"])
                 old_cipher = bytes(existing["secrets_ciphertext"] or b"")
                 if old_cipher:
-                    existing_secrets = keyring.unseal_json(
-                        t_scope,
-                        visibility="tenant",
-                        record_kind="protocol_service_env",
-                        record_id=f"{clean_sid}:{clean_eid}",
-                        key_id=str(existing["secrets_key_id"] or ""),
-                        ciphertext=old_cipher,
+                    old_scope = AuthScope(
+                        issuer=t_scope.issuer,
+                        tenant_id=t_scope.tenant_id,
+                        subject=existing_owner if existing_vis == "personal" else "",
                     )
+                    try:
+                        existing_secrets = keyring.unseal_json(
+                            old_scope,
+                            visibility=existing_vis,
+                            record_kind="protocol_service_env",
+                            record_id=f"{clean_sid}:{clean_eid}",
+                            key_id=str(existing["secrets_key_id"] or ""),
+                            ciphertext=old_cipher,
+                        )
+                    except Exception:
+                        if existing_vis == "personal":
+                            existing_secrets = keyring.unseal_json(
+                                t_scope,
+                                visibility="tenant",
+                                record_kind="protocol_service_env",
+                                record_id=f"{clean_sid}:{clean_eid}",
+                                key_id=str(existing["secrets_key_id"] or ""),
+                                ciphertext=old_cipher,
+                            )
+                        else:
+                            raise
 
+            seal_scope = AuthScope(
+                issuer=t_scope.issuer,
+                tenant_id=t_scope.tenant_id,
+                subject=owner_subject if clean_vis == "personal" else "",
+            )
             merged_secrets = _merge_secrets_preserving_masked(auth_secrets, existing_secrets)
             if _has_nonempty_secret(merged_secrets):
                 key_id, ciphertext = keyring.seal_json(
-                    t_scope,
-                    visibility="tenant",
+                    seal_scope,
+                    visibility=clean_vis,
                     record_kind="protocol_service_env",
                     record_id=f"{clean_sid}:{clean_eid}",
                     secret_dict=merged_secrets,
@@ -724,36 +670,61 @@ class UnifiedCredentialVault:
             else:
                 key_id, ciphertext = "", b""
 
-            cnt_row = connection.execute(
-                """
-                SELECT COUNT(*) AS cnt FROM protocol_service_environments
-                WHERE issuer=? AND tenant_id=? AND service_id=?
-                """,
-                (t_scope.issuer, t_scope.tenant_id, clean_sid),
-            ).fetchone()
+            if clean_vis == "personal":
+                cnt_row = connection.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM protocol_service_environments
+                    WHERE issuer=? AND tenant_id=? AND service_id=?
+                      AND visibility='personal' AND owner_subject=?
+                    """,
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid, active_scope.subject),
+                ).fetchone()
+            else:
+                cnt_row = connection.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM protocol_service_environments
+                    WHERE issuer=? AND tenant_id=? AND service_id=?
+                      AND visibility='tenant'
+                    """,
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid),
+                ).fetchone()
             existing_count = int(cnt_row["cnt"] or 0) if cnt_row else 0
             should_activate = bool(activate or was_active or (existing is None and existing_count == 0))
             if should_activate:
-                connection.execute(
-                    """
-                    UPDATE protocol_service_environments SET is_active=0
-                    WHERE issuer=? AND tenant_id=? AND service_id=?
-                    """,
-                    (t_scope.issuer, t_scope.tenant_id, clean_sid),
-                )
+                if clean_vis == "personal":
+                    connection.execute(
+                        """
+                        UPDATE protocol_service_environments SET is_active=0
+                        WHERE issuer=? AND tenant_id=? AND service_id=?
+                          AND visibility='personal' AND owner_subject=?
+                        """,
+                        (t_scope.issuer, t_scope.tenant_id, clean_sid, active_scope.subject),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE protocol_service_environments SET is_active=0
+                        WHERE issuer=? AND tenant_id=? AND service_id=?
+                          AND visibility='tenant'
+                        """,
+                        (t_scope.issuer, t_scope.tenant_id, clean_sid),
+                    )
 
             connection.execute(
                 """
                 INSERT INTO protocol_service_environments (
                     issuer, tenant_id, service_id, env_id, protocol_id, name, tag,
+                    visibility, owner_subject,
                     provider_profile_id, endpoint, region, auth_scheme,
                     auth_config_json, extra_json, secrets_key_id, secrets_ciphertext,
                     is_active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(issuer, tenant_id, service_id, env_id) DO UPDATE SET
                     protocol_id=excluded.protocol_id,
                     name=excluded.name,
                     tag=excluded.tag,
+                    visibility=excluded.visibility,
+                    owner_subject=excluded.owner_subject,
                     provider_profile_id=excluded.provider_profile_id,
                     endpoint=excluded.endpoint,
                     region=excluded.region,
@@ -773,6 +744,8 @@ class UnifiedCredentialVault:
                     clean_proto,
                     clean_name,
                     str(tag or "PROD").strip().upper()[:12] or "PROD",
+                    clean_vis,
+                    owner_subject,
                     str(provider_profile_id or "").strip(),
                     str(endpoint or "").strip(),
                     str(region or "").strip(),
@@ -858,18 +831,20 @@ class UnifiedCredentialVault:
                     """
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=? AND service_id=?
-                    ORDER BY is_active DESC, created_at ASC, env_id ASC
+                      AND (visibility='tenant' OR owner_subject=?)
+                    ORDER BY CASE WHEN visibility='personal' THEN 0 ELSE 1 END, is_active DESC, created_at ASC, env_id ASC
                     """,
-                    (t_scope.issuer, t_scope.tenant_id, str(service_id).strip().lower()),
+                    (t_scope.issuer, t_scope.tenant_id, str(service_id).strip().lower(), active_scope.subject),
                 ).fetchall()
             else:
                 rows = connection.execute(
                     """
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=?
-                    ORDER BY service_id ASC, is_active DESC, created_at ASC, env_id ASC
+                      AND (visibility='tenant' OR owner_subject=?)
+                    ORDER BY service_id ASC, CASE WHEN visibility='personal' THEN 0 ELSE 1 END, is_active DESC, created_at ASC, env_id ASC
                     """,
-                    (t_scope.issuer, t_scope.tenant_id),
+                    (t_scope.issuer, t_scope.tenant_id, active_scope.subject),
                 ).fetchall()
             keyring = self._keyring() if include_secrets else VaultKeyring(key=b"\x00" * 32)
             return [
@@ -899,17 +874,19 @@ class UnifiedCredentialVault:
                     """
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=? AND service_id=? AND env_id=?
+                      AND (visibility='tenant' OR owner_subject=?)
                     """,
-                    (t_scope.issuer, t_scope.tenant_id, clean_sid, str(env_id).strip()),
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid, str(env_id).strip(), active_scope.subject),
                 ).fetchone()
             else:
                 row = connection.execute(
                     """
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=? AND service_id=?
-                    ORDER BY is_active DESC, created_at ASC LIMIT 1
+                      AND (visibility='tenant' OR owner_subject=?)
+                    ORDER BY CASE WHEN visibility='personal' AND is_active=1 THEN 0 WHEN visibility='tenant' AND is_active=1 THEN 1 WHEN visibility='personal' THEN 2 ELSE 3 END, created_at ASC LIMIT 1
                     """,
-                    (t_scope.issuer, t_scope.tenant_id, clean_sid),
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid, active_scope.subject),
                 ).fetchone()
             if row is None:
                 return None
@@ -942,13 +919,28 @@ class UnifiedCredentialVault:
             ).fetchone()
             if row is None:
                 raise KeyError(f"服务 '{service_id}' 下不存在环境 '{env_id}'")
-            connection.execute(
-                """
-                UPDATE protocol_service_environments SET is_active=0
-                WHERE issuer=? AND tenant_id=? AND service_id=?
-                """,
-                (t_scope.issuer, t_scope.tenant_id, clean_sid),
-            )
+            row_vis = _normalize_visibility(row["visibility"]) if "visibility" in row.keys() else "tenant"
+            row_owner = str(row["owner_subject"] or "") if "owner_subject" in row.keys() else ""
+            if row_vis == "personal" and row_owner != active_scope.subject:
+                raise EnvVaultPermissionError("无权激活其他用户的个人服务环境")
+            if row_vis == "personal":
+                connection.execute(
+                    """
+                    UPDATE protocol_service_environments SET is_active=0
+                    WHERE issuer=? AND tenant_id=? AND service_id=?
+                      AND visibility='personal' AND owner_subject=?
+                    """,
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid, active_scope.subject),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE protocol_service_environments SET is_active=0
+                    WHERE issuer=? AND tenant_id=? AND service_id=?
+                      AND visibility='tenant'
+                    """,
+                    (t_scope.issuer, t_scope.tenant_id, clean_sid),
+                )
             connection.execute(
                 """
                 UPDATE protocol_service_environments SET is_active=1, updated_at=?
@@ -998,6 +990,10 @@ class UnifiedCredentialVault:
             if row is None:
                 self._rollback(connection)
                 return False
+            row_vis = _normalize_visibility(row["visibility"]) if "visibility" in row.keys() else "tenant"
+            row_owner = str(row["owner_subject"] or "") if "owner_subject" in row.keys() else ""
+            if row_vis == "personal" and row_owner != active_scope.subject:
+                raise EnvVaultPermissionError("无权删除其他用户的个人服务环境")
             was_active = bool(row["is_active"])
             connection.execute(
                 """
@@ -1007,14 +1003,26 @@ class UnifiedCredentialVault:
                 (t_scope.issuer, t_scope.tenant_id, clean_sid, clean_eid),
             )
             if was_active:
-                next_row = connection.execute(
-                    """
-                    SELECT env_id FROM protocol_service_environments
-                    WHERE issuer=? AND tenant_id=? AND service_id=?
-                    ORDER BY created_at ASC LIMIT 1
-                    """,
-                    (t_scope.issuer, t_scope.tenant_id, clean_sid),
-                ).fetchone()
+                if row_vis == "personal":
+                    next_row = connection.execute(
+                        """
+                        SELECT env_id FROM protocol_service_environments
+                        WHERE issuer=? AND tenant_id=? AND service_id=?
+                          AND visibility='personal' AND owner_subject=?
+                        ORDER BY created_at ASC LIMIT 1
+                        """,
+                        (t_scope.issuer, t_scope.tenant_id, clean_sid, active_scope.subject),
+                    ).fetchone()
+                else:
+                    next_row = connection.execute(
+                        """
+                        SELECT env_id FROM protocol_service_environments
+                        WHERE issuer=? AND tenant_id=? AND service_id=?
+                          AND visibility='tenant'
+                        ORDER BY created_at ASC LIMIT 1
+                        """,
+                        (t_scope.issuer, t_scope.tenant_id, clean_sid),
+                    ).fetchone()
                 if next_row is not None:
                     connection.execute(
                         """
@@ -1116,6 +1124,7 @@ class UnifiedCredentialVault:
                 auth_secrets=merged_sec if include_secrets else {},
                 default_params=merged_defaults,
                 extra=merged_extra,
+                service_id=clean_sid,
             )
 
         # Step B: Check Tier 1 provider-shared credential profiles
@@ -1146,6 +1155,7 @@ class UnifiedCredentialVault:
                         auth_secrets=dict(prof.get("auth_secrets") or {}) if include_secrets else {},
                         default_params=prof_defaults,
                         extra=prof_extra,
+                        service_id=clean_sid,
                     )
             else:
                 profiles = self.list_provider_profiles(
@@ -1154,7 +1164,13 @@ class UnifiedCredentialVault:
                     include_secrets=include_secrets,
                 )
                 if profiles:
-                    prof = next((p for p in profiles if p.get("is_active")), profiles[0])
+                    prof = next(
+                        (p for p in profiles if p.get("visibility") == "personal" and p.get("is_active")),
+                        next(
+                            (p for p in profiles if p.get("visibility") == "tenant" and p.get("is_active")),
+                            next((p for p in profiles if p.get("is_active")), profiles[0]),
+                        ),
+                    )
                     prof_extra = dict(prof.get("extra") or {})
                     prof_defaults = (
                         dict(prof_extra["default_params"])
@@ -1172,6 +1188,7 @@ class UnifiedCredentialVault:
                         auth_secrets=dict(prof.get("auth_secrets") or {}) if include_secrets else {},
                         default_params=prof_defaults,
                         extra=prof_extra,
+                        service_id=clean_sid,
                     )
 
         # Step C: Transitional fallback to legacy stores
@@ -1292,279 +1309,7 @@ class UnifiedCredentialVault:
 
     # ---------------- Idempotent Migration & Unified Listing ----------------
 
-    def _ensure_legacy_migrated(self, scope: AuthScope) -> None:
-        """Auto-migrate legacy EnvVault/OpenAPI records at most once per tenant scope."""
-        t_scope = self._tenant_scope(scope)
-        stamp = (self.db_path, t_scope.issuer, t_scope.tenant_id)
-        with _schema_lock:
-            if stamp in _migrated_scopes:
-                return
-        conn = _ensure_unified_vault_schema(self.db_path)
-        try:
-            row = conn.execute(
-                """
-                SELECT 1 FROM protocol_vault_migrations
-                WHERE issuer=? AND tenant_id=? AND source_kind='legacy_stores'
-                """,
-                (t_scope.issuer, t_scope.tenant_id),
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is not None:
-            with _schema_lock:
-                _migrated_scopes.add(stamp)
-            return
-        self.migrate_legacy_stores(scope=scope)
-        with _schema_lock:
-            _migrated_scopes.add(stamp)
 
-    def migrate_legacy_stores(self, scope: AuthScope | None = None) -> dict[str, int]:
-        """Idempotently copy legacy EnvVaultStore & OpenApiServiceStore records into unified tables."""
-        active_scope = self._resolve_scope(scope)
-        t_scope = self._tenant_scope(active_scope)
-        counts = {"provider_profiles": 0, "service_environments": 0, "skipped": 0}
-
-        # 1. Legacy EnvVaultStore (Tencent Cloud IM + API 3.0)
-        from core.config import is_field_sensitive
-        from core.env_vault import EnvVaultStore
-
-        legacy_raw = EnvVaultStore(db_path=self.db_path).load_raw(
-            scope=active_scope,
-            is_sensitive_fn=is_field_sensitive,
-        )
-        legacy_active_id = str(legacy_raw.get("active_env_id") or "")
-        for raw_env in legacy_raw.get("environments") or []:
-            if not isinstance(raw_env, dict):
-                continue
-            eid = str(raw_env.get("id") or "").strip()
-            if not eid:
-                continue
-            is_active = eid == legacy_active_id
-            vis = str(raw_env.get("visibility") or "tenant").lower()
-            name = str(raw_env.get("name") or eid)
-            tag = str(raw_env.get("tag") or "PROD")
-
-            if raw_env.get("tc_secret_id") or raw_env.get("tc_secret_key"):
-                pid = f"tc__{eid}"
-                if self.get_provider_profile(pid, scope=active_scope, include_secrets=False) is not None:
-                    counts["skipped"] += 1
-                else:
-                    self.upsert_provider_profile(
-                        profile_id=pid,
-                        provider="tencent_cloud",
-                        name=name,
-                        tag=tag,
-                        visibility=vis,
-                        region=str(raw_env.get("tc_region") or "ap-guangzhou"),
-                        endpoint=str(raw_env.get("tc_endpoint") or ""),
-                        auth_scheme="tc3_hmac_sha256",
-                        auth_config={"secret_id": str(raw_env.get("tc_secret_id") or "")},
-                        auth_secrets={
-                            "secret_id": str(raw_env.get("tc_secret_id") or ""),
-                            "secret_key": str(raw_env.get("tc_secret_key") or ""),
-                        },
-                        activate=is_active,
-                        scope=active_scope,
-                    )
-                    counts["provider_profiles"] += 1
-
-                if (
-                    self.get_service_environment("live", env_id=eid, scope=active_scope, include_secrets=False)
-                    is None
-                ):
-                    live_secrets: dict[str, str] = {}
-                    if raw_env.get("live_push_key"):
-                        live_secrets["live_push_key"] = str(raw_env.get("live_push_key"))
-                    if raw_env.get("live_play_key"):
-                        live_secrets["live_play_key"] = str(raw_env.get("live_play_key"))
-                    self.upsert_service_environment(
-                        service_id="live",
-                        env_id=eid,
-                        protocol_id="tc_api3",
-                        name=name,
-                        tag=tag,
-                        provider_profile_id=pid,
-                        endpoint=str(raw_env.get("tc_endpoint") or "live.tencentcloudapi.com"),
-                        region=str(raw_env.get("tc_region") or "ap-guangzhou"),
-                        auth_scheme="tc3_hmac_sha256",
-                        auth_secrets=live_secrets or None,
-                        extra={
-                            "remark": str(raw_env.get("remark") or ""),
-                            "visibility": vis,
-                            "live_push_domain": str(raw_env.get("live_push_domain") or ""),
-                            "live_play_domain": str(raw_env.get("live_play_domain") or ""),
-                            "has_live_push_key": bool(live_secrets.get("live_push_key")),
-                            "has_live_play_key": bool(live_secrets.get("live_play_key")),
-                        },
-                        activate=is_active,
-                        scope=active_scope,
-                    )
-                    counts["service_environments"] += 1
-
-            if raw_env.get("sdkappid") or raw_env.get("secret_key"):
-                if (
-                    self.get_service_environment("im", env_id=eid, scope=active_scope, include_secrets=False)
-                    is not None
-                ):
-                    counts["skipped"] += 1
-                else:
-                    self.upsert_service_environment(
-                        service_id="im",
-                        env_id=eid,
-                        protocol_id="tc_im_v4",
-                        name=name,
-                        tag=tag,
-                        endpoint=str(raw_env.get("domain") or "console.tim.qq.com"),
-                        auth_scheme="tc_im_usersig",
-                        auth_config={
-                            "sdkappid": raw_env.get("sdkappid"),
-                            "admin_user": str(raw_env.get("admin_user") or "administrator"),
-                        },
-                        auth_secrets={"secret_key": str(raw_env.get("secret_key") or "")},
-                        extra={
-                            "remark": str(raw_env.get("remark") or ""),
-                            "visibility": vis,
-                            "delay_sec": float(raw_env.get("delay_sec") or 0.05),
-                        },
-                        activate=is_active,
-                        scope=active_scope,
-                    )
-                    counts["service_environments"] += 1
-
-        # 2. Legacy OpenApiServiceStore
-        from core.openapi_store import OpenApiServiceStore
-
-        oa_store = OpenApiServiceStore(db_path=self.db_path)
-        for svc in oa_store.list_services(scope=active_scope, include_catalog=False):
-            sid = str(svc.get("service_id") or "").strip().lower()
-            if not sid:
-                continue
-            active_oa_eid = str(svc.get("active_env_id") or "default")
-            for env_entry in svc.get("environments") or []:
-                if not isinstance(env_entry, dict):
-                    continue
-                eid = str(env_entry.get("id") or "").strip()
-                if not eid:
-                    continue
-                if (
-                    self.get_service_environment(sid, env_id=eid, scope=active_scope, include_secrets=False)
-                    is not None
-                ):
-                    counts["skipped"] += 1
-                    continue
-                runtime_rec = oa_store.get_service_environment_runtime(
-                    sid,
-                    env_id=eid,
-                    scope=active_scope,
-                    include_secrets=True,
-                )
-                if runtime_rec is None:
-                    continue
-                self.upsert_service_environment(
-                    service_id=sid,
-                    env_id=eid,
-                    protocol_id="openapi_http",
-                    name=str(runtime_rec.get("env_name") or eid),
-                    tag=str(runtime_rec.get("env_tag") or "PROD"),
-                    endpoint=str(runtime_rec.get("base_url") or ""),
-                    auth_scheme=str(runtime_rec.get("auth_type") or "none").lower(),
-                    auth_config=dict(runtime_rec.get("auth_config") or {}),
-                    auth_secrets=dict(runtime_rec.get("auth_secrets") or {}),
-                    activate=(eid == active_oa_eid),
-                    scope=active_scope,
-                )
-                counts["service_environments"] += 1
-
-        now = time.time()
-        connection = _ensure_unified_vault_schema(self.db_path)
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """
-                INSERT INTO protocol_vault_migrations (
-                    issuer, tenant_id, source_kind, migrated_at, migrated_count
-                ) VALUES (?, ?, 'legacy_stores', ?, ?)
-                ON CONFLICT(issuer, tenant_id, source_kind) DO UPDATE SET
-                    migrated_at=excluded.migrated_at,
-                    migrated_count=excluded.migrated_count
-                """,
-                (
-                    t_scope.issuer,
-                    t_scope.tenant_id,
-                    now,
-                    counts["provider_profiles"] + counts["service_environments"],
-                ),
-            )
-            self._commit(connection)
-        except BaseException:
-            self._rollback(connection)
-            raise
-        finally:
-            connection.close()
-        return counts
-
-    def sync_openapi_service_environments(
-        self,
-        service_id: str,
-        *,
-        scope: AuthScope | None = None,
-    ) -> None:
-        """Keep migrated OpenAPI service environments synced with OpenApiServiceStore."""
-        active_scope = self._resolve_scope(scope)
-        clean_sid = str(service_id or "").strip().lower()
-        if not clean_sid:
-            return
-        from core.openapi_store import OpenApiServiceStore
-
-        oa_store = OpenApiServiceStore(db_path=self.db_path)
-        svc = oa_store.get_service(clean_sid, scope=active_scope, include_catalog=False)
-        existing = self.list_service_environments(
-            service_id=clean_sid, scope=active_scope, include_secrets=False
-        )
-        if svc is None:
-            for item in existing:
-                if item.get("protocol_id") == "openapi_http":
-                    self.delete_service_environment(clean_sid, str(item["env_id"]), scope=active_scope)
-            return
-
-        # Only sync if this service already has rows in unified vault
-        if not existing:
-            return
-        oa_envs = svc.get("environments") or []
-        oa_ids = {str(e.get("id") or "").strip() for e in oa_envs if isinstance(e, dict)}
-        for item in existing:
-            eid = str(item["env_id"])
-            if item.get("protocol_id") == "openapi_http" and not item.get("provider_profile_id") and eid not in oa_ids:
-                self.delete_service_environment(clean_sid, eid, scope=active_scope)
-
-        active_oa_eid = str(svc.get("active_env_id") or "default")
-        for env_entry in oa_envs:
-            if not isinstance(env_entry, dict):
-                continue
-            eid = str(env_entry.get("id") or "").strip()
-            if not eid:
-                continue
-            runtime_rec = oa_store.get_service_environment_runtime(
-                clean_sid,
-                env_id=eid,
-                scope=active_scope,
-                include_secrets=True,
-            )
-            if runtime_rec is None:
-                continue
-            self.upsert_service_environment(
-                service_id=clean_sid,
-                env_id=eid,
-                protocol_id="openapi_http",
-                name=str(runtime_rec.get("env_name") or eid),
-                tag=str(runtime_rec.get("env_tag") or "PROD"),
-                endpoint=str(runtime_rec.get("base_url") or ""),
-                auth_scheme=str(runtime_rec.get("auth_type") or "none").lower(),
-                auth_config=dict(runtime_rec.get("auth_config") or {}),
-                auth_secrets=dict(runtime_rec.get("auth_secrets") or {}),
-                activate=(eid == active_oa_eid),
-                scope=active_scope,
-            )
 
     def list_all_environments(self, scope: AuthScope | None = None) -> dict[str, list[dict[str, Any]]]:
         """List non-secret provider profiles and service environments across unified + OpenAPI stores."""

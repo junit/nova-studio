@@ -1,5 +1,6 @@
 /** Actual TSX in memory, with controlled hooks, promises and time; no browser or live service. */
 import assert from 'node:assert/strict'
+import * as markdownSanitize from '../src/lib/markdown-sanitize.ts'
 import test from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { readFile } from 'node:fs/promises'
@@ -78,6 +79,7 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
     'react-dom': { createPortal: value => value },
     'lucide-react': new Proxy({}, { get: (_, key) => String(key) }),
     '@/lib/auth': { getAccessToken: () => 'review-identity' },
+    '@/lib/markdown-sanitize': markdownSanitize,
     '@/lib/clipboard': {
       copyText: async (text) => {
         if (!text) return false
@@ -656,6 +658,7 @@ test('analyzePythonScript labels list_skill_packages and use_skill_package calls
       if (id === 'react') return reactStub
       if (id === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: 'Fragment' }
       if (id === 'lucide-react') return new Proxy({}, { get: (_, k) => String(k) })
+      if (id === '@/components/common/LazyBoundary') return { LazyBoundary: 'LazyBoundary', lazyComponent: () => () => null }
       return {}
     },
   })

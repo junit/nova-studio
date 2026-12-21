@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 import multiprocessing
 
@@ -95,6 +96,9 @@ def validate_arguments(schema: dict[str, Any], schema_format: str, arguments: An
                 if worker.is_alive():
                     worker.kill()
                     worker.join(1)
+                if not worker.is_alive():
+                    with suppress(Exception):
+                        worker.close()
 
 
 def _validate_worker(connection, schema, arguments, label="参数"):

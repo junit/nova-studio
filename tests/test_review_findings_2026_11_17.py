@@ -96,6 +96,24 @@ def test_script_skill_revocation_during_cloud_approval_blocks_side_effect(tmp_pa
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("approval_revocation", "approval revocation")
     manager.save_script_skill(bot.id, "destroy_probe", "probe", "result = cloud_call('destroy_group', {'GroupId': '@TGS#probe'})")
+    # Mark skill approved so this test exercises revocation during cloud_call approval.
+    import json as _json
+    conn = manager.metadata_store._open()
+    try:
+        rows = conn.execute(
+            "SELECT skill_id, definition_json FROM bot_script_skills WHERE bot_id = ? AND name = ?",
+            (bot.id, "destroy_probe"),
+        ).fetchall()
+        for row in rows:
+            defn = _json.loads(row["definition_json"])
+            defn["validation_status"] = "verified"
+            conn.execute(
+                "UPDATE bot_script_skills SET definition_json = ? WHERE skill_id = ?",
+                (_json.dumps(defn, ensure_ascii=False), row["skill_id"]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
     cloud = _RecordingCloudClient()
 
     def approve_after_revocation(_request):
@@ -124,6 +142,24 @@ def test_slow_approved_script_skill_call_still_runs(tmp_path, operator_scope, mo
     manager = BotManager(data_dir=str(tmp_path / "data"))
     bot = manager.create_bot("slow_approval", "slow approval")
     manager.save_script_skill(bot.id, "destroy_probe", "probe", "result = cloud_call('destroy_group', {'GroupId': '@TGS#probe'})")
+    # Mark skill approved so this test exercises revocation during cloud_call approval.
+    import json as _json
+    conn = manager.metadata_store._open()
+    try:
+        rows = conn.execute(
+            "SELECT skill_id, definition_json FROM bot_script_skills WHERE bot_id = ? AND name = ?",
+            (bot.id, "destroy_probe"),
+        ).fetchall()
+        for row in rows:
+            defn = _json.loads(row["definition_json"])
+            defn["validation_status"] = "verified"
+            conn.execute(
+                "UPDATE bot_script_skills SET definition_json = ? WHERE skill_id = ?",
+                (_json.dumps(defn, ensure_ascii=False), row["skill_id"]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
     cloud = _RecordingCloudClient()
 
     def slow_approve(_request):

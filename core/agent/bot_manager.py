@@ -1,5 +1,6 @@
 # ruff: noqa: BLE001, S110, S112, UP006, UP015, UP017, UP035, UP045
 
+import base64
 import hashlib
 import json
 import os
@@ -20,7 +21,9 @@ try:
 except ImportError:  # pragma: no cover - Windows keeps the thread lock fallback
     fcntl = None
 
-from core.runtime_context import runtime_auth_scope, runtime_is_admin, runtime_user_id, runtime_user_partition
+from core.runtime_context import AuthScope, runtime_auth_scope, runtime_is_admin, runtime_user_id, runtime_user_partition
+from core.db_backend import is_postgres_url
+from core.env_vault import EnvVaultConfigurationError, VaultKeyring
 from core.namespace import (
     CANONICAL_DATABASE_FILENAME,
     get_env,
@@ -136,6 +139,7 @@ class BotManager:
         if os.path.exists(self.bot_model_keys_path):
             with suppress(OSError):
                 os.chmod(self.bot_model_keys_path, 0o600)
+        self._migrate_legacy_bot_model_keys()
         self._ensure_default_bot()
 
     # -------------------------------------------------------------
@@ -188,7 +192,18 @@ class BotManager:
             return key[:3] + "..." + key[-4:]
         return "***"
 
-    def _load_bot_model_keys(self) -> dict[str, str]:
+    @staticmethod
+    def _bot_model_key_setting_key(bot_id: str) -> str:
+        return f"agent.bot_model_key.{str(bot_id)}"
+
+    @staticmethod
+    def _bot_model_key_scope() -> AuthScope:
+        return AuthScope(issuer="", tenant_id="", subject="bot-model-keys")
+
+    def _keyring(self) -> VaultKeyring:
+        return VaultKeyring(db_path=self.database_path)
+
+    def _load_legacy_bot_model_keys(self) -> dict[str, str]:
         if os.path.exists(self.bot_model_keys_path):
             try:
                 with suppress(OSError):
@@ -205,27 +220,137 @@ class BotManager:
                 pass
         return {}
 
+    def _migrate_legacy_bot_model_keys(self) -> None:
+        """Seal legacy plaintext bot_model_keys.json entries into app_settings once a master key is available."""
+        if not os.path.exists(self.bot_model_keys_path):
+            return
+        legacy = self._load_legacy_bot_model_keys()
+        if not legacy:
+            with suppress(OSError):
+                os.remove(self.bot_model_keys_path)
+            return
+        try:
+            keyring = self._keyring()
+        except EnvVaultConfigurationError:
+            return
+        migrated_all = True
+        with self._lock:
+            for bot_id, raw_key in legacy.items():
+                clean_bot_id = str(bot_id or "").strip()
+                if not clean_bot_id or not raw_key:
+                    continue
+                setting_key = self._bot_model_key_setting_key(clean_bot_id)
+                try:
+                    existing = self.settings_store.get(setting_key)
+                    existing_val = existing.get("value") if isinstance(existing, dict) else None
+                    if isinstance(existing_val, dict) and existing_val.get("ciphertext_b64"):
+                        continue
+                    key_id, ciphertext = keyring.seal_json(
+                        self._bot_model_key_scope(),
+                        visibility="tenant",
+                        record_kind="bot_model_key",
+                        record_id=clean_bot_id,
+                        secret_dict={"api_key": raw_key},
+                    )
+                    self.settings_store.set(
+                        setting_key,
+                        {
+                            "key_id": key_id,
+                            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+                        },
+                    )
+                except Exception:
+                    migrated_all = False
+            if migrated_all:
+                with suppress(OSError):
+                    os.remove(self.bot_model_keys_path)
+
+    def _load_bot_model_keys(self) -> dict[str, str]:
+        return self._load_legacy_bot_model_keys()
+
     def get_bot_model_api_key(self, bot_id: str) -> str:
-        return self._load_bot_model_keys().get(str(bot_id), "")
+        clean_bot_id = str(bot_id or "").strip()
+        if not clean_bot_id:
+            return ""
+        try:
+            setting = self.settings_store.get(self._bot_model_key_setting_key(clean_bot_id))
+        except Exception:
+            setting = None
+        if isinstance(setting, dict):
+            payload = setting.get("value")
+            if isinstance(payload, dict) and payload.get("key_id") and payload.get("ciphertext_b64"):
+                try:
+                    raw = base64.b64decode(str(payload["ciphertext_b64"]), validate=True)
+                    unsealed = self._keyring().unseal_json(
+                        self._bot_model_key_scope(),
+                        visibility="tenant",
+                        record_kind="bot_model_key",
+                        record_id=clean_bot_id,
+                        key_id=str(payload["key_id"]),
+                        ciphertext=raw,
+                    )
+                    return str(unsealed.get("api_key") or "")
+                except Exception:
+                    return ""
+        return self._load_legacy_bot_model_keys().get(clean_bot_id, "")
 
     def _sync_bot_model_key(self, bot_id: str, model_override: dict[str, Any] | None) -> None:
+        clean_bot_id = str(bot_id or "").strip()
+        if not clean_bot_id:
+            return
         with self._lock:
-            keys = self._load_bot_model_keys()
-            changed = False
+            action: str | None = None
+            raw_key = ""
             if not isinstance(model_override, dict) or not model_override:
-                if bot_id in keys:
-                    keys.pop(bot_id, None)
-                    changed = True
+                action = "delete"
             elif "api_key" in model_override:
                 raw_key = str(model_override.get("api_key") or "").strip()
                 if raw_key == "":
-                    if bot_id in keys:
-                        keys.pop(bot_id, None)
-                        changed = True
+                    action = "delete"
                 elif "..." not in raw_key and raw_key != "[redacted]" and raw_key != "***":
-                    if keys.get(bot_id) != raw_key:
-                        keys[bot_id] = raw_key
-                        changed = True
+                    action = "set"
+            if action is None:
+                return
+
+            setting_key = self._bot_model_key_setting_key(clean_bot_id)
+            sealed_ok = False
+            try:
+                if action == "delete":
+                    self.settings_store.set(setting_key, {})
+                else:
+                    key_id, ciphertext = self._keyring().seal_json(
+                        self._bot_model_key_scope(),
+                        visibility="tenant",
+                        record_kind="bot_model_key",
+                        record_id=clean_bot_id,
+                        secret_dict={"api_key": raw_key},
+                    )
+                    self.settings_store.set(
+                        setting_key,
+                        {
+                            "key_id": key_id,
+                            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+                        },
+                    )
+                sealed_ok = True
+            except EnvVaultConfigurationError:
+                if is_postgres_url(self.database_path):
+                    raise
+
+            keys = self._load_legacy_bot_model_keys()
+            changed = False
+            if sealed_ok:
+                if clean_bot_id in keys:
+                    keys.pop(clean_bot_id, None)
+                    changed = True
+            elif action == "delete":
+                if clean_bot_id in keys:
+                    keys.pop(clean_bot_id, None)
+                    changed = True
+            else:
+                if keys.get(clean_bot_id) != raw_key:
+                    keys[clean_bot_id] = raw_key
+                    changed = True
             if changed:
                 atomic_write_json(self.bot_model_keys_path, keys, mode=0o600)
                 with suppress(OSError):
@@ -884,6 +1009,17 @@ class BotManager:
                     SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
                         bot_id,
                         reason="bot_deleted",
+                    )
+                except Exception:
+                    pass
+                try:
+                    from .automations import AutomationStore
+
+                    AutomationStore(self.metadata_store.path).disable_for_bot(
+                        bot_id,
+                        issuer=existing.issuer if existing else None,
+                        tenant_id=existing.tenant_id if existing else None,
+                        delete=True,
                     )
                 except Exception:
                     pass

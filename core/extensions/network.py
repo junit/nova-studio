@@ -189,18 +189,24 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         self.policy, self.resource_origin = policy, origin(resource_url)
         self.secret_headers = {name.lower() for name in secret_headers or set()}
         self.request_guard = request_guard
-        if verify is True:
-            deployment = policy.deployment()
-            verify = ssl.create_default_context(cafile=deployment["extension_ca_file"] or None)
-            certificate, key = deployment["extension_client_cert"], deployment["extension_client_key"]
-            if bool(certificate) != bool(key):
-                raise ValueError("扩展 mTLS 证书与私钥必须同时配置")
-            if certificate:
-                verify.load_cert_chain(certificate, key)
-        self.verify, self.max_response_bytes = verify, max_response_bytes
+        self.verify: ssl.SSLContext | bool | None = None if verify is True else verify
+        self._verify_lazy = verify is True
+        self.max_response_bytes = max_response_bytes
         self._transports: dict[tuple[Any, ...], httpx2.AsyncHTTPTransport] = {}
 
+    def _build_verify_context(self) -> ssl.SSLContext:
+        deployment = self.policy.deployment()
+        ctx = ssl.create_default_context(cafile=deployment["extension_ca_file"] or None)
+        certificate, key = deployment["extension_client_cert"], deployment["extension_client_key"]
+        if bool(certificate) != bool(key):
+            raise ValueError("扩展 mTLS 证书与私钥必须同时配置")
+        if certificate:
+            ctx.load_cert_chain(certificate, key)
+        return ctx
+
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if self._verify_lazy and self.verify is None:
+            self.verify = await anyio.to_thread.run_sync(self._build_verify_context)
         key, address = await self.policy.resolve(str(request.url))
         if key != self.resource_origin and any(name in request.headers for name in self.secret_headers):
             raise ValueError("禁止向其他来源转发连接的静态凭据")
@@ -218,7 +224,7 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
                 lambda: self.policy.deployment()["extension_proxy_url"] or None
             )
             self._transports[pool_key] = httpx2.AsyncHTTPTransport(
-                verify=self.verify, trust_env=False, retries=0, http2=False,
+                verify=True if self.verify is None else self.verify, trust_env=False, retries=0, http2=False,
                 proxy=proxy_url,
                 limits=httpx2.Limits(max_connections=4, max_keepalive_connections=2),
             )
@@ -230,8 +236,8 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
             extensions={**request.extensions, "sni_hostname": key[1]},
         )
         if self.request_guard is not None:
-            self.request_guard()
-        self.policy.check_resolved(str(request.url), address)
+            await anyio.to_thread.run_sync(self.request_guard)
+        await anyio.to_thread.run_sync(self.policy.check_resolved, str(request.url), address)
         response = await self._transports[pool_key].handle_async_request(pinned)
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             await response.aclose()

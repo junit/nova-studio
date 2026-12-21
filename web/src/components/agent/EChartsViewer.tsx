@@ -239,7 +239,7 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
             radius: ['35%', '65%'],
             data: pieItems,
             itemStyle: { borderRadius: 6, borderColor: isDark ? '#0f172a' : '#ffffff', borderWidth: 2 },
-            label: { show: true, formatter: '{b}: {d}%' }
+            label: { show: true }
           }
         ]
       } else {
@@ -248,6 +248,15 @@ export const EChartsViewer: React.FC<EChartsViewerProps> = ({ code, className = 
           type: chartTypeOverride,
           smooth: chartTypeOverride === 'line',
         }))
+      }
+    }
+
+    // Re-apply safe pie label formatter after stripUnsafeEchartsContent so percentages still render.
+    if (Array.isArray(finalOption.series)) {
+      for (const s of finalOption.series) {
+        if (s && s.type === 'pie') {
+          s.label = { ...(s.label || {}), show: true, formatter: '{b}: {d}%' }
+        }
       }
     }
 

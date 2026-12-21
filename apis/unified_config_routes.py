@@ -445,10 +445,12 @@ def save_unified_service_environment(
             if _lk not in merged_sec and isinstance(existing_extra.get(_lk), str) and existing_extra[_lk].strip():
                 merged_sec[_lk] = existing_extra[_lk].strip()
         if auth_secrets is not None:
+            from core.protocols.vault import is_masked_secret_placeholder
+
             for k, v in auth_secrets.items():
                 if v is None:
                     continue
-                if isinstance(v, str) and (not v.strip() or "*" in v or "•" in v):
+                if isinstance(v, str) and (not v.strip() or is_masked_secret_placeholder(v)):
                     continue
                 merged_sec[k] = v
         merged_sec.update(incoming_live_keys)
@@ -532,9 +534,13 @@ def activate_unified_service_environment(
 
     if proto_id == "openapi_http":
         try:
-            OpenApiServiceStore().activate_environment(sid, env_id, scope=user.auth_scope)
-        except Exception:
-            pass
+            OpenApiServiceStore().switch_environment(sid, env_id, scope=user.auth_scope)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Failed to sync OpenAPI active env for %s -> %s: %s", sid, env_id, type(exc).__name__
+            )
 
     _write_audit(
         user,
@@ -727,7 +733,7 @@ def get_env_token_cache_status(
     clean_sid = str(service_id or "").strip().lower()
     clean_eid = str(env_id or "").strip()
     ctx = ExecutionContext(auth_scope=user.auth_scope)
-    entries = default_token_cache.inspect(clean_eid, ctx=ctx)
+    entries = default_token_cache.inspect(f"{clean_sid}:{clean_eid}", ctx=ctx)
     return {
         "service_id": clean_sid,
         "env_id": clean_eid,
@@ -748,7 +754,7 @@ def clear_env_token_cache(
     clean_sid = str(service_id or "").strip().lower()
     clean_eid = str(env_id or "").strip()
     ctx = ExecutionContext(auth_scope=user.auth_scope)
-    cleared = default_token_cache.invalidate(clean_eid, ctx=ctx)
+    cleared = default_token_cache.invalidate(f"{clean_sid}:{clean_eid}", ctx=ctx)
     _write_audit(
         user,
         action="env_token_cache_cleared",

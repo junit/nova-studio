@@ -180,9 +180,17 @@ class OAuthRevocations:
             ).fetchall()
             if len(active) >= 16 or sum(tuple(item) == scope_values(scope) for item in active) >= 2:
                 raise McpBusy("capacity")
+            from core.db_backend import acquire_tx_lock
+
+            acquire_tx_lock(connection, "oauth_revocation", str(asset_id))
             owner = secrets.token_hex(16)
-            connection.execute("UPDATE extension_oauth_revocations SET state='running',lease_id=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE asset_id=?",
-                               (owner, now + 45, now, asset_id))
+            cur = connection.execute(
+                "UPDATE extension_oauth_revocations SET state='running',lease_id=?,lease_until=?,attempts=attempts+1,updated_at=? "
+                "WHERE asset_id=? AND (state!='running' OR lease_until IS NULL OR lease_until<=?)",
+                (owner, now + 45, now, asset_id, now),
+            )
+            if cur.rowcount != 1:
+                raise McpBusy("capacity")
             return dict(row), owner
 
     def _record(self, scope, asset_id, owner, outcomes, *, state="running", erase=False, retry_after=0):
@@ -193,8 +201,10 @@ class OAuthRevocations:
             connection.execute(
                 "UPDATE extension_oauth_revocations SET outcomes_json=?,state=?,ciphertext=CASE WHEN ? THEN X'' ELSE ciphertext END,"
                 "key_id=CASE WHEN ? THEN '' ELSE key_id END,lease_id=CASE WHEN ? THEN NULL ELSE lease_id END,"
-                "lease_until=CASE WHEN ? THEN NULL ELSE lease_until END,retry_at=max(retry_at,?),updated_at=? WHERE asset_id=?",
-                (encode(outcomes, limit=1024), state, erase, erase, state != "running", state != "running", time.time() + min(300, max(0, retry_after)), time.time(), asset_id),
+                "lease_until=CASE WHEN ? THEN NULL ELSE lease_until END,"
+                "retry_at=CASE WHEN retry_at>=? THEN retry_at ELSE ? END,updated_at=? WHERE asset_id=?",
+                (encode(outcomes, limit=1024), state, erase, erase, state != "running", state != "running",
+                 retry_at_ts := time.time() + min(300, max(0, retry_after)), retry_at_ts, time.time(), asset_id),
             )
 
     async def run(self, scope, asset_id):

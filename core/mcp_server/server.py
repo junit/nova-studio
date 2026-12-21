@@ -729,12 +729,19 @@ class CloudMcpGateway:
                         svc_desc, api3_action = api3_resolved
                         if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", api3_action):
                             return {"ok": False, "error": f"非法的 {svc_desc.short_name} Action 名称"}
-                        result = client.tc3_client.invoke(
-                            service=svc_desc.id,
+                        from types import SimpleNamespace
+
+                        synthetic_api = SimpleNamespace(
+                            api_id=target,
+                            service_type=svc_desc.id,
+                            service_name=svc_desc.id,
+                            command=api3_action,
                             action=api3_action,
                             version=svc_desc.default_version,
-                            payload=raw_payload,
+                            protocol="tc_api3",
+                            protocol_id="tc_api3",
                         )
+                        result = client.invoke_api(synthetic_api, raw_payload)
                         out = {
                             "ok": True,
                             "api_id": target,
@@ -743,8 +750,18 @@ class CloudMcpGateway:
                             "result": result,
                         }
                     else:
+                        from types import SimpleNamespace
+
                         svc_path, cmd_path = validate_tim_path("", target)
-                        result = client.tim_client.invoke(svc_path, cmd_path, raw_payload)
+                        synthetic_im = SimpleNamespace(
+                            api_id=f"{svc_path}/{cmd_path}",
+                            service_type="im",
+                            service_name=svc_path,
+                            command=cmd_path,
+                            protocol="tc_im_v4",
+                            protocol_id="tc_im_v4",
+                        )
+                        result = client.invoke_api(synthetic_im, raw_payload)
                         out = {
                             "ok": True,
                             "api_id": f"{svc_path}/{cmd_path}",

@@ -336,6 +336,7 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
             </div>
           ) : (
             <UnifiedServiceDetail
+              key={selectedServiceId}
               serviceId={selectedServiceId}
               providerProfiles={unifiedProviderProfiles}
               onListChanged={refreshAll}

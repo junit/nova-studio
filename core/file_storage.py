@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import threading
 import uuid
+import weakref
 from typing import Any, Iterator
 
 try:
@@ -21,7 +22,7 @@ except ImportError:  # pragma: no cover - Windows falls back to the thread lock
     fcntl = None
 
 
-_thread_locks: dict[str, threading.RLock] = {}
+_thread_locks: "weakref.WeakValueDictionary[str, threading.RLock]" = weakref.WeakValueDictionary()
 _thread_locks_guard = threading.Lock()
 _thread_lock_state = threading.local()
 

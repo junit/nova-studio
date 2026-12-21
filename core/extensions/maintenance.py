@@ -13,7 +13,8 @@ import time
 
 import anyio
 
-from .bundles import BundleStore
+from core.db_backend import is_db_error
+from .bundles import BundleStore, resolve_extension_blob_root
 from .package_accounting import PackageAccounting
 from .retention import collect_records
 from .store import ExtensionConflict, ExtensionStore
@@ -71,8 +72,12 @@ async def blob_janitor(store: ExtensionStore, blobs: BundleStore) -> None:
                 logger.info("Collected %d extension blob directories (%d bytes)", result["removed"], result["removed_bytes"])
         except ExtensionConflict:
             pass  # An active publisher is preferable to delaying user work.
-        except (OSError, ValueError, sqlite3.Error):
-            logger.error("Extension blob collection stopped; check storage availability and references")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.error("Extension blob collection stopped; check storage availability and references: %s", type(exc).__name__)
+        except Exception as exc:
+            if not is_db_error(exc):
+                raise
+            logger.error("Extension blob collection DB error: %s", type(exc).__name__)
         await anyio.sleep(3600)
 
 
@@ -84,7 +89,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=100)
     args = parser.parse_args()
     store = ExtensionStore(args.database)
-    result = collect_blobs(store, BundleStore(Path(store.path).parent / "extension-blobs"),
+    result = collect_blobs(store, BundleStore(resolve_extension_blob_root(store.path), db_path=store.path),
                            dry_run=not args.apply, grace_hours=args.grace_hours, limit=args.limit)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
