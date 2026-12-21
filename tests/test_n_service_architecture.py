@@ -56,7 +56,7 @@ def test_config_n_service_dynamic_property_preservation(tmp_path, monkeypatch):
 
 def test_test_connectivity_routing_and_isolation(monkeypatch):
     """验证 test_connection 根据业务类型精准分发驱动，杜绝跨业务回退至 IM"""
-    client = UniversalCloudClient()
+    client = UniversalCloudClient(config={})
     routes = []
     def im_connection():
         routes.append("im")
@@ -84,6 +84,45 @@ def test_test_connectivity_routing_and_isolation(monkeypatch):
     # 确认回包不是 IM 的 QueryResult 格式
     assert "QueryResult" not in res_vod
     assert routes == ["im", "live", "vod"]
+
+
+def test_test_connection_routes_dynamic_protocol_services_without_explicit_protocol_id(monkeypatch):
+    """验证未显式传 protocol_id 时，aliyun_acs3 / custom_http_rpc 也能精准路由到 test_protocol_connection"""
+    from core.protocols.models import HealthCheckResult
+
+    client = UniversalCloudClient(config={})
+    routed: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        registry,
+        "list_services",
+        lambda: [
+            {"id": "ali_ecs", "protocol": "aliyun_acs3", "protocol_id": "aliyun_acs3"},
+            {"id": "crm_rpc", "protocol": "custom_http_rpc", "protocol_id": "custom_http_rpc"},
+        ],
+    )
+
+    def fake_proto_test(service_id, protocol_id, *, env_id=None):
+        routed.append((service_id, protocol_id))
+        return HealthCheckResult(
+            ok=True,
+            protocol_id=protocol_id,
+            env_id=env_id or "default",
+            env_name="默认环境",
+            endpoint="https://example.com",
+            http_status=200,
+            error_code=0,
+            error_message="",
+            cost_ms=12,
+        )
+
+    monkeypatch.setattr(client, "test_protocol_connection", fake_proto_test)
+
+    res_ali = client.test_connection(service="ali_ecs")
+    res_rpc = client.test_connection(service="crm_rpc")
+    assert res_ali["ActionStatus"] == "OK" and res_ali["_protocol"] == "aliyun_acs3"
+    assert res_rpc["ActionStatus"] == "OK" and res_rpc["_protocol"] == "custom_http_rpc"
+    assert routed == [("ali_ecs", "aliyun_acs3"), ("crm_rpc", "custom_http_rpc")]
 
 
 def test_task_runner_credential_snapshot_isolation():

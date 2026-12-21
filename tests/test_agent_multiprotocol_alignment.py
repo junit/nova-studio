@@ -185,3 +185,61 @@ def test_dynamic_multi_protocol_preserves_lowercase_fields_and_subcategory():
         assert built["cursor"] == "abc"
         meta = api.to_metadata()
         assert meta["subcategory"] == ""
+
+
+def test_mcp_list_cloud_environments_merges_vault_envs(monkeypatch):
+    from core.mcp_server.policy import CloudMcpPolicy
+    from core.mcp_server.server import CloudMcpGateway
+
+    monkeypatch.setattr(
+        "core.config.get_environments_payload",
+        lambda mask=True: {
+            "active_env_id": "legacy_prod",
+            "environments": [{"id": "legacy_prod", "name": "Legacy Prod", "tags": ["PROD"], "has_secret": True}],
+        },
+    )
+
+    class _FakeVault:
+        def list_all_environments(self, scope=None):
+            return {
+                "service_environments": [
+                    {
+                        "env_id": "vault_im_staging",
+                        "service_id": "im",
+                        "protocol_id": "tc_im_v4",
+                        "name": "IM Staging",
+                        "tag": "STAGING",
+                        "is_active": False,
+                        "has_credentials": True,
+                    },
+                    {
+                        "env_id": "vault_live_dev",
+                        "service_id": "live",
+                        "protocol_id": "tc_api3",
+                        "name": "Live Dev",
+                        "tag": "DEV",
+                        "is_active": True,
+                        "has_credentials": False,
+                    },
+                    {
+                        "env_id": "vault_oa_prod",
+                        "service_id": "petstore",
+                        "protocol_id": "openapi_http",
+                        "name": "Petstore Prod",
+                        "tag": "PROD",
+                        "is_active": True,
+                        "has_credentials": True,
+                    },
+                ],
+                "provider_profiles": [],
+            }
+
+    monkeypatch.setattr("core.mcp_server.server.UnifiedCredentialVault", lambda: _FakeVault())
+    gateway = CloudMcpGateway(lambda: CloudMcpPolicy(enabled=True, allowed_env_ids=[]))
+    res = gateway.list_cloud_environments()
+    env_ids = [e["id"] for e in res["environments"]]
+    assert "legacy_prod" in env_ids
+    assert "vault_im_staging" in env_ids
+    assert "vault_live_dev" in env_ids
+    assert "vault_oa_prod" not in env_ids
+    assert len(res["service_environments"]) == 3

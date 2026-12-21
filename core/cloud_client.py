@@ -480,6 +480,18 @@ class UniversalCloudClient:
         resolved_proto = str(protocol_id or "").strip().lower()
         if is_openapi_protocol(service_norm):
             resolved_proto = resolved_proto or "openapi_http"
+        elif not resolved_proto:
+            try:
+                from .registry import registry
+
+                for svc_def in registry.list_services():
+                    if str(svc_def.get("id") or "").strip().lower() == service_norm:
+                        cand = str(svc_def.get("protocol_id") or svc_def.get("protocol") or "").strip().lower()
+                        if cand and cand not in _LEGACY_CLIENT_PROTOCOLS:
+                            resolved_proto = cand
+                        break
+            except Exception:
+                pass
         if resolved_proto and resolved_proto not in _LEGACY_CLIENT_PROTOCOLS:
             hc = self.test_protocol_connection(service_norm, resolved_proto, env_id=env_id)
             return {

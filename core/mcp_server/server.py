@@ -304,6 +304,31 @@ class CloudMcpGateway:
             }
             for se in unified_envs.get("service_environments") or []
         ]
+        existing_env_ids = {item["id"] for item in items}
+        for se in service_environments:
+            se_service = str(se.get("service_id") or "").strip().lower()
+            se_proto = str(se.get("protocol_id") or "").strip().lower()
+            eid = str(se.get("env_id") or "").strip()
+            if not eid or eid in existing_env_ids:
+                continue
+            if se_service not in {"im", "live"} and se_proto not in {"tc_im_v4", "tc_api3"}:
+                continue
+            existing_env_ids.add(eid)
+            configured: list[str] = []
+            if se.get("has_credentials"):
+                configured.append("im" if se_service == "im" or se_proto == "tc_im_v4" else "tc_api3")
+            tag = str(se.get("tag") or "").strip()
+            items.append(
+                {
+                    "id": eid,
+                    "name": str(se.get("name") or eid),
+                    "tags": [tag] if tag else [],
+                    "is_active": bool(se.get("is_active")),
+                    "is_policy_default": bool(policy.env_id and eid == policy.env_id),
+                    "selectable": bool(se.get("selectable")),
+                    "configured_services": configured,
+                }
+            )
         provider_profiles = [
             {
                 **pp,
