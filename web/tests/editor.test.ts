@@ -1,15 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EditorState } from '@codemirror/state'
-import { syntaxTree } from '@codemirror/language'
+import { ensureSyntaxTree, syntaxTree } from '@codemirror/language'
 import { editorLanguage } from '../src/lib/editor-languages.ts'
+
+function fullSyntaxTree(state: EditorState): string {
+  // EditorState.create caps synchronous parsing at 20ms, which can truncate cold trees under parallel test load.
+  return (ensureSyntaxTree(state, state.doc.length, 5000) ?? syntaxTree(state)).toString()
+}
 
 test('skill Markdown parses frontmatter separately from headings and lists', async () => {
   const state = EditorState.create({
     doc: '---\nname: report\ndescription: 中文报告\n---\n\n# Instructions\n\n- first\n- second\n',
     extensions: [await editorLanguage('SKILL.md')],
   })
-  const tree = syntaxTree(state).toString()
+  const tree = fullSyntaxTree(state)
   assert.match(tree, /Frontmatter/)
   assert.match(tree, /ATXHeading1/)
   assert.match(tree, /BulletList/)
@@ -26,7 +31,7 @@ test('package code loads language parsers without executing Python or JavaScript
   ] as const
   for (const [filename, doc, expected] of fixtures) {
     const state = EditorState.create({ doc, extensions: [await editorLanguage(filename)] })
-    assert.match(syntaxTree(state).toString(), expected, filename)
+    assert.match(fullSyntaxTree(state), expected, filename)
     assert.equal(state.doc.toString(), doc)
   }
 })
