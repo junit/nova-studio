@@ -13,6 +13,7 @@ import {
   resolveProtocolCapabilities,
   sanitizeDraftForStorage,
 } from '@/lib/workbench-protocol'
+import type { AssertionRule } from '@/lib/workbench-assertions'
 
 export interface ApiSchemaConstraints {
   minimum?: number
@@ -240,10 +241,13 @@ export interface InvokeHistoryItem {
   dryRun: boolean
   payload: Record<string, any>
   response: any
+  requestDraftSnapshot?: RequestDraft
+  adhocUrl?: string
+  adhocMethod?: string
 }
 
-export type WorkbenchRequestTab = 'params' | 'body' | 'headers' | 'cookies' | 'auth' | 'docs'
-export type WorkbenchResponseTab = 'pretty' | 'headers' | 'cookies' | 'sent' | 'curl' | 'raw'
+export type WorkbenchRequestTab = 'params' | 'body' | 'headers' | 'cookies' | 'auth' | 'assertions' | 'docs'
+export type WorkbenchResponseTab = 'pretty' | 'assertions' | 'headers' | 'cookies' | 'sent' | 'curl' | 'raw'
 
 export interface UnifiedProviderProfile {
   profile_id: string
@@ -291,6 +295,10 @@ export interface ApiTab {
   invokeHistory?: InvokeHistoryItem[]
   isInvoking: boolean
   dataVersion?: number
+  assertions?: AssertionRule[]
+  isAdhoc?: boolean
+  adhocUrl?: string
+  adhocMethod?: string
 }
 
 export interface ToastMessage {
@@ -343,6 +351,7 @@ interface ApiState {
   fetchApis: (serviceId?: string) => Promise<void>
   setActiveApi: (api: ApiMeta) => void
   openTab: (api: ApiMeta, overrides?: Partial<ApiTab>) => void
+  openAdhocTab: (initial?: { url?: string; method?: string }) => void
   closeTab: (tabId: string) => void
   closeOtherTabs: (tabId: string) => void
   closeTabsToRight: (tabId: string) => void
@@ -375,10 +384,25 @@ interface ApiState {
       requestOptions?: Record<string, any>
       serviceId?: string
       envId?: string
+      timeoutSec?: number
+      adhocUrl?: string
+      adhocMethod?: string
     }
   ) => Promise<any>
+  cancelSingleApi: (tabId?: string) => void
   clearTabInvokeHistory: (tabId: string) => void
   restoreTabInvokeHistory: (tabId: string, historyItem: InvokeHistoryItem, restorePayload?: boolean) => void
+}
+
+// Active in-flight fetch AbortControllers keyed by tabId (or '__global__')
+const activeAbortControllers = new Map<string, AbortController>()
+
+function abortTabRequest(tabId: string) {
+  const ctrl = activeAbortControllers.get(tabId)
+  if (ctrl) {
+    activeAbortControllers.delete(tabId)
+    ctrl.abort()
+  }
 }
 
 // 模糊子序列判定 (如: amw 匹配 admin_msgwithdraw)
@@ -584,6 +608,11 @@ interface PersistedTabDraft {
   requestTab?: WorkbenchRequestTab
   bodyMode?: 'form' | 'json'
   responseTab?: WorkbenchResponseTab
+  assertions?: AssertionRule[]
+  isAdhoc?: boolean
+  adhocUrl?: string
+  adhocMethod?: string
+  adhocApi?: ApiMeta
 }
 
 interface PersistedTabsState {
@@ -620,6 +649,15 @@ function savePersistedTabsState(tabs: ApiTab[], activeTabId: string | null) {
         requestTab: t.requestTab,
         bodyMode: t.bodyMode,
         responseTab: t.responseTab,
+        assertions: Array.isArray(t.assertions) ? t.assertions : undefined,
+        ...(t.isAdhoc
+          ? {
+              isAdhoc: true,
+              adhocUrl: t.adhocUrl || '',
+              adhocMethod: t.adhocMethod || 'GET',
+              adhocApi: t.api,
+            }
+          : {}),
       }
     })
     const state: PersistedTabsState = {
@@ -738,11 +776,14 @@ export const useApiStore = create<ApiState>((set, get) => ({
         })
         set({ cloudServices: merged })
 
-        // 若某些服务已被移除（例如已删除的 OpenAPI 服务），清理其悬空标签页并平滑回退当前服务
+        // 若某些服务已被移除（例如已删除的 OpenAPI 服务），清理其悬空标签页并平滑回退当前服务；临时请求标签始终保留
         const validServiceIds = new Set(merged.map((s) => s.id))
         const stateAfterServices = get()
-        const survivingTabs = stateAfterServices.tabs.filter((t) =>
-          validServiceIds.has(t.api.service_type || 'im')
+        const survivingTabs = stateAfterServices.tabs.filter(
+          (t) =>
+            t.isAdhoc ||
+            t.api.service_type === '__adhoc__' ||
+            validServiceIds.has(t.api.service_type || 'im')
         )
         if (survivingTabs.length !== stateAfterServices.tabs.length) {
           const activeStillExists = survivingTabs.some((t) => t.id === stateAfterServices.activeTabId)
@@ -846,10 +887,27 @@ export const useApiStore = create<ApiState>((set, get) => ({
         if (persisted.tabIds.length > 0) {
           for (const tid of persisted.tabIds) {
             if (nextTabs.some((t) => t.apiId === tid || t.id === tid)) continue
+            const draft = persisted.drafts?.[tid]
+            if (draft?.isAdhoc && draft.adhocApi) {
+              const adhocTab = createTabFromApi(draft.adhocApi)
+              if (draft.formData) adhocTab.formData = draft.formData
+              if (draft.jsonText) adhocTab.jsonText = draft.jsonText
+              const restoredDraft = draft.requestDraft || (draft as any).openApiDraft
+              if (restoredDraft) adhocTab.requestDraft = restoredDraft
+              if (draft.isModified !== undefined) adhocTab.isModified = draft.isModified
+              if (draft.requestTab) adhocTab.requestTab = draft.requestTab
+              if (draft.bodyMode) adhocTab.bodyMode = draft.bodyMode
+              if (draft.responseTab) adhocTab.responseTab = draft.responseTab
+              if (Array.isArray(draft.assertions)) adhocTab.assertions = draft.assertions
+              adhocTab.isAdhoc = true
+              adhocTab.adhocUrl = draft.adhocUrl || ''
+              adhocTab.adhocMethod = draft.adhocMethod || 'GET'
+              nextTabs.push(adhocTab)
+              continue
+            }
             const matched = freshById.get(tid)
             if (matched) {
               const tab = createTabFromApi(matched)
-              const draft = persisted.drafts?.[tid]
               if (draft) {
                 if (draft.formData) tab.formData = draft.formData
                 if (draft.jsonText) tab.jsonText = draft.jsonText
@@ -861,6 +919,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
                 if (draft.requestTab) tab.requestTab = draft.requestTab
                 if (draft.bodyMode) tab.bodyMode = draft.bodyMode
                 if (draft.responseTab) tab.responseTab = draft.responseTab
+                if (Array.isArray(draft.assertions)) tab.assertions = draft.assertions
               }
               nextTabs.push(tab)
             }
@@ -1114,7 +1173,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
     let activeApi: ApiMeta
 
     const targetService = api.service_type || 'im'
-    if (get().activeServiceId !== targetService) {
+    if (targetService !== '__adhoc__' && get().activeServiceId !== targetService) {
       try {
         writeTcStorage(localStorage, 'active_service', targetService)
       } catch {}
@@ -1145,7 +1204,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
         tabs: newTabs,
         activeTabId: activeId,
         activeApi: activeApi,
-        activeServiceId: targetService,
+        activeServiceId: targetService === '__adhoc__' ? get().activeServiceId : targetService,
         invokeResponse: updated.invokeResponse,
         isInvoking: updated.isInvoking,
         recentApiIds: getRecentApiIds(),
@@ -1159,7 +1218,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
         tabs: newTabs,
         activeTabId: activeId,
         activeApi: activeApi,
-        activeServiceId: targetService,
+        activeServiceId: targetService === '__adhoc__' ? get().activeServiceId : targetService,
         invokeResponse: newTab.invokeResponse,
         isInvoking: false,
         recentApiIds: getRecentApiIds(),
@@ -1168,10 +1227,50 @@ export const useApiStore = create<ApiState>((set, get) => ({
     savePersistedTabsState(newTabs, activeId)
   },
 
+  openAdhocTab: (initial?: { url?: string; method?: string }) => {
+    const id = `adhoc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const method = (initial?.method || 'GET').toUpperCase()
+    const api: ApiMeta = {
+      api_id: id,
+      name: '临时请求',
+      service_type: '__adhoc__',
+      category: '临时请求',
+      subcategory: '',
+      service_name: 'Quick HTTP',
+      command: 'quick_http',
+      protocol: 'openapi',
+      protocol_id: 'openapi_http',
+      http_method: method,
+      path_template: '/',
+      doc_url: '',
+      description: '临时自由 HTTP 请求调试（无需提前注册服务）',
+      fields: [],
+      sample_payload: {},
+    }
+    const newTab: ApiTab = {
+      ...createTabFromApi(api),
+      isAdhoc: true,
+      adhocUrl: initial?.url || '',
+      adhocMethod: method,
+      assertions: [],
+      requestTab: 'params',
+    }
+    const newTabs = [...get().tabs, newTab]
+    savePersistedTabsState(newTabs, newTab.id)
+    set({
+      tabs: newTabs,
+      activeTabId: newTab.id,
+      activeApi: api,
+      invokeResponse: null,
+      isInvoking: false,
+    })
+  },
+
   closeTab: (tabId: string) => {
     const { tabs, activeTabId } = get()
     const tabIndex = tabs.findIndex(t => t.id === tabId)
     if (tabIndex === -1) return
+    abortTabRequest(tabId)
 
     const newTabs = tabs.filter(t => t.id !== tabId)
     let nextActiveTabId = activeTabId
@@ -1204,6 +1303,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const { tabs } = get()
     const keepTab = tabs.find(t => t.id === tabId)
     if (!keepTab) return
+    for (const t of tabs) {
+      if (t.id !== tabId) abortTabRequest(t.id)
+    }
     savePersistedTabsState([keepTab], keepTab.id)
     set({
       tabs: [keepTab],
@@ -1218,6 +1320,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const { tabs, activeTabId } = get()
     const index = tabs.findIndex(t => t.id === tabId)
     if (index === -1) return
+    for (const t of tabs.slice(index + 1)) {
+      abortTabRequest(t.id)
+    }
     const newTabs = tabs.slice(0, index + 1)
     let nextActiveTabId = activeTabId
     let nextActiveApi = get().activeApi
@@ -1238,6 +1343,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
   },
 
   closeAllTabs: () => {
+    for (const key of Array.from(activeAbortControllers.keys())) {
+      abortTabRequest(key)
+    }
     savePersistedTabsState([], null)
     set({
       tabs: [],
@@ -1252,8 +1360,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const { tabs } = get()
     const target = tabs.find(t => t.id === tabId || t.apiId === tabId)
     if (target) {
+      const isAdhocTarget = Boolean(target.isAdhoc || target.api.service_type === '__adhoc__')
       const targetService = target.api.service_type || 'im'
-      if (get().activeServiceId !== targetService) {
+      if (!isAdhocTarget && get().activeServiceId !== targetService) {
         try {
         writeTcStorage(localStorage, 'active_service', targetService)
         } catch {}
@@ -1263,7 +1372,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
       set({
         activeTabId: target.id,
         activeApi: target.api,
-        activeServiceId: targetService,
+        activeServiceId: isAdhocTarget ? get().activeServiceId : targetService,
         invokeResponse: target.invokeResponse,
         isInvoking: target.isInvoking,
       })
@@ -1366,6 +1475,23 @@ export const useApiStore = create<ApiState>((set, get) => ({
 
   togglePreviewMode: () => set((state) => ({ isPreviewMode: !state.isPreviewMode })),
 
+  cancelSingleApi: (tabId?: string) => {
+    const targetId = tabId || get().activeTabId || '__global__'
+    const ctrl = activeAbortControllers.get(targetId)
+    if (ctrl) {
+      activeAbortControllers.delete(targetId)
+      ctrl.abort()
+    }
+    const cancelledRes = { status: 'cancelled', message: '请求已手动取消' }
+    if (tabId || get().activeTabId) {
+      const tid = (tabId || get().activeTabId)!
+      get().updateTab(tid, { isInvoking: false, invokeResponse: cancelledRes })
+    }
+    if (!tabId || get().activeTabId === tabId) {
+      set({ isInvoking: false, invokeResponse: cancelledRes })
+    }
+  },
+
   invokeSingleApi: async (
     apiId: string,
     payload: Record<string, any>,
@@ -1376,37 +1502,82 @@ export const useApiStore = create<ApiState>((set, get) => ({
       requestOptions?: Record<string, any>
       serviceId?: string
       envId?: string
+      timeoutSec?: number
+      adhocUrl?: string
+      adhocMethod?: string
     }
   ) => {
-    incrementApiCallCount(apiId)
     const isDry = dryRun !== undefined ? dryRun : get().isPreviewMode
     const { activeTabId, tabs, activeApi } = get()
+    const matchedTab = tabs.find((t) => t.id === activeTabId || t.apiId === apiId)
+    const isAdhocCall = Boolean(
+      options?.adhocUrl ||
+      matchedTab?.isAdhoc ||
+      matchedTab?.api.service_type === '__adhoc__'
+    )
+    const tabDraftSnapshot = matchedTab?.requestDraft
+      ? sanitizeDraftForStorage(matchedTab.requestDraft)
+      : undefined
+    const sentAdhocUrl = isAdhocCall ? (options?.adhocUrl || matchedTab?.adhocUrl || '') : undefined
+    const sentAdhocMethod = isAdhocCall
+      ? (options?.adhocMethod || matchedTab?.adhocMethod || 'GET').toUpperCase()
+      : undefined
+    if (!isAdhocCall) {
+      incrementApiCallCount(apiId)
+    }
+    const ctrlKey = activeTabId || '__global__'
+    const prevCtrl = activeAbortControllers.get(ctrlKey)
+    if (prevCtrl) {
+      prevCtrl.abort()
+    }
+    const controller = new AbortController()
+    activeAbortControllers.set(ctrlKey, controller)
     if (activeTabId) {
       get().updateTab(activeTabId, { isInvoking: true })
     }
     set({ isInvoking: true, invokeResponse: null })
     try {
-      const requestBody: Record<string, any> = { payload, dry_run: isDry }
-      if (options?.requestOptions) {
-        requestBody.request_options = options.requestOptions
+      const mergedOpts: Record<string, any> | undefined = options?.requestOptions
+        ? { ...options.requestOptions }
+        : options?.timeoutSec
+        ? {}
+        : undefined
+      if (mergedOpts && options?.timeoutSec) {
+        mergedOpts.timeout = options.timeoutSec
       }
-      if (options?.envId) {
-        requestBody.env_id = options.envId
+      let invokeUrl = ''
+      let requestBody: Record<string, any>
+      if (isAdhocCall) {
+        invokeUrl = '/api/workbench/adhoc-invoke'
+        requestBody = {
+          url: options?.adhocUrl || matchedTab?.adhocUrl || '',
+          method: (options?.adhocMethod || matchedTab?.adhocMethod || 'GET').toUpperCase(),
+          dry_run: isDry,
+          request_options: mergedOpts || {},
+        }
+      } else {
+        requestBody = { payload, dry_run: isDry }
+        if (mergedOpts) {
+          requestBody.request_options = mergedOpts
+        }
+        if (options?.envId) {
+          requestBody.env_id = options.envId
+        }
+        if (options?.confirmHighRisk) {
+          requestBody.confirm_high_risk = true
+          requestBody.approved_high_risk_paths = options.approvedHighRiskPaths || [apiId]
+        }
+        const matchedApi = matchedTab?.api || (activeApi?.api_id === apiId ? activeApi : undefined)
+        const resolvedServiceId = (options?.serviceId || matchedApi?.service_type || '').trim()
+        invokeUrl = resolvedServiceId
+          ? `/api/apis/${encodeURIComponent(resolvedServiceId)}/${encodeURIComponent(apiId)}/invoke`
+          : `/api/apis/${encodeURIComponent(apiId)}/invoke`
       }
-      if (options?.confirmHighRisk) {
-        requestBody.confirm_high_risk = true
-        requestBody.approved_high_risk_paths = options.approvedHighRiskPaths || [apiId]
-      }
-      const matchedTab = tabs.find((t) => t.id === activeTabId || t.apiId === apiId)
-      const matchedApi = matchedTab?.api || (activeApi?.api_id === apiId ? activeApi : undefined)
-      const resolvedServiceId = (options?.serviceId || matchedApi?.service_type || '').trim()
-      const invokeUrl = resolvedServiceId
-        ? `/api/apis/${encodeURIComponent(resolvedServiceId)}/${encodeURIComponent(apiId)}/invoke`
-        : `/api/apis/${encodeURIComponent(apiId)}/invoke`
       const res = await fetch(invokeUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
+        signal: controller.signal,
       })
       if (res.status === 428) {
         const detail = await extractApiError(res, '该接口属于高危操作，请确认后执行。')
@@ -1459,6 +1630,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         dryRun: Boolean(data.dry_run),
         payload: payload || {},
         response: data,
+        requestDraftSnapshot: tabDraftSnapshot,
+        adhocUrl: sentAdhocUrl,
+        adhocMethod: sentAdhocMethod,
       }
 
       if (activeTabId) {
@@ -1479,6 +1653,16 @@ export const useApiStore = create<ApiState>((set, get) => ({
       }
       return data
     } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        const cancelledRes = { status: 'cancelled', message: '请求已手动取消' }
+        if (activeTabId) {
+          get().updateTab(activeTabId, { isInvoking: false, invokeResponse: cancelledRes })
+        }
+        if (!activeTabId || get().activeTabId === activeTabId) {
+          set({ invokeResponse: cancelledRes, isInvoking: false })
+        }
+        return cancelledRes
+      }
       const errRes = { status: 'error', message: e.message || String(e) }
       const now = new Date()
       const timeStr =
@@ -1496,6 +1680,9 @@ export const useApiStore = create<ApiState>((set, get) => ({
         dryRun: Boolean(isDry),
         payload: payload || {},
         response: errRes,
+        requestDraftSnapshot: tabDraftSnapshot,
+        adhocUrl: sentAdhocUrl,
+        adhocMethod: sentAdhocMethod,
       }
       if (activeTabId) {
         const currentTab = get().tabs.find((t) => t.id === activeTabId)
@@ -1514,6 +1701,10 @@ export const useApiStore = create<ApiState>((set, get) => ({
         set({ invokeResponse: errRes, isInvoking: false })
       }
       return errRes
+    } finally {
+      if (activeAbortControllers.get(ctrlKey) === controller) {
+        activeAbortControllers.delete(ctrlKey)
+      }
     }
   },
 
@@ -1530,9 +1721,21 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const updates: Partial<ApiTab> = {
       invokeResponse: historyItem.response,
     }
-    if (restorePayload && historyItem.payload) {
-      updates.formData = historyItem.payload
-      updates.jsonText = JSON.stringify(historyItem.payload, null, 2)
+    if (restorePayload) {
+      if (historyItem.requestDraftSnapshot) {
+        updates.requestDraft = historyItem.requestDraftSnapshot
+      }
+      if (historyItem.adhocUrl !== undefined) {
+        updates.adhocUrl = historyItem.adhocUrl
+      }
+      if (historyItem.adhocMethod && currentTab) {
+        updates.adhocMethod = historyItem.adhocMethod
+        updates.api = { ...currentTab.api, http_method: historyItem.adhocMethod }
+      }
+      if (historyItem.payload) {
+        updates.formData = historyItem.payload
+        updates.jsonText = JSON.stringify(historyItem.payload, null, 2)
+      }
       updates.dataVersion = (currentTab?.dataVersion || 0) + 1
     }
     get().updateTab(tabId, updates)

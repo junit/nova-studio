@@ -999,6 +999,19 @@ export function classifyInvokeResponse(
     }
   }
 
+  if (invokeResponse.status === 'cancelled') {
+    return {
+      isDryRun: false,
+      isOk: false,
+      statusLabel: 'CANCELLED',
+      errorCode: 'CANCELLED',
+      errorMessage: invokeResponse.message || '请求已手动取消',
+      isTencentApi3Error: false,
+      prettyPayload: invokeResponse,
+      responseHeaders: null,
+    }
+  }
+
   if (invokeResponse.status === 'error' && !resp && !invokeResponse.invocation) {
     return {
       isDryRun: false,

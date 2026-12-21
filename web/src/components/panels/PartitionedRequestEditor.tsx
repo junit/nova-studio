@@ -19,6 +19,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { SchemaTreeForm } from '@/components/panels/SchemaTreeForm'
+import {
+  ParamGridRow,
+  ParamGridTable,
+  ParamTypePill,
+} from '@/components/panels/workbench/ParamGridTable'
+import { bulkTextToKvRows, kvRowsToBulkText } from '@/lib/bulk-kv'
 import type { ApiField, ApiMeta, CloudService } from '@/stores/apiStore'
 import {
   buildOpenApiAuthHeaders,
@@ -141,7 +147,39 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
     error?: string
   }>({ loading: false, cached: false, entries: [] })
   const [clearingTokenCache, setClearingTokenCache] = useState(false)
+  const [bulkMode, setBulkMode] = useState<Partial<Record<'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', boolean>>>({})
+  const [bulkText, setBulkText] = useState<Partial<Record<'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', string>>>({})
   const binaryFileInputRef = useRef<HTMLInputElement>(null)
+
+  const toggleBulkMode = (section: 'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', prefix: string) => {
+    const nextEnabled = !bulkMode[section]
+    if (nextEnabled) {
+      setBulkText((prev) => ({ ...prev, [section]: kvRowsToBulkText(draft[section] || []) }))
+    } else {
+      const parsed = bulkTextToKvRows(bulkText[section] || '', draft[section] || [], prefix)
+      updateKvList(section, () => parsed)
+    }
+    setBulkMode((prev) => ({ ...prev, [section]: nextEnabled }))
+  }
+
+  const renderBulkEditor = (section: 'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', prefix: string) => (
+    <div className="space-y-1.5">
+      <textarea
+        rows={6}
+        value={bulkText[section] ?? ''}
+        onChange={(e) => {
+          const val = e.target.value
+          setBulkText((prev) => ({ ...prev, [section]: val }))
+          updateKvList(section, (rows) => bulkTextToKvRows(val, rows, prefix))
+        }}
+        placeholder={'每行一条：Key: Value 或 Key=Value\n// 行首加 // 表示暂不启用'}
+        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-xs font-mono leading-relaxed text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500"
+      />
+      <p className="text-[11px] text-slate-400 dark:text-slate-500">
+        支持直接粘贴 DevTools 或文档里的多行键值对（<code className="font-mono">Key: Value</code> 或 <code className="font-mono">key=value</code>），行首 <code className="font-mono">//</code> 表示保留但暂不发送。
+      </p>
+    </div>
+  )
 
   const partitions = useMemo(() => partitionOpenApiFields(api, api.fields || []), [api])
   const httpMethod = getApiHttpMethod(api)
@@ -551,35 +589,48 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
                 自动替换 URL 模板中的 {'{param}'}
               </span>
             </div>
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                  <tr>
-                    <th className="py-2 px-3 w-44">参数名 (Path)</th>
-                    <th className="py-2 px-3 w-64">参数值 (Value)</th>
-                    <th className="py-2 px-3">类型 / 说明</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                  {partitions.pathFields.map((field) => (
-                    <tr key={field.name} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
-                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+            <ParamGridTable>
+              {partitions.pathFields.map((field) => {
+                const desc =
+                  field.help_text || (field.label !== field.name ? field.label : '') || '—'
+                return (
+                  <ParamGridRow
+                    key={field.name}
+                    enabledSlot={
+                      <input
+                        type="checkbox"
+                        checked
+                        readOnly
+                        disabled
+                        title="Path 路径参数必填"
+                        className="rounded border-slate-300 opacity-60 cursor-not-allowed"
+                      />
+                    }
+                    nameSlot={
+                      <span
+                        className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate"
+                        title={`{${field.name}}`}
+                      >
                         {'{' + field.name + '}'}
-                        <span className="text-rose-500 ml-1 font-bold">*</span>
-                      </td>
-                      <td className="py-1.5 px-3 min-w-[200px]">{renderPathFieldInput(field)}</td>
-                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
-                        <span className="font-mono text-[10px] px-1 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 mr-1.5">
-                          {field.type}
-                          {field.format ? `(${field.format})` : ''}
-                        </span>
-                        {field.help_text || (field.label !== field.name ? field.label : '') || '-'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        <span className="text-rose-500 ml-0.5 font-bold">*</span>
+                      </span>
+                    }
+                    typeSlot={<ParamTypePill type={field.type} format={field.format} />}
+                    valueSlot={renderPathFieldInput(field)}
+                    descSlot={
+                      <span className="truncate" title={desc}>
+                        {desc}
+                      </span>
+                    }
+                    actionSlot={
+                      <span className="text-[10px] text-slate-400 dark:text-slate-500 select-none">
+                        必填
+                      </span>
+                    }
+                  />
+                )
+              })}
+            </ParamGridTable>
           </div>
         )}
 
@@ -594,132 +645,147 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
                 勾选控制是否发送，实时同步地址栏与 cURL
               </span>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                updateKvList('queryParams', (rows) => [
-                  ...rows,
-                  { id: createCustomRowId('q'), enabled: true, key: '', value: '' },
-                ])
-              }
-              className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
-            >
-              <Plus className="h-3 w-3" />
-              添加 Query 参数
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => toggleBulkMode('queryParams', 'q')}
+                className="h-7 px-2 text-[11px] cursor-pointer text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                {bulkMode.queryParams ? '表格模式' : '批量编辑'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={Boolean(bulkMode.queryParams)}
+                onClick={() =>
+                  updateKvList('queryParams', (rows) => [
+                    ...rows,
+                    { id: createCustomRowId('q'), enabled: true, key: '', value: '' },
+                  ])
+                }
+                className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
+              >
+                <Plus className="h-3 w-3" />
+                添加 Query 参数
+              </Button>
+            </div>
           </div>
 
-          {draft.queryParams.length > 0 || effectiveAuthQueryParam ? (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                  <tr>
-                    <th className="py-2 px-2.5 w-10 text-center">启用</th>
-                    <th className="py-2 px-3 w-48">参数名 (Key)</th>
-                    <th className="py-2 px-3 w-64">参数值 (Value)</th>
-                    <th className="py-2 px-3">说明</th>
-                    <th className="py-2 px-2 w-9"></th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                  {effectiveAuthQueryParam && (
-                    <tr className="bg-blue-50/30 dark:bg-blue-950/15">
-                      <td className="py-2 px-2.5 text-center">
-                        <input type="checkbox" checked readOnly className="rounded opacity-70" />
-                      </td>
-                      <td className="py-2 px-3 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                        {effectiveAuthQueryParam.key}
-                        <span className="ml-1.5 text-[9px] px-1 py-0.2 rounded bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800">
-                          鉴权
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 font-mono text-blue-600 dark:text-blue-400 truncate max-w-xs">
-                        {effectiveAuthQueryParam.value}
-                      </td>
-                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
-                        {effectiveAuthQueryParam.desc}
-                      </td>
-                      <td className="py-2 px-2"></td>
-                    </tr>
-                  )}
-                  {draft.queryParams.map((row) => (
-                    <tr
-                      key={row.id}
-                      className={`hover:bg-slate-50/60 dark:hover:bg-slate-850/60 ${
-                        row.enabled ? '' : 'opacity-55'
-                      }`}
-                    >
-                      <td className="py-1.5 px-2.5 text-center">
-                        <input
-                          type="checkbox"
-                          checked={row.enabled}
+          {bulkMode.queryParams ? (
+            renderBulkEditor('queryParams', 'q')
+          ) : draft.queryParams.length > 0 || effectiveAuthQueryParam ? (
+            <ParamGridTable>
+              {effectiveAuthQueryParam && (
+                <ParamGridRow
+                  highlighted
+                  enabledSlot={
+                    <input
+                      type="checkbox"
+                      checked
+                      readOnly
+                      disabled
+                      className="rounded opacity-60 cursor-not-allowed"
+                    />
+                  }
+                  nameSlot={
+                    <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
+                      <span className="truncate">{effectiveAuthQueryParam.key}</span>
+                      <span className="text-[9px] px-1 py-0.2 rounded bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 shrink-0">
+                        鉴权
+                      </span>
+                    </div>
+                  }
+                  typeSlot={<ParamTypePill type="string" />}
+                  valueSlot={
+                    <span className="block font-mono text-blue-600 dark:text-blue-400 truncate px-1">
+                      {effectiveAuthQueryParam.value}
+                    </span>
+                  }
+                  descSlot={
+                    <span className="truncate" title={effectiveAuthQueryParam.desc}>
+                      {effectiveAuthQueryParam.desc}
+                    </span>
+                  }
+                  actionSlot={
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500 select-none">
+                      自动
+                    </span>
+                  }
+                />
+              )}
+              {draft.queryParams.map((row) => {
+                const desc = row.description || (row.declared ? '—' : '自定义参数')
+                return (
+                  <ParamGridRow
+                    key={row.id}
+                    dimmed={!row.enabled}
+                    enabledSlot={
+                      <input
+                        type="checkbox"
+                        checked={row.enabled}
+                        onChange={(e) =>
+                          updateKvList('queryParams', (rows) =>
+                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
+                          )
+                        }
+                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                      />
+                    }
+                    nameSlot={
+                      row.declared ? (
+                        <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
+                          <span className="truncate">{row.key}</span>
+                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                        </div>
+                      ) : (
+                        <Input
+                          value={row.key}
                           onChange={(e) =>
                             updateKvList('queryParams', (rows) =>
-                              rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
+                              rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
                             )
                           }
-                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                          placeholder="参数名"
+                          className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
                         />
-                      </td>
-                      <td className="py-1.5 px-3">
-                        {row.declared ? (
-                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap">
-                            <span>{row.key}</span>
-                            {row.required && <span className="text-rose-500 font-bold">*</span>}
-                          </div>
-                        ) : (
-                          <Input
-                            value={row.key}
-                            onChange={(e) =>
-                              updateKvList('queryParams', (rows) =>
-                                rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
-                              )
-                            }
-                            placeholder="参数名"
-                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                          />
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 min-w-[200px]">
-                        {renderKvValueControl(row, (val) =>
-                          updateKvList('queryParams', (rows) =>
-                            rows.map((r) =>
-                              r.id === row.id
-                                ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                                : r
-                            )
-                          )
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">
-                        {row.type && (
-                          <span className="font-mono text-[10px] px-1 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 mr-1.5">
-                            {row.type}
-                          </span>
-                        )}
-                        {row.description || (row.declared ? '-' : '自定义参数')}
-                      </td>
-                      <td className="py-1.5 px-2 text-center">
-                        {!row.declared && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateKvList('queryParams', (rows) => rows.filter((r) => r.id !== row.id))
-                            }
-                            title="删除此 Query 参数"
-                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      )
+                    }
+                    typeSlot={<ParamTypePill type={row.type} />}
+                    valueSlot={renderKvValueControl(row, (val) =>
+                      updateKvList('queryParams', (rows) =>
+                        rows.map((r) =>
+                          r.id === row.id
+                            ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                            : r
+                        )
+                      )
+                    )}
+                    descSlot={
+                      <span className="truncate" title={desc}>
+                        {desc}
+                      </span>
+                    }
+                    actionSlot={
+                      !row.declared ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateKvList('queryParams', (rows) => rows.filter((r) => r.id !== row.id))
+                          }
+                          title="删除此 Query 参数"
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : null
+                    }
+                  />
+                )
+              })}
+            </ParamGridTable>
           ) : (
             <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-5 px-4 text-center text-xs text-slate-400">
               当前接口未声明 Query 参数，可点击右上角「添加 Query 参数」随时附加自定义查询参数。
@@ -1027,170 +1093,163 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
             </div>
 
             {draft.bodyFormData.length > 0 ? (
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                    <tr>
-                      <th className="py-2 px-2.5 w-10 text-center">启用</th>
-                      <th className="py-2 px-3 w-44">字段名 (Key)</th>
-                      <th className="py-2 px-2 w-24">类型</th>
-                      <th className="py-2 px-3">值 / 文件</th>
-                      <th className="py-2 px-3 hidden md:table-cell">说明</th>
-                      <th className="py-2 px-2 w-9"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                    {draft.bodyFormData.map((row) => (
-                      <tr key={row.id} className={row.enabled ? '' : 'opacity-55'}>
-                        <td className="py-1.5 px-2.5 text-center">
-                          <input
-                            type="checkbox"
-                            checked={row.enabled}
+              <ParamGridTable>
+                {draft.bodyFormData.map((row) => {
+                  const desc = row.description || (row.declared ? '—' : '自定义字段')
+                  return (
+                    <ParamGridRow
+                      key={row.id}
+                      dimmed={!row.enabled}
+                      enabledSlot={
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
+                          onChange={(e) =>
+                            updateFormDataList((rows) =>
+                              rows.map((r) =>
+                                r.id === row.id ? { ...r, enabled: e.target.checked } : r
+                              )
+                            )
+                          }
+                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                        />
+                      }
+                      nameSlot={
+                        <div className="flex items-center gap-1 w-full min-w-0">
+                          <Input
+                            value={row.key}
                             onChange={(e) =>
                               updateFormDataList((rows) =>
-                                rows.map((r) =>
-                                  r.id === row.id ? { ...r, enabled: e.target.checked } : r
-                                )
+                                rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
                               )
                             }
-                            className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                            placeholder="字段名"
+                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
                           />
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="flex items-center gap-1">
-                            <Input
-                              value={row.key}
-                              onChange={(e) =>
-                                updateFormDataList((rows) =>
-                                  rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
-                                )
-                              }
-                              placeholder="字段名"
-                              className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                            />
-                            {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                        </div>
+                      }
+                      typeSlot={
+                        <select
+                          value={row.type}
+                          onChange={(e) =>
+                            updateFormDataList((rows) =>
+                              rows.map((r) =>
+                                r.id === row.id
+                                  ? { ...r, type: e.target.value as 'text' | 'file' }
+                                  : r
+                              )
+                            )
+                          }
+                          className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 text-[11px] font-mono"
+                        >
+                          <option value="text">text</option>
+                          <option value="file">file</option>
+                        </select>
+                      }
+                      valueSlot={
+                        row.type === 'file' ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-medium cursor-pointer">
+                              <Upload className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                              <span>{row.filename ? '更换文件' : '选择文件'}</span>
+                              <input
+                                type="file"
+                                className="hidden"
+                                onChange={(e) => {
+                                  void handleFormDataFilePicked(row.id, e.target.files?.[0])
+                                  e.target.value = ''
+                                }}
+                              />
+                            </label>
+                            {row.filename && (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded px-2 py-0.5 tabular-nums">
+                                <span className="truncate max-w-[160px]">{row.filename}</span>
+                                {row.fileSize !== undefined && (
+                                  <span className="text-slate-400">
+                                    ({formatBytes(row.fileSize)})
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateFormDataList((rows) =>
+                                      rows.map((r) =>
+                                        r.id === row.id
+                                          ? {
+                                              ...r,
+                                              filename: undefined,
+                                              dataBase64: undefined,
+                                              fileSize: undefined,
+                                            }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </span>
+                            )}
                           </div>
-                        </td>
-                        <td className="py-1.5 px-2">
+                        ) : row.enumValues && row.enumValues.length > 0 ? (
                           <select
-                            value={row.type}
+                            value={row.value}
                             onChange={(e) =>
                               updateFormDataList((rows) =>
                                 rows.map((r) =>
                                   r.id === row.id
-                                    ? { ...r, type: e.target.value as 'text' | 'file' }
+                                    ? { ...r, value: e.target.value, enabled: e.target.value !== '' ? true : r.enabled }
                                     : r
                                 )
                               )
                             }
-                            className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px]"
+                            className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-mono"
                           >
-                            <option value="text">Text</option>
-                            <option value="file">File</option>
+                            <option value="">{row.required ? '-- 请选择 --' : '(未设置)'}</option>
+                            {row.enumValues.map((opt) => (
+                              <option key={String(opt)} value={String(opt)}>
+                                {String(opt)}
+                              </option>
+                            ))}
                           </select>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          {row.type === 'file' ? (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <label className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-medium cursor-pointer">
-                                <Upload className="h-3 w-3 text-blue-600 dark:text-blue-400" />
-                                <span>{row.filename ? '更换文件' : '选择文件'}</span>
-                                <input
-                                  type="file"
-                                  className="hidden"
-                                  onChange={(e) => {
-                                    void handleFormDataFilePicked(row.id, e.target.files?.[0])
-                                    e.target.value = ''
-                                  }}
-                                />
-                              </label>
-                              {row.filename && (
-                                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded px-2 py-0.5 tabular-nums">
-                                  <span className="truncate max-w-[180px]">{row.filename}</span>
-                                  {row.fileSize !== undefined && (
-                                    <span className="text-slate-400">
-                                      ({formatBytes(row.fileSize)})
-                                    </span>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      updateFormDataList((rows) =>
-                                        rows.map((r) =>
-                                          r.id === row.id
-                                            ? {
-                                                ...r,
-                                                filename: undefined,
-                                                dataBase64: undefined,
-                                                fileSize: undefined,
-                                              }
-                                            : r
-                                        )
-                                      )
-                                    }
-                                    className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                                  >
-                                    <X className="h-3 w-3" />
-                                  </button>
-                                </span>
-                              )}
-                            </div>
-                          ) : row.enumValues && row.enumValues.length > 0 ? (
-                            <select
-                              value={row.value}
-                              onChange={(e) =>
-                                updateFormDataList((rows) =>
-                                  rows.map((r) =>
-                                    r.id === row.id
-                                      ? { ...r, value: e.target.value, enabled: e.target.value !== '' ? true : r.enabled }
-                                      : r
-                                  )
+                        ) : (
+                          <Input
+                            value={row.value}
+                            onChange={(e) =>
+                              updateFormDataList((rows) =>
+                                rows.map((r) =>
+                                  r.id === row.id ? { ...r, value: e.target.value } : r
                                 )
-                              }
-                              className="w-full h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-mono"
-                            >
-                              <option value="">{row.required ? '-- 请选择 --' : '(未设置)'}</option>
-                              {row.enumValues.map((opt) => (
-                                <option key={String(opt)} value={String(opt)}>
-                                  {String(opt)}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <Input
-                              value={row.value}
-                              onChange={(e) =>
-                                updateFormDataList((rows) =>
-                                  rows.map((r) =>
-                                    r.id === row.id ? { ...r, value: e.target.value } : r
-                                  )
-                                )
-                              }
-                              placeholder="文本值"
-                              className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                            />
-                          )}
-                        </td>
-                        <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400 hidden md:table-cell">
-                          {row.description || (row.declared ? '' : '自定义字段')}
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateFormDataList((rows) => rows.filter((r) => r.id !== row.id))
+                              )
                             }
-                            title="删除行"
-                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                            placeholder="文本值"
+                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                          />
+                        )
+                      }
+                      descSlot={
+                        <span className="truncate" title={desc}>
+                          {desc}
+                        </span>
+                      }
+                      actionSlot={
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateFormDataList((rows) => rows.filter((r) => r.id !== row.id))
+                          }
+                          title="删除行"
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      }
+                    />
+                  )
+                })}
+              </ParamGridTable>
             ) : (
               <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-400">
                 暂无 form-data 字段，点击右上角「添加字段」新增文本或文件项。
@@ -1206,53 +1265,61 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
                 application/x-www-form-urlencoded 表单键值对
               </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  updateKvList('bodyUrlEncoded', (rows) => [
-                    ...rows,
-                    { id: createCustomRowId('ue'), enabled: true, key: '', value: '' },
-                  ])
-                }
-                className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
-              >
-                <Plus className="h-3 w-3" />
-                添加表单项
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => toggleBulkMode('bodyUrlEncoded', 'ue')}
+                  className="h-7 px-2 text-[11px] cursor-pointer text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  {bulkMode.bodyUrlEncoded ? '表格模式' : '批量编辑'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={Boolean(bulkMode.bodyUrlEncoded)}
+                  onClick={() =>
+                    updateKvList('bodyUrlEncoded', (rows) => [
+                      ...rows,
+                      { id: createCustomRowId('ue'), enabled: true, key: '', value: '' },
+                    ])
+                  }
+                  className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加表单项
+                </Button>
+              </div>
             </div>
 
-            {draft.bodyUrlEncoded.length > 0 ? (
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                    <tr>
-                      <th className="py-2 px-2.5 w-10 text-center">启用</th>
-                      <th className="py-2 px-3 w-48">字段名 (Key)</th>
-                      <th className="py-2 px-3 w-64">字段值 (Value)</th>
-                      <th className="py-2 px-3">说明</th>
-                      <th className="py-2 px-2 w-9"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                    {draft.bodyUrlEncoded.map((row) => (
-                      <tr key={row.id} className={row.enabled ? '' : 'opacity-55'}>
-                        <td className="py-1.5 px-2.5 text-center">
-                          <input
-                            type="checkbox"
-                            checked={row.enabled}
-                            onChange={(e) =>
-                              updateKvList('bodyUrlEncoded', (rows) =>
-                                rows.map((r) =>
-                                  r.id === row.id ? { ...r, enabled: e.target.checked } : r
-                                )
+            {bulkMode.bodyUrlEncoded ? (
+              renderBulkEditor('bodyUrlEncoded', 'ue')
+            ) : draft.bodyUrlEncoded.length > 0 ? (
+              <ParamGridTable>
+                {draft.bodyUrlEncoded.map((row) => {
+                  const desc = row.description || '—'
+                  return (
+                    <ParamGridRow
+                      key={row.id}
+                      dimmed={!row.enabled}
+                      enabledSlot={
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
+                          onChange={(e) =>
+                            updateKvList('bodyUrlEncoded', (rows) =>
+                              rows.map((r) =>
+                                r.id === row.id ? { ...r, enabled: e.target.checked } : r
                               )
-                            }
-                            className="rounded border-slate-300 text-blue-600 cursor-pointer"
-                          />
-                        </td>
-                        <td className="py-1.5 px-3">
+                            )
+                          }
+                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                        />
+                      }
+                      nameSlot={
+                        <div className="flex items-center gap-1 w-full min-w-0">
                           <Input
                             value={row.key}
                             onChange={(e) =>
@@ -1263,40 +1330,42 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
                             placeholder="字段名"
                             className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
                           />
-                        </td>
-                        <td className="py-1.5 px-3 min-w-[200px]">
-                          {renderKvValueControl(row, (val) =>
+                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                        </div>
+                      }
+                      typeSlot={<ParamTypePill type={row.type} />}
+                      valueSlot={renderKvValueControl(row, (val) =>
+                        updateKvList('bodyUrlEncoded', (rows) =>
+                          rows.map((r) =>
+                            r.id === row.id
+                              ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                              : r
+                          )
+                        )
+                      )}
+                      descSlot={
+                        <span className="truncate" title={desc}>
+                          {desc}
+                        </span>
+                      }
+                      actionSlot={
+                        <button
+                          type="button"
+                          onClick={() =>
                             updateKvList('bodyUrlEncoded', (rows) =>
-                              rows.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                                  : r
-                              )
+                              rows.filter((r) => r.id !== row.id)
                             )
-                          )}
-                        </td>
-                        <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">
-                          {row.description || '-'}
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateKvList('bodyUrlEncoded', (rows) =>
-                                rows.filter((r) => r.id !== row.id)
-                              )
-                            }
-                            title="删除表单项"
-                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                          }
+                          title="删除表单项"
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      }
+                    />
+                  )
+                })}
+              </ParamGridTable>
             ) : (
               <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-400">
                 暂无表单项，点击右上角「添加表单项」添加键值。
@@ -1505,103 +1574,110 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
             <span className="font-semibold text-slate-700 dark:text-slate-300">
               请求头 (Custom &amp; OpenAPI Headers)
             </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                updateKvList('headers', (rows) => [
-                  ...rows,
-                  { id: createCustomRowId('h'), enabled: true, key: '', value: '' },
-                ])
-              }
-              className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
-            >
-              <Plus className="h-3 w-3" />
-              添加 Header
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => toggleBulkMode('headers', 'h')}
+                className="h-7 px-2 text-[11px] cursor-pointer text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                {bulkMode.headers ? '表格模式' : '批量编辑'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={Boolean(bulkMode.headers)}
+                onClick={() =>
+                  updateKvList('headers', (rows) => [
+                    ...rows,
+                    { id: createCustomRowId('h'), enabled: true, key: '', value: '' },
+                  ])
+                }
+                className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
+              >
+                <Plus className="h-3 w-3" />
+                添加 Header
+              </Button>
+            </div>
           </div>
 
-          {draft.headers.length > 0 ? (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                  <tr>
-                    <th className="py-2 px-2.5 w-10 text-center">启用</th>
-                    <th className="py-2 px-3 w-48">Header 名 (Key)</th>
-                    <th className="py-2 px-3 w-64">Header 值 (Value)</th>
-                    <th className="py-2 px-3">说明</th>
-                    <th className="py-2 px-2 w-9"></th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                  {draft.headers.map((row) => (
-                    <tr key={row.id} className={row.enabled ? '' : 'opacity-55'}>
-                      <td className="py-1.5 px-2.5 text-center">
-                        <input
-                          type="checkbox"
-                          checked={row.enabled}
+          {bulkMode.headers ? (
+            renderBulkEditor('headers', 'h')
+          ) : draft.headers.length > 0 ? (
+            <ParamGridTable>
+              {draft.headers.map((row) => {
+                const desc = row.description || (row.declared ? '—' : '自定义请求头')
+                return (
+                  <ParamGridRow
+                    key={row.id}
+                    dimmed={!row.enabled}
+                    enabledSlot={
+                      <input
+                        type="checkbox"
+                        checked={row.enabled}
+                        onChange={(e) =>
+                          updateKvList('headers', (rows) =>
+                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
+                          )
+                        }
+                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                      />
+                    }
+                    nameSlot={
+                      row.declared ? (
+                        <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1 min-w-0">
+                          <span className="truncate">{row.key}</span>
+                          {row.required && <span className="text-rose-500 font-bold shrink-0">*</span>}
+                        </div>
+                      ) : (
+                        <Input
+                          list="openapi-common-headers"
+                          value={row.key}
                           onChange={(e) =>
                             updateKvList('headers', (rows) =>
-                              rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
+                              rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
                             )
                           }
-                          className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                          placeholder="如 X-Request-Id"
+                          className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
                         />
-                      </td>
-                      <td className="py-1.5 px-3">
-                        {row.declared ? (
-                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                            {row.key}
-                            {row.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
-                          </div>
-                        ) : (
-                          <Input
-                            list="openapi-common-headers"
-                            value={row.key}
-                            onChange={(e) =>
-                              updateKvList('headers', (rows) =>
-                                rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
-                              )
-                            }
-                            placeholder="如 X-Request-Id"
-                            className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                          />
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 min-w-[200px]">
-                        {renderKvValueControl(row, (val) =>
-                          updateKvList('headers', (rows) =>
-                            rows.map((r) =>
-                              r.id === row.id
-                                ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                                : r
-                            )
-                          )
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">
-                        {row.description || (row.declared ? '-' : '自定义请求头')}
-                      </td>
-                      <td className="py-1.5 px-2 text-center">
-                        {!row.declared && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateKvList('headers', (rows) => rows.filter((r) => r.id !== row.id))
-                            }
-                            title="删除 Header"
-                            className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      )
+                    }
+                    typeSlot={<ParamTypePill type={row.type} />}
+                    valueSlot={renderKvValueControl(row, (val) =>
+                      updateKvList('headers', (rows) =>
+                        rows.map((r) =>
+                          r.id === row.id
+                            ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                            : r
+                        )
+                      )
+                    )}
+                    descSlot={
+                      <span className="truncate" title={desc}>
+                        {desc}
+                      </span>
+                    }
+                    actionSlot={
+                      !row.declared ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateKvList('headers', (rows) => rows.filter((r) => r.id !== row.id))
+                          }
+                          title="删除 Header"
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : null
+                    }
+                  />
+                )
+              })}
+            </ParamGridTable>
           ) : (
             <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-4 px-4 text-center text-xs text-slate-400">
               尚未添加自定义请求头，点击右上角「添加 Header」可在发包时附带任意 HTTP Header。
@@ -1614,32 +1690,46 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
           <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
             自动注入的系统与鉴权请求头（执行时由网关拼装）
           </span>
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-slate-50/40 dark:bg-slate-900/50">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                <tr>
-                  <th className="py-1.5 px-3 w-48">Header 名</th>
-                  <th className="py-1.5 px-3">值 / 来源</th>
-                  <th className="py-1.5 px-3">说明</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                {effectiveAutoHeaders.map((h) => (
-                  <tr key={h.key}>
-                    <td className="py-1.5 px-3 font-semibold text-slate-700 dark:text-slate-200">
-                      {h.key}
-                    </td>
-                    <td className="py-1.5 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs">
-                      {h.value}
-                    </td>
-                    <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400 font-sans text-[11px]">
-                      {h.desc}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <ParamGridTable subtle>
+            {effectiveAutoHeaders.map((h) => (
+              <ParamGridRow
+                key={h.key}
+                enabledSlot={
+                  <input
+                    type="checkbox"
+                    checked
+                    readOnly
+                    disabled
+                    className="rounded border-slate-300 opacity-60 cursor-not-allowed"
+                  />
+                }
+                nameSlot={
+                  <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 truncate">
+                    {h.key}
+                  </span>
+                }
+                typeSlot={<ParamTypePill type="string" />}
+                valueSlot={
+                  <span
+                    className="block font-mono text-blue-600 dark:text-blue-400 truncate px-1"
+                    title={h.value}
+                  >
+                    {h.value}
+                  </span>
+                }
+                descSlot={
+                  <span className="truncate" title={h.desc}>
+                    {h.desc}
+                  </span>
+                }
+                actionSlot={
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500 select-none">
+                    自动
+                  </span>
+                }
+              />
+            ))}
+          </ParamGridTable>
         </div>
       </div>
     )
@@ -1657,93 +1747,100 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
               启用项将在发包时自动组装为 HTTP Cookie 请求头
             </span>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              updateKvList('cookies', (rows) => [
-                ...rows,
-                { id: createCustomRowId('c'), enabled: true, key: '', value: '' },
-              ])
-            }
-            className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
-          >
-            <Plus className="h-3 w-3" />
-            添加 Cookie
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => toggleBulkMode('cookies', 'c')}
+              className="h-7 px-2 text-[11px] cursor-pointer text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+            >
+              {bulkMode.cookies ? '表格模式' : '批量编辑'}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={Boolean(bulkMode.cookies)}
+              onClick={() =>
+                updateKvList('cookies', (rows) => [
+                  ...rows,
+                  { id: createCustomRowId('c'), enabled: true, key: '', value: '' },
+                ])
+              }
+              className="h-7 px-2.5 text-[11px] gap-1 cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              添加 Cookie
+            </Button>
+          </div>
         </div>
 
-        {draft.cookies.length > 0 ? (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                <tr>
-                  <th className="py-2 px-2.5 w-10 text-center">启用</th>
-                  <th className="py-2 px-3 w-48">Cookie 名</th>
-                  <th className="py-2 px-3 w-64">Cookie 值</th>
-                  <th className="py-2 px-3">说明</th>
-                  <th className="py-2 px-2 w-9"></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[11px]">
-                {draft.cookies.map((row) => (
-                  <tr key={row.id} className={row.enabled ? '' : 'opacity-55'}>
-                    <td className="py-1.5 px-2.5 text-center">
-                      <input
-                        type="checkbox"
-                        checked={row.enabled}
-                        onChange={(e) =>
-                          updateKvList('cookies', (rows) =>
-                            rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
-                          )
-                        }
-                        className="rounded border-slate-300 text-blue-600 cursor-pointer"
-                      />
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <Input
-                        value={row.key}
-                        onChange={(e) =>
-                          updateKvList('cookies', (rows) =>
-                            rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
-                          )
-                        }
-                        placeholder="如 session_id"
-                        className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
-                      />
-                    </td>
-                    <td className="py-1.5 px-3 min-w-[200px]">
-                      {renderKvValueControl(row, (val) =>
+        {bulkMode.cookies ? (
+          renderBulkEditor('cookies', 'c')
+        ) : draft.cookies.length > 0 ? (
+          <ParamGridTable>
+            {draft.cookies.map((row) => {
+              const desc = row.description || (row.declared ? 'OpenAPI Cookie 参数' : '自定义 Cookie')
+              return (
+                <ParamGridRow
+                  key={row.id}
+                  dimmed={!row.enabled}
+                  enabledSlot={
+                    <input
+                      type="checkbox"
+                      checked={row.enabled}
+                      onChange={(e) =>
                         updateKvList('cookies', (rows) =>
-                          rows.map((r) =>
-                            r.id === row.id
-                              ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
-                              : r
-                          )
+                          rows.map((r) => (r.id === row.id ? { ...r, enabled: e.target.checked } : r))
                         )
-                      )}
-                    </td>
-                    <td className="py-1.5 px-3 text-slate-500 dark:text-slate-400">
-                      {row.description || (row.declared ? 'OpenAPI Cookie 参数' : '自定义 Cookie')}
-                    </td>
-                    <td className="py-1.5 px-2 text-center">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateKvList('cookies', (rows) => rows.filter((r) => r.id !== row.id))
-                        }
-                        title="删除 Cookie"
-                        className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                      }
+                      className="rounded border-slate-300 text-blue-600 cursor-pointer"
+                    />
+                  }
+                  nameSlot={
+                    <Input
+                      value={row.key}
+                      onChange={(e) =>
+                        updateKvList('cookies', (rows) =>
+                          rows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r))
+                        )
+                      }
+                      placeholder="如 session_id"
+                      className="h-7 text-xs font-mono bg-white dark:bg-slate-900"
+                    />
+                  }
+                  typeSlot={<ParamTypePill type={row.type} />}
+                  valueSlot={renderKvValueControl(row, (val) =>
+                    updateKvList('cookies', (rows) =>
+                      rows.map((r) =>
+                        r.id === row.id
+                          ? { ...r, value: val, enabled: val !== '' ? true : r.enabled }
+                          : r
+                      )
+                    )
+                  )}
+                  descSlot={
+                    <span className="truncate" title={desc}>
+                      {desc}
+                    </span>
+                  }
+                  actionSlot={
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateKvList('cookies', (rows) => rows.filter((r) => r.id !== row.id))
+                      }
+                      title="删除 Cookie"
+                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  }
+                />
+              )
+            })}
+          </ParamGridTable>
         ) : (
           <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-400">
             当前接口未声明 Cookie 参数，可点击右上角「添加 Cookie」手动附带会话 Cookie。

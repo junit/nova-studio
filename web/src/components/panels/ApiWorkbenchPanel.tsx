@@ -54,6 +54,26 @@ import { ApiDocsViewer } from '@/components/panels/ApiDocsViewer'
 import { PartitionedRequestEditor } from '@/components/panels/PartitionedRequestEditor'
 import { ProtocolResponseViewer } from '@/components/panels/ProtocolResponseViewer'
 import { SchemaTreeForm } from '@/components/panels/SchemaTreeForm'
+import { PresetsPopover, type WorkbenchPreset } from '@/components/panels/workbench/PresetsPopover'
+import { VariablesModal } from '@/components/panels/workbench/VariablesModal'
+import { ImportCurlModal } from '@/components/panels/workbench/ImportCurlModal'
+import { CodegenModal } from '@/components/panels/workbench/CodegenModal'
+import { AssertionsEditor } from '@/components/panels/workbench/AssertionsEditor'
+import { AssertionsResultView } from '@/components/panels/workbench/AssertionsResultView'
+import {
+  ParamGridRow,
+  ParamGridTable,
+  ParamTypePill,
+} from '@/components/panels/workbench/ParamGridTable'
+import { applyParsedCurlToDraft } from '@/lib/curl-parser'
+import { describeAssertionRule, evaluateAssertions } from '@/lib/workbench-assertions'
+import {
+  buildVariableMap,
+  interpolateDeep,
+  interpolateRequestDraft,
+  interpolateString,
+  type WorkbenchVariable,
+} from '@/lib/workbench-variables'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { JsonCodeEditor } from '@/components/common/JsonCodeEditor'
 import { DEFAULT_SDK_APP_ID, DEFAULT_TC_REGION, DEFAULT_TIM_DOMAIN } from '@/lib/defaults'
@@ -192,6 +212,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     loadingServiceApis,
     attemptedServices,
     openTab,
+    openAdhocTab,
     closeTab,
     closeOtherTabs,
     closeTabsToRight,
@@ -202,6 +223,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     isInvoking,
     invokeResponse,
     invokeSingleApi,
+    cancelSingleApi,
     isPreviewMode,
     setPreviewMode,
     togglePreviewMode,
@@ -219,6 +241,14 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   // Response 调用历史下拉状态 (Postman风格)
   const [isResponseHistoryOpen, setIsResponseHistoryOpen] = useState<boolean>(false)
   const responseHistoryDropdownRef = useRef<HTMLDivElement>(null)
+
+  // P0/P1 工作台增强状态：超时、业务变量、cURL 导入、多语言代码生成
+  const [timeoutSec, setTimeoutSec] = useState<number>(30)
+  const [variables, setVariables] = useState<WorkbenchVariable[]>([])
+  const [isVarsModalOpen, setIsVarsModalOpen] = useState<boolean>(false)
+  const [varPrefill, setVarPrefill] = useState<{ key: string; value: string; sourcePath?: string } | null>(null)
+  const [isImportCurlOpen, setIsImportCurlOpen] = useState<boolean>(false)
+  const [isCodegenOpen, setIsCodegenOpen] = useState<boolean>(false)
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -421,28 +451,35 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     return [...normalizedPredefined, ...extraFields]
   }, [activeApi?.fields, formData])
 
-  // ESC 快捷键关闭文档放大弹窗
+  const handleSendRef = useRef<() => Promise<void> | void>(() => {})
+
+  // ESC 快捷键关闭各类调试弹窗
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isDocsModalOpen) {
-        setIsDocsModalOpen(false)
+      if (e.key !== 'Escape') return
+      if (isDocsModalOpen) setIsDocsModalOpen(false)
+      if (isVarsModalOpen) {
+        setIsVarsModalOpen(false)
+        setVarPrefill(null)
       }
+      if (isImportCurlOpen) setIsImportCurlOpen(false)
+      if (isCodegenOpen) setIsCodegenOpen(false)
     }
     window.addEventListener('keydown', handleEsc)
     return () => window.removeEventListener('keydown', handleEsc)
-  }, [isDocsModalOpen])
+  }, [isDocsModalOpen, isVarsModalOpen, isImportCurlOpen, isCodegenOpen])
 
-  // 快捷键 ⌘+Enter / Ctrl+Enter 发送请求或执行预览
+  // 快捷键 ⌘+Enter / Ctrl+Enter 发送请求或执行预览（通过 ref 始终读取最新闭包状态）
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault()
-        handleSend()
+        void handleSendRef.current()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [activeApi, formData, jsonText, bodyMode, requestTab, isInvoking, jsonError, isPreviewMode, effectiveFields, cloudServices, activeServiceId, requestDraft])
+  }, [])
 
   // 当切换 Tab 或外部载入数据（如从文档中心应用示例）时，恢复表单数据、JSON 文本与子 Tab 状态
   useEffect(() => {
@@ -775,10 +812,14 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       approvedHighRiskPaths?: string[]
       requestOptions?: Record<string, any>
       envId?: string
+      timeoutSec?: number
+      adhocUrl?: string
+      adhocMethod?: string
     }
   ) => {
     const res = await invokeSingleApi(targetApi.api_id, payload, isPreviewMode, {
       ...options,
+      timeoutSec: options?.timeoutSec ?? timeoutSec,
       serviceId: targetApi.service_type || activeServiceId,
     })
     if (res?.requiresConfirmation && !options?.confirmHighRisk) {
@@ -800,28 +841,74 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     if (isResponseCollapsed) {
       setIsResponseCollapsed(false)
     }
-    const targetService =
-      cloudServices.find((s) => s.id === (activeApi.service_type || activeServiceId)) || null
+    const isAdhocSend = Boolean(currentTab?.isAdhoc || activeApi.service_type === '__adhoc__')
+    const targetService = isAdhocSend
+      ? null
+      : cloudServices.find((s) => s.id === (activeApi.service_type || activeServiceId)) || null
     const targetCaps = resolveProtocolCapabilities(activeApi, targetService)
     const targetUsesPartitioned =
+      isAdhocSend ||
       targetCaps.supports_path_params ||
       targetCaps.supports_query_params ||
       targetCaps.supports_custom_headers
+    const varMap = buildVariableMap(
+      variables,
+      isAdhocSend ? '' : targetService?.id || activeServiceId,
+      isAdhocSend ? '' : activeServiceEnv?.id
+    )
 
-    if (targetUsesPartitioned) {
-      const draft = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
-      const { requestOptions, error } = buildOpenApiRequestOptions(draft, activeApi)
+    if (isAdhocSend) {
+      const rawUrl = (currentTab?.adhocUrl || '').trim()
+      const urlInterp = interpolateString(rawUrl, varMap)
+      const resolvedUrl = urlInterp.output.trim()
+      if (!/^https?:\/\/[^\s/?#]+/i.test(resolvedUrl)) {
+        showToast({ type: 'error', message: '请输入合法的 http:// 或 https:// 请求地址' })
+        return
+      }
+      const rawDraft = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
+      const { draft: interpolatedDraft, missingKeys } = interpolateRequestDraft(rawDraft, varMap)
+      const allMissing = Array.from(new Set([...urlInterp.missingKeys, ...missingKeys]))
+      if (allMissing.length > 0) {
+        showToast({
+          type: 'warning',
+          message: `存在未定义的业务变量：${allMissing.map((k) => `{{${k}}}`).join(', ')}`,
+        })
+      }
+      const { requestOptions, error } = buildOpenApiRequestOptions(interpolatedDraft, activeApi)
       if (error) {
-        handleRequestDraftChange({ ...draft, bodyJsonError: error })
+        handleRequestDraftChange({ ...rawDraft, bodyJsonError: error })
         handleSetRequestTab('body')
         showToast({ type: 'error', message: error })
         return
       }
+      requestOptions.timeout = timeoutSec
+      const adhocMethod = (currentTab?.adhocMethod || activeApi.http_method || 'GET').toUpperCase()
+      await executeSingleInvoke(activeApi, {}, { requestOptions, timeoutSec, adhocUrl: resolvedUrl, adhocMethod })
+      return
+    }
+
+    if (targetUsesPartitioned) {
+      const rawDraft = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
+      const { draft: interpolatedDraft, missingKeys } = interpolateRequestDraft(rawDraft, varMap)
+      if (missingKeys.length > 0) {
+        showToast({
+          type: 'warning',
+          message: `存在未定义的业务变量：${missingKeys.map((k) => `{{${k}}}`).join(', ')}`,
+        })
+      }
+      const { requestOptions, error } = buildOpenApiRequestOptions(interpolatedDraft, activeApi)
+      if (error) {
+        handleRequestDraftChange({ ...rawDraft, bodyJsonError: error })
+        handleSetRequestTab('body')
+        showToast({ type: 'error', message: error })
+        return
+      }
+      requestOptions.timeout = timeoutSec
       if (!isPreviewMode && activeApi.is_high_risk) {
         setPendingHighRiskConfirm({ api: activeApi, payload: {}, requestOptions })
         return
       }
-      await executeSingleInvoke(activeApi, {}, { requestOptions })
+      await executeSingleInvoke(activeApi, {}, { requestOptions, timeoutSec })
       return
     }
 
@@ -843,12 +930,21 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     } else {
       payload = sanitizePayloadTypes(formData, effectiveFields)
     }
+    const interpolated = interpolateDeep(payload, varMap)
+    if (interpolated.missingKeys.length > 0) {
+      showToast({
+        type: 'warning',
+        message: `存在未定义的业务变量：${interpolated.missingKeys.map((k) => `{{${k}}}`).join(', ')}`,
+      })
+    }
+    payload = interpolated.output
     if (!isPreviewMode && activeApi.is_high_risk) {
-      setPendingHighRiskConfirm({ api: activeApi, payload })
+      setPendingHighRiskConfirm({ api: activeApi, payload, requestOptions: { timeout: timeoutSec } })
       return
     }
-    await executeSingleInvoke(activeApi, payload)
+    await executeSingleInvoke(activeApi, payload, { requestOptions: { timeout: timeoutSec }, timeoutSec })
   }
+  handleSendRef.current = handleSend
 
   const handleCopy = async (content: string) => {
     const ok = await copyText(content)
@@ -867,10 +963,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     }
   }
 
+  const isAdhocTab = Boolean(currentTab?.isAdhoc || activeApi?.service_type === '__adhoc__')
+  const adhocMethod = (currentTab?.adhocMethod || activeApi?.http_method || 'GET').toUpperCase()
+  const adhocUrl = currentTab?.adhocUrl || ''
+  const activeAssertions = useMemo(() => currentTab?.assertions || [], [currentTab?.assertions])
+  const enabledAssertionsCount = useMemo(
+    () => activeAssertions.filter((r) => r.enabled).length,
+    [activeAssertions]
+  )
+
   const activeService = useMemo(() => {
+    if (isAdhocTab) return null
     if (!activeApi) return cloudServices.find((s) => s.id === activeServiceId) || null
     return cloudServices.find((s) => s.id === (activeApi.service_type || activeServiceId)) || null
-  }, [activeApi, cloudServices, activeServiceId])
+  }, [isAdhocTab, activeApi, cloudServices, activeServiceId])
 
   const apiProtocol = resolveApiProtocol(activeApi, activeService)
   const protocolCaps = resolveProtocolCapabilities(activeApi, activeService)
@@ -881,10 +987,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   const isApi3 = apiProtocol === 'api3'
   const isImRest = apiProtocol === 'rest'
   const usesPartitionedEditor =
+    isAdhocTab ||
     protocolCaps.supports_path_params ||
     protocolCaps.supports_query_params ||
     protocolCaps.supports_custom_headers
-  const httpMethod = getApiHttpMethod(activeApi)
+  const httpMethod = isAdhocTab ? adhocMethod : getApiHttpMethod(activeApi)
   const activeOpenApiEnv = useMemo(
     () => (isGenericHttp || isAliyunAcs3 ? getActiveOpenApiEnv(activeService) : null),
     [isGenericHttp, isAliyunAcs3, activeService]
@@ -896,6 +1003,126 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     return envs.find((e) => e.is_active || e.id === activeService?.activeEnvId) || envs[0]
   }, [activeService])
 
+  const loadVariables = async () => {
+    const sid = isAdhocTab ? '' : (activeService?.id || activeServiceId || '').trim()
+    const eid = isAdhocTab ? '' : (activeServiceEnv?.id || '').trim()
+    try {
+      const res = await fetch(
+        `/api/workbench/variables?service_id=${encodeURIComponent(sid)}&env_id=${encodeURIComponent(eid)}`
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      setVariables(Array.isArray(data?.data) ? data.data : [])
+    } catch {
+      // Non-blocking background sync
+    }
+  }
+
+  useEffect(() => {
+    void loadVariables()
+  }, [isAdhocTab, activeService?.id, activeServiceEnv?.id])
+
+  const currentVarMap = useMemo(() => {
+    return buildVariableMap(
+      variables,
+      isAdhocTab ? '' : activeService?.id || activeServiceId,
+      isAdhocTab ? '' : activeServiceEnv?.id
+    )
+  }, [variables, isAdhocTab, activeService?.id, activeServiceId, activeServiceEnv?.id])
+
+  const activeVariableCount = useMemo(() => Object.keys(currentVarMap).length, [currentVarMap])
+
+  const handleApplyPreset = (preset: WorkbenchPreset) => {
+    if (!activeApi) return
+    const opts = preset.request_options || {}
+    const restoredAssertions = Array.isArray(opts.assertions) ? opts.assertions : []
+    if (usesPartitionedEditor) {
+      const base = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
+      const toKv = (arr: any, prefix: string) =>
+        Array.isArray(arr)
+          ? arr.map((r: any, idx: number) => ({
+              id: `${prefix}_p_${Date.now()}_${idx}`,
+              enabled: r?.enabled !== false,
+              key: String(r?.key || ''),
+              value: Array.isArray(r?.value) ? r.value.join(', ') : String(r?.value ?? ''),
+              style: r?.style,
+              explode: r?.explode,
+            }))
+          : []
+      const rawFormRows =
+        opts.body_form_data ?? opts.body_form_fields ?? opts.form_fields
+      const restoredFormData = Array.isArray(rawFormRows)
+        ? rawFormRows.map((r: any, idx: number) => ({
+            id: `fd_p_${Date.now()}_${idx}`,
+            enabled: r?.enabled !== false,
+            key: String(r?.key || ''),
+            type: (String(r?.type || r?.kind || 'text').toLowerCase() === 'file'
+              ? 'file'
+              : 'text') as 'text' | 'file',
+            value: r?.value !== undefined && r?.value !== null ? String(r.value) : '',
+          }))
+        : base.bodyFormData
+      const nextDraft: OpenApiRequestDraft = {
+        ...base,
+        pathParams: opts.path_params && typeof opts.path_params === 'object' ? { ...base.pathParams, ...opts.path_params } : base.pathParams,
+        queryParams: Array.isArray(opts.query_params) ? toKv(opts.query_params, 'q') : base.queryParams,
+        headers: Array.isArray(opts.headers) ? toKv(opts.headers, 'h') : base.headers,
+        cookies: Array.isArray(opts.cookies) ? toKv(opts.cookies, 'c') : base.cookies,
+        bodyMode: opts.body_mode || base.bodyMode,
+        contentType: opts.content_type || base.contentType,
+        bodyJsonText:
+          opts.body_json !== undefined ? JSON.stringify(opts.body_json, null, 2) : base.bodyJsonText,
+        bodyJsonError: null,
+        bodyRawText: typeof opts.body_raw === 'string' ? opts.body_raw : base.bodyRawText,
+        bodyUrlEncoded: Array.isArray(opts.body_urlencoded) ? toKv(opts.body_urlencoded, 'ue') : base.bodyUrlEncoded,
+        bodyFormData: restoredFormData,
+      }
+      handleRequestDraftChange(nextDraft)
+      if (currentTab) {
+        const patch: Partial<ApiTab> = { assertions: restoredAssertions }
+        if (isAdhocTab && typeof opts.adhoc_url === 'string') patch.adhocUrl = opts.adhoc_url
+        if (isAdhocTab && typeof opts.adhoc_method === 'string') {
+          patch.adhocMethod = opts.adhoc_method.toUpperCase()
+          patch.api = { ...currentTab.api, http_method: opts.adhoc_method.toUpperCase() }
+        }
+        updateTab(currentTab.id, patch)
+      }
+      return
+    }
+    const nextPayload = preset.payload && typeof preset.payload === 'object' ? preset.payload : {}
+    handleTreeFormChange(nextPayload)
+    if (currentTab) {
+      updateTab(currentTab.id, { assertions: restoredAssertions })
+    }
+  }
+
+  const getCurrentPresetSnapshot = () => {
+    if (!activeApi) return { payload: {}, request_options: {} }
+    if (usesPartitionedEditor && effectiveRequestDraft) {
+      const { requestOptions } = buildOpenApiRequestOptions(effectiveRequestDraft, activeApi)
+      requestOptions.assertions = activeAssertions
+      if (isAdhocTab) {
+        requestOptions.adhoc_url = adhocUrl
+        requestOptions.adhoc_method = adhocMethod
+      }
+      return { payload: {}, request_options: requestOptions }
+    }
+    const sanitized =
+      bodyMode === 'json'
+        ? (() => {
+            try {
+              return JSON.parse(jsonText || '{}')
+            } catch {
+              return formData
+            }
+          })()
+        : sanitizePayloadTypes(formData, effectiveFields)
+    return {
+      payload: sanitized,
+      request_options: { assertions: activeAssertions },
+    }
+  }
+
   const endpointHost = isApi3
     ? (activeServiceEnv?.base_url || activeService?.baseUrl || activeApi?.endpoint || `${activeApi?.service_name || activeApi?.service_type || 'live'}.tencentcloudapi.com`)
     : (activeServiceEnv?.base_url || activeService?.baseUrl || DEFAULT_TIM_DOMAIN)
@@ -905,26 +1132,68 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     return requestDraft || currentTab?.requestDraft || createInitialOpenApiDraft(activeApi)
   }, [usesPartitionedEditor, activeApi, requestDraft, currentTab?.requestDraft])
 
+  const adhocUrlParts = useMemo(() => {
+    const trimmed = adhocUrl.trim()
+    if (!trimmed) return { baseUrl: '', pathTemplate: '/', inlineQueryRows: [] as OpenApiRequestDraft['queryParams'] }
+    const m = trimmed.match(/^(https?:\/\/[^/?#]+|\{\{[^}]+\}\})(\/[^?#]*)?(\?[^#]*)?/i)
+    const rawQuery = m?.[3] ? m[3].slice(1) : ''
+    const inlineQueryRows: OpenApiRequestDraft['queryParams'] = []
+    if (rawQuery) {
+      const sp = new URLSearchParams(rawQuery)
+      let idx = 0
+      sp.forEach((value, key) => {
+        inlineQueryRows.push({
+          id: `inline_q_${idx++}`,
+          enabled: true,
+          key,
+          value,
+        })
+      })
+    }
+    if (!m) return { baseUrl: trimmed, pathTemplate: '/', inlineQueryRows }
+    return { baseUrl: m[1] || '', pathTemplate: m[2] || '/', inlineQueryRows }
+  }, [adhocUrl])
+
+  const draftForUrlAndCurl = useMemo(() => {
+    if (!effectiveRequestDraft) return null
+    if (!isAdhocTab || adhocUrlParts.inlineQueryRows.length === 0) return effectiveRequestDraft
+    const existingPairs = new Set(
+      (effectiveRequestDraft.queryParams || [])
+        .filter((r) => r.enabled && r.key.trim())
+        .map((r) => `${r.key.trim()}=${r.value}`)
+    )
+    const prefixRows = adhocUrlParts.inlineQueryRows.filter(
+      (r) => !existingPairs.has(`${r.key}=${r.value}`)
+    )
+    if (prefixRows.length === 0) return effectiveRequestDraft
+    return {
+      ...effectiveRequestDraft,
+      queryParams: [...prefixRows, ...(effectiveRequestDraft.queryParams || [])],
+    }
+  }, [effectiveRequestDraft, isAdhocTab, adhocUrlParts.inlineQueryRows])
+
   const openApiBaseUrl = useMemo(() => {
+    if (isAdhocTab) return adhocUrlParts.baseUrl
     if (!usesPartitionedEditor) return ''
     return resolveOpenApiBaseUrl(activeApi, activeService)
-  }, [usesPartitionedEditor, activeApi, activeService])
+  }, [isAdhocTab, adhocUrlParts.baseUrl, usesPartitionedEditor, activeApi, activeService])
 
   const openApiPathTemplate = useMemo(() => {
+    if (isAdhocTab) return adhocUrlParts.pathTemplate
     if (!usesPartitionedEditor) return ''
     return resolveOpenApiPathTemplate(activeApi)
-  }, [usesPartitionedEditor, activeApi])
+  }, [isAdhocTab, adhocUrlParts.pathTemplate, usesPartitionedEditor, activeApi])
 
   const openApiUrlInfo = useMemo(() => {
-    if (!usesPartitionedEditor || !activeApi || !effectiveRequestDraft) return null
+    if (!usesPartitionedEditor || !activeApi || !draftForUrlAndCurl) return null
     return buildOpenApiUrlPreviewFromDraft({
       baseUrl: openApiBaseUrl,
       pathTemplate: openApiPathTemplate,
-      draft: effectiveRequestDraft,
+      draft: draftForUrlAndCurl,
       api: activeApi,
       service: activeService,
     })
-  }, [usesPartitionedEditor, activeApi, effectiveRequestDraft, openApiBaseUrl, openApiPathTemplate, activeService])
+  }, [usesPartitionedEditor, activeApi, draftForUrlAndCurl, openApiBaseUrl, openApiPathTemplate, activeService])
 
   const openApiAuthQueryParam = useMemo(() => {
     if (!isGenericHttp) return null
@@ -957,6 +1226,9 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
   const fullUrl = useMemo(() => {
     if (!activeApi) return ''
+    if (isAdhocTab) {
+      return openApiUrlInfo?.fullUrl || adhocUrl.trim()
+    }
     if (usesPartitionedEditor) {
       return openApiUrlInfo?.fullUrl || ''
     }
@@ -965,7 +1237,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       return `https://${endpointHost}/`
     }
     return `https://${endpointHost}/${fullCommand}`
-  }, [activeApi, usesPartitionedEditor, isApi3, openApiUrlInfo, endpointHost, fullCommand])
+  }, [activeApi, isAdhocTab, adhocUrl, usesPartitionedEditor, isApi3, openApiUrlInfo, endpointHost, fullCommand])
 
   // 生成标准的 cURL 调用命令
   const curlCommand = useMemo(() => {
@@ -993,12 +1265,12 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
       })
     }
 
-    if (isGenericHttp && effectiveRequestDraft) {
+    if (isGenericHttp && draftForUrlAndCurl) {
       return buildOpenApiCurlFromDraft({
         baseUrl: openApiBaseUrl,
         pathTemplate: openApiPathTemplate,
         httpMethod,
-        draft: effectiveRequestDraft,
+        draft: draftForUrlAndCurl,
         api: activeApi,
         service: activeService,
       })
@@ -1034,6 +1306,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     activeService,
     activeServiceEnv,
     effectiveRequestDraft,
+    draftForUrlAndCurl,
     bodyMode,
     jsonText,
     formData,
@@ -1107,6 +1380,10 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   const responseInfo = useMemo(() => {
     return classifyInvokeResponse(invokeResponse, apiProtocol)
   }, [invokeResponse, apiProtocol])
+
+  const assertionSummary = useMemo(() => {
+    return evaluateAssertions(activeAssertions, responseInfo, invokeResponse, currentVarMap)
+  }, [activeAssertions, responseInfo, invokeResponse, currentVarMap])
 
   // 计算应答报文大小
   const responseSize = useMemo(() => {
@@ -1310,9 +1587,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           <div className="space-y-1.5">
             <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">暂无打开的接口标签页</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-md">
-              支持类似 Postman / Apifox 的多标签页隔离调试。请从左侧接口导航树中点击任意接口以打开多标签调试，或从下方快捷方式打开常用或最近接口。
+              支持类似 Postman / Apifox 的多标签页隔离调试。请从左侧接口导航树中点击任意接口以打开多标签调试，或新建临时自由 HTTP 请求。
             </p>
           </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => openAdhocTab()}
+            className="h-8 gap-1.5 text-xs bg-white dark:bg-slate-800 border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>新建临时 HTTP 请求</span>
+          </Button>
 
           {recentApis.length > 0 && (
             <div className="w-full flex flex-col items-center gap-2 pt-1">
@@ -1375,14 +1663,23 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         >
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId
-            const cleanTabName = getCleanApiName(tab.api.name, tab.api.command, tab.api.action)
+            const tabMethod = tab.isAdhoc ? (tab.adhocMethod || 'GET').toUpperCase() : getApiHttpMethod(tab.api)
+            const cleanTabName = tab.isAdhoc
+              ? (() => {
+                  const raw = (tab.adhocUrl || '').trim()
+                  if (!raw) return '临时请求'
+                  const m = raw.match(/^(?:https?:\/\/)?([^/?#]+)(\/[^?#]*)?/i)
+                  if (m && m[2] && m[2] !== '/') return m[2]
+                  return m?.[1] || raw
+                })()
+              : getCleanApiName(tab.api.name, tab.api.command, tab.api.action)
             return (
               <div
                 key={tab.id}
                 ref={isActive ? activeTabRef : null}
                 onClick={() => setActiveTabId(tab.id)}
                 onContextMenu={(e) => handleTabContextMenu(e, tab)}
-                title={`${cleanTabName} (${tab.api.command})`}
+                title={tab.isAdhoc ? `临时请求: ${tab.adhocUrl || '(未填写 URL)'}` : `${cleanTabName} (${tab.api.command})`}
                 className={`group relative flex items-center gap-1.5 h-8 px-2 rounded-t-lg text-xs transition-all cursor-pointer border-t-2 flex-1 shrink ${
                   isActive
                     ? 'min-w-[136px] max-w-[200px] bg-white dark:bg-slate-900 border-t-blue-500 text-slate-900 dark:text-slate-100 font-semibold shadow-2xs z-10'
@@ -1391,11 +1688,11 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               >
                 <span
                   className={`font-mono text-[9px] font-semibold px-1 py-0.2 rounded shrink-0 transition-colors border ${getMethodBadgeClasses(
-                    getApiHttpMethod(tab.api),
+                    tabMethod,
                     isActive ? 'active' : 'compact'
                   )}`}
                 >
-                  {getApiHttpMethod(tab.api)}
+                  {tabMethod}
                 </span>
 
                 <span className="truncate flex-1 text-[11px] min-w-0" title={cleanTabName}>
@@ -1437,6 +1734,17 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
             className="flex items-center justify-center h-7 w-7 rounded-md text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 ml-0.5 active:scale-95"
           >
             <Plus className="h-4 w-4" />
+          </button>
+
+          {/* 新建临时自由 HTTP 请求 Tab */}
+          <button
+            type="button"
+            onClick={() => openAdhocTab()}
+            title="打开临时自由 HTTP 请求（无需提前注册服务）"
+            className="flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 whitespace-nowrap active:scale-95"
+          >
+            <Plus className="h-3 w-3" />
+            <span>临时请求</span>
           </button>
         </div>
 
@@ -1611,7 +1919,16 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         {/* 面包屑与快捷动作 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1 truncate">
-            {(() => {
+            {isAdhocTab ? (
+              <div className="flex items-center gap-2 text-xs min-w-0">
+                <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/70 shrink-0">
+                  Quick HTTP
+                </span>
+                <h2 className="text-xs font-bold text-slate-900 dark:text-slate-100 tracking-tight truncate">
+                  临时自由请求
+                </h2>
+              </div>
+            ) : (() => {
               let parts = (activeApi.path && activeApi.path.length > 0)
                 ? [...activeApi.path]
                 : [activeApi.category, activeApi.subcategory].filter(Boolean) as string[]
@@ -1661,40 +1978,77 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 overflow-x-auto">
-            {/* 复制 cURL 命令 */}
+            {/* 调试用例保存 / 切换 */}
+            <PresetsPopover
+              serviceId={isAdhocTab ? '__adhoc__' : activeApi.service_type || activeServiceId}
+              apiId={isAdhocTab ? 'quick_http' : activeApi.api_id}
+              getCurrentSnapshot={getCurrentPresetSnapshot}
+              onApplyPreset={handleApplyPreset}
+              onNotify={(type, message) => showToast({ type, message })}
+            />
+
+            {/* 业务变量管理 */}
             <Button
               variant="outline"
               size="sm"
-              onClick={handleCopyCurl}
-              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0"
-              title={
-                hasRealCredentials
-                  ? '复制含管理员实时有效凭据的完整可执行命令（可直接在终端脱机运行）'
-                  : '生成并复制该接口的 cURL 脚本'
-              }
+              onClick={() => {
+                setVarPrefill(null)
+                setIsVarsModalOpen(true)
+              }}
+              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
+              title="管理 {{变量名}} 业务变量"
             >
-              {copiedCurl ? (
-                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-              ) : (
-                <Terminal className="h-3 w-3" />
+              <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400">{'{{}}'}</span>
+              <span>变量</span>
+              {activeVariableCount > 0 && (
+                <span className="font-mono text-[10px] px-1 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300">
+                  {activeVariableCount}
+                </span>
               )}
-              <span>{copiedCurl ? '已复制' : hasRealCredentials ? '复制可执行 cURL' : 'cURL'}</span>
+            </Button>
+
+            {/* cURL 反向导入 */}
+            {usesPartitionedEditor && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setIsImportCurlOpen(true)}
+                className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
+                title="粘贴 cURL 命令自动回填当前调试参数"
+              >
+                <Terminal className="h-3 w-3" />
+                <span>导入 cURL</span>
+              </Button>
+            )}
+
+            {/* 多语言代码生成（cURL / Python / JS / Go / Java） */}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setIsCodegenOpen(true)}
+              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
+              title="生成 cURL / Python / JavaScript / Go / Java 调用代码"
+            >
+              <Code className="h-3 w-3" />
+              <span>生成代码</span>
             </Button>
 
             {/* 以此接口建批量调用 */}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleSetBatch}
-              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0"
-              title="将此接口设为批量任务中心目标"
-            >
-              <Layers className="h-3 w-3" />
-              <span>批量调用</span>
-            </Button>
+            {!isAdhocTab && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleSetBatch}
+                className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0"
+                title="将此接口设为批量任务中心目标"
+              >
+                <Layers className="h-3 w-3" />
+                <span>批量调用</span>
+              </Button>
+            )}
 
             {/* 官方文档跳转 */}
-            {activeApi.doc_url && (
+            {!isAdhocTab && activeApi.doc_url && (
               <a
                 href={activeApi.doc_url}
                 target="_blank"
@@ -1713,19 +2067,65 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
           {/* 统一地址输入控件 */}
           <div className="flex-1 flex items-center rounded-xl border border-slate-300/90 dark:border-slate-750 bg-white dark:bg-slate-925 shadow-2xs hover:border-slate-400 dark:hover:border-slate-600 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 transition-all overflow-hidden min-w-0">
-            {/* HTTP Method Pill */}
-            <div
-              className={`flex items-center gap-1 font-mono font-bold text-xs px-2.5 sm:px-3 py-1.5 border-r select-none shrink-0 ${getMethodBadgeClasses(
-                httpMethod,
-                'pill'
-              )}`}
-            >
-              <span>{httpMethod}</span>
-            </div>
+            {/* HTTP Method Pill / Selector */}
+            {isAdhocTab ? (
+              <select
+                aria-label="HTTP 方法"
+                value={adhocMethod}
+                onChange={(e) => {
+                  const nextMethod = e.target.value.toUpperCase()
+                  if (currentTab) {
+                    updateTab(currentTab.id, {
+                      adhocMethod: nextMethod,
+                      isModified: true,
+                      api: { ...currentTab.api, http_method: nextMethod },
+                    })
+                  }
+                }}
+                className={`font-mono font-bold text-xs px-2.5 py-1.5 border-r shrink-0 cursor-pointer focus:outline-none ${getMethodBadgeClasses(
+                  adhocMethod,
+                  'pill'
+                )}`}
+              >
+                {['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div
+                className={`flex items-center gap-1 font-mono font-bold text-xs px-2.5 sm:px-3 py-1.5 border-r select-none shrink-0 ${getMethodBadgeClasses(
+                  httpMethod,
+                  'pill'
+                )}`}
+              >
+                <span>{httpMethod}</span>
+              </div>
+            )}
 
-            {/* URL Endpoint Display */}
+            {/* URL Endpoint Display / Editable Input */}
             <div className="flex-1 flex items-center px-2.5 sm:px-3 py-1.5 font-mono text-xs text-slate-800 dark:text-slate-200 truncate min-w-0 gap-0.5">
-              {usesPartitionedEditor ? (
+              {isAdhocTab ? (
+                <input
+                  type="text"
+                  aria-label="临时请求 URL"
+                  value={adhocUrl}
+                  onChange={(e) => {
+                    if (currentTab) {
+                      updateTab(currentTab.id, { adhocUrl: e.target.value, isModified: true })
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      void handleSend()
+                    }
+                  }}
+                  placeholder="输入完整 URL，如 https://httpbin.org/get 或 {{base_url}}/v1/users"
+                  className="w-full bg-transparent font-mono text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                />
+              ) : usesPartitionedEditor ? (
                 <>
                   {openApiUrlInfo?.baseUrl ? (
                     <span className="font-semibold text-slate-700 dark:text-slate-300 truncate max-w-[45%]">
@@ -1839,6 +2239,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2 justify-end shrink-0">
+            {/* 单次超时选择器 */}
+            <select
+              value={timeoutSec}
+              onChange={(e) => setTimeoutSec(Number(e.target.value) || 30)}
+              aria-label="请求超时时间"
+              title="单次请求超时时间（秒）"
+              className="hidden sm:block h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-850 text-[11px] font-mono text-slate-600 dark:text-slate-300 cursor-pointer shrink-0"
+            >
+              <option value={10}>10s</option>
+              <option value={30}>30s</option>
+              <option value={60}>60s</option>
+              <option value={120}>120s</option>
+            </select>
+
             {/* 开启 / 关闭预览模式切换开关 (Dry Run Toggle) */}
             <button
               type="button"
@@ -1867,49 +2281,54 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               />
             </button>
 
-            {/* 经典 Apifox / Postman 发送大按钮 (依据预览模式自适应样式) */}
-            <Button
-              size="sm"
-              onClick={handleSend}
-              disabled={
-                isInvoking ||
-                (usesPartitionedEditor
-                  ? Boolean(effectiveRequestDraft?.bodyMode === 'json' && effectiveRequestDraft?.bodyJsonError)
-                  : requestTab === 'body' && bodyMode === 'json' && !!jsonError)
-              }
-              className={`flex-1 sm:flex-initial h-9 px-4 sm:px-5 rounded-xl font-bold text-xs gap-1.5 cursor-pointer active:scale-95 transition-all text-white shrink-0 ${
-                isPreviewMode
-                  ? 'bg-violet-600 hover:bg-violet-700 active:bg-violet-800 shadow-xs shadow-violet-500/20'
-                  : 'bg-orange-500 hover:bg-orange-600 active:bg-orange-700 shadow-xs shadow-orange-500/20'
-              }`}
-              title={
-                isPreviewMode
-                  ? '【预览执行】参数校验与报文构建，不向服务端发起真实网络请求 (⌘↵)'
-                  : '【发送请求】向目标服务端发起真实 API 调用 (⌘↵)'
-              }
-            >
-              {isPreviewMode ? (
-                <Sparkles className={`h-3.5 w-3.5 shrink-0 ${isInvoking ? 'animate-spin' : ''}`} />
-              ) : (
-                <Send className={`h-3.5 w-3.5 shrink-0 ${isInvoking ? 'animate-bounce' : ''}`} />
-              )}
-              <span className="whitespace-nowrap">
-                {isInvoking
-                  ? isPreviewMode
-                    ? '校验中...'
-                    : '调用中...'
-                  : isPreviewMode
-                  ? '预览执行'
-                  : '发送'}
-              </span>
-              <kbd
-                className={`hidden sm:inline-block ml-1 font-mono text-[10px] px-1 rounded ${
-                  isPreviewMode ? 'bg-violet-700/60 text-violet-100' : 'bg-orange-600/60 text-orange-100'
-                }`}
+            {/* 请求中支持一键取消 (AbortController)；否则显示发送 / 预览执行 */}
+            {isInvoking ? (
+              <Button
+                size="sm"
+                onClick={() => cancelSingleApi(currentTab?.id)}
+                className="flex-1 sm:flex-initial h-9 px-4 sm:px-5 rounded-xl font-bold text-xs gap-1.5 cursor-pointer bg-slate-800 hover:bg-slate-700 dark:bg-slate-200 dark:hover:bg-slate-300 text-white dark:text-slate-900 shrink-0"
+                title="立即中止当前进行中的请求"
               >
-                ⌘↵
-              </kbd>
-            </Button>
+                <X className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">取消请求</span>
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                onClick={handleSend}
+                disabled={
+                  usesPartitionedEditor
+                    ? Boolean(effectiveRequestDraft?.bodyMode === 'json' && effectiveRequestDraft?.bodyJsonError)
+                    : requestTab === 'body' && bodyMode === 'json' && !!jsonError
+                }
+                className={`flex-1 sm:flex-initial h-9 px-4 sm:px-5 rounded-xl font-bold text-xs gap-1.5 cursor-pointer active:scale-95 transition-all text-white shrink-0 ${
+                  isPreviewMode
+                    ? 'bg-violet-600 hover:bg-violet-700 active:bg-violet-800 shadow-xs shadow-violet-500/20'
+                    : 'bg-orange-500 hover:bg-orange-600 active:bg-orange-700 shadow-xs shadow-orange-500/20'
+                }`}
+                title={
+                  isPreviewMode
+                    ? '【预览执行】参数校验与报文构建，不向服务端发起真实网络请求 (⌘↵)'
+                    : '【发送请求】向目标服务端发起真实 API 调用 (⌘↵)'
+                }
+              >
+                {isPreviewMode ? (
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Send className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="whitespace-nowrap">
+                  {isPreviewMode ? '预览执行' : '发送'}
+                </span>
+                <kbd
+                  className={`hidden sm:inline-block ml-1 font-mono text-[10px] px-1 rounded ${
+                    isPreviewMode ? 'bg-violet-700/60 text-violet-100' : 'bg-orange-600/60 text-orange-100'
+                  }`}
+                >
+                  ⌘↵
+                </kbd>
+              </Button>
+            )}
           </div>
         </div>
 
@@ -2037,20 +2456,39 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                   )}
 
                   <button
-                    onClick={() => handleSetRequestTab('docs')}
+                    onClick={() => handleSetRequestTab('assertions')}
                     className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-semibold border-b-2 transition-all cursor-pointer shrink-0 whitespace-nowrap ${
-                      requestTab === 'docs'
+                      requestTab === 'assertions'
                         ? 'border-blue-500 text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-900 font-bold'
                         : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
-                    <Info className="h-3 w-3" />
-                    <span>接口文档</span>
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>断言</span>
+                    {enabledAssertionsCount > 0 && (
+                      <span className="font-mono text-[10px] px-1 rounded-full text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 font-semibold">
+                        {enabledAssertionsCount}
+                      </span>
+                    )}
                   </button>
+
+                  {!isAdhocTab && (
+                    <button
+                      onClick={() => handleSetRequestTab('docs')}
+                      className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-semibold border-b-2 transition-all cursor-pointer shrink-0 whitespace-nowrap ${
+                        requestTab === 'docs'
+                          ? 'border-blue-500 text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-900 font-bold'
+                          : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Info className="h-3 w-3" />
+                      <span>接口文档</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* 分区请求协议顶部快捷重置（Params / Headers / Cookies / Auth；Body 内部自带重置示例按钮） */}
-                {usesPartitionedEditor && requestTab !== 'docs' && requestTab !== 'body' && (
+                {usesPartitionedEditor && requestTab !== 'docs' && requestTab !== 'body' && requestTab !== 'assertions' && (
                   <div className="flex items-center gap-2 py-1">
                     <Button
                       variant="ghost"
@@ -2111,7 +2549,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               {/* Request Tab Contents */}
               <div className="flex-1 overflow-y-auto p-4">
                 {/* 分区请求全功能编辑器 (OpenAPI / 阿里云 ACS3) */}
-                {usesPartitionedEditor && effectiveRequestDraft && requestTab !== 'docs' && (
+                {usesPartitionedEditor && effectiveRequestDraft && requestTab !== 'docs' && requestTab !== 'assertions' && (
                   <PartitionedRequestEditor
                     api={activeApi}
                     service={activeService}
@@ -2120,6 +2558,18 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                     onChange={handleRequestDraftChange}
                     onReset={handleReset}
                     onSwitchTab={(tab) => handleSetRequestTab(tab)}
+                  />
+                )}
+
+                {/* 零代码响应断言编辑器（支持所有协议与临时请求） */}
+                {requestTab === 'assertions' && (
+                  <AssertionsEditor
+                    rules={activeAssertions}
+                    onChange={(next) => {
+                      if (currentTab) {
+                        updateTab(currentTab.id, { assertions: next, isModified: true })
+                      }
+                    }}
                   />
                 )}
 
@@ -2188,41 +2638,50 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                         <p className="text-[11px] text-slate-400 dark:text-slate-500">
                           Query 参数将在请求时由系统根据配置自动注入到 URL 后缀中：
                         </p>
-                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
-                          <table className="w-full text-left text-xs">
-                            <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                              <tr>
-                                <th className="py-2 px-3 w-12 text-center">状态</th>
-                                <th className="py-2 px-3 w-36">参数名 (Key)</th>
-                                <th className="py-2 px-3">参数值 (Value)</th>
-                                <th className="py-2 px-3">说明 (Description)</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                              {effectiveQueryParams.map((p) => (
-                                <tr key={p.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
-                                  <td className="py-2 px-3 text-center">
-                                    <input
-                                      type="checkbox"
-                                      checked={true}
-                                      readOnly
-                                      className="rounded border-slate-300 dark:border-slate-600 text-orange-500 opacity-75"
-                                    />
-                                  </td>
-                                  <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200">
-                                    {p.key}
-                                  </td>
-                                  <td className="py-2 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs font-medium">
-                                    {p.value}
-                                  </td>
-                                  <td className="py-2 px-3 text-slate-500 dark:text-slate-400 font-sans text-xs">
-                                    {p.desc}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                        <ParamGridTable subtle>
+                          {effectiveQueryParams.map((p) => (
+                            <ParamGridRow
+                              key={p.key}
+                              enabledSlot={
+                                <input
+                                  type="checkbox"
+                                  checked
+                                  readOnly
+                                  disabled
+                                  className="rounded border-slate-300 dark:border-slate-600 text-orange-500 opacity-70 cursor-not-allowed"
+                                />
+                              }
+                              nameSlot={
+                                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                  {p.key}
+                                </span>
+                              }
+                              typeSlot={
+                                <ParamTypePill
+                                  type={p.key === 'sdkappid' || p.key === 'random' ? 'int' : 'string'}
+                                />
+                              }
+                              valueSlot={
+                                <span
+                                  className="block font-mono text-blue-600 dark:text-blue-400 truncate px-1 font-medium"
+                                  title={p.value}
+                                >
+                                  {p.value}
+                                </span>
+                              }
+                              descSlot={
+                                <span className="truncate" title={p.desc}>
+                                  {p.desc}
+                                </span>
+                              }
+                              actionSlot={
+                                <span className="text-[10px] text-slate-400 dark:text-slate-500 select-none">
+                                  自动
+                                </span>
+                              }
+                            />
+                          ))}
+                        </ParamGridTable>
                       </>
                     )}
                   </div>
@@ -2315,44 +2774,49 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                             </a>
                           )}
                         </div>
-                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto bg-white dark:bg-slate-900 shadow-2xs">
-                          <table className="w-full text-left text-xs">
-                            <thead className="bg-slate-50 dark:bg-slate-850 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-semibold">
-                              <tr>
-                                <th className="py-2 px-3 w-12 text-center">状态</th>
-                                <th className="py-2 px-3 w-44">Header 名 (Key)</th>
-                                <th className="py-2 px-3">Header 值 (Value)</th>
-                                <th className="py-2 px-3">说明 (Description)</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                              {effectiveHeaders.map((h) => (
-                                <tr key={h.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-850/60">
-                                  <td className="py-2 px-3 text-center">
-                                    <input
-                                      type="checkbox"
-                                      checked={true}
-                                      readOnly
-                                      className={`rounded border-slate-300 dark:border-slate-600 focus:ring-0 cursor-not-allowed opacity-75 ${
-                                        isApi3 ? 'text-emerald-500' : 'text-orange-500'
-                                      }`}
-                                    />
-                                  </td>
-                                  <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-200">
-                                    {h.key}
-                                    {h.required && <span className="text-rose-500 ml-1 font-bold">*</span>}
-                                  </td>
-                                  <td className="py-2 px-3 text-blue-600 dark:text-blue-400 truncate max-w-xs font-medium">
-                                    {h.value}
-                                  </td>
-                                  <td className="py-2 px-3 text-slate-500 dark:text-slate-400 font-sans text-xs">
-                                    {h.desc}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                        <ParamGridTable subtle>
+                          {effectiveHeaders.map((h) => (
+                            <ParamGridRow
+                              key={h.key}
+                              enabledSlot={
+                                <input
+                                  type="checkbox"
+                                  checked
+                                  readOnly
+                                  disabled
+                                  className={`rounded border-slate-300 dark:border-slate-600 focus:ring-0 cursor-not-allowed opacity-70 ${
+                                    isApi3 ? 'text-emerald-500' : 'text-orange-500'
+                                  }`}
+                                />
+                              }
+                              nameSlot={
+                                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                  {h.key}
+                                  {h.required && <span className="text-rose-500 ml-0.5 font-bold">*</span>}
+                                </span>
+                              }
+                              typeSlot={<ParamTypePill type="string" />}
+                              valueSlot={
+                                <span
+                                  className="block font-mono text-blue-600 dark:text-blue-400 truncate px-1 font-medium"
+                                  title={h.value}
+                                >
+                                  {h.value}
+                                </span>
+                              }
+                              descSlot={
+                                <span className="truncate" title={h.desc}>
+                                  {h.desc}
+                                </span>
+                              }
+                              actionSlot={
+                                <span className="text-[10px] text-slate-400 dark:text-slate-500 select-none">
+                                  自动
+                                </span>
+                              }
+                            />
+                          ))}
+                        </ParamGridTable>
                       </>
                   </div>
                 )}
@@ -2422,6 +2886,34 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                                 </span>
                               )}
                             </Badge>
+                          )}
+
+                          {assertionSummary && assertionSummary.total > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleSetResponseTab('assertions')
+                              }}
+                              className={`inline-flex items-center gap-1 font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold cursor-pointer transition-colors ${
+                                assertionSummary.failed === 0
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  : 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300'
+                              }`}
+                              title="点击查看断言校验明细"
+                            >
+                              {assertionSummary.failed === 0 ? (
+                                <>
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>{`断言 ${assertionSummary.passed}/${assertionSummary.total} 通过`}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <AlertTriangle className="h-3 w-3" />
+                                  <span>{`断言 ${assertionSummary.failed} 项失败`}</span>
+                                </>
+                              )}
+                            </button>
                           )}
 
                           {(responseInfo.envName || responseInfo.envTag) && (
@@ -2572,6 +3064,29 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                         >
                           Pretty
                         </button>
+                        {(activeAssertions.length > 0 || responseTab === 'assertions') && (
+                          <button
+                            onClick={() => handleSetResponseTab('assertions')}
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-all cursor-pointer flex items-center gap-1 ${
+                              responseTab === 'assertions'
+                                ? 'bg-white dark:bg-slate-750 text-slate-900 dark:text-white shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>断言</span>
+                            {assertionSummary && assertionSummary.total > 0 && (
+                              <span
+                                className={`font-mono text-[9px] font-bold ${
+                                  assertionSummary.failed === 0
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                }`}
+                              >
+                                {`${assertionSummary.passed}/${assertionSummary.total}`}
+                              </span>
+                            )}
+                          </button>
+                        )}
                         {(responseInfo.responseHeaders || responseTab === 'headers') && (
                           <button
                             onClick={() => handleSetResponseTab('headers')}
@@ -2645,7 +3160,20 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                           size="sm"
                           onClick={() => {
                             const targetData =
-                              responseTab === 'headers'
+                              responseTab === 'assertions'
+                                ? assertionSummary && assertionSummary.total > 0
+                                  ? assertionSummary.results
+                                      .map(
+                                        (r) =>
+                                          `[${r.passed ? 'PASS' : 'FAIL'}] ${describeAssertionRule(r.rule)} (实际: ${r.actual || '(空)'}${r.rule.operator === 'exists' ? '' : `, 期望: ${r.expectedResolved || '(空)'}`}) — ${r.message}`
+                                      )
+                                      .join('\n')
+                                  : '暂无断言结果'
+                                : responseTab === 'curl'
+                                ? hasRealCredentials && showPlainCurl
+                                  ? effectiveCurlCommand
+                                  : maskedCurlCommand
+                                : responseTab === 'headers'
                                 ? responseInfo.responseHeaders || {}
                                 : responseTab === 'cookies'
                                 ? responseInfo.responseCookies || []
@@ -2685,7 +3213,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
               {/* Response Body Area */}
               <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-4 font-mono text-xs overflow-hidden">
-                {invokeResponse || responseTab === 'curl' ? (
+                {invokeResponse || responseTab === 'curl' || responseTab === 'assertions' ? (
                   <div className="flex-1 min-h-0 flex flex-col h-full">
                     {/* 预览模式专有详细说明条 */}
                     {invokeResponse?.dry_run && (
@@ -2747,26 +3275,36 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
                       </div>
                     )}
 
+                    {responseTab === 'assertions' && (
+                      <AssertionsResultView
+                        summary={assertionSummary}
+                        isDryRun={Boolean(responseInfo.isDryRun)}
+                        totalConfigured={activeAssertions.length}
+                        onEditRules={() => handleSetRequestTab('assertions')}
+                      />
+                    )}
+
                     {responseTab === 'pretty' && invokeResponse && (
-                      usesPartitionedEditor ? (
+                      invokeResponse.status === 'cancelled' ? (
+                        <div className="flex-1 min-h-0 flex items-center justify-center rounded-xl border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 font-sans">
+                          请求已手动取消。
+                        </div>
+                      ) : (
                         <ProtocolResponseViewer
                           responseInfo={responseInfo}
                           rawFallback={invokeResponse}
-                        />
-                      ) : (
-                        <div className="flex-1 min-h-0 flex flex-col h-full">
-                          <JsonCodeEditor
-                            value={
-                              typeof responseInfo.prettyPayload === 'string'
-                                ? responseInfo.prettyPayload
-                                : JSON.stringify(responseInfo.prettyPayload ?? invokeResponse, null, 2)
+                          apiName={activeApi?.command || activeApi?.api_id}
+                          onClear={() => {
+                            if (currentTab) {
+                              updateTab(currentTab.id, { invokeResponse: null })
                             }
-                            readOnly={true}
-                            showLineNumbers={true}
-                            className="flex-1 h-full min-h-[160px]"
-                            label="格式化应答 (Response Pretty)"
-                          />
-                        </div>
+                            useApiStore.setState({ invokeResponse: null })
+                          }}
+                          onExtractVariable={(suggestedKey, val, sourcePath) => {
+                            setVarPrefill({ key: suggestedKey, value: val, sourcePath })
+                            setIsVarsModalOpen(true)
+                          }}
+                        />
                       )
                     )}
 
@@ -3245,6 +3783,57 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
           }}
         />
       )}
+
+      {/* 业务变量管理弹窗 */}
+      <VariablesModal
+        open={isVarsModalOpen}
+        onClose={() => {
+          setIsVarsModalOpen(false)
+          setVarPrefill(null)
+        }}
+        serviceId={isAdhocTab ? '' : activeService?.id || activeServiceId}
+        serviceName={isAdhocTab ? '' : activeService?.shortName || activeService?.name}
+        envId={isAdhocTab ? '' : activeServiceEnv?.id || ''}
+        envName={isAdhocTab ? '' : activeServiceEnv?.name}
+        variables={variables}
+        prefill={varPrefill}
+        onChanged={() => void loadVariables()}
+        onNotify={(type, message) => showToast({ type, message })}
+      />
+
+      {/* cURL 反向导入弹窗 */}
+      <ImportCurlModal
+        open={isImportCurlOpen}
+        onClose={() => setIsImportCurlOpen(false)}
+        onImport={(parsed) => {
+          if (!activeApi) return
+          const base = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
+          const nextDraft = applyParsedCurlToDraft(parsed, base, activeApi)
+          handleRequestDraftChange(nextDraft)
+          if (isAdhocTab && currentTab) {
+            const cleanUrl = (parsed.url || '').split('?')[0]
+            updateTab(currentTab.id, {
+              adhocMethod: (parsed.method || 'GET').toUpperCase(),
+              adhocUrl: cleanUrl || parsed.url || '',
+              api: { ...currentTab.api, http_method: (parsed.method || 'GET').toUpperCase() },
+            })
+          }
+          showToast({
+            type: 'success',
+            message: `已从 cURL 导入 ${parsed.queryParams.length} Query / ${parsed.headers.length} Headers / Body(${parsed.bodyMode})`,
+          })
+        }}
+      />
+
+      {/* 多语言调用代码生成弹窗 */}
+      <CodegenModal
+        open={isCodegenOpen}
+        onClose={() => setIsCodegenOpen(false)}
+        maskedCurl={maskedCurlCommand}
+        executableCurl={effectiveCurlCommand}
+        hasRealCredentials={hasRealCredentials}
+        onNotify={(type, message) => showToast({ type, message })}
+      />
     </div>
   )
 }

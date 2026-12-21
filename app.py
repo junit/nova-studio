@@ -34,6 +34,7 @@ from apis.mcp_server_routes import router as mcp_server_router, set_mcp_policy_r
 from apis.openapi_routes import router as openapi_router
 from apis.protocol_routes import router as protocol_router
 from apis.unified_config_routes import router as unified_config_router
+from apis.workbench_routes import router as workbench_router
 from core.cloud_policy import redact_cloud_preview
 from core.mcp_server.policy import load_policy
 from core.mcp_server.server import build_mcp_server
@@ -345,6 +346,7 @@ app.include_router(mcp_server_router)
 app.include_router(openapi_router)
 app.include_router(protocol_router)
 app.include_router(unified_config_router)
+app.include_router(workbench_router)
 app.mount("/mcp", _mounted_mcp_asgi)
 
 # Both catalog operations rewrite files consumed by the shared registry. Keep
@@ -960,6 +962,12 @@ def _execute_single_api_invoke(
         }
 
     invocation_payload: dict[str, Any] | None = None
+    legacy_timeout = 15
+    if isinstance(req.request_options, dict) and req.request_options.get("timeout") is not None:
+        try:
+            legacy_timeout = max(1, min(120, int(float(req.request_options["timeout"]))))
+        except (TypeError, ValueError):
+            legacy_timeout = 15
     try:
         if proto_id not in {"tc_im_v4", "tc_api3"}:
             inv_result = client.invoke_operation_result(
@@ -973,6 +981,7 @@ def _execute_single_api_invoke(
             resp = client.invoke_api(
                 api_meta,
                 payload,
+                timeout=legacy_timeout,
                 request_options=req.request_options if use_request_options else None,
             )
     except (ValueError, KeyError) as exc:

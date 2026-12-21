@@ -20,6 +20,7 @@ export interface JsonCodeEditorProps {
   className?: string
   error?: string | null
   hideStats?: boolean
+  lineWrapping?: boolean
 }
 
 // 浅色模式 CodeMirror 主题
@@ -131,6 +132,7 @@ export const JsonCodeEditor: React.FC<JsonCodeEditorProps> = ({
   className = '',
   error: propError = null,
   hideStats = false,
+  lineWrapping = false,
 }) => {
   const isDark = useThemeStore((state) => state.isDark)
   const [copied, setCopied] = useState<boolean>(false)
@@ -192,8 +194,11 @@ export const JsonCodeEditor: React.FC<JsonCodeEditorProps> = ({
     if (readOnly) {
       list.push(EditorView.editable.of(false))
     }
+    if (lineWrapping) {
+      list.push(EditorView.lineWrapping)
+    }
     return list
-  }, [readOnly, isDark])
+  }, [readOnly, isDark, lineWrapping])
 
   return (
     <div

@@ -574,6 +574,43 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_issuer_tenant_created
 CREATE INDEX IF NOT EXISTS idx_audit_events_created_at
     ON audit_events(created_at);
 
+CREATE TABLE IF NOT EXISTS workbench_presets (
+    preset_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    service_id TEXT NOT NULL,
+    api_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    request_options_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workbench_presets_scope
+    ON workbench_presets(issuer, tenant_id, service_id, api_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS workbench_variables (
+    var_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    scope_type TEXT NOT NULL DEFAULT 'env',
+    service_id TEXT NOT NULL DEFAULT '',
+    env_id TEXT NOT NULL DEFAULT '',
+    var_key TEXT NOT NULL,
+    var_value TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_variables_unique
+    ON workbench_variables(issuer, tenant_id, scope_type, service_id, env_id, var_key);
+
 CREATE INDEX IF NOT EXISTS idx_sync_jobs_scope_created
     ON sync_jobs(kind, issuer, tenant_id, owner_subject, created_at);
 

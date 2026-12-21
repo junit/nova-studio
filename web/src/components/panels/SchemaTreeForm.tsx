@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
+import { WORKBENCH_PARAM_GRID_COLS } from '@/components/panels/workbench/ParamGridTable'
 import type {
   ApiField,
   ApiItemSchema,
@@ -68,8 +69,7 @@ export interface SchemaTreeFormProps {
   renderFieldActions?: (ctx: SchemaFieldActionContext) => React.ReactNode
 }
 
-const TREE_GRID_COLS =
-  'grid grid-cols-[28px_minmax(0,1fr)] sm:grid-cols-[28px_228px_72px_minmax(0,1fr)_52px] lg:grid-cols-[28px_240px_72px_minmax(220px,1.3fr)_minmax(150px,0.85fr)_52px] items-center gap-x-2 px-2.5'
+const TREE_GRID_COLS = WORKBENCH_PARAM_GRID_COLS
 
 const CUSTOM_TYPE_OPTIONS: Array<{ value: SchemaFieldKind; label: string }> = [
   { value: 'string', label: 'string' },
