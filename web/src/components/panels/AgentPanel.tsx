@@ -1743,7 +1743,7 @@ export const AgentPanel: React.FC = () => {
             <div className="h-7 w-7 rounded-lg bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <Bot className="h-4 w-4" />
             </div>
-            <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">智能体工作台</span>
+            <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">智能助手</span>
             {runningBotsCount > 0 && (
               <button
                 type="button"
@@ -2018,7 +2018,7 @@ export const AgentPanel: React.FC = () => {
         {/* 底部模型接入状态 */}
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
           <div className="flex items-center justify-between mb-1">
-            <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">大模型引擎</span>
+            <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">模型配置</span>
             {isAdminUser && (
             <button
               ref={modelSettingsTriggerRef}

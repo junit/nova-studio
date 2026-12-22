@@ -41,12 +41,13 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
   onOpenAccounts,
   onOpenNetworkSettings,
 }) => {
-  const { showToast, fetchServiceApis, fetchApis } = useApiStore()
+  const { showToast, fetchServiceApis, fetchApis, serviceConfigRevision } = useApiStore()
   const [detail, setDetail] = useState<UnifiedConfigService | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const loadEpochRef = useRef(0)
   const loadAbortRef = useRef<AbortController | null>(null)
+  const lastRevisionRef = useRef(serviceConfigRevision)
   const [innerTab, setInnerTab] = useState<'envs' | 'endpoints' | 'basics'>('envs')
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [testingEnvId, setTestingEnvId] = useState<string | null>(null)
@@ -96,6 +97,13 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
       loadAbortRef.current?.abort()
     }
   }, [serviceId])
+
+  useEffect(() => {
+    if (serviceConfigRevision !== lastRevisionRef.current) {
+      lastRevisionRef.current = serviceConfigRevision
+      void loadDetail()
+    }
+  }, [serviceConfigRevision])
 
   const refreshAll = async () => {
     await Promise.all([loadDetail(), onListChanged(), fetchServiceApis(serviceId, { force: true })])

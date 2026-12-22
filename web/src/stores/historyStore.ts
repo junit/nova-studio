@@ -9,6 +9,8 @@ export interface HistoryItem {
   api_id: string
   api_name?: string
   service_type?: string
+  protocol_id?: string
+  environment_id?: string
   total: number
   success: number
   failed: number

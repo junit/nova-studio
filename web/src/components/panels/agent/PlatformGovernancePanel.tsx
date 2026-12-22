@@ -95,7 +95,7 @@ export function PlatformGovernancePanel({
         <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">仅管理员可管理全局平台策略</h3>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          模型引擎连接、网络代理例外、以及全平台风控策略仅对管理员开放。如需调整联系系统管理员处理。
+          模型配置、网络代理例外、以及全平台风控策略仅对管理员开放。如需调整联系系统管理员处理。
         </p>
       </div>
     )
@@ -120,11 +120,11 @@ export function PlatformGovernancePanel({
       <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="w-full space-y-6 rounded-xl border border-slate-200/90 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
           {section === 'model' && (
-            <section aria-label="全局模型引擎配置" className="space-y-5">
+            <section aria-label="全局模型配置" className="space-y-5">
               <div>
-                <h3 className="text-base font-semibold">默认大模型引擎连接</h3>
+                <h3 className="text-base font-semibold">默认模型配置</h3>
                 <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">
-                  服务级默认大模型配置，供所有未单独指定覆盖模型的智能体及后台压缩复用。
+                  服务级默认大模型配置，供所有未单独指定覆盖模型的智能助手及后台压缩复用。
                 </p>
               </div>
               <fieldset disabled={saving || testing} className="space-y-5">

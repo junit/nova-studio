@@ -30,12 +30,12 @@ const NAV_ITEMS: ReadonlyArray<{
   {
     id: 'mcp_server',
     label: 'MCP 网关',
-    hint: '向外部智能体开放受控云能力调用，管控权限、环境白名单与 API 范围',
+    hint: '向外部智能助手开放受控能力调用，管控权限、环境白名单与 API 范围',
     Icon: Shield,
   },
   {
     id: 'model',
-    label: '模型引擎',
+    label: '模型配置',
     hint: '配置服务默认大模型接入、超时策略与降级模型池',
     Icon: Cpu,
   },

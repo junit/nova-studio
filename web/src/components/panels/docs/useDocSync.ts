@@ -17,11 +17,22 @@ export interface UseDocSyncResult {
   syncStatus: DocSyncStatus | null
   syncMode: DocSyncMode
   setSyncMode: (mode: DocSyncMode) => void
+  concurrency: number
+  setConcurrency: (val: number) => void
   syncingApiId: string | null
   isSyncingTree: boolean
   fetchSummary: (overrideServiceId?: string) => Promise<void>
   pollStatus: (options?: { refreshSummaryOnIdle?: boolean }) => Promise<void>
-  startBatchSync: (force?: boolean, targetIds?: string[], modeOverride?: DocSyncMode) => Promise<void>
+  startBatchSync: (
+    force?: boolean,
+    targetIds?: string[],
+    modeOverride?: DocSyncMode,
+    concurrencyOverride?: number
+  ) => Promise<void>
+  retryFailedSync: (
+    targetApiIds?: string[],
+    opts?: { mode?: DocSyncMode; concurrency?: number }
+  ) => Promise<void>
   cancelBatchSync: () => Promise<void>
   syncSingleApi: (targetApi: ApiMeta, modeOverride?: DocSyncMode) => Promise<StructuredDoc | null>
   syncCatalogTree: () => Promise<void>
@@ -40,6 +51,7 @@ export function useDocSync({
   const [summary, setSummary] = useState<DocSummary | null>(null)
   const [syncStatus, setSyncStatus] = useState<DocSyncStatus | null>(null)
   const [syncMode, setSyncMode] = useState<DocSyncMode>('auto')
+  const [concurrency, setConcurrency] = useState<number>(2)
   const [syncingApiId, setSyncingApiId] = useState<string | null>(null)
   const [isSyncingTree, setIsSyncingTree] = useState(false)
 
@@ -117,7 +129,8 @@ export function useDocSync({
     async (options?: { refreshSummaryOnIdle?: boolean }) => {
       if (!enabled || !mountedRef.current) return
       try {
-        const res = await fetch('/api/docs/sync/status')
+        const qs = serviceId && serviceId !== 'all' ? `?service=${encodeURIComponent(serviceId)}` : ''
+        const res = await fetch(`/api/docs/sync/status${qs}`)
         const json = await res.json()
         if (!mountedRef.current || !enabled) return
         if (json.status === 'success') {
@@ -138,7 +151,7 @@ export function useDocSync({
         console.error('Failed to poll sync status', e)
       }
     },
-    [enabled, fetchSummary]
+    [enabled, serviceId, fetchSummary]
   )
 
   useEffect(() => {
@@ -159,15 +172,24 @@ export function useDocSync({
   }, [enabled, serviceId, fetchSummary, pollStatus, clearTimers])
 
   const startBatchSync = useCallback(
-    async (force = false, targetIds?: string[], modeOverride?: DocSyncMode) => {
+    async (
+      force = false,
+      targetIds?: string[],
+      modeOverride?: DocSyncMode,
+      concurrencyOverride?: number
+    ) => {
       if (!enabled) return
       const modeToUse = modeOverride || syncMode
+      const effConcurrency = Math.max(1, Math.min(3, Math.round(concurrencyOverride || concurrency || 2)))
       try {
-        const body: Record<string, any> = { force, mode: modeToUse }
+        const body: Record<string, any> = {
+          force,
+          mode: modeToUse,
+          service: serviceId,
+          concurrency: effConcurrency,
+        }
         if (targetIds && targetIds.length > 0) {
           body.api_ids = targetIds
-        } else {
-          body.service = serviceId
         }
         const res = await fetch('/api/docs/sync/batch', {
           method: 'POST',
@@ -181,10 +203,10 @@ export function useDocSync({
           showToast({
             type: 'info',
             message: targetIds
-              ? `已启动对所选 ${targetIds.length} 项接口的异步同步任务 [${modeLabel}]`
+              ? `已启动对所选 ${targetIds.length} 项接口的同步任务 [${modeLabel} · ${effConcurrency}线程]`
               : force
-              ? `已启动 ${serviceName} 全量覆盖批量同步任务 [${modeLabel}]`
-              : `已启动 ${serviceName} 增量批量同步任务 [${modeLabel}]`,
+              ? `已启动 ${serviceName} 全量覆盖同步任务 [${modeLabel} · ${effConcurrency}线程]`
+              : `已启动 ${serviceName} 增量同步任务 [${modeLabel} · ${effConcurrency}线程]`,
           })
           void pollStatus({ refreshSummaryOnIdle: true })
         } else {
@@ -194,19 +216,61 @@ export function useDocSync({
         showToast({ type: 'warning', message: `启动同步失败: ${e.message}` })
       }
     },
-    [enabled, syncMode, serviceId, serviceName, showToast, pollStatus]
+    [enabled, syncMode, concurrency, serviceId, serviceName, showToast, pollStatus]
+  )
+
+  const retryFailedSync = useCallback(
+    async (
+      targetApiIds?: string[],
+      opts?: { mode?: DocSyncMode; concurrency?: number }
+    ) => {
+      if (!enabled) return
+      const effConcurrency = Math.max(1, Math.min(3, Math.round(opts?.concurrency || 1)))
+      const modeToUse = opts?.mode || syncMode
+      try {
+        const body: Record<string, any> = {
+          service: serviceId,
+          mode: modeToUse,
+          concurrency: effConcurrency,
+        }
+        if (targetApiIds && targetApiIds.length > 0) {
+          body.api_ids = targetApiIds
+        }
+        const res = await fetch('/api/docs/sync/retry-failed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok || json.status !== 'success') {
+          showToast({ type: 'warning', message: json.detail || '启动失败项重试失败' })
+          return
+        }
+        showToast({
+          type: 'info',
+          message: targetApiIds?.length
+            ? `已启动 ${targetApiIds.length} 项失败文档重试 [${effConcurrency}线程]`
+            : `已启动全部失败文档降速重试 [${effConcurrency}线程]`,
+        })
+        void pollStatus({ refreshSummaryOnIdle: true })
+      } catch (e: any) {
+        showToast({ type: 'warning', message: `重试失败: ${e?.message || '网络异常'}` })
+      }
+    },
+    [enabled, serviceId, syncMode, showToast, pollStatus]
   )
 
   const cancelBatchSync = useCallback(async () => {
     if (!enabled) return
     try {
-      await fetch('/api/docs/sync/cancel', { method: 'POST' })
+      const qs = serviceId && serviceId !== 'all' ? `?service=${encodeURIComponent(serviceId)}` : ''
+      await fetch(`/api/docs/sync/cancel${qs}`, { method: 'POST' })
       showToast({ type: 'info', message: '已请求取消批量同步' })
       void pollStatus({ refreshSummaryOnIdle: true })
     } catch (e) {
       console.error('Failed to cancel sync', e)
     }
-  }, [enabled, showToast, pollStatus])
+  }, [enabled, serviceId, showToast, pollStatus])
 
   const syncSingleApi = useCallback(
     async (targetApi: ApiMeta, modeOverride?: DocSyncMode): Promise<StructuredDoc | null> => {
@@ -321,11 +385,14 @@ export function useDocSync({
     syncStatus,
     syncMode,
     setSyncMode,
+    concurrency,
+    setConcurrency,
     syncingApiId,
     isSyncingTree,
     fetchSummary,
     pollStatus,
     startBatchSync,
+    retryFailedSync,
     cancelBatchSync,
     syncSingleApi,
     syncCatalogTree,

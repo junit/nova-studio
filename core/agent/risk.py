@@ -219,6 +219,9 @@ def is_high_risk_api(
         if explicit_destructive is False or explicit_level in {"low", "normal", "safe"}:
             return False
 
+    if api_meta is not None and str(getattr(api_meta, "http_method", "") or "").strip().upper() == "DELETE":
+        return True
+
     # Layer 3: read-only guard followed by tokenized & compound destructive verb checks
     action_tokens = _action_tokens(target_name, api_meta)
     if action_tokens and action_tokens[0] in _READ_ONLY_VERBS:

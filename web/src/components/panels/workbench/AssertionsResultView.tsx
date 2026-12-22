@@ -22,7 +22,7 @@ export const AssertionsResultView: React.FC<AssertionsResultViewProps> = ({
         <div className="max-w-md rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/80 dark:bg-violet-950/50 p-4 text-center space-y-2 font-sans">
           <Sparkles className="h-5 w-5 text-violet-600 dark:text-violet-400 mx-auto" />
           <p className="text-xs font-semibold text-violet-900 dark:text-violet-200">
-            预览模式（Dry-Run）已跳过断言评估
+            预览模式已跳过断言评估
           </p>
           <p className="text-[11px] text-violet-700 dark:text-violet-300 leading-relaxed">
             关闭右上角「预览模式」并发起真实请求后，系统会自动按已启用的 {totalConfigured} 条规则校验响应结果。

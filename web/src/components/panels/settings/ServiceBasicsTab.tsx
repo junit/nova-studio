@@ -82,7 +82,7 @@ export const ServiceBasicsTab: React.FC<ServiceBasicsTabProps> = ({
         <CardHeader className="pb-3 pt-4 px-5">
           <CardTitle className="text-sm font-bold">基本信息与审批摘要</CardTitle>
           <CardDescription className="text-xs">
-            所有服务统一支持业务分组、标签归类与 AI 智能体高危审批卡片摘要字段配置
+            所有服务统一支持业务分组、标签归类与智能助手高危审批卡片摘要字段配置
           </CardDescription>
         </CardHeader>
         <CardContent className="px-5 pb-5 space-y-4">

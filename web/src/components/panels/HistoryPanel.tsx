@@ -27,6 +27,7 @@ import { useHistoryStore, HistoryItem } from '@/stores/historyStore'
 import { useBatchStore } from '@/stores/batchStore'
 import { useApiStore, DEFAULT_CLOUD_SERVICES } from '@/stores/apiStore'
 import { downloadWithAuth } from '@/lib/auth'
+import { stripBatchResultMetadata } from '@/lib/batch-protocol'
 import { getServiceBadgeClasses, getServiceMeta } from '@/lib/defaults'
 
 interface HistoryPanelProps {
@@ -242,36 +243,37 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       return
     }
 
-    // 剔除执行元数据字段，还原干净的原始入参
-    const cleanItems = taskToLoad.results.map((row: any) => {
-      const clean = { ...row }
-      delete clean._status
-      delete clean._err_code
-      delete clean._err_info
-      delete clean._cost_ms
-      delete clean.status
-      delete clean.err_code
-      delete clean.err_info
-      delete clean.cost_ms
-      return clean
-    })
+    // 剔除执行元数据字段（含 _http_status/_protocol/_ext_*），还原干净的原始入参
+    const cleanItems = taskToLoad.results.map((row: any) => stripBatchResultMetadata(row))
 
     const apiState = useApiStore.getState()
-    let matchedApi = apiState.apis.find((item) => item.api_id === taskToLoad.api_id)
+    let matchedApi = apiState.apis.find(
+      (item) =>
+        item.api_id === taskToLoad.api_id &&
+        (!taskToLoad.service_type || item.service_type === taskToLoad.service_type)
+    )
     if (!matchedApi && !apiState.allApisLoaded) {
       const loadedAll = await apiState.ensureAllApisLoaded()
-      matchedApi = loadedAll.find((item) => item.api_id === taskToLoad.api_id)
+      matchedApi = loadedAll.find(
+        (item) =>
+          item.api_id === taskToLoad.api_id &&
+          (!taskToLoad.service_type || item.service_type === taskToLoad.service_type)
+      )
     }
-    if (matchedApi?.service_type && matchedApi.service_type !== useApiStore.getState().activeServiceId) {
-      useApiStore.getState().setActiveServiceId(matchedApi.service_type)
+    const targetService = taskToLoad.service_type || matchedApi?.service_type || null
+    if (targetService && targetService !== useApiStore.getState().activeServiceId) {
+      useApiStore.getState().setActiveServiceId(targetService)
     }
 
     const batchStore = useBatchStore.getState()
     batchStore.setItems(cleanItems, `history_${taskToLoad.task_id}.csv`)
-    batchStore.setApiId(taskToLoad.api_id)
+    batchStore.setServiceAndApi(targetService, taskToLoad.api_id)
+    if (taskToLoad.environment_id) {
+      batchStore.setEnvironmentId(taskToLoad.environment_id)
+    }
     batchStore.addLog(
       'SUCCESS',
-      `已从历史台账 [${taskToLoad.task_id}] 还原 ${cleanItems.length} 条数据，目标接口已设定为: ${
+      `已从执行历史 [${taskToLoad.task_id}] 还原 ${cleanItems.length} 条数据，目标接口已设定为: ${
         taskToLoad.api_name || taskToLoad.api_id
       }`
     )
@@ -282,7 +284,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     }
   }
 
-  // 动态自适应提取业务参数列（除 _status, _err_code, _err_info, _cost_ms 以外的所有列）
+  // 动态自适应提取业务参数列与 _ext_* 提取列
   const dynamicParamColumns = useMemo(() => {
     if (!selectedTask?.results || selectedTask.results.length === 0) return []
     const reserved = new Set([
@@ -290,6 +292,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       '_err_code',
       '_err_info',
       '_cost_ms',
+      '_http_status',
+      '_protocol',
       'status',
       'err_code',
       'err_info',
@@ -305,6 +309,22 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     })
     return Array.from(colSet)
   }, [selectedTask])
+
+  const extractedColumns = useMemo(() => {
+    if (!selectedTask?.results || selectedTask.results.length === 0) return []
+    const extSet = new Set<string>()
+    selectedTask.results.slice(0, 30).forEach((r: any) => {
+      Object.keys(r).forEach((k) => {
+        if (k.startsWith('_ext_')) extSet.add(k)
+      })
+    })
+    return Array.from(extSet)
+  }, [selectedTask])
+
+  const hasHttpStatus = useMemo(
+    () => Boolean(selectedTask?.results?.slice(0, 30).some((r: any) => r._http_status != null)),
+    [selectedTask]
+  )
 
   // 详情结果行过滤（状态 Tab + 搜索关键字）
   const filteredResults = useMemo(() => {
@@ -351,7 +371,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             {!isEmbedded ? (
               <div className="flex items-center gap-2">
                 <h2 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                  执行审计台账与调用历史
+                  执行历史与结果回执
                 </h2>
                 <Badge
                   variant="outline"
@@ -374,7 +394,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
               </div>
             )}
             <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-              本地持久化记录所有批处理任务调用台账、成功率统计与各行响应回执（自动保留最近 50 次）
+              本地持久化记录批量调用任务的执行记录、成功率统计与各行响应回执（自动保留最近 50 次）
             </p>
           </div>
         </div>
@@ -429,7 +449,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             className="gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>刷新台账</span>
+            <span>刷新历史</span>
           </Button>
         </div>
       </div>
@@ -440,14 +460,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           (isLoading || !hasLoaded) ? (
             <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 dark:text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
               <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-2" />
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载历史执行台账...</p>
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载执行历史...</p>
             </div>
           ) : (
           <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 dark:text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
             <History className="h-10 w-10 text-slate-300 dark:text-slate-600 stroke-1 mb-2" />
-            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">暂无历史执行台账</p>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">暂无执行历史</p>
             <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-              在「批量任务执行」中执行批次任务后，回执明细与对账数据将自动沉淀至此
+              在「任务执行」中执行批量调用后，回执明细与对账数据将自动沉淀至此
             </p>
             {onSwitchToBatch && (
               <Button
@@ -513,6 +533,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                               </Badge>
                             )
                           })()}
+                          {item.protocol_id && (
+                            <Badge
+                              variant="outline"
+                              className="font-mono text-[9px] px-1 py-0 shrink-0 text-slate-500 border-slate-200 dark:border-slate-700"
+                            >
+                              {item.protocol_id}
+                            </Badge>
+                          )}
                           <Badge
                             variant={item.failed === 0 ? 'success' : 'warning'}
                             className="font-mono text-[10px] px-1.5 py-0 shrink-0"
@@ -567,10 +595,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                         size="sm"
                         onClick={() => handleLoadIntoRunner(item)}
                         className="h-8 gap-1 px-2.5 text-xs bg-blue-600 hover:bg-blue-500 text-white shadow-2xs cursor-pointer font-medium flex-1 sm:flex-initial justify-center shrink-0"
-                        title="将本次任务的目标接口与入参数据直接装载到批处理中心中重新执行"
+                        title="将本次任务的目标接口与入参数据载入到批量调用中重新执行"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>载入至 Runner</span>
+                        <span>载入到批量调用</span>
                       </Button>
 
                       {/* 查看明细 */}
@@ -617,10 +645,20 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             {/* Modal Header */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 p-3 sm:p-4 px-4 sm:px-6 bg-slate-50/60 dark:bg-slate-950/50">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    任务回执台账: {selectedTask.api_name || selectedTask.api_id}
+                    任务回执: {selectedTask.api_name || selectedTask.api_id}
                   </h3>
+                  {selectedTask.protocol_id && (
+                    <Badge variant="outline" className="font-mono text-[10px] text-slate-500">
+                      {selectedTask.protocol_id}
+                    </Badge>
+                  )}
+                  {selectedTask.environment_id && (
+                    <Badge variant="outline" className="font-mono text-[10px] text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800">
+                      环境: {selectedTask.environment_id}
+                    </Badge>
+                  )}
                   <Badge variant="outline" className="font-mono text-[10px] text-slate-500">
                     ID: {selectedTask.task_id}
                   </Badge>
@@ -637,11 +675,11 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                   size="sm"
                   onClick={() => handleLoadIntoRunner(selectedTask)}
                   className="h-8 gap-1 text-xs bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
-                  title="将本批次数据与接口直接装载到 Runner 中"
+                  title="将本批次数据与接口载入到批量调用中"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   <span>
-                    <span className="hidden sm:inline">载入至 Runner</span>
+                    <span className="hidden sm:inline">载入到批量调用</span>
                     <span className="sm:hidden">重跑</span>
                   </span>
                 </Button>
@@ -754,17 +792,25 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold font-mono text-[11px]">
                         <th className="py-2 px-3 w-12">#</th>
                         <th className="py-2 px-3 w-16">状态</th>
+                        {hasHttpStatus && <th className="py-2 px-3 w-16">HTTP</th>}
                         <th className="py-2 px-3 w-20">错误码</th>
                         <th className="py-2 px-3 w-20">耗时</th>
 
-                        {/* 动态业务参数列（自适应 166 个接口的所有不同字段） */}
+                        {/* 动态业务参数列 */}
                         {dynamicParamColumns.map((col) => (
                           <th key={col} className="py-2 px-3">
                             {col}
                           </th>
                         ))}
 
-                        <th className="py-2 px-3 min-w-[200px]">腾讯云返回详情 / 错误说明</th>
+                        {/* 提取的回执字段列 */}
+                        {extractedColumns.map((col) => (
+                          <th key={col} className="py-2 px-3 text-violet-600 dark:text-violet-400">
+                            {col.slice(5)}
+                          </th>
+                        ))}
+
+                        <th className="py-2 px-3 min-w-[200px]">返回详情 / 错误说明</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
@@ -798,6 +844,11 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                                 {isOk ? 'OK' : 'FAIL'}
                               </Badge>
                             </td>
+                            {hasHttpStatus && (
+                              <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300">
+                                {row._http_status ?? '-'}
+                              </td>
+                            )}
                             <td
                               className={`py-2 px-3 font-bold ${
                                 isOk
@@ -822,6 +873,24 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                                 <td
                                   key={col}
                                   className="py-2 px-3 text-slate-800 dark:text-slate-200 truncate max-w-xs"
+                                  title={formatted}
+                                >
+                                  {formatted || '-'}
+                                </td>
+                              )
+                            })}
+
+                            {/* 提取的回执字段值 */}
+                            {extractedColumns.map((col) => {
+                              const rawVal = row[col]
+                              const formatted =
+                                rawVal !== null && typeof rawVal === 'object'
+                                  ? JSON.stringify(rawVal)
+                                  : String(rawVal ?? '')
+                              return (
+                                <td
+                                  key={col}
+                                  className="py-2 px-3 text-violet-700 dark:text-violet-300 truncate max-w-xs"
                                   title={formatted}
                                 >
                                   {formatted || '-'}
@@ -890,14 +959,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             pendingConfirm.kind === 'single'
               ? '删除历史记录'
               : pendingConfirm.kind === 'all'
-              ? '清空历史归档台账'
+              ? '清空执行历史'
               : '批量删除历史记录'
           }
           description={
             pendingConfirm.kind === 'single'
               ? `确定要删除历史记录 [${pendingConfirm.taskId}] 吗？`
               : pendingConfirm.kind === 'all'
-              ? '确定要清空所有历史归档台账吗？此操作不可恢复。'
+              ? '确定要清空所有执行历史吗？此操作不可恢复。'
               : `确定要批量删除选中的 ${pendingConfirm.count} 条历史记录吗？`
           }
           confirmLabel={pendingConfirm.kind === 'all' ? '确认清空' : '确认删除'}

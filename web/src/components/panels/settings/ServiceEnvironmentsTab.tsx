@@ -710,7 +710,7 @@ export const ServiceEnvironmentsTab: React.FC<ServiceEnvironmentsTabProps> = ({
           {/* Minimal Product-Specific Extras */}
           {isIm && (
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 max-w-xs space-y-1">
-              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">批处理流控间隔 (秒)</label>
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">批量调用间隔 (秒)</label>
               <Input type="number" step="0.01" value={delaySec} onChange={(e) => setDelaySec(e.target.value)} className="h-8 font-mono text-xs" />
             </div>
           )}

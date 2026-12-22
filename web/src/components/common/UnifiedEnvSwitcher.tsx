@@ -31,6 +31,7 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
     fetchServiceApis,
     fetchUnifiedEnvironments,
     fetchApis,
+    bumpServiceConfigRevision,
     setSettingsTarget,
     showToast,
   } = useApiStore()
@@ -89,6 +90,7 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
         fetchUnifiedEnvironments(),
         fetchServiceApis(activeService.id, { force: true }),
       ])
+      bumpServiceConfigRevision()
       setProbeMap((prev) => {
         const next = { ...prev }
         delete next[activeService.id]
@@ -142,6 +144,7 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
         return
       }
       await Promise.all([fetchServices(), fetchApis()])
+      bumpServiceConfigRevision()
       const d = data.diff || {}
       showToast({ type: 'success', message: `同步完成：新增 ${d.added ?? 0} / 更新 ${d.updated ?? 0}` }, 4000)
     } finally {

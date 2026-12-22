@@ -333,9 +333,9 @@ def parse_qps_limit(rate_limit_str: str) -> float | None:
     return qps if qps > 0 else None
 
 
-def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
+def get_api_batch_guidance(api_id: str, *, service_id: str | None = None) -> Dict[str, Any]:
     """
-    根据 API ID 计算智能批量调用建议、QPS 限速规则与风控提示
+    根据 API ID（可选 service_id 精确限定）计算智能批量调用建议、QPS 限速规则与风控提示
     """
     rule = API_BATCH_RULES.get(api_id, {})
 
@@ -345,11 +345,41 @@ def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
     recommended_delay = rule.get("recommended_delay", 0.05)
     risk_level = rule.get("risk_level", "NORMAL")
     tip = rule.get("tip")
+    protocol_id = ""
+    http_method = "POST"
+    resolved_service_type = str(service_id or "").strip().lower()
+    field_count = 0
+    required_fields: List[str] = []
 
     # 读取运行期 docs 缓存；未覆盖时由 doc_syncer 使用随包 fallback。
     try:
+        from .protocols import protocol_id_for_api
         from .registry import registry
-        api_obj = registry.get_api(api_id)
+
+        api_obj = (
+            registry.get_api(api_id, service_type=service_id)
+            if service_id
+            else registry.get_api(api_id)
+        )
+        if api_obj is None and service_id:
+            api_obj = registry.get_api(api_id)
+
+        if api_obj:
+            protocol_id = protocol_id_for_api(api_obj)
+            resolved_service_type = str(
+                getattr(api_obj, "service_type", "") or resolved_service_type
+            ).strip().lower()
+            http_method = str(getattr(api_obj, "http_method", "") or "POST").strip().upper()
+            fields = list(getattr(api_obj, "fields", None) or [])
+            field_count = len(fields)
+            required_fields = [
+                str(f.name)
+                for f in fields
+                if getattr(f, "name", None)
+                and getattr(f, "required", False)
+                and not getattr(f, "read_only", False)
+            ]
+
         if not rule and api_obj:
             for candidate in (
                 getattr(api_obj, "api_id", ""),
@@ -366,7 +396,9 @@ def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
                     break
         if api_obj:
             from .agent.risk import get_configured_high_risk_keywords, is_high_risk_api
-            if is_high_risk_api(api_id, api_obj, keywords=get_configured_high_risk_keywords()):
+            if is_high_risk_api(
+                api_id, api_obj, keywords=get_configured_high_risk_keywords()
+            ):
                 risk_level = "HIGH_RISK"
                 min_delay = max(min_delay, 1.0)
                 recommended_delay = max(recommended_delay, 1.0)
@@ -394,12 +426,20 @@ def get_api_batch_guidance(api_id: str) -> Dict[str, Any]:
     except Exception as e:
         print(f"[WARN] Failed to load rate limit for {api_id}: {e}")
 
+    max_concurrency = 1 if risk_level == "HIGH_RISK" else 5
+
     return {
         "api_id": api_id,
+        "service_type": resolved_service_type,
+        "protocol_id": protocol_id,
+        "http_method": http_method,
+        "field_count": field_count,
+        "required_fields": required_fields,
         "rate_limit": rate_limit_str,
         "risk_level": risk_level,
         "min_delay": min_delay,
         "recommended_delay": recommended_delay,
+        "max_concurrency": max_concurrency,
         "native_alternative": rule.get("native_alternative"),
-        "tip": tip
+        "tip": tip,
     }

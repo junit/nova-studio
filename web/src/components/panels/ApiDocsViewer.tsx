@@ -1029,7 +1029,10 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
           syncStatus={docSync.syncStatus}
           syncMode={docSync.syncMode}
           onSyncModeChange={docSync.setSyncMode}
-          onStartBatchSync={(force, mode) => void docSync.startBatchSync(force, undefined, mode)}
+          concurrency={docSync.concurrency}
+          onConcurrencyChange={docSync.setConcurrency}
+          onStartBatchSync={(force, mode, conc) => void docSync.startBatchSync(force, undefined, mode, conc)}
+          onRetryFailed={(ids, opts) => void docSync.retryFailedSync(ids, opts)}
           onCancelBatchSync={() => void docSync.cancelBatchSync()}
         />
       )}

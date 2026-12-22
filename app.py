@@ -75,12 +75,14 @@ from core.task_runner import (
     IdempotencyConflict,
     InvalidIdempotencyKey,
     MAX_EVENTS_PER_TASK,
+    _history_summary_from_row,
     batch_request_fingerprint,
     clear_history,
     count_task_results,
     delete_history_item,
     iter_task_results,
     load_history,
+    resolve_effective_batch_concurrency,
     task_result_consistency,
     task_results_path,
     task_runner,
@@ -1018,6 +1020,14 @@ class BatchSyncRequest(BaseModel):
     api_ids: list[str] | None = None
     mode: str | None = "auto"  # 'auto' | 'html' | 'api'
     service: str | None = None  # 'im' | 'live' | 'all'
+    concurrency: int = Field(default=2, ge=1, le=3)
+
+
+class RetryFailedDocsRequest(BaseModel):
+    service: str | None = None
+    api_ids: list[str] | None = None
+    mode: str | None = None
+    concurrency: int = Field(default=1, ge=1, le=3)
 
 
 @app.get("/api/docs/summary")
@@ -1032,6 +1042,7 @@ def get_docs_summary(
     try:
         summary = doc_sync_manager.get_summary(
             apis_list,
+            service=service,
             owner_id=user.subject,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
@@ -1043,10 +1054,14 @@ def get_docs_summary(
 
 
 @app.get("/api/docs/sync/status", dependencies=[Depends(require_operator)])
-def get_docs_sync_status(user: CurrentUser = Depends(current_user)):
+def get_docs_sync_status(
+    service: str | None = Query(None),
+    user: CurrentUser = Depends(current_user),
+):
     user = _sync_request_user(user)
     try:
         status = doc_sync_manager.get_status(
+            service=service,
             owner_id=user.subject,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
@@ -1077,6 +1092,73 @@ def start_batch_docs_sync(
             target_apis,
             force=req.force,
             mode=req.mode or "auto",
+            service=req.service,
+            concurrency=req.concurrency,
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"status": "success", "data": res}
+
+
+@app.post("/api/docs/sync/retry-failed", dependencies=[Depends(require_operator)])
+def retry_failed_docs_sync(
+    req: RetryFailedDocsRequest = RetryFailedDocsRequest(),
+    user: CurrentUser = Depends(current_user),
+):
+    """基于上一次同步失败清单（或指定 api_ids）发起降速重试任务。"""
+    user = _sync_request_user(user)
+    try:
+        current_status = doc_sync_manager.get_status(
+            service=req.service,
+            owner_id=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            is_admin=user.is_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if req.api_ids:
+        target_ids = [str(aid).strip() for aid in req.api_ids if str(aid).strip()]
+    else:
+        target_ids = [
+            str(aid).strip()
+            for aid in (current_status.get("failed_api_ids") or [])
+            if str(aid).strip()
+        ]
+        if not target_ids:
+            target_ids = [
+                str(err.get("api_id") or "").strip()
+                for err in (current_status.get("errors") or [])
+                if isinstance(err, dict) and str(err.get("api_id") or "").strip()
+            ]
+    target_ids = list(dict.fromkeys(target_ids))
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="当前没有可重试的失败文档")
+
+    all_apis = registry.list_apis()
+    target_set = set(target_ids)
+    target_apis = [
+        a
+        for a in all_apis
+        if a.get("api_id") in target_set
+        and (not req.service or req.service == "all" or (a.get("service_type") or "im") == req.service)
+    ]
+    if not target_apis:
+        raise HTTPException(status_code=404, detail="未在当前服务中找到匹配的失败接口")
+
+    effective_mode = req.mode or current_status.get("mode") or "auto"
+    try:
+        res = doc_sync_manager.start_batch_sync(
+            target_apis,
+            force=True,
+            mode=effective_mode,
+            service=req.service,
+            concurrency=req.concurrency,
             owner_id=user.subject,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
@@ -1088,10 +1170,14 @@ def start_batch_docs_sync(
 
 
 @app.post("/api/docs/sync/cancel", dependencies=[Depends(require_operator)])
-def cancel_batch_docs_sync(user: CurrentUser = Depends(current_user)):
+def cancel_batch_docs_sync(
+    service: str | None = Query(None),
+    user: CurrentUser = Depends(current_user),
+):
     user = _sync_request_user(user)
     try:
         res = doc_sync_manager.cancel_batch_sync(
+            service=service,
             owner_id=user.subject,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
@@ -1554,15 +1640,145 @@ def download_preset_csv(preset_id: str):
 
 
 @app.get("/api/batch/guidance/{api_id}")
-def get_batch_guidance_api(api_id: str):
+def get_batch_guidance_api(api_id: str, service_id: str | None = None):
     """获取指定 API 的批量调用安全建议、QPS 限速规则与风控提示"""
     from core.batch_presets import get_api_batch_guidance
-    data = get_api_batch_guidance(api_id)
+    data = get_api_batch_guidance(api_id, service_id=service_id)
+    return {"status": "success", "data": data}
+
+
+@app.get("/api/batch/template/{service_id}/{api_id:path}")
+def download_dynamic_batch_template(service_id: str, api_id: str, format: str = "csv"):
+    """根据任意协议接口的 Schema 动态生成 UTF-8 BOM CSV 模板或示例 JSON 行"""
+    from core.batch_protocol import generate_dynamic_csv_template, generate_dynamic_sample_rows
+
+    api_meta = registry.get_api(api_id, service_type=service_id)
+    if not api_meta:
+        raise HTTPException(status_code=404, detail=f"API {service_id}/{api_id} 未注册")
+
+    if str(format or "csv").strip().lower() == "json":
+        filename, columns, rows = generate_dynamic_sample_rows(api_meta, count=2)
+        return {
+            "status": "success",
+            "filename": filename,
+            "columns": columns,
+            "rows": rows,
+        }
+
+    filename, csv_data = generate_dynamic_csv_template(api_meta)
+    return Response(
+        content=csv_data.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class PreflightBatchRequest(BaseModel):
+    api_id: str
+    service_id: str | None = None
+    environment_id: str | None = None
+    items: list[dict] = Field(..., max_length=200)
+    base_request_options: dict | None = None
+    field_mapping: dict | None = None
+
+
+@app.post("/api/batch/preflight", dependencies=[Depends(require_operator)])
+def preflight_batch_task(
+    req: PreflightBatchRequest,
+    user: CurrentUser = Depends(current_user),
+):
+    """对前 200 行数据执行字段映射校验，并生成首行脱敏编译预览"""
+    from core.batch_protocol import preflight_batch_items
+    from core.protocols import ExecutionContext, UnifiedCredentialVault, protocol_id_for_api
+    from core.runtime_context import AuthScope
+
+    api_meta = (
+        registry.get_api(req.api_id, service_type=req.service_id)
+        if req.service_id
+        else registry.get_api(req.api_id)
+    )
+    if not api_meta:
+        raise HTTPException(status_code=404, detail=f"API {req.api_id} 未注册")
+
+    svc_id = str(getattr(api_meta, "service_type", "") or req.service_id or "").strip().lower()
+    req_env_id = str(req.environment_id or "").strip() or None
+    env_bindings: dict[str, str] = {}
+    if svc_id and req_env_id:
+        env_bindings[svc_id] = req_env_id
+    exec_ctx = ExecutionContext(
+        auth_scope=AuthScope(
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            subject=user.subject,
+        ),
+        actor_subject=user.subject,
+        is_operator=True,
+        service_env_bindings=env_bindings,
+    )
+    default_params: dict[str, Any] = {}
+    with exec_ctx.activate():
+        proto_id = protocol_id_for_api(api_meta)
+        client = UniversalCloudClient()
+        if hasattr(client, "execution_context"):
+            client.execution_context = exec_ctx
+        if req_env_id and svc_id:
+            if proto_id in {"tc_im_v4", "tc_api3"}:
+                from core.cloud_client import resolve_legacy_config_for_service
+
+                try:
+                    cfg = resolve_legacy_config_for_service(
+                        svc_id,
+                        proto_id,
+                        env_id=req_env_id,
+                        scope=exec_ctx.auth_scope,
+                    )
+                except (KeyError, RuntimeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"指定的环境 {req_env_id} 不可用或无权限: {exc}") from exc
+                client = UniversalCloudClient(config=cfg)
+                if hasattr(client, "execution_context"):
+                    client.execution_context = exec_ctx
+            else:
+                try:
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
+                        svc_id,
+                        proto_id,
+                        env_id=req_env_id,
+                        scope=exec_ctx.auth_scope,
+                        include_secrets=False,
+                    )
+                    if isinstance(profile.default_params, dict):
+                        default_params = dict(profile.default_params)
+                except (KeyError, ValueError, PermissionError) as exc:
+                    raise HTTPException(status_code=400, detail=f"指定的环境 {req_env_id} 不可用或无权限: {exc}") from exc
+        elif svc_id:
+            with suppress(Exception):
+                profile = UnifiedCredentialVault().resolve_credential_profile(
+                    svc_id,
+                    proto_id,
+                    env_id=None,
+                    scope=exec_ctx.auth_scope,
+                    include_secrets=False,
+                )
+                if isinstance(profile.default_params, dict):
+                    default_params = dict(profile.default_params)
+
+        data = preflight_batch_items(
+            api_meta,
+            req.items,
+            base_request_options=req.base_request_options,
+            field_mapping=req.field_mapping,
+            default_params=default_params or None,
+            client=client,
+        )
+    if isinstance(data.get("first_preview"), dict):
+        data["first_preview"] = _redact_preview_credentials(data["first_preview"])
     return {"status": "success", "data": data}
 
 
 class CreateBatchRequest(BaseModel):
     api_id: str
+    service_id: str | None = None
+    environment_id: str | None = None
     # Keep task/result persistence and CSV exports bounded even when callers
     # bypass the spreadsheet upload endpoint and submit JSON directly.
     items: list[dict] = Field(..., max_length=MAX_SPREADSHEET_ROWS)
@@ -1570,6 +1786,10 @@ class CreateBatchRequest(BaseModel):
     dry_run: bool | None = False
     confirm_high_risk: bool = False
     approved_high_risk_paths: list[str] = Field(default_factory=list)
+    base_request_options: dict | None = None
+    field_mapping: dict | None = None
+    concurrency: int = Field(default=1, ge=1, le=5)
+    extract_fields: list[dict] = Field(default_factory=list, max_length=10)
 
     @field_validator("delay_sec", mode="before")
     @classmethod
@@ -1597,17 +1817,26 @@ def create_batch_task(
     if not req.items:
         raise HTTPException(status_code=400, detail="任务列表不能为空")
     delay_sec = req.delay_sec if req.delay_sec is not None else 0.05
-    api_meta = registry.get_api(req.api_id)
+    api_meta = (
+        registry.get_api(req.api_id, service_type=req.service_id)
+        if req.service_id
+        else registry.get_api(req.api_id)
+    )
     if not api_meta:
         _write_audit(
             user,
             action="batch.create",
             resource_type="batch_task",
             outcome="REJECTED",
-            metadata={"api_id": req.api_id, "reason": "api_not_registered"},
+            metadata={"api_id": req.api_id, "service_id": req.service_id, "reason": "api_not_registered"},
         )
         raise HTTPException(status_code=404, detail=f"API {req.api_id} 未注册")
-    if not req.dry_run and is_high_risk_api(req.api_id, api_meta, keywords=get_configured_high_risk_keywords()):
+
+    from core.protocols import protocol_id_for_api
+    is_high_risk = is_high_risk_api(
+        req.api_id, api_meta, keywords=get_configured_high_risk_keywords()
+    )
+    if not req.dry_run and is_high_risk:
         approved = {
             str(path).strip().lower()
             for path in req.approved_high_risk_paths
@@ -1631,9 +1860,16 @@ def create_batch_task(
                 detail="批量高危接口需要显式二次确认：confirm_high_risk=true 且 approved_high_risk_paths 包含该接口的 canonical ID 或 command",
             )
     from core.batch_presets import get_api_batch_guidance
-    min_delay = float(get_api_batch_guidance(req.api_id).get("min_delay") or 0.0)
+    guidance = get_api_batch_guidance(req.api_id, service_id=req.service_id)
+    min_delay = float(guidance.get("min_delay") or 0.0)
     if delay_sec < min_delay:
         raise HTTPException(status_code=422, detail=f"该接口最小执行间隔为 {min_delay:g} 秒")
+    effective_concurrency = resolve_effective_batch_concurrency(
+        req.concurrency,
+        delay_sec=delay_sec,
+        is_high_risk=is_high_risk,
+        dry_run=bool(req.dry_run),
+    )
     allow_high_risk = bool(req.confirm_high_risk and not req.dry_run)
     request_fingerprint = batch_request_fingerprint(
         req.api_id,
@@ -1642,6 +1878,12 @@ def create_batch_task(
         bool(req.dry_run),
         allow_high_risk,
         approved_high_risk_paths=req.approved_high_risk_paths,
+        service_id=req.service_id,
+        environment_id=req.environment_id,
+        base_request_options=req.base_request_options,
+        field_mapping=req.field_mapping,
+        concurrency=effective_concurrency,
+        extract_fields=req.extract_fields,
     )
     try:
         task = task_runner.create_task(
@@ -1655,6 +1897,12 @@ def create_batch_task(
             allow_high_risk=allow_high_risk,
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
+            service_id=req.service_id,
+            environment_id=req.environment_id,
+            base_request_options=req.base_request_options,
+            field_mapping=req.field_mapping,
+            concurrency=effective_concurrency,
+            extract_fields=req.extract_fields,
         )
         # A same-key retry may be recovering a RESERVED task left by a worker
         # crash before its first thread was started.  Let the runner claim
@@ -1730,6 +1978,10 @@ def create_batch_task(
         resource_id=task.task_id,
         metadata={
             "api_id": task.api_id,
+            "service_id": getattr(api_meta, "service_type", req.service_id or ""),
+            "protocol_id": protocol_id_for_api(api_meta),
+            "environment_id": task.environment_id or "",
+            "concurrency": task.concurrency,
             "item_count": task.total,
             "dry_run": bool(req.dry_run),
             "idempotent_replay": bool(task.idempotent_replay),
@@ -1741,6 +1993,10 @@ def create_batch_task(
         "task_id": task.task_id,
         "total": task.total,
         "api_id": task.api_id,
+        "service_id": getattr(api_meta, "service_type", req.service_id or ""),
+        "protocol_id": protocol_id_for_api(api_meta),
+        "environment_id": task.environment_id or "",
+        "concurrency": task.concurrency,
         "dry_run": req.dry_run or False,
         "idempotent_replay": bool(task.idempotent_replay),
     }
@@ -2172,18 +2428,8 @@ def get_history_detail(
     match = None
     record = task_runner.get_task_record(task_id)
     if record is not None:
-        match = {
-            "task_id": record["task_id"],
-            "api_id": record["api_id"],
-            "owner_id": record.get("owner_subject") or None,
-            "status": record["status"],
-            "total": int(record.get("total") or 0),
-            "success": int(record.get("success_count") or 0),
-            "failed": int(record.get("failed_count") or 0),
-            "result_count": int(record.get("success_count") or 0)
-            + int(record.get("failed_count") or 0),
-            "results_path": record.get("result_location"),
-        }
+        match = _history_summary_from_row(record)
+        match["results_path"] = record.get("result_location")
     else:
         history = load_history()
         match = next((h for h in history if h.get("task_id") == task_id), None)

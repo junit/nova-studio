@@ -190,7 +190,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             if (!next) setServiceSearch('')
           }}
           className="group flex items-center gap-2 sm:gap-2.5 px-2 py-1 -ml-1 rounded-xl hover:bg-slate-100/90 dark:hover:bg-slate-800/80 transition-all cursor-pointer text-left border border-transparent hover:border-slate-200/80 dark:hover:border-slate-750"
-            title="点击切换当前业务工作台（腾讯云 / 阿里云 ACS3 / OpenAPI 内部业务）"
+            title="点击切换当前服务（腾讯云 / 阿里云 / OpenAPI / 自定义 HTTP）"
         >
           {/* Logo App Icon with dynamic gradient */}
           <div
@@ -238,14 +238,14 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             </div>
             <p className="hidden xl:block text-[10px] text-slate-400 dark:text-slate-500 font-medium leading-none mt-0.5">
               {isOpenApiActive
-                ? `OpenAPI 内部服务 · ${serviceApisCount} 项接口`
+                ? `OpenAPI · ${serviceApisCount} 个接口`
                 : isCustomRpcActive
-                ? `自定义 HTTP / RPC · ${serviceApisCount} 项接口`
+                ? `自定义 HTTP / RPC · ${serviceApisCount} 个接口`
                 : isAliyunActive
-                ? `${activeProtoCaps?.display_name || '阿里云 ACS3'} · ${serviceApisCount} 项接口`
+                ? `${activeProtoCaps?.display_name || '阿里云 ACS3'} · ${serviceApisCount} 个接口`
                 : activeService.protocol === 'api3'
-                ? `API 3.0 ${serviceApisCount} 项官方树型全量覆盖 · 调试与签名引擎`
-                : `REST API ${serviceApisCount} 项官方树型全量覆盖 · 调试与批处理引擎`}
+                ? `腾讯云 API 3.0 · ${serviceApisCount} 个接口`
+                : `腾讯云 REST API · ${serviceApisCount} 个接口`}
             </p>
           </div>
         </button>
@@ -254,9 +254,9 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
         {isServiceMenuOpen && (
           <div className="absolute left-0 top-full mt-2 w-80 sm:w-96 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xl shadow-slate-900/10 dark:shadow-slate-950/60 z-50 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between px-3 py-2 border-b border-slate-100 dark:border-slate-800">
-              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">切换业务工作台 (Workspace)</span>
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-300">切换服务</span>
               <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                {availableServices.length} 个业务就绪
+                {availableServices.length} 个服务
               </span>
             </div>
 
@@ -268,7 +268,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
                     type="text"
                     value={serviceSearch}
                     onChange={(e) => setServiceSearch(e.target.value)}
-                    placeholder="按业务名称、service_id 或地址过滤..."
+                    placeholder="按服务名称、service_id 或地址过滤..."
                     className="w-full h-8 pl-8 pr-7 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-800 dark:text-slate-200 focus:outline-hidden focus:border-blue-500"
                   />
                   {serviceSearch && (
@@ -287,7 +287,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             <div className="max-h-96 overflow-y-auto py-1 space-y-2">
               {filteredServices.length === 0 ? (
                 <div className="py-6 text-center text-xs text-slate-400">
-                  未匹配到与「{serviceSearch}」相关的业务工作台
+                  未匹配到与「{serviceSearch}」相关的服务
                 </div>
               ) : (
                 <>
@@ -583,7 +583,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           }`}
         >
           <BookOpen className="h-3.5 w-3.5" />
-          <span>API 文档中心</span>
+          <span>文档中心</span>
         </button>
 
         <button
@@ -611,7 +611,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           }`}
         >
           <Bot className="h-3.5 w-3.5 text-blue-500" />
-          <span>AI 智能体</span>
+          <span>智能助手</span>
           <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
         </button>
 

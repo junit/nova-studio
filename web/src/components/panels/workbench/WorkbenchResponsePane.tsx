@@ -514,7 +514,7 @@ export const WorkbenchResponsePane: React.FC<WorkbenchResponsePaneProps> = ({
               <div className="mb-3 shrink-0 rounded-xl bg-violet-50 dark:bg-violet-950/70 border border-violet-200 dark:border-violet-800/80 p-3 text-xs text-violet-800 dark:text-violet-200 font-sans shadow-2xs">
                 <div className="flex items-center gap-2 font-bold text-violet-900 dark:text-violet-300 mb-0.5">
                   <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-                  <span>预览演练成功：已完成入参校验与报文组装，未发起网络请求</span>
+                  <span>预览模式执行成功：已完成入参校验与报文组装，未发起网络请求</span>
                 </div>
                 <p className="text-[11px] text-violet-700/90 dark:text-violet-300/90">
                   可在「Sent」与「cURL」中复核报文，确认无误后关闭右上角「预览模式」发起真实调用。
@@ -748,7 +748,7 @@ export const WorkbenchResponsePane: React.FC<WorkbenchResponsePaneProps> = ({
             <Send className="h-7 w-7 text-slate-300 dark:text-slate-700 stroke-1 mb-2" />
             <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
               {isPreviewMode
-                ? '点击「预览执行」或按 ⌘ + Enter 演练校验（不发网络请求）'
+                ? '点击「模拟执行」或按 ⌘ + Enter 预览校验（不发网络请求）'
                 : '点击「发送」或按 ⌘ + Enter 获取响应结果'}
             </p>
             <p className="text-[11px] text-slate-400 dark:text-slate-600 mt-1">

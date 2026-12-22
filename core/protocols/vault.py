@@ -382,7 +382,7 @@ class UnifiedCredentialVault(VaultMigrationMixin):
                     SELECT * FROM protocol_credential_profiles
                     WHERE issuer=? AND tenant_id=? AND provider=?
                       AND (visibility='tenant' OR owner_subject=?)
-                    ORDER BY is_active DESC, created_at ASC, profile_id ASC
+                    ORDER BY created_at ASC, profile_id ASC
                     """,
                     (
                         active_scope.issuer,
@@ -397,7 +397,7 @@ class UnifiedCredentialVault(VaultMigrationMixin):
                     SELECT * FROM protocol_credential_profiles
                     WHERE issuer=? AND tenant_id=?
                       AND (visibility='tenant' OR owner_subject=?)
-                    ORDER BY provider ASC, is_active DESC, created_at ASC, profile_id ASC
+                    ORDER BY provider ASC, created_at ASC, profile_id ASC
                     """,
                     (active_scope.issuer, active_scope.tenant_id, active_scope.subject),
                 ).fetchall()
@@ -832,7 +832,7 @@ class UnifiedCredentialVault(VaultMigrationMixin):
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=? AND service_id=?
                       AND (visibility='tenant' OR owner_subject=?)
-                    ORDER BY CASE WHEN visibility='personal' THEN 0 ELSE 1 END, is_active DESC, created_at ASC, env_id ASC
+                    ORDER BY CASE WHEN visibility='personal' THEN 0 ELSE 1 END, created_at ASC, env_id ASC
                     """,
                     (t_scope.issuer, t_scope.tenant_id, str(service_id).strip().lower(), active_scope.subject),
                 ).fetchall()
@@ -842,7 +842,7 @@ class UnifiedCredentialVault(VaultMigrationMixin):
                     SELECT * FROM protocol_service_environments
                     WHERE issuer=? AND tenant_id=?
                       AND (visibility='tenant' OR owner_subject=?)
-                    ORDER BY service_id ASC, CASE WHEN visibility='personal' THEN 0 ELSE 1 END, is_active DESC, created_at ASC, env_id ASC
+                    ORDER BY service_id ASC, CASE WHEN visibility='personal' THEN 0 ELSE 1 END, created_at ASC, env_id ASC
                     """,
                     (t_scope.issuer, t_scope.tenant_id, active_scope.subject),
                 ).fetchall()

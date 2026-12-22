@@ -2,17 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   Folder,
   FolderOpen,
   Loader2,
-  LocateFixed,
-  PanelLeftClose,
-  Search,
-  X,
 } from 'lucide-react'
-import { Input } from '@/components/ui/input'
+import { ApiSidebarShell } from '@/components/common/ApiSidebarShell'
 import {
   ApiMeta,
   CloudService,
@@ -248,8 +242,19 @@ export const DocsSidebarTree: React.FC<DocsSidebarTreeProps> = ({
     setOpenCategories((prev) => ({ ...prev, [key]: !prev[key] }))
   }
 
-  const handleExpandAll = () => setOpenCategories(collectAllKeys(treeNodes))
-  const handleCollapseAll = () => setOpenCategories({})
+  const isAllExpanded = useMemo(() => {
+    if (treeNodes.length === 0) return false
+    const checkNode = (n: DocTreeNode): boolean => {
+      if (!openCategories[n.pathKey]) return false
+      return n.subNodes.every(checkNode)
+    }
+    return treeNodes.every(checkNode)
+  }, [treeNodes, openCategories])
+
+  const handleToggleAll = () => {
+    if (isAllExpanded) setOpenCategories({})
+    else setOpenCategories(collectAllKeys(treeNodes))
+  }
 
   const handleLocateActive = () => {
     if (!selectedApiId) return
@@ -401,129 +406,61 @@ export const DocsSidebarTree: React.FC<DocsSidebarTreeProps> = ({
   }
 
   return (
-    <aside className="flex flex-col h-full w-full bg-white dark:bg-slate-900 select-none">
-      {/* 搜索 + 动作工具条 */}
-      <div className="shrink-0 p-2.5 border-b border-slate-200/80 dark:border-slate-800 space-y-2">
-        <div className="flex items-center gap-1.5">
-          <div className="relative flex-1 min-w-0">
-            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
-            <Input
-              value={rawSearch}
-              onChange={(e) => setRawSearch(e.target.value)}
-              placeholder="搜索接口、路径或 Doc ID..."
-              className="pl-8 pr-7 h-7 text-xs bg-slate-50 dark:bg-slate-850 border-slate-200 dark:border-slate-750 text-slate-900 dark:text-slate-100 focus-visible:ring-blue-500"
-            />
-            {rawSearch && (
-              <button
-                type="button"
-                onClick={() => {
-                  setRawSearch('')
-                  setSearchQuery('')
-                }}
-                className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                title="清空搜索"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={handleLocateActive}
-            disabled={!selectedApiId}
-            className="p-1 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer shrink-0"
-            title="定位当前选中接口"
-          >
-            <LocateFixed className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleExpandAll}
-            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            title="展开全部目录"
-          >
-            <ChevronsUpDown className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleCollapseAll}
-            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            title="折叠全部目录"
-          >
-            <ChevronsDownUp className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onCollapse}
-            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            title="收起目录栏"
-          >
-            <PanelLeftClose className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* 快捷筛选胶囊 */}
-        <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
-          {filterChips.map((chip) => {
-            const active = activeFilter === chip.id
-            return (
-              <button
-                key={chip.id}
-                type="button"
-                onClick={() => setActiveFilter(chip.id)}
-                className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer shrink-0 border ${
-                  active
-                    ? 'bg-blue-600 text-white border-blue-600 font-semibold'
-                    : 'bg-slate-50 dark:bg-slate-850 text-slate-600 dark:text-slate-400 border-slate-200/80 dark:border-slate-750 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                {chip.label}
-                <span className={`ml-1 font-mono tabular-nums ${active ? 'text-blue-100' : 'text-slate-400'}`}>
-                  {chip.count}
-                </span>
-              </button>
-            )
-          })}
-        </div>
-      </div>
-
-      {/* 目录树主体 */}
-      <div className="flex-1 overflow-y-auto py-1">
-        {isLoading && apis.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-12 text-slate-400 gap-2">
-            <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
-            <span className="text-xs">加载目录中...</span>
-          </div>
-        ) : treeNodes.length === 0 ? (
-          <div className="px-4 py-10 text-center text-xs text-slate-400 dark:text-slate-500">
-            未找到匹配的接口
-          </div>
-        ) : (
-          treeNodes.map((node) => renderBranch(node, 0))
-        )}
-      </div>
-
-      {/* 底部紧凑统计条 */}
-      <div className="shrink-0 px-3 py-1.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-        <span>
-          显示 {filteredApis.length} / {apis.length}
-        </span>
-        {isScraperService ? (
-          summary ? (
-            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-              已同步 {summary.synced_percent}%
-            </span>
-          ) : (
-            <span>检测中...</span>
-          )
-        ) : (
+    <ApiSidebarShell
+      title="接口目录"
+      totalCount={apis.length}
+      searchValue={rawSearch}
+      onSearchChange={setRawSearch}
+      onSearchClear={() => {
+        setRawSearch('')
+        setSearchQuery('')
+      }}
+      searchPlaceholder="搜索接口、路径或 Doc ID..."
+      filterValue={activeFilter}
+      filterOptions={filterChips.map((c) => ({ value: c.id, label: c.label, count: c.count }))}
+      onFilterChange={(v) => setActiveFilter(v as DocSidebarFilter)}
+      filterAriaLabel="按文档状态筛选"
+      matchedCount={filteredApis.length}
+      showMatchCount={Boolean(searchQuery.trim())}
+      canLocate={Boolean(selectedApiId)}
+      onLocate={handleLocateActive}
+      isAllExpanded={isAllExpanded}
+      onToggleExpandAll={handleToggleAll}
+      onCollapse={onCollapse}
+      footer={
+        <div className="shrink-0 px-3 py-1.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-mono">
           <span>
-            {filterCounts.read} 读 · {filterCounts.write} 写
-            {filterCounts.highRisk > 0 ? ` · ${filterCounts.highRisk} 高危` : ''}
+            显示 {filteredApis.length} / {apis.length}
           </span>
-        )}
-      </div>
-    </aside>
+          {isScraperService ? (
+            summary ? (
+              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                已同步 {summary.synced_percent}%
+              </span>
+            ) : (
+              <span>检测中...</span>
+            )
+          ) : (
+            <span>
+              {filterCounts.read} 读 · {filterCounts.write} 写
+              {filterCounts.highRisk > 0 ? ` · ${filterCounts.highRisk} 高危` : ''}
+            </span>
+          )}
+        </div>
+      }
+    >
+      {isLoading && apis.length === 0 ? (
+        <div className="flex flex-col items-center justify-center py-12 text-slate-400 gap-2">
+          <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+          <span className="text-xs">加载目录中...</span>
+        </div>
+      ) : treeNodes.length === 0 ? (
+        <div className="px-4 py-10 text-center text-xs text-slate-400 dark:text-slate-500">
+          未找到匹配的接口
+        </div>
+      ) : (
+        treeNodes.map((node) => renderBranch(node, 0))
+      )}
+    </ApiSidebarShell>
   )
 }

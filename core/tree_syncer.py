@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
@@ -36,7 +37,12 @@ def get_current_time_str() -> str:
     return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def fetch_doc_detail_api(doc_id: int, max_retries: int = 3) -> Optional[dict]:
+def fetch_doc_detail_api(
+    doc_id: int,
+    max_retries: int = 3,
+    *,
+    raise_on_rate_limit: bool = False,
+) -> Optional[dict]:
     """
     通过官方 getDocPageDetail 接口直接拉取页面元数据与正文 JSON（支持针对 567 等频控超时的重试机制）
     """
@@ -56,6 +62,7 @@ def fetch_doc_detail_api(doc_id: int, max_retries: int = 3) -> Optional[dict]:
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
             "Content-Type": "application/json",
             "Origin": "https://cloud.tencent.com",
             "Referer": f"https://cloud.tencent.com/document/api/267/{doc_id}",
@@ -90,7 +97,18 @@ def fetch_doc_detail_api(doc_id: int, max_retries: int = 3) -> Optional[dict]:
                                 "is_offline": True,
                             }
                         if max_retries > 1:
-                            return fetch_doc_detail_api(target_id, max_retries=max_retries - 1)
+                            return fetch_doc_detail_api(
+                                target_id,
+                                max_retries=max_retries - 1,
+                                raise_on_rate_limit=raise_on_rate_limit,
+                            )
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 567) and raise_on_rate_limit:
+                raise
+            if attempt < max_retries - 1:
+                time.sleep(0.5 * (attempt + 1))
+            else:
+                print(f"[WARN] Failed to fetch doc detail for {doc_id} after {max_retries} attempts: {e}")
         except Exception as e:
             if attempt < max_retries - 1:
                 time.sleep(0.5 * (attempt + 1))

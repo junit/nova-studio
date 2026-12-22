@@ -36,6 +36,10 @@ import { VariablesModal } from '@/components/panels/workbench/VariablesModal'
 import { ImportCurlModal } from '@/components/panels/workbench/ImportCurlModal'
 import { CodegenModal } from '@/components/panels/workbench/CodegenModal'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import {
+  extractBaseRequestOptionsFromDraft,
+  extractBaseRequestOptionsFromLegacyPayload,
+} from '@/lib/batch-protocol'
 import { applyParsedCurlToDraft } from '@/lib/curl-parser'
 import { evaluateAssertions } from '@/lib/workbench-assertions'
 import { resolveProtocolUiAdapter } from '@/lib/protocol-ui-adapters'
@@ -188,7 +192,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
     getFrequentApis,
     ensureAllApisLoaded,
   } = useApiStore()
-  const { setApiId } = useBatchStore()
+  const { importFromWorkbench } = useBatchStore()
 
   const currentTab = useMemo(() => tabs.find((t) => t.id === activeTabId) || null, [tabs, activeTabId])
 
@@ -1190,7 +1194,6 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         activeApi={activeApi}
         activeService={activeService}
         activeServiceId={activeServiceId}
-        activeOpenApiEnv={activeOpenApiEnv}
         isAdhocTab={isAdhocTab}
         adhocMethod={adhocMethod}
         adhocUrl={adhocUrl}
@@ -1234,7 +1237,29 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         onOpenImportCurl={() => setIsImportCurlOpen(true)}
         onOpenCodegen={() => setIsCodegenOpen(true)}
         onSetBatch={() => {
-          setApiId(activeApi.api_id)
+          const svcId = activeApi.service_type || activeService?.id || null
+          const baseOptions = usesPartitionedEditor
+            ? extractBaseRequestOptionsFromDraft(effectiveRequestDraft, activeApi)
+            : extractBaseRequestOptionsFromLegacyPayload(
+                effectiveFormData,
+                effectiveJsonText,
+                effectiveBodyMode
+              )
+          importFromWorkbench({
+            apiId: activeApi.api_id,
+            serviceId: svcId,
+            environmentId: activeOpenApiEnv?.id || activeService?.activeEnvId || null,
+            baseRequestOptions: baseOptions,
+            templateLabel: baseOptions
+              ? `${getCleanApiName(activeApi.name, activeApi.command, activeApi.action)} (${activeOpenApiEnv?.name || '当前环境'})`
+              : null,
+          })
+          showToast({
+            type: 'success',
+            message: baseOptions
+              ? '已将接口、环境与脱敏请求模板导入批量调用'
+              : '已切换批量调用目标接口与环境',
+          })
           onSwitchToBatch?.()
         }}
         getCurrentPresetSnapshot={getCurrentPresetSnapshot}

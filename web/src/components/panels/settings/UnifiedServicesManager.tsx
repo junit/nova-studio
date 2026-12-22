@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
@@ -43,6 +43,7 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
     activeServiceId,
     setActiveServiceId,
     unifiedProviderProfiles,
+    serviceConfigRevision,
     fetchUnifiedEnvironments,
     fetchServices,
     showToast,
@@ -61,6 +62,8 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
   const [editingCustomData, setEditingCustomData] = useState<CustomServiceEditPayload | null>(null)
   const [presetDraft, setPresetDraft] = useState<ServicePresetTemplate | null>(null)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const prevActiveServiceIdRef = useRef(activeServiceId)
+  const lastRevisionRef = useRef(serviceConfigRevision)
 
   const loadUnifiedList = async () => {
     try {
@@ -100,9 +103,29 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
   useEffect(() => {
     if (initialServiceId) {
       setSelectedServiceId(initialServiceId)
+      if (initialServiceId !== activeServiceId) {
+        prevActiveServiceIdRef.current = initialServiceId
+        setActiveServiceId(initialServiceId)
+      }
       setIsWizardOpen(false)
     }
   }, [initialServiceId])
+
+  useEffect(() => {
+    if (activeServiceId && activeServiceId !== prevActiveServiceIdRef.current) {
+      prevActiveServiceIdRef.current = activeServiceId
+      setSelectedServiceId(activeServiceId)
+      setIsWizardOpen(false)
+      setFeedback(null)
+    }
+  }, [activeServiceId])
+
+  useEffect(() => {
+    if (serviceConfigRevision !== lastRevisionRef.current) {
+      lastRevisionRef.current = serviceConfigRevision
+      void loadUnifiedList()
+    }
+  }, [serviceConfigRevision])
 
   useEffect(() => {
     if (services.length > 0 && !services.some((s) => s.service_id === selectedServiceId)) {
@@ -180,6 +203,10 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
         type="button"
         onClick={() => {
           setSelectedServiceId(srv.service_id)
+          if (srv.service_id !== activeServiceId) {
+            prevActiveServiceIdRef.current = srv.service_id
+            setActiveServiceId(srv.service_id)
+          }
           setIsWizardOpen(false)
           setFeedback(null)
         }}

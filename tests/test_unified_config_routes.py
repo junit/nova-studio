@@ -513,3 +513,157 @@ def test_audit_fixes_secret_id_clone_live_keys_audit_and_aliyun_probe(tmp_path, 
     assert probe["ok"] is False
     assert probe["auth_scheme"] == "aliyun_acs3"
     assert "不支持" not in probe["message"]
+
+
+def test_openapi_vault_env_activation_syncs_to_services_list(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    scope = runtime_auth_scope.get()
+
+    OpenApiServiceStore().upsert_service(
+        service_id="sync_oa",
+        name="同步测试服务",
+        short_name="SyncOA",
+        description="demo",
+        base_url="https://prod.sync-oa.example.com",
+        spec_url="",
+        auth_type="none",
+        auth_config={},
+        auth_secrets={},
+        spec_hash="hash-1",
+        catalog=[
+            {
+                "api_id": "sync_oa_ping",
+                "name": "Ping",
+                "command": "GET /ping",
+                "http_method": "GET",
+                "path_template": "/ping",
+                "category": "system",
+                "access_level": "read",
+                "is_destructive": False,
+                "fields": [],
+            }
+        ],
+        scope=scope,
+    )
+
+    client = TestClient(app_module.app)
+
+    # First ensure vault envs exist via /api/config/services/sync_oa
+    detail_init = client.get("/api/config/services/sync_oa")
+    assert detail_init.status_code == 200
+
+    # Create a non-legacy auth scheme env (endpoint_login is NOT mirrored to OpenApiServiceStore)
+    save_env = client.post(
+        "/api/config/services/sync_oa/environments",
+        json={
+            "env_id": "test_login",
+            "name": "测试环境",
+            "tag": "TEST",
+            "endpoint": "https://test.sync-oa.example.com",
+            "auth_scheme": "endpoint_login",
+            "auth_config": {"login_url": "https://test.sync-oa.example.com/auth/login"},
+            "activate": False,
+        },
+    )
+    assert save_env.status_code == 200
+
+    act_resp = client.post("/api/config/services/sync_oa/environments/test_login/activate")
+    assert act_resp.status_code == 200
+
+    detail_after = client.get("/api/config/services/sync_oa")
+    assert detail_after.status_code == 200
+    detail_data = detail_after.json()["data"]
+
+    services_resp = client.get("/api/services")
+    assert services_resp.status_code == 200
+    services_data = services_resp.json()["data"]
+    oa_entry = next((s for s in services_data if s["id"] == "sync_oa"), None)
+    assert oa_entry is not None
+
+    assert oa_entry["active_env_id"] == detail_data["active_env_id"] == "test_login"
+    assert oa_entry["active_env_tag"] == detail_data["active_env_tag"] == "TEST"
+    assert oa_entry["base_url"] == detail_data["base_url"] == "https://test.sync-oa.example.com"
+    assert [e["id"] for e in oa_entry["environments"]] == [e["env_id"] for e in detail_data["environments"]]
+    active_summary = next(e for e in oa_entry["environments"] if e["is_active"])
+    assert active_summary["id"] == "test_login"
+    assert active_summary["tag"] == "TEST"
+    assert active_summary["base_url"] == "https://test.sync-oa.example.com"
+    assert active_summary["auth_type"] == "endpoint_login"
+
+
+def test_activating_env_or_profile_preserves_stable_list_order(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    scope = runtime_auth_scope.get()
+    vault = UnifiedCredentialVault()
+    client = TestClient(app_module.app)
+
+    # 1. Service environments keep creation order regardless of activation switches
+    for eid, name, tag, endpoint, activate in (
+        ("env_a", "环境A", "PROD", "https://a.example.com", True),
+        ("env_b", "环境B", "TEST", "https://b.example.com", False),
+        ("env_c", "环境C", "DEV", "https://c.example.com", False),
+    ):
+        resp = client.post(
+            "/api/config/services/im/environments",
+            json={
+                "env_id": eid,
+                "name": name,
+                "tag": tag,
+                "endpoint": endpoint,
+                "auth_scheme": "tc_im_usersig",
+                "auth_config": {"sdkappid": "1400000001", "admin_user": "admin"},
+                "auth_secrets": {"secret_key": "dummy-secret"},
+                "activate": activate,
+            },
+        )
+        assert resp.status_code == 200
+
+    init_detail = client.get("/api/config/services/im").json()["data"]
+    expected_env_order = [e["env_id"] for e in init_detail["environments"]]
+    assert expected_env_order[-3:] == ["env_a", "env_b", "env_c"]
+
+    for target_env in ("env_c", "env_b", "env_a"):
+        act = client.post(f"/api/config/services/im/environments/{target_env}/activate")
+        assert act.status_code == 200
+
+        detail = client.get("/api/config/services/im").json()["data"]
+        assert [e["env_id"] for e in detail["environments"]] == expected_env_order
+        assert detail["active_env_id"] == target_env
+        assert [e["env_id"] for e in detail["environments"] if e["is_active"]] == [target_env]
+
+        services_list = client.get("/api/services").json()["data"]
+        im_svc = next(s for s in services_list if s["id"] == "im")
+        assert [e["id"] for e in im_svc["environments"]] == expected_env_order
+        assert im_svc["active_env_id"] == target_env
+
+    # 2. Provider profiles keep creation order regardless of activation switches
+    for pid, name, activate in (
+        ("prof_1", "凭据1", True),
+        ("prof_2", "凭据2", False),
+        ("prof_3", "凭据3", False),
+    ):
+        vault.upsert_provider_profile(
+            profile_id=pid,
+            provider="tencent_cloud",
+            name=name,
+            auth_scheme="tc3_hmac_sha256",
+            auth_config={"secret_id": f"AK_{pid}"},
+            auth_secrets={"secret_key": f"SK_{pid}"},
+            activate=activate,
+            scope=scope,
+        )
+
+    expected_prof_order = ["prof_1", "prof_2", "prof_3"]
+    assert [p["profile_id"] for p in vault.list_provider_profiles(provider="tencent_cloud", scope=scope)] == expected_prof_order
+
+    for target_prof in ("prof_3", "prof_2", "prof_1"):
+        vault.activate_provider_profile(target_prof, scope=scope)
+        by_provider = vault.list_provider_profiles(provider="tencent_cloud", scope=scope)
+        assert [p["profile_id"] for p in by_provider] == expected_prof_order
+        assert [p["profile_id"] for p in by_provider if p["is_active"]] == [target_prof]
+
+        all_profiles = [
+            p for p in vault.list_provider_profiles(scope=scope) if p["provider"] == "tencent_cloud"
+        ]
+        assert [p["profile_id"] for p in all_profiles] == expected_prof_order
+        assert [p["profile_id"] for p in all_profiles if p["is_active"]] == [target_prof]

@@ -365,6 +365,7 @@ interface ApiState {
   unifiedProviderProfiles: UnifiedProviderProfile[]
   unifiedServiceEnvs: UnifiedServiceEnvironment[]
   settingsTarget: SettingsNavigationTarget | null
+  serviceConfigRevision: number
   loadedServices: Record<string, boolean>
   loadingServiceApis: Record<string, boolean>
   attemptedServices: Record<string, boolean>
@@ -375,6 +376,7 @@ interface ApiState {
   fetchUnifiedEnvironments: () => Promise<void>
   setSettingsTarget: (target: SettingsNavigationTarget | null) => void
   clearSettingsTarget: () => void
+  bumpServiceConfigRevision: () => void
   setActiveServiceId: (serviceId: string) => void
   fetchServiceApis: (serviceId: string, opts?: { force?: boolean }) => Promise<ApiMeta[]>
   ensureAllApisLoaded: (opts?: { force?: boolean }) => Promise<ApiMeta[]>
@@ -792,6 +794,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   unifiedProviderProfiles: [],
   unifiedServiceEnvs: [],
   settingsTarget: null,
+  serviceConfigRevision: 0,
   loadedServices: {},
   loadingServiceApis: {},
   attemptedServices: {},
@@ -868,6 +871,8 @@ export const useApiStore = create<ApiState>((set, get) => ({
 
   setSettingsTarget: (target) => set({ settingsTarget: target }),
   clearSettingsTarget: () => set({ settingsTarget: null }),
+  bumpServiceConfigRevision: () =>
+    set((state) => ({ serviceConfigRevision: state.serviceConfigRevision + 1 })),
 
   fetchProtocolCapabilities: async () => {
     try {

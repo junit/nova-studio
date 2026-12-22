@@ -15,9 +15,16 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
 from typing import Any
 
+from .batch_protocol import (
+    extract_response_fields,
+    merge_row_into_request,
+    normalize_extract_fields,
+    sanitize_base_request_options,
+)
 from .blob_store import SharedBlobStore, is_db_blob_store_enabled
 from .cloud_client import UniversalCloudClient, resolve_legacy_config_for_service
 from .config import load_config
@@ -104,6 +111,20 @@ def _normalize_idempotency_key(value: str | None) -> str | None:
     return key
 
 
+def resolve_effective_batch_concurrency(
+    requested: int | None,
+    *,
+    delay_sec: float,
+    is_high_risk: bool,
+    dry_run: bool,
+) -> int:
+    """Resolve effective batch worker concurrency consistently across routes and runner."""
+    conc = max(1, min(5, int(requested or 1)))
+    if (is_high_risk and not dry_run) or float(delay_sec) >= 0.5:
+        return 1
+    return conc
+
+
 def batch_request_fingerprint(
     api_id: str,
     items: list[dict],
@@ -112,9 +133,19 @@ def batch_request_fingerprint(
     allow_high_risk: bool,
     *,
     approved_high_risk_paths: list[str] | None = None,
+    service_id: str | None = None,
+    environment_id: str | None = None,
+    base_request_options: dict[str, Any] | None = None,
+    field_mapping: dict[str, Any] | None = None,
+    concurrency: int = 1,
+    extract_fields: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Create a stable fingerprint for an idempotent batch submission."""
-    payload = {
+    """Create a stable fingerprint for an idempotent batch submission.
+
+    Optional universal-batch parameters are included only when non-default so
+    legacy fingerprints remain byte-for-byte identical.
+    """
+    payload: dict[str, Any] = {
         "api_id": api_id,
         "items": items,
         "delay_sec": float(delay_sec),
@@ -126,6 +157,23 @@ def batch_request_fingerprint(
             if str(path).strip()
         ),
     }
+    clean_service = str(service_id or "").strip().lower()
+    if clean_service:
+        payload["service_id"] = clean_service
+    clean_env = str(environment_id or "").strip()
+    if clean_env:
+        payload["environment_id"] = clean_env
+    sanitized_opts = sanitize_base_request_options(base_request_options)
+    if sanitized_opts:
+        payload["base_request_options"] = sanitized_opts
+    if isinstance(field_mapping, dict) and field_mapping:
+        payload["field_mapping"] = field_mapping
+    norm_concurrency = max(1, min(5, int(concurrency or 1)))
+    if norm_concurrency > 1:
+        payload["concurrency"] = norm_concurrency
+    norm_extract = normalize_extract_fields(extract_fields)
+    if norm_extract:
+        payload["extract_fields"] = norm_extract
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -405,13 +453,30 @@ def _resolve_batch_env_binding(
     api_meta: Any | None,
     cfg: dict[str, Any],
     scope: AuthScope,
+    requested_env_id: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Resolve locked environment ID & service bindings for any protocol."""
+    clean_requested = str(requested_env_id or "").strip()
     if api_meta is None:
-        return str(cfg.get("active_env_id") or ""), {}
+        return clean_requested or str(cfg.get("active_env_id") or ""), {}
 
     proto_id = protocol_id_for_api(api_meta)
     service_id = str(getattr(api_meta, "service_type", "") or "").strip().lower()
+
+    if clean_requested and service_id:
+        try:
+            profile = UnifiedCredentialVault(IDEMPOTENCY_DB_PATH).resolve_credential_profile(
+                service_id,
+                proto_id,
+                env_id=clean_requested,
+                scope=scope,
+                include_secrets=False,
+            )
+            if profile.env_id:
+                return profile.env_id, {service_id: profile.env_id}
+        except (KeyError, ValueError, PermissionError) as exc:
+            raise BatchValidationError(f"指定的环境 {clean_requested} 不可用或无权限: {exc}") from exc
+
     if proto_id in {"tc_im_v4", "tc_api3"}:
         if service_id:
             try:
@@ -491,9 +556,19 @@ def _history_summary_from_row(
         ),
         "result_count": success_count + failed_count,
     }
-    for field in ("api_name", "service_type"):
-        if field in row:
+    for field in ("api_name", "service_type", "protocol_id", "environment_id", "batch_options"):
+        if field in row and row[field] is not None:
             summary[field] = row[field]
+    if ("service_type" not in summary or "protocol_id" not in summary) and summary.get("api_id"):
+        with suppress(Exception):
+            api_meta = registry.get_api(
+                str(summary["api_id"]),
+                service_type=summary.get("service_type") or None,
+            )
+            if api_meta is not None:
+                summary.setdefault("api_name", getattr(api_meta, "name", None) or summary["api_id"])
+                summary.setdefault("service_type", getattr(api_meta, "service_type", "") or "")
+                summary.setdefault("protocol_id", protocol_id_for_api(api_meta))
     if row.get("result_location"):
         summary["results_path"] = row["result_location"]
     if started is not None and finished is not None:
@@ -987,6 +1062,11 @@ class BatchTask:
         tenant_id: str | None = None,
         persistent: bool = True,
         execution_context: ExecutionContext | None = None,
+        service_id: str | None = None,
+        base_request_options: dict[str, Any] | None = None,
+        field_mapping: dict[str, Any] | None = None,
+        concurrency: int = 1,
+        extract_fields: list[dict[str, Any]] | None = None,
     ):
 
         self.task_id = task_id
@@ -1003,6 +1083,11 @@ class BatchTask:
         self.environment_id = environment_id
         self.persistent = persistent
         self.execution_context = execution_context
+        self.service_id = str(service_id or "").strip().lower() or None
+        self.base_request_options = sanitize_base_request_options(base_request_options)
+        self.field_mapping = dict(field_mapping) if isinstance(field_mapping, dict) and field_mapping else None
+        self.concurrency = max(1, min(5, int(concurrency or 1)))
+        self.extract_fields = normalize_extract_fields(extract_fields)
         self._store = (
             SqliteTaskStore(database_path_override)
             if persistent
@@ -1202,8 +1287,35 @@ class TaskRunner:
 
     @staticmethod
     def _serialize_task_items(items: list[dict]) -> str:
+        return TaskRunner._serialize_task_bundle(items, None)
+
+    @staticmethod
+    def _serialize_task_bundle(items: list[dict], options: dict[str, Any] | None = None) -> str:
+        cleaned_options: dict[str, Any] = {}
+        if isinstance(options, dict):
+            svc = str(options.get("service_id") or "").strip().lower()
+            if svc:
+                cleaned_options["service_id"] = svc
+            base_opts = sanitize_base_request_options(options.get("base_request_options"))
+            if base_opts:
+                cleaned_options["base_request_options"] = base_opts
+            fmap = options.get("field_mapping")
+            if isinstance(fmap, dict) and fmap:
+                cleaned_options["field_mapping"] = fmap
+            conc = max(1, min(5, int(options.get("concurrency") or 1)))
+            if conc > 1:
+                cleaned_options["concurrency"] = conc
+            ext = normalize_extract_fields(options.get("extract_fields"))
+            if ext:
+                cleaned_options["extract_fields"] = ext
+
+        payload: Any = (
+            {"_v": 2, "items": items, "options": cleaned_options}
+            if cleaned_options
+            else items
+        )
         encoded = json.dumps(
-            items,
+            payload,
             ensure_ascii=False,
             separators=(",", ":"),
             default=str,
@@ -1215,16 +1327,31 @@ class TaskRunner:
         return encoded
 
     @staticmethod
-    def _decode_task_items(items_json: str | None) -> list[dict]:
+    def _decode_task_bundle(items_json: str | None) -> tuple[list[dict], dict[str, Any]]:
         if not items_json:
-            return []
+            return [], {}
         try:
             decoded = json.loads(items_json)
         except (TypeError, ValueError):
-            return []
-        if not isinstance(decoded, list):
-            return []
-        return [item for item in decoded if isinstance(item, dict)]
+            return [], {}
+        if isinstance(decoded, list):
+            return [item for item in decoded if isinstance(item, dict)], {}
+        if isinstance(decoded, dict) and isinstance(decoded.get("items"), list):
+            raw_items = [item for item in decoded["items"] if isinstance(item, dict)]
+            raw_opts = decoded.get("options") if isinstance(decoded.get("options"), dict) else {}
+            if "base_request_options" in raw_opts:
+                sanitized_opts = sanitize_base_request_options(raw_opts.get("base_request_options"))
+                raw_opts = {**raw_opts}
+                if sanitized_opts:
+                    raw_opts["base_request_options"] = sanitized_opts
+                else:
+                    raw_opts.pop("base_request_options", None)
+            return raw_items, raw_opts
+        return [], {}
+
+    @staticmethod
+    def _decode_task_items(items_json: str | None) -> list[dict]:
+        return TaskRunner._decode_task_bundle(items_json)[0]
 
     def _store(self) -> SqliteTaskStore:
         # Resolve the constant at call time so focused tests and embedded
@@ -1283,7 +1410,8 @@ class TaskRunner:
             if replay_only is None
             else replay_only
         )
-        items = self._decode_task_items(record.get("items_json"))
+        items, task_opts = self._decode_task_bundle(record.get("items_json"))
+        recorded_service_id = str(task_opts.get("service_id") or "").strip().lower() or None
         task_scope = AuthScope(
             issuer=str(record.get("issuer") or ""),
             tenant_id=str(record.get("tenant_id") or ""),
@@ -1296,7 +1424,11 @@ class TaskRunner:
             is_operator=True,
         )
         with bootstrap_ctx.activate():
-            api_meta = registry.get_api(str(record["api_id"]))
+            api_meta = (
+                registry.get_api(str(record["api_id"]), service_type=recorded_service_id)
+                if recorded_service_id
+                else registry.get_api(str(record["api_id"]))
+            )
         proto_id = protocol_id_for_api(api_meta) if api_meta is not None else "tc_im_v4"
 
         env_bindings: dict[str, str] = {}
@@ -1348,6 +1480,11 @@ class TaskRunner:
             database_path_override=IDEMPOTENCY_DB_PATH,
             environment_id=record.get("environment_id"),
             execution_context=exec_ctx,
+            service_id=recorded_service_id,
+            base_request_options=task_opts.get("base_request_options"),
+            field_mapping=task_opts.get("field_mapping"),
+            concurrency=int(task_opts.get("concurrency") or 1),
+            extract_fields=task_opts.get("extract_fields"),
         )
         task.status = status
         task.current = int(record.get("current_index") or 0)
@@ -1401,14 +1538,26 @@ class TaskRunner:
             cleanup_expired_idempotency_records(now)
 
     @staticmethod
-    def _invoke_with_rate_limit_retry(client: UniversalCloudClient, api_meta: Any, payload: dict, stop_event: threading.Event | None = None) -> dict:
-        """Invoke one item, retrying transient Tencent rate-limit responses.
+    def _invoke_with_rate_limit_retry(
+        client: UniversalCloudClient,
+        api_meta: Any,
+        payload: dict,
+        stop_event: threading.Event | None = None,
+        *,
+        request_options: dict[str, Any] | None = None,
+    ) -> dict:
+        """Invoke one item, retrying transient rate-limit responses.
 
         ``MAX_RATE_LIMIT_RETRIES`` counts retries after the initial request.
         A task cancellation interrupts the backoff wait, while the last
         response is still returned so the item is accounted for exactly once.
         """
-        response = client.invoke_api(api_meta, payload)
+        def _call() -> dict:
+            if request_options is not None:
+                return client.invoke_api(api_meta, payload, request_options=request_options)
+            return client.invoke_api(api_meta, payload)
+
+        response = _call()
         for retry_index in range(MAX_RATE_LIMIT_RETRIES):
             if not _is_rate_limited_response(response):
                 break
@@ -1421,7 +1570,7 @@ class TaskRunner:
                     break
             else:
                 time.sleep(delay)
-            response = client.invoke_api(api_meta, payload)
+            response = _call()
         return response
 
     def create_task(
@@ -1436,6 +1585,13 @@ class TaskRunner:
         allow_high_risk: bool = False,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
+        *,
+        service_id: str | None = None,
+        environment_id: str | None = None,
+        base_request_options: dict[str, Any] | None = None,
+        field_mapping: dict[str, Any] | None = None,
+        concurrency: int = 1,
+        extract_fields: list[dict[str, Any]] | None = None,
     ) -> BatchTask:
 
         if len(items) > MAX_ITEMS_PER_TASK:
@@ -1443,6 +1599,14 @@ class TaskRunner:
 
         self._maybe_cleanup_orphan_results()
         self._maybe_cleanup_expired_idempotency()
+
+        clean_service_id = str(service_id or "").strip().lower() or None
+        sanitized_base_opts = sanitize_base_request_options(base_request_options)
+        norm_field_mapping = (
+            dict(field_mapping) if isinstance(field_mapping, dict) and field_mapping else None
+        )
+        norm_extract_fields = normalize_extract_fields(extract_fields)
+        norm_concurrency = max(1, min(5, int(concurrency or 1)))
 
         current_scope = runtime_auth_scope.get()
         task_scope = AuthScope(
@@ -1455,14 +1619,24 @@ class TaskRunner:
             actor_subject=task_scope.subject,
             is_operator=True,
         ).activate():
-            api_meta = registry.get_api(api_id)
-            if not dry_run and api_meta:
+            api_meta = (
+                registry.get_api(api_id, service_type=clean_service_id)
+                if clean_service_id
+                else registry.get_api(api_id)
+            )
+            is_high_risk = False
+            if api_meta:
                 from .agent.risk import get_configured_high_risk_keywords
-                if is_high_risk_api(api_id, api_meta, keywords=get_configured_high_risk_keywords()) and not allow_high_risk:
+                is_high_risk = is_high_risk_api(
+                    api_id, api_meta, keywords=get_configured_high_risk_keywords()
+                )
+                if not dry_run and is_high_risk and not allow_high_risk:
                     raise BatchValidationError("高危批处理接口必须经过显式确认")
 
             cfg = load_config()
-            locked_env_id, env_bindings = _resolve_batch_env_binding(api_meta, cfg, task_scope)
+            locked_env_id, env_bindings = _resolve_batch_env_binding(
+                api_meta, cfg, task_scope, requested_env_id=environment_id
+            )
 
         exec_ctx = ExecutionContext(
             auth_scope=task_scope,
@@ -1491,14 +1665,34 @@ class TaskRunner:
         from .config import validate_delay_sec
 
         delay_sec = validate_delay_sec(delay_sec)
+        norm_concurrency = resolve_effective_batch_concurrency(
+            norm_concurrency,
+            delay_sec=delay_sec,
+            is_high_risk=is_high_risk,
+            dry_run=dry_run,
+        )
+
+        bundle_options = {
+            "service_id": clean_service_id,
+            "base_request_options": sanitized_base_opts,
+            "field_mapping": norm_field_mapping,
+            "concurrency": norm_concurrency,
+            "extract_fields": norm_extract_fields,
+        }
         normalized_key = _normalize_idempotency_key(idempotency_key)
-        items_json = self._serialize_task_items(items)
+        items_json = self._serialize_task_bundle(items, bundle_options)
         request_hash = request_fingerprint or batch_request_fingerprint(
             api_id,
             items,
             delay_sec,
             dry_run,
             allow_high_risk,
+            service_id=clean_service_id,
+            environment_id=environment_id,
+            base_request_options=sanitized_base_opts,
+            field_mapping=norm_field_mapping,
+            concurrency=norm_concurrency,
+            extract_fields=norm_extract_fields,
         )
         task_id = uuid.uuid4().hex[:12]
 
@@ -1585,6 +1779,11 @@ class TaskRunner:
             database_path_override=IDEMPOTENCY_DB_PATH,
             environment_id=locked_env_id,
             execution_context=exec_ctx,
+            service_id=clean_service_id,
+            base_request_options=sanitized_base_opts,
+            field_mapping=norm_field_mapping,
+            concurrency=norm_concurrency,
+            extract_fields=norm_extract_fields,
         )
 
         task._finalize_callback = lambda task=task: self._finalize_task(task, None, "任务在启动前被取消")
@@ -1881,7 +2080,14 @@ class TaskRunner:
             "tenant_id": task.tenant_id,
             "owner_id": task.owner_id,
             "api_name": api_meta.name if api_meta else task.api_id,
-            "service_type": getattr(api_meta, "service_type", "im") if api_meta else "im",
+            "service_type": (
+                getattr(api_meta, "service_type", None)
+                if api_meta
+                else (task.service_id or "im")
+            )
+            or "im",
+            "protocol_id": protocol_id_for_api(api_meta) if api_meta else "",
+            "environment_id": task.environment_id or "",
             "total": task.total,
             "success": success_count,
             "failed": failed_count,
@@ -1927,7 +2133,11 @@ class TaskRunner:
                     cancelled_before_start = False
                     task.status = "RUNNING"
                     task.start_time = time.time()
-                    api_meta = registry.get_api(task.api_id)
+                    api_meta = (
+                        registry.get_api(task.api_id, service_type=task.service_id)
+                        if task.service_id
+                        else registry.get_api(task.api_id)
+                    )
                     task._local_execution = True
                     task.heartbeat()
             if cancelled_before_start:
@@ -1969,44 +2179,71 @@ class TaskRunner:
                 client = UniversalCloudClient(config=_client_cfg)
                 if hasattr(client, "execution_context"):
                     client.execution_context = exec_ctx
+
+                # Load environment default_params once so required-field validation matches driver compilation
+                env_default_params: dict[str, Any] = {}
+                _svc_for_defaults = str(getattr(api_meta, "service_type", "") or task.service_id or "").strip().lower()
+                if _svc_for_defaults:
+                    with suppress(Exception):
+                        _prof = UnifiedCredentialVault(IDEMPOTENCY_DB_PATH).resolve_credential_profile(
+                            _svc_for_defaults,
+                            _worker_proto,
+                            env_id=exec_ctx.service_env_bindings.get(_svc_for_defaults) or task.environment_id or None,
+                            scope=exec_ctx.auth_scope,
+                            include_secrets=False,
+                        )
+                        if isinstance(_prof.default_params, dict):
+                            env_default_params = dict(_prof.default_params)
+
+                _is_high_risk = False
+                if api_meta is not None:
+                    from .agent.risk import get_configured_high_risk_keywords
+                    _is_high_risk = is_high_risk_api(
+                        task.api_id, api_meta, keywords=get_configured_high_risk_keywords()
+                    )
+                effective_concurrency = resolve_effective_batch_concurrency(
+                    getattr(task, "concurrency", 1),
+                    delay_sec=task.delay_sec,
+                    is_high_risk=_is_high_risk,
+                    dry_run=bool(task.dry_run),
+                )
+
                 task.emit("start", {
                     "task_id": task.task_id,
                     "api_id": task.api_id,
+                    "service_type": getattr(api_meta, "service_type", task.service_id or "im"),
+                    "protocol_id": _worker_proto,
+                    "environment_id": task.environment_id or "",
                     "api_name": api_meta.name,
                     "total": task.total,
+                    "concurrency": effective_concurrency,
                 })
 
-                for idx, row in enumerate(task.items, start=1):
-                    task.refresh_from_store()
-                    if task._stop_event.is_set():
-                        break
-                    last_pause_refresh = time.monotonic()
-                    last_pause_heartbeat = time.monotonic()
-                    while not task._pause_event.wait(timeout=0.25):
-                        if task._stop_event.is_set():
-                            break
-                        now_mono = time.monotonic()
-                        if now_mono - last_pause_refresh >= 1.0:
-                            task.refresh_from_store()
-                            last_pause_refresh = now_mono
-                        if task._stop_event.is_set():
-                            break
-                        if now_mono - last_pause_heartbeat >= max(
-                            2.0, BATCH_TASK_LEASE_SECONDS / 3
-                        ):
-                            task.heartbeat()
-                            last_pause_heartbeat = now_mono
-                    if task._stop_event.is_set():
-                        break
-                    task.current = idx
-                    task.heartbeat()
+                progress_lock = threading.Lock()
+                pace_lock = threading.Lock()
+                next_dispatch_mono = [0.0]
 
+                def _execute_item(idx: int, row: dict[str, Any]) -> tuple[bool, dict[str, Any], Any, str, int, Any, str]:
+                    http_status: Any = None
+                    resp_proto = _worker_proto
+                    extracted: dict[str, Any] = {}
                     try:
-                        payload = api_meta.build_payload(row)
-                        if task.dry_run:
+                        payload, row_options, val_errors = merge_row_into_request(
+                            api_meta,
+                            row,
+                            base_request_options=getattr(task, "base_request_options", None),
+                            field_mapping=getattr(task, "field_mapping", None),
+                            default_params=env_default_params or None,
+                        )
+                        if val_errors:
+                            action_status = "FAIL"
+                            err_code: Any = -422
+                            err_info = "; ".join(val_errors)
+                            cost_ms = 0
+                        elif task.dry_run:
                             action_status = "OK"
                             err_code = 0
-                            err_info = "【预览演练】参数结构构建成功 (未发起真实网络请求)"
+                            err_info = "【预览演练】参数结构与必填项校验通过 (未发起真实网络请求)"
                             cost_ms = 0
                         else:
                             with exec_ctx.activate():
@@ -2015,11 +2252,18 @@ class TaskRunner:
                                     api_meta,
                                     payload,
                                     stop_event=task._stop_event,
+                                    request_options=row_options,
                                 )
                             action_status = resp.get("ActionStatus", "FAIL")
                             err_code = resp.get("ErrorCode", -1)
                             err_info = resp.get("ErrorInfo", "")
                             cost_ms = resp.get("_cost_ms", 0)
+                            http_status = resp.get("HttpStatus")
+                            if resp.get("_protocol"):
+                                resp_proto = str(resp["_protocol"])
+                            extracted = extract_response_fields(
+                                resp, getattr(task, "extract_fields", None)
+                            )
                     except Exception as item_err:
                         action_status = "FAIL"
                         err_code = -999
@@ -2027,41 +2271,167 @@ class TaskRunner:
                         cost_ms = 0
 
                     is_ok = action_status == "OK" and err_code == 0
-                    if is_ok:
-                        task.success += 1
-                    else:
-                        task.failed += 1
-
-                    result_item = {
+                    result_item: dict[str, Any] = {
                         **row,
                         "_status": action_status,
                         "_err_code": err_code,
                         "_err_info": err_info,
                         "_cost_ms": cost_ms,
                     }
-                    task.results.append(result_item)
-                    append_task_result(task.task_id, result_item)
-                    persisted = True
-                    if persisted and len(task.results) > MAX_INLINE_HISTORY_RESULTS:
-                        del task.results[:-MAX_INLINE_HISTORY_RESULTS]
-                    task.last_heartbeat = time.time()
-                    task._persist_progress()
-                    task.emit("progress", {
-                        "index": idx,
-                        "total": task.total,
-                        "current": idx,
-                        "success": task.success,
-                        "failed": task.failed,
-                        "percent": round(idx / task.total * 100, 1),
-                        "is_ok": is_ok,
-                        "err_code": err_code,
-                        "err_info": err_info,
-                        "cost_ms": cost_ms,
-                        "item": result_item,
-                    })
+                    if http_status is not None:
+                        result_item["_http_status"] = http_status
+                    if resp_proto:
+                        result_item["_protocol"] = resp_proto
+                    if extracted:
+                        result_item.update(extracted)
+                    return is_ok, result_item, err_code, err_info, cost_ms, http_status, resp_proto
 
-                    if task.delay_sec > 0 and task._stop_event.wait(task.delay_sec):
-                        break
+                def _record_result(
+                    completed_idx: int | None,
+                    is_ok: bool,
+                    result_item: dict[str, Any],
+                    err_code: Any,
+                    err_info: str,
+                    cost_ms: int,
+                    http_status: Any,
+                    resp_proto: str,
+                ) -> None:
+                    # Consistent lock order: progress_lock -> task._lock
+                    with progress_lock:
+                        with task._lock:
+                            if completed_idx is None:
+                                task.current += 1
+                                c_idx = task.current
+                            else:
+                                task.current = max(task.current, completed_idx)
+                                c_idx = task.current
+                            if is_ok:
+                                task.success += 1
+                            else:
+                                task.failed += 1
+                            task.results.append(result_item)
+                            if len(task.results) > MAX_INLINE_HISTORY_RESULTS:
+                                del task.results[:-MAX_INLINE_HISTORY_RESULTS]
+                            task.last_heartbeat = time.time()
+                            cur_total = task.total
+                            cur_success = task.success
+                            cur_failed = task.failed
+                        append_task_result(task.task_id, result_item)
+                        task._persist_progress()
+                        task.emit("progress", {
+                            "index": c_idx,
+                            "total": cur_total,
+                            "current": c_idx,
+                            "success": cur_success,
+                            "failed": cur_failed,
+                            "percent": round(c_idx / cur_total * 100, 1) if cur_total else 0.0,
+                            "is_ok": is_ok,
+                            "err_code": err_code,
+                            "err_info": err_info,
+                            "cost_ms": cost_ms,
+                            "http_status": http_status,
+                            "protocol_id": resp_proto,
+                            "item": result_item,
+                        })
+
+                def _wait_if_paused() -> bool:
+                    last_pause_refresh = time.monotonic()
+                    last_pause_heartbeat = time.monotonic()
+                    while not task._pause_event.wait(timeout=0.25):
+                        if task._stop_event.is_set():
+                            return True
+                        now_mono = time.monotonic()
+                        if now_mono - last_pause_refresh >= 1.0:
+                            task.refresh_from_store()
+                            last_pause_refresh = now_mono
+                        if task._stop_event.is_set():
+                            return True
+                        if now_mono - last_pause_heartbeat >= max(
+                            2.0, BATCH_TASK_LEASE_SECONDS / 3
+                        ):
+                            task.heartbeat()
+                            last_pause_heartbeat = now_mono
+                    return task._stop_event.is_set()
+
+                if effective_concurrency <= 1:
+                    for idx, row in enumerate(task.items, start=1):
+                        task.refresh_from_store()
+                        if task._stop_event.is_set():
+                            break
+                        if _wait_if_paused():
+                            break
+                        with task._lock:
+                            task.current = idx
+                        task.heartbeat()
+                        outcome = _execute_item(idx, row)
+                        _record_result(idx, *outcome)
+                        if task.delay_sec > 0 and task._stop_event.wait(task.delay_sec):
+                            break
+                else:
+                    def _paced_worker(item_idx: int, row: dict[str, Any]):
+                        if task._stop_event.is_set() or _wait_if_paused():
+                            return None
+                        if task.delay_sec > 0:
+                            with pace_lock:
+                                now_m = time.monotonic()
+                                wait_for = next_dispatch_mono[0] - now_m
+                                target_m = max(now_m, next_dispatch_mono[0])
+                                next_dispatch_mono[0] = target_m + task.delay_sec
+                            if wait_for > 0 and task._stop_event.wait(wait_for):
+                                return None
+                        if task._stop_event.is_set():
+                            return None
+                        return _execute_item(item_idx, row)
+
+                    # Bounded sliding window: avoids queuing all 100k items in memory
+                    # and makes pause/stop responsive immediately.
+                    max_in_flight = effective_concurrency * 2
+                    item_iter = iter(enumerate(task.items, start=1))
+                    in_flight: dict[Any, int] = {}
+                    exhausted = False
+                    stopped = False
+                    with ThreadPoolExecutor(
+                        max_workers=effective_concurrency,
+                        thread_name_prefix=f"batch-{task.task_id}",
+                    ) as pool:
+                        while (not exhausted or in_flight) and not stopped:
+                            while not exhausted and len(in_flight) < max_in_flight:
+                                task.refresh_from_store()
+                                if task._stop_event.is_set() or _wait_if_paused():
+                                    stopped = True
+                                    break
+                                try:
+                                    idx, row = next(item_iter)
+                                except StopIteration:
+                                    exhausted = True
+                                    break
+                                in_flight[pool.submit(_paced_worker, idx, row)] = idx
+                            if stopped:
+                                for fut in in_flight:
+                                    fut.cancel()
+                                break
+                            if not in_flight:
+                                break
+                            done, _ = wait(
+                                list(in_flight.keys()),
+                                timeout=0.25,
+                                return_when=FIRST_COMPLETED,
+                            )
+                            if not done:
+                                task.refresh_from_store()
+                                if task._stop_event.is_set():
+                                    for fut in in_flight:
+                                        fut.cancel()
+                                    break
+                                continue
+                            for fut in done:
+                                in_flight.pop(fut, None)
+                                if fut.cancelled():
+                                    continue
+                                outcome = fut.result()
+                                if outcome is None:
+                                    continue
+                                _record_result(None, *outcome)
                 task.refresh_from_store()
             except Exception as global_err:
                 self._finalize_task(task, api_meta, f"批处理工作线程异常中断: {global_err!s}")

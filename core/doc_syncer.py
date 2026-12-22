@@ -9,12 +9,15 @@ import gzip
 import html
 import json
 import os
+import random
 import re
+import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from core.file_storage import atomic_write_json
 from core.runtime_paths import package_docs_dir, runtime_docs_dir
@@ -143,6 +146,193 @@ def parse_url_to_body(raw_text: str) -> dict:
     return body
 
 
+class DocFetchError(RuntimeError):
+    """Structured error raised during official documentation fetching/parsing."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "unknown",
+        status_code: int | None = None,
+        hint: str = "",
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
+        self.hint = hint
+        self.retryable = retryable
+
+
+def classify_doc_sync_error(exc: Exception) -> dict[str, Any]:
+    """Classify a document sync exception into structured diagnostics for UI & retry logic."""
+    msg = str(exc or type(exc).__name__).strip()
+    if isinstance(exc, DocFetchError):
+        return {
+            "category": exc.category,
+            "error_code": f"HTTP_{exc.status_code}" if exc.status_code else exc.category.upper(),
+            "message": msg[:500],
+            "hint": exc.hint,
+            "retryable": exc.retryable,
+        }
+
+    status_code: int | None = None
+    if isinstance(exc, urllib.error.HTTPError):
+        status_code = int(exc.code)
+    else:
+        m = re.search(r"HTTP\s+Error\s+(\d{3})", msg, re.IGNORECASE)
+        if m:
+            status_code = int(m.group(1))
+
+    if status_code in (429, 567) or (
+        status_code is None and re.search(r"\b(567|429)\b", msg) and "HTTP" in msg.upper()
+    ):
+        code = status_code or (567 if "567" in msg else 429)
+        return {
+            "category": "rate_limited",
+            "error_code": f"HTTP_{code}",
+            "message": msg[:500],
+            "hint": "触发腾讯云文档站点频控 (EdgeOne/WAF)，建议降低并发为 1 线程并稍后重试失败项",
+            "retryable": True,
+        }
+    if status_code == 404:
+        return {
+            "category": "not_found",
+            "error_code": "HTTP_404",
+            "message": msg[:500],
+            "hint": "官方可能已移动或下线该文档，建议先执行「同步目录」更新 Doc ID",
+            "retryable": False,
+        }
+    if status_code is not None and 500 <= status_code < 600:
+        return {
+            "category": "server_error",
+            "error_code": f"HTTP_{status_code}",
+            "message": msg[:500],
+            "hint": "腾讯云文档服务临时异常，建议稍后重试",
+            "retryable": True,
+        }
+    if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in msg.lower():
+        return {
+            "category": "timeout",
+            "error_code": "TIMEOUT",
+            "message": msg[:500],
+            "hint": "连接腾讯云文档站点超时，建议稍后重试或检查网络/代理",
+            "retryable": True,
+        }
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return {
+            "category": "network",
+            "error_code": "NETWORK",
+            "message": msg[:500],
+            "hint": "网络连接中断或代理异常，请检查网络后重试",
+            "retryable": True,
+        }
+    if "未返回有效文档正文" in msg or "正文为空" in msg or "解析" in msg:
+        return {
+            "category": "parse_error",
+            "error_code": "PARSE_ERROR",
+            "message": msg[:500],
+            "hint": "返回页面缺少有效文档正文，可尝试切换数据源模式（HTML / API）",
+            "retryable": False,
+        }
+    return {
+        "category": "unknown",
+        "error_code": type(exc).__name__.upper(),
+        "message": msg[:500],
+        "hint": "请查看详细错误信息，必要时降低并发或切换数据源模式重试",
+        "retryable": False,
+    }
+
+
+class _AdaptiveDocPacer:
+    """Thread-safe adaptive pacer with global cooldown on HTTP 567/429 responses."""
+
+    COOLDOWN_STEPS_SEC = (3.0, 6.0, 12.0, 20.0)
+
+    def __init__(
+        self,
+        base_interval: float = 0.35,
+        max_interval: float = 2.0,
+        *,
+        cooldown_steps: tuple[float, ...] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.base_interval = max(0.0, float(base_interval))
+        self.current_interval = self.base_interval
+        self.max_interval = max(self.base_interval, float(max_interval))
+        self._cooldown_steps = cooldown_steps or self.COOLDOWN_STEPS_SEC
+        self._next_slot_mono = 0.0
+        self._cooldown_until_mono = 0.0
+        self._consecutive_success = 0
+        self.rate_limit_hits = 0
+
+    def cooldown_remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._cooldown_until_mono - time.monotonic())
+
+    def trigger_cooldown(self, attempt: int = 0) -> float:
+        idx = max(0, min(len(self._cooldown_steps) - 1, int(attempt)))
+        base_cd = self._cooldown_steps[idx]
+        jitter = random.uniform(0.0, min(1.0, base_cd * 0.25))
+        delay = base_cd + jitter
+        with self._lock:
+            now = time.monotonic()
+            self._cooldown_until_mono = max(self._cooldown_until_mono, now + delay)
+            if self.current_interval <= 0:
+                self.current_interval = min(self.max_interval, 0.25)
+            else:
+                self.current_interval = min(self.max_interval, round(self.current_interval * 2.0, 4))
+            self._consecutive_success = 0
+            self.rate_limit_hits += 1
+            return max(0.0, self._cooldown_until_mono - now)
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_success += 1
+            if self._consecutive_success >= 10:
+                self._consecutive_success = 0
+                self.current_interval = max(
+                    self.base_interval,
+                    round(self.current_interval * 0.85, 4),
+                )
+
+    def wait_turn(
+        self,
+        cancelled_fn: Callable[[], bool],
+        on_cooldown_tick: Callable[[bool, float], None] | None = None,
+    ) -> bool:
+        """Sleep interruptibly until global cooldown and pacing slot elapse."""
+        entered_cooldown = False
+        last_tick_mono = 0.0
+        while True:
+            if cancelled_fn():
+                if entered_cooldown and on_cooldown_tick is not None:
+                    on_cooldown_tick(False, 0.0)
+                return False
+            with self._lock:
+                now = time.monotonic()
+                cd_rem = self._cooldown_until_mono - now
+                if cd_rem <= 0:
+                    slot_wait = self._next_slot_mono - now
+                    if slot_wait <= 0:
+                        self._next_slot_mono = now + self.current_interval
+                        break
+                    wait_for = min(0.2, slot_wait)
+                else:
+                    wait_for = min(0.2, cd_rem)
+            if cd_rem > 0:
+                entered_cooldown = True
+                now_tick = time.monotonic()
+                if on_cooldown_tick is not None and now_tick - last_tick_mono >= 1.0:
+                    on_cooldown_tick(True, round(cd_rem, 1))
+                    last_tick_mono = now_tick
+            time.sleep(max(0.005, wait_for))
+        if entered_cooldown and on_cooldown_tick is not None:
+            on_cooldown_tick(False, 0.0)
+        return True
+
+
 def parse_official_doc(
     doc_id: int,
     api_id: str = "",
@@ -163,25 +353,38 @@ def parse_official_doc(
     overview = ""
     actual_source = "html"
 
-    # 1. 若为 auto 或 api 模式，优先尝试官方 getDocPageDetail 接口
+    # 1. 若为 auto 或 api 模式，优先尝试官方 getDocPageDetail 接口（单次快速尝试，遇 429/567 立即交由全局冷却退避）
     detail = None
     if mode in ("auto", "api"):
         try:
             from core.tree_syncer import fetch_doc_detail_api
-            detail = fetch_doc_detail_api(doc_id)
+            detail = fetch_doc_detail_api(doc_id, max_retries=1, raise_on_rate_limit=True)
             if detail and detail.get("body"):
                 text = detail.get("body", "")
                 title = detail.get("title", "")
                 actual_source = "api"
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 567):
+                # Do NOT immediately fall back to HTML during an active rate-limit window,
+                # which doubles/quadruples WAF pressure. Let the batch pacer cool down globally.
+                raise
+            if mode == "api":
+                raise RuntimeError(f"动态接口 (getDocPageDetail) 获取失败: {e}") from e
+            print(f"[DEBUG] getDocPageDetail fallback to html for {doc_id}: {e}")
         except Exception as e:
             if mode == "api":
-                raise RuntimeError(f"动态接口 (getDocPageDetail) 获取失败: {e}")
+                raise RuntimeError(f"动态接口 (getDocPageDetail) 获取失败: {e}") from e
             print(f"[DEBUG] getDocPageDetail fallback to html for {doc_id}: {e}")
 
     # 2. 若正文仍为空且允许 html 抓取（auto 回退或明确指定 html 模式）
     if not text:
         if mode == "api":
-            raise RuntimeError(f"动态接口 (getDocPageDetail) 未返回有效文档正文 (doc_id={doc_id})")
+            raise DocFetchError(
+                f"动态接口 (getDocPageDetail) 未返回有效文档正文 (doc_id={doc_id})",
+                category="parse_error",
+                hint="可尝试切换为静态网页抓取 (HTML) 模式",
+                retryable=False,
+            )
 
         actual_source = "html"
         req = urllib.request.Request(
@@ -192,6 +395,8 @@ def parse_official_doc(
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 ),
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": "https://cloud.tencent.com/document/",
                 "Accept-Encoding": "gzip, deflate",
             },
         )
@@ -202,6 +407,13 @@ def parse_official_doc(
             except Exception:
                 decompressed = raw_bytes
             text = decompressed.decode("utf-8", errors="ignore")
+        if not text.strip():
+            raise DocFetchError(
+                f"官方文档页面正文为空 (doc_id={doc_id})",
+                category="parse_error",
+                hint="可尝试切换为动态接口 (API) 模式重试",
+                retryable=False,
+            )
 
     # 3. 提取/补充标题
     if not title:
@@ -509,21 +721,38 @@ class DocSyncManager:
         self._task_manager = task_manager or SyncTaskManager(persistent=True)
         self._owner_id = "local"
 
+    @classmethod
+    def _kind_for_service(cls, service: str | None = None) -> str:
+        clean = str(service or "").strip().lower()
+        if clean and clean != "all":
+            return f"{cls.KIND}:{clean}"
+        return cls.KIND
+
     @staticmethod
-    def _empty_status() -> dict[str, Any]:
+    def _empty_status(service: str | None = None) -> dict[str, Any]:
         return {
             "task_id": None,
             "status": "IDLE",
             "is_running": False,
+            "mode": "auto",
+            "service": service or None,
+            "concurrency": 2,
             "total": 0,
             "completed": 0,
             "success_count": 0,
+            "skipped_count": 0,
+            "retried_count": 0,
             "error_count": 0,
+            "rate_limit_hits": 0,
+            "is_cooling_down": False,
+            "cooldown_sec": 0.0,
             "percent": 0,
             "current_name": "",
             "current_doc_id": 0,
             "start_time": None,
             "end_time": None,
+            "error_summary": {},
+            "failed_api_ids": [],
             "errors": [],
             "cancel_requested": False,
         }
@@ -531,6 +760,7 @@ class DocSyncManager:
     def get_status(
         self,
         *,
+        service: str | None = None,
         owner_id: str | None = None,
         issuer: str = "",
         tenant_id: str = "",
@@ -538,30 +768,44 @@ class DocSyncManager:
     ) -> dict[str, Any]:
         resolved_owner = self._owner_id if owner_id is None else owner_id
         resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
+        kind = self._kind_for_service(service)
         durable = self._task_manager.get_status(
-            self.KIND,
+            kind,
             owner_id=resolved_owner,
             issuer=issuer,
             tenant_id=tenant_id,
             is_admin=resolved_admin,
         )
         if not durable.get("task_id"):
-            return self._empty_status()
+            return self._empty_status(service=service)
         progress = durable.get("progress") or {}
+        is_running = bool(durable.get("is_running"))
+        final_result = durable.get("result") if (not is_running and isinstance(durable.get("result"), dict)) else None
+        source = final_result if final_result is not None else progress
         return {
             "task_id": durable.get("task_id"),
             "status": durable.get("status"),
-            "is_running": bool(durable.get("is_running")),
-            "total": int(progress.get("total") or 0),
-            "completed": int(progress.get("completed") or 0),
-            "success_count": int(progress.get("success_count") or 0),
-            "error_count": int(progress.get("error_count") or 0),
-            "percent": int(progress.get("percent") or 0),
-            "current_name": progress.get("current_name") or "",
-            "current_doc_id": progress.get("current_doc_id") or 0,
-            "start_time": progress.get("start_time") or durable.get("started_at"),
-            "end_time": progress.get("end_time") or durable.get("finished_at"),
-            "errors": list(progress.get("errors") or []),
+            "is_running": is_running,
+            "mode": source.get("mode") or progress.get("mode") or "auto",
+            "service": source.get("service") or progress.get("service") or service,
+            "concurrency": int(source.get("concurrency") or progress.get("concurrency") or 2),
+            "total": int(source.get("total") or progress.get("total") or 0),
+            "completed": int(source.get("completed") or progress.get("completed") or 0),
+            "success_count": int(source.get("success_count") or progress.get("success_count") or 0),
+            "skipped_count": int(source.get("skipped_count") or progress.get("skipped_count") or 0),
+            "retried_count": int(source.get("retried_count") or progress.get("retried_count") or 0),
+            "error_count": int(source.get("error_count") or progress.get("error_count") or 0),
+            "rate_limit_hits": int(source.get("rate_limit_hits") or progress.get("rate_limit_hits") or 0),
+            "is_cooling_down": bool(is_running and progress.get("is_cooling_down")),
+            "cooldown_sec": float(progress.get("cooldown_sec") or 0.0) if is_running else 0.0,
+            "percent": int(source.get("percent") or progress.get("percent") or 0),
+            "current_name": source.get("current_name") or progress.get("current_name") or "",
+            "current_doc_id": source.get("current_doc_id") or progress.get("current_doc_id") or 0,
+            "start_time": source.get("start_time") or progress.get("start_time") or durable.get("started_at"),
+            "end_time": source.get("end_time") or progress.get("end_time") or durable.get("finished_at"),
+            "error_summary": dict(source.get("error_summary") or progress.get("error_summary") or {}),
+            "failed_api_ids": list(source.get("failed_api_ids") or progress.get("failed_api_ids") or []),
+            "errors": list(source.get("errors") or progress.get("errors") or []),
             "cancel_requested": bool(
                 durable.get("cancel_requested")
                 or progress.get("cancel_requested")
@@ -939,23 +1183,44 @@ class DocSyncManager:
         force: bool = False,
         mode: str = "auto",
         *,
+        service: str | None = None,
+        concurrency: int = 2,
+        max_item_retries: int = 3,
+        base_interval_sec: float | None = None,
         owner_id: str | None = None,
         issuer: str = "",
         tenant_id: str = "",
         is_admin: bool | None = None,
     ) -> dict:
         total_items = len(apis_list)
+        eff_concurrency = max(1, min(3, int(concurrency or 2)))
+        eff_retries = max(0, min(5, int(max_item_retries)))
+        if base_interval_sec is None:
+            eff_interval = 0.45 if eff_concurrency == 1 else (0.35 if eff_concurrency == 2 else 0.25)
+        else:
+            eff_interval = max(0.0, float(base_interval_sec))
+        kind = self._kind_for_service(service)
+
         initial_progress: dict[str, Any] = {
             "total": total_items,
             "mode": mode,
+            "service": str(service or "").strip().lower() or None,
+            "concurrency": eff_concurrency,
             "completed": 0,
             "success_count": 0,
+            "skipped_count": 0,
+            "retried_count": 0,
             "error_count": 0,
+            "rate_limit_hits": 0,
+            "is_cooling_down": False,
+            "cooldown_sec": 0.0,
             "percent": 0,
             "current_name": "准备中...",
             "current_doc_id": 0,
             "start_time": get_current_time_str(),
             "end_time": None,
+            "error_summary": {},
+            "failed_api_ids": [],
             "errors": [],
             "cancel_requested": False,
         }
@@ -963,17 +1228,31 @@ class DocSyncManager:
         def operation_factory(task_id: str):
             def operation() -> dict[str, Any]:
                 progress_lock = threading.Lock()
+                pacer = _AdaptiveDocPacer(base_interval=eff_interval, max_interval=2.0)
                 state: dict[str, Any] = dict(initial_progress)
                 state["errors"] = []
+                state["error_summary"] = {}
+                state["failed_api_ids"] = []
 
                 def publish() -> None:
                     with progress_lock:
                         snapshot = dict(state)
-                        snapshot["errors"] = list(state["errors"][-100:])
+                        # Keep live progress_json well under the 64 KiB cap; full errors
+                        # (up to 500) and all failed_api_ids are persisted in terminal result.
+                        snapshot["errors"] = list(state["errors"][-40:])
+                        snapshot["failed_api_ids"] = list(state["failed_api_ids"][-200:])
+                        snapshot["error_summary"] = dict(state["error_summary"])
                     self._task_manager.update_progress(task_id, snapshot)
 
                 def cancelled() -> bool:
                     return self._task_manager.is_cancel_requested(task_id)
+
+                def on_cooldown_tick(cooling: bool, rem_sec: float) -> None:
+                    with progress_lock:
+                        state["is_cooling_down"] = cooling
+                        state["cooldown_sec"] = rem_sec
+                        state["rate_limit_hits"] = pacer.rate_limit_hits
+                    publish()
 
                 publish()
 
@@ -981,12 +1260,17 @@ class DocSyncManager:
                     if cancelled():
                         return
                     doc_id = item.get("doc_id")
-                    api_id = item.get("api_id")
-                    name = item.get("name", "")
-                    doc_url = item.get("doc_url", "")
+                    api_id = str(item.get("api_id") or "")
+                    name = str(item.get("name") or api_id)
+                    doc_url = str(item.get("doc_url") or "")
+                    service_type = str(item.get("service_type") or service or "").strip().lower()
                     if not doc_id:
                         with progress_lock:
                             state["completed"] += 1
+                            state["skipped_count"] += 1
+                            state["percent"] = int(
+                                state["completed"] / total_items * 100
+                            ) if total_items else 100
                         publish()
                         return
 
@@ -994,6 +1278,7 @@ class DocSyncManager:
                         with progress_lock:
                             state["completed"] += 1
                             state["success_count"] += 1
+                            state["skipped_count"] += 1
                             state["current_name"] = f"{name} (已跳过本地已有)"
                             state["current_doc_id"] = doc_id
                             state["percent"] = int(
@@ -1007,36 +1292,89 @@ class DocSyncManager:
                         state["current_doc_id"] = doc_id
                     publish()
 
-                    try:
-                        parsed = parse_official_doc(
-                            doc_id,
-                            api_id,
-                            doc_url,
-                            mode=mode,
-                        )
-                        save_doc(parsed)
-                        with progress_lock:
-                            state["success_count"] += 1
-                    except Exception as exc:  # noqa: BLE001 - task reports item error
-                        with progress_lock:
-                            state["error_count"] += 1
-                            state["errors"].append(
-                                {
-                                    "doc_id": doc_id,
-                                    "name": name,
-                                    "error": str(exc)[:500],
-                                }
+                    last_err_info: dict[str, Any] | None = None
+                    attempts_used = 0
+                    succeeded = False
+
+                    for attempt in range(eff_retries + 1):
+                        if cancelled():
+                            return
+                        if not pacer.wait_turn(cancelled, on_cooldown_tick=on_cooldown_tick):
+                            return
+                        attempts_used = attempt + 1
+                        try:
+                            parsed = parse_official_doc(
+                                doc_id,
+                                api_id,
+                                doc_url,
+                                mode=mode,
                             )
+                            save_doc(parsed)
+                            pacer.record_success()
+                            succeeded = True
+                            break
+                        except Exception as exc:  # noqa: BLE001 - task reports item error
+                            info = classify_doc_sync_error(exc)
+                            last_err_info = info
+                            if info["category"] == "rate_limited":
+                                cd_sec = pacer.trigger_cooldown(attempt)
+                                with progress_lock:
+                                    state["rate_limit_hits"] = pacer.rate_limit_hits
+                                    state["is_cooling_down"] = True
+                                    state["cooldown_sec"] = round(cd_sec, 1)
+                                publish()
+                            if info["retryable"] and attempt < eff_retries and not cancelled():
+                                if info["category"] != "rate_limited":
+                                    backoff = min(1.5 * (attempt + 1), 5.0)
+                                    end_mono = time.monotonic() + backoff
+                                    while time.monotonic() < end_mono:
+                                        if cancelled():
+                                            return
+                                        time.sleep(min(0.2, end_mono - time.monotonic()))
+                                continue
+                            break
+
+                    if cancelled():
+                        return
 
                     with progress_lock:
+                        state["rate_limit_hits"] = pacer.rate_limit_hits
+                        if succeeded:
+                            state["success_count"] += 1
+                            if attempts_used > 1:
+                                state["retried_count"] += 1
+                        else:
+                            err_info = last_err_info or {
+                                "category": "unknown",
+                                "error_code": "UNKNOWN",
+                                "message": "同步失败",
+                                "hint": "",
+                            }
+                            cat = str(err_info.get("category") or "unknown")
+                            state["error_count"] += 1
+                            state["error_summary"][cat] = int(state["error_summary"].get(cat, 0)) + 1
+                            if api_id and api_id not in state["failed_api_ids"]:
+                                state["failed_api_ids"].append(api_id)
+                            state["errors"].append(
+                                {
+                                    "api_id": api_id,
+                                    "doc_id": doc_id,
+                                    "name": name,
+                                    "service_type": service_type,
+                                    "error_category": cat,
+                                    "error_code": str(err_info.get("error_code") or ""),
+                                    "error": str(err_info.get("message") or "")[:500],
+                                    "hint": str(err_info.get("hint") or ""),
+                                    "attempts": attempts_used,
+                                }
+                            )
                         state["completed"] += 1
                         state["percent"] = int(
                             state["completed"] / total_items * 100
                         ) if total_items else 100
                     publish()
-                    time.sleep(0.08)
 
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=eff_concurrency)
                 futures = [executor.submit(process_item, item) for item in apis_list]
                 try:
                     for future in concurrent.futures.as_completed(futures):
@@ -1049,26 +1387,30 @@ class DocSyncManager:
                             future.cancel()
                     executor.shutdown(wait=True, cancel_futures=True)
 
-                if cancelled():
-                    with progress_lock:
-                        state["cancel_requested"] = True
-                        state["end_time"] = get_current_time_str()
-                        state["current_name"] = "已取消"
-                    publish()
-                    raise SyncTaskCancelled(state)
-
                 with progress_lock:
+                    state["is_cooling_down"] = False
+                    state["cooldown_sec"] = 0.0
+                    state["rate_limit_hits"] = pacer.rate_limit_hits
                     state["end_time"] = get_current_time_str()
-                    state["current_name"] = "已完成"
+                    state["current_name"] = "已取消" if cancelled() else "已完成"
+                    if cancelled():
+                        state["cancel_requested"] = True
+                    # Bound terminal result errors to 500 items while keeping full counts & failed_api_ids
+                    final_state = dict(state)
+                    final_state["errors"] = list(state["errors"][:500])
+                    final_state["failed_api_ids"] = list(state["failed_api_ids"])
+                    final_state["error_summary"] = dict(state["error_summary"])
                 publish()
-                return state
+                if cancelled():
+                    raise SyncTaskCancelled(final_state)
+                return final_state
 
             return operation
 
         resolved_owner = self._owner_id if owner_id is None else owner_id
         resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
         result = self._task_manager.start(
-            self.KIND,
+            kind,
             lambda: None,
             operation_factory=operation_factory,
             initial_progress=initial_progress,
@@ -1078,6 +1420,7 @@ class DocSyncManager:
             is_admin=resolved_admin,
         )
         result["sync_status"] = self.get_status(
+            service=service,
             owner_id=resolved_owner,
             issuer=issuer,
             tenant_id=tenant_id,
@@ -1092,6 +1435,7 @@ class DocSyncManager:
     def cancel_batch_sync(
         self,
         *,
+        service: str | None = None,
         owner_id: str | None = None,
         issuer: str = "",
         tenant_id: str = "",
@@ -1099,14 +1443,16 @@ class DocSyncManager:
     ) -> dict:
         resolved_owner = self._owner_id if owner_id is None else owner_id
         resolved_admin = bool(is_admin) if is_admin is not None else (owner_id is None and not issuer and not tenant_id)
+        kind = self._kind_for_service(service)
         result = self._task_manager.cancel(
-            self.KIND,
+            kind,
             owner_id=resolved_owner,
             issuer=issuer,
             tenant_id=tenant_id,
             is_admin=resolved_admin,
         )
         result["sync_status"] = self.get_status(
+            service=service,
             owner_id=resolved_owner,
             issuer=issuer,
             tenant_id=tenant_id,
@@ -1118,6 +1464,7 @@ class DocSyncManager:
         self,
         apis_list: list[dict],
         *,
+        service: str | None = None,
         owner_id: str | None = None,
         issuer: str = "",
         tenant_id: str = "",
@@ -1155,6 +1502,7 @@ class DocSyncManager:
             "synced_api_ids": synced_api_ids,
             "last_sync_time": last_sync_time,
             "is_running": self.get_status(
+                service=service,
                 owner_id=owner_id,
                 issuer=issuer,
                 tenant_id=tenant_id,

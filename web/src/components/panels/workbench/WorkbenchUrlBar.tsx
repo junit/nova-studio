@@ -17,7 +17,6 @@ import {
   ApiMeta,
   CloudService,
   getCleanApiName,
-  OpenApiEnvSummary,
   WorkbenchRequestTab,
 } from '@/stores/apiStore'
 import { getMethodBadgeClasses } from '@/lib/workbench-protocol'
@@ -28,7 +27,6 @@ export interface WorkbenchUrlBarProps {
   activeApi: ApiMeta
   activeService: CloudService | null
   activeServiceId: string
-  activeOpenApiEnv: OpenApiEnvSummary | null
   isAdhocTab: boolean
   adhocMethod: string
   adhocUrl: string
@@ -76,7 +74,6 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
   activeApi,
   activeService,
   activeServiceId,
-  activeOpenApiEnv,
   isAdhocTab,
   adhocMethod,
   adhocUrl,
@@ -356,20 +353,6 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
             )}
           </div>
 
-          {usesPartitionedEditor && !isAdhocTab && activeOpenApiEnv && (
-            <span
-              className="hidden md:inline-flex items-center gap-1 mr-1.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700 shrink-0"
-              title={`当前环境: ${activeOpenApiEnv.name} (${activeOpenApiEnv.base_url})`}
-            >
-              {activeOpenApiEnv.tag && (
-                <span className="font-bold text-blue-600 dark:text-blue-400">
-                  {activeOpenApiEnv.tag}
-                </span>
-              )}
-              <span className="truncate max-w-[90px]">{activeOpenApiEnv.name}</span>
-            </span>
-          )}
-
           <button
             type="button"
             onClick={() => onCopyText(fullUrl, `已复制接口 URL: ${fullUrl}`)}
@@ -457,7 +440,7 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
               }`}
               title={
                 isPreviewMode
-                  ? '【预览执行】参数校验与报文构建，不向服务端发起真实网络请求 (⌘↵)'
+                  ? '【模拟执行】参数校验与报文构建，不向服务端发起真实网络请求 (⌘↵)'
                   : '【发送请求】向目标服务端发起真实 API 调用 (⌘↵)'
               }
             >
@@ -466,7 +449,7 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
               ) : (
                 <Send className="h-3.5 w-3.5 shrink-0" />
               )}
-              <span className="whitespace-nowrap">{isPreviewMode ? '预览执行' : '发送'}</span>
+              <span className="whitespace-nowrap">{isPreviewMode ? '模拟执行' : '发送'}</span>
               <kbd
                 className={`hidden sm:inline-block ml-1 font-mono text-[10px] px-1 rounded ${
                   isPreviewMode ? 'bg-violet-700/60 text-violet-100' : 'bg-orange-600/60 text-orange-100'

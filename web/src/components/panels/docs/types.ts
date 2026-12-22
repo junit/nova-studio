@@ -53,18 +53,51 @@ export interface StructuredDoc {
   notes?: string[]
 }
 
+export type DocSyncErrorCategory =
+  | 'rate_limited'
+  | 'timeout'
+  | 'network'
+  | 'not_found'
+  | 'server_error'
+  | 'parse_error'
+  | 'unknown'
+
+export interface DocSyncErrorItem {
+  api_id?: string
+  doc_id: number
+  name: string
+  service_type?: string
+  error_category?: DocSyncErrorCategory | string
+  error_code?: string
+  error: string
+  hint?: string
+  attempts?: number
+}
+
 export interface DocSyncStatus {
+  task_id?: string | null
+  status?: string
   is_running: boolean
+  mode?: DocSyncMode
+  service?: string | null
+  concurrency?: number
   total: number
   completed: number
   success_count: number
+  skipped_count?: number
+  retried_count?: number
   error_count: number
+  rate_limit_hits?: number
+  is_cooling_down?: boolean
+  cooldown_sec?: number
   percent: number
   current_name: string
   current_doc_id: number
   start_time: string | null
   end_time: string | null
-  errors: Array<{ doc_id: number; name: string; error: string }>
+  error_summary?: Record<string, number>
+  failed_api_ids?: string[]
+  errors: DocSyncErrorItem[]
 }
 
 export interface DocSummary {

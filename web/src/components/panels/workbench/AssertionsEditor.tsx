@@ -78,7 +78,7 @@ export const AssertionsEditor: React.FC<AssertionsEditorProps> = ({ rules, onCha
           </Button>
         </div>
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
-          支持 <span className="font-mono">{'{{变量名}}'}</span> 动态替换；预览模式（Dry-Run）自动跳过断言评估。
+          支持 <span className="font-mono">{'{{变量名}}'}</span> 动态替换；预览模式自动跳过断言评估。
         </p>
       </div>
 

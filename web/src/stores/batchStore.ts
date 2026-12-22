@@ -2,6 +2,12 @@ import { create } from 'zustand'
 import { authHeaders } from '../lib/auth'
 import { extractApiError } from '../lib/http'
 import { readSSEEvents } from '../lib/sse'
+import {
+  extractBatchRowLabel,
+  stripBatchResultMetadata,
+  type BatchFieldMappingEntry,
+  type ExtractFieldRule,
+} from '../lib/batch-protocol'
 
 export interface LogItem {
   id: string
@@ -9,6 +15,8 @@ export interface LogItem {
   tag: 'SUCCESS' | 'FAILED' | 'INFO' | 'WARN'
   msg: string
   cost?: number
+  httpStatus?: number | null
+  protocolId?: string | null
 }
 
 export interface BatchPreset {
@@ -29,10 +37,16 @@ export interface BatchPreset {
 
 export interface BatchGuidance {
   api_id: string
+  service_type?: string
+  protocol_id?: string
+  http_method?: string
+  field_count?: number
+  required_fields?: string[]
   rate_limit: string
   risk_level: 'NORMAL' | 'HIGH_RISK' | 'SINGLETON' | 'AI_EXPENSIVE'
   min_delay: number
   recommended_delay: number
+  max_concurrency?: number
   native_alternative?: {
     api_id: string
     name: string
@@ -41,8 +55,43 @@ export interface BatchGuidance {
   tip?: string | null
 }
 
+export interface BatchPreflightResult {
+  api_id: string
+  service_type: string
+  protocol_id: string
+  http_method: string
+  total: number
+  valid_count: number
+  invalid_count: number
+  issues: Array<{ row_index: number; errors: string[] }>
+  sample_rows: Array<{
+    row_index: number
+    valid: boolean
+    errors: string[]
+    payload_preview: Record<string, any>
+  }>
+  first_preview?: {
+    protocol?: string
+    method?: string
+    preview_url?: string
+    curl_command?: string
+    headers?: Record<string, any>
+    payload?: any
+  } | null
+  preview_error?: string | null
+}
+
 interface BatchState {
   apiId: string
+  serviceId: string | null
+  environmentId: string | null
+  baseRequestOptions: Record<string, any> | null
+  baseTemplateLabel: string | null
+  fieldMapping: Record<string, BatchFieldMappingEntry>
+  concurrency: number
+  extractFields: ExtractFieldRule[]
+  preflightResult: BatchPreflightResult | null
+  isPreflighting: boolean
   items: any[]
   fileName: string
   delaySec: number
@@ -67,6 +116,20 @@ interface BatchState {
   errorMessage: string | null
 
   setApiId: (id: string) => void
+  setServiceAndApi: (serviceId: string | null, apiId: string) => void
+  setEnvironmentId: (envId: string | null) => void
+  setFieldMapping: (mapping: Record<string, BatchFieldMappingEntry>) => void
+  setConcurrency: (concurrency: number) => void
+  setExtractFields: (fields: ExtractFieldRule[]) => void
+  clearBaseTemplate: () => void
+  importFromWorkbench: (payload: {
+    apiId: string
+    serviceId?: string | null
+    environmentId?: string | null
+    baseRequestOptions?: Record<string, any> | null
+    templateLabel?: string | null
+  }) => void
+  runPreflight: () => Promise<void>
   clearError: () => void
   setDelaySec: (sec: number) => void
   setDryRun: (dry: boolean) => void
@@ -77,9 +140,9 @@ interface BatchState {
   loadTodayPreset: () => Promise<void>
   loadPresets: (options?: { force?: boolean }) => Promise<void>
   applyPreset: (preset: BatchPreset, loadSampleData?: boolean) => Promise<void>
-  fetchGuidance: (apiId: string) => Promise<void>
+  fetchGuidance: (apiId: string, serviceId?: string | null) => Promise<void>
   retryFailed: () => void
-  addLog: (tag: LogItem['tag'], msg: string, cost?: number) => void
+  addLog: (tag: LogItem['tag'], msg: string, cost?: number, meta?: { httpStatus?: number | null; protocolId?: string | null }) => void
   clearLogs: () => void
   startBatch: () => Promise<void>
   connectSSE: (taskId: string) => void
@@ -92,6 +155,8 @@ let eventSource: { close: () => void } | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let guidanceController: AbortController | null = null
 let guidanceEpoch = 0
+let preflightController: AbortController | null = null
+let preflightEpoch = 0
 let inFlightPresetsRequest: Promise<void> | null = null
 // 每个 taskId 已处理过的事件键：后端重连时会重放全部历史事件，
 // 以此避免失败项与日志被重复追加
@@ -101,35 +166,17 @@ const SSE_NON_RETRYABLE_STATUS = new Set([401, 403, 404])
 const SSE_TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN'])
 const SSE_MAX_RECONNECT_ATTEMPTS = 8
 
-function extractBatchTargetLabel(item: Record<string, any> | null | undefined): string {
-  if (!item || typeof item !== 'object') return ''
-  const preferredKeys = [
-    'StreamName',
-    'DomainName',
-    'AppName',
-    'to_account',
-    'To_Account',
-    'GroupId',
-    'UserID',
-    'Account',
-  ]
-  for (const key of preferredKeys) {
-    const val = item[key]
-    if (val !== undefined && val !== null && val !== '' && typeof val !== 'object') {
-      return String(val)
-    }
-  }
-  for (const [key, val] of Object.entries(item)) {
-    if (key.startsWith('_')) continue
-    if (val !== undefined && val !== null && val !== '' && typeof val !== 'object') {
-      return String(val)
-    }
-  }
-  return ''
-}
-
 export const useBatchStore = create<BatchState>((set, get) => ({
   apiId: 'c2c_msg_withdraw',
+  serviceId: null,
+  environmentId: null,
+  baseRequestOptions: null,
+  baseTemplateLabel: null,
+  fieldMapping: {},
+  concurrency: 1,
+  extractFields: [],
+  preflightResult: null,
+  isPreflighting: false,
   items: [],
   fileName: '',
   delaySec: 0.05,
@@ -155,10 +202,121 @@ export const useBatchStore = create<BatchState>((set, get) => ({
 
   clearError: () => set({ errorMessage: null }),
   setApiId: (id: string) => {
-    set({ apiId: id, activePresetId: null, highRiskConfirmed: false, idempotencyKey: null, errorMessage: null })
-    get().fetchGuidance(id)
+    set({
+      apiId: id,
+      activePresetId: null,
+      highRiskConfirmed: false,
+      idempotencyKey: null,
+      errorMessage: null,
+      preflightResult: null,
+      fieldMapping: {},
+    })
+    get().fetchGuidance(id, get().serviceId)
   },
-  setDelaySec: (sec: number) => set({ delaySec: sec, idempotencyKey: null }),
+  setServiceAndApi: (serviceId: string | null, apiId: string) => {
+    const cleanSvc = serviceId ? serviceId.trim().toLowerCase() : null
+    const changedService = cleanSvc !== get().serviceId
+    set({
+      serviceId: cleanSvc,
+      apiId,
+      environmentId: changedService ? null : get().environmentId,
+      baseRequestOptions: changedService ? null : get().baseRequestOptions,
+      baseTemplateLabel: changedService ? null : get().baseTemplateLabel,
+      activePresetId: null,
+      highRiskConfirmed: false,
+      idempotencyKey: null,
+      errorMessage: null,
+      preflightResult: null,
+      fieldMapping: {},
+    })
+    get().fetchGuidance(apiId, cleanSvc)
+  },
+  setEnvironmentId: (envId: string | null) =>
+    set({ environmentId: envId || null, idempotencyKey: null, preflightResult: null }),
+  setFieldMapping: (mapping) =>
+    set({ fieldMapping: mapping, idempotencyKey: null, preflightResult: null }),
+  setConcurrency: (concurrency: number) => {
+    const max = get().guidance?.risk_level === 'HIGH_RISK' ? 1 : 5
+    const clamped = Math.max(1, Math.min(max, Math.round(concurrency || 1)))
+    set({ concurrency: clamped, idempotencyKey: null })
+  },
+  setExtractFields: (fields) => set({ extractFields: fields.slice(0, 10), idempotencyKey: null }),
+  clearBaseTemplate: () =>
+    set({ baseRequestOptions: null, baseTemplateLabel: null, idempotencyKey: null, preflightResult: null }),
+  importFromWorkbench: ({ apiId, serviceId, environmentId, baseRequestOptions, templateLabel }) => {
+    const cleanSvc = serviceId ? serviceId.trim().toLowerCase() : null
+    set({
+      apiId,
+      serviceId: cleanSvc,
+      environmentId: environmentId || null,
+      baseRequestOptions: baseRequestOptions || null,
+      baseTemplateLabel: templateLabel || (baseRequestOptions ? `来自接口调试 (${apiId})` : null),
+      activePresetId: null,
+      highRiskConfirmed: false,
+      idempotencyKey: null,
+      errorMessage: null,
+      preflightResult: null,
+      fieldMapping: {},
+    })
+    get().fetchGuidance(apiId, cleanSvc)
+    get().addLog(
+      'INFO',
+      `已从接口调试导入目标 ${cleanSvc ? `${cleanSvc}/` : ''}${apiId}${
+        environmentId ? ` (环境: ${environmentId})` : ''
+      }${baseRequestOptions ? '，并继承请求模板（已自动剔除敏感凭据）' : ''}`
+    )
+  },
+  runPreflight: async () => {
+    const { items, apiId, serviceId, environmentId, baseRequestOptions, fieldMapping } = get()
+    if (items.length === 0 || !apiId) return
+    preflightController?.abort()
+    const controller = new AbortController()
+    preflightController = controller
+    const epoch = ++preflightEpoch
+    set({ isPreflighting: true, errorMessage: null })
+    try {
+      const res = await fetch('/api/batch/preflight', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        signal: controller.signal,
+        body: JSON.stringify({
+          api_id: apiId,
+          service_id: serviceId || undefined,
+          environment_id: environmentId || undefined,
+          items: items.slice(0, 200),
+          base_request_options: baseRequestOptions || undefined,
+          field_mapping: Object.keys(fieldMapping).length > 0 ? fieldMapping : undefined,
+        }),
+      })
+      if (!res.ok) {
+        const msg = await extractApiError(res, '预检失败')
+        if (!controller.signal.aborted && epoch === preflightEpoch) {
+          set({ errorMessage: msg })
+        }
+        return
+      }
+      const json = await res.json()
+      if (controller.signal.aborted || epoch !== preflightEpoch) return
+      if (json.status === 'success') {
+        set({ preflightResult: json.data as BatchPreflightResult })
+      }
+    } catch (e: any) {
+      if (e?.name !== 'AbortError' && epoch === preflightEpoch) {
+        set({ errorMessage: `预检请求失败: ${e?.message || '网络异常'}` })
+      }
+    } finally {
+      if (preflightController === controller) {
+        preflightController = null
+        set({ isPreflighting: false })
+      }
+    }
+  },
+  setDelaySec: (sec: number) =>
+    set((state) => ({
+      delaySec: sec,
+      concurrency: sec >= 0.5 && state.concurrency > 1 ? 1 : state.concurrency,
+      idempotencyKey: null,
+    })),
   setDryRun: (dry: boolean) => set({ isDryRun: dry, highRiskConfirmed: false, idempotencyKey: null }),
   setHighRiskConfirmed: (confirmed: boolean) =>
     set({ highRiskConfirmed: confirmed, idempotencyKey: null }),
@@ -168,12 +326,15 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     set({
       items,
       fileName,
+      // Reset stale column mappings whenever a new dataset replaces the current one.
+      fieldMapping: {},
       // The confirmation text covers the concrete target rows.  Any upload,
       // retry or history restore changes that target and requires a fresh
       // acknowledgement before a destructive batch can be submitted.
       highRiskConfirmed: false,
       idempotencyKey: null,
       failedItems: [],
+      preflightResult: null,
       progress: { current: 0, total: items.length, percent: 0, success: 0, failed: 0 },
     }),
 
@@ -181,9 +342,11 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     set({
       items: [],
       fileName: '',
+      fieldMapping: {},
       highRiskConfirmed: false,
       idempotencyKey: null,
       failedItems: [],
+      preflightResult: null,
       progress: { current: 0, total: 0, percent: 0, success: 0, failed: 0 },
     }),
 
@@ -212,13 +375,15 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   applyPreset: async (preset: BatchPreset, loadSampleData = true) => {
     set({
       apiId: preset.api_id,
+      serviceId: preset.service_type || get().serviceId,
       activePresetId: preset.id,
       delaySec: preset.recommended_delay,
       highRiskConfirmed: false,
       idempotencyKey: null,
       errorMessage: null,
+      preflightResult: null,
     })
-    get().fetchGuidance(preset.api_id)
+    get().fetchGuidance(preset.api_id, preset.service_type || get().serviceId)
 
     if (loadSampleData && preset.sample_rows) {
       get().setItems(preset.sample_rows, preset.filename)
@@ -229,19 +394,24 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     }
   },
 
-  fetchGuidance: async (apiId: string) => {
+  fetchGuidance: async (apiId: string, serviceId?: string | null) => {
     guidanceController?.abort()
     const controller = new AbortController()
     guidanceController = controller
     const epoch = ++guidanceEpoch
+    const svc = serviceId ?? get().serviceId
+    const qs = svc ? `?service_id=${encodeURIComponent(svc)}` : ''
     try {
-      const res = await fetch(`/api/batch/guidance/${apiId}`, { signal: controller.signal })
+      const res = await fetch(`/api/batch/guidance/${encodeURIComponent(apiId)}${qs}`, { signal: controller.signal })
       if (!res.ok) return
       const json = await res.json()
       if (controller.signal.aborted || epoch !== guidanceEpoch || get().apiId !== apiId) return
       if (json.status === 'success') {
         const g: BatchGuidance = json.data
         set({ guidance: g })
+        if (g.risk_level === 'HIGH_RISK' && get().concurrency > 1) {
+          set({ concurrency: 1 })
+        }
         if (g.min_delay && get().delaySec < g.min_delay) {
           set({ delaySec: g.recommended_delay })
           get().addLog(
@@ -271,7 +441,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     )
   },
 
-  addLog: (tag, msg, cost) => {
+  addLog: (tag, msg, cost, meta) => {
     const now = new Date()
     const time =
       now.toTimeString().split(' ')[0] +
@@ -283,6 +453,8 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       tag,
       msg,
       cost,
+      httpStatus: meta?.httpStatus,
+      protocolId: meta?.protocolId,
     }
     set((state) => ({ logs: [...state.logs.slice(-200), item] }))
   },
@@ -297,7 +469,21 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   },
 
   startBatch: async () => {
-    const { items, apiId, delaySec, isDryRun, guidance, highRiskConfirmed, isRunning } = get()
+    const {
+      items,
+      apiId,
+      serviceId,
+      environmentId,
+      baseRequestOptions,
+      fieldMapping,
+      concurrency,
+      extractFields,
+      delaySec,
+      isDryRun,
+      guidance,
+      highRiskConfirmed,
+      isRunning,
+    } = get()
     if (isRunning || items.length === 0) return
     const isHighRisk = !isDryRun && guidance?.risk_level === 'HIGH_RISK'
     if (isHighRisk && !highRiskConfirmed) {
@@ -306,6 +492,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       get().addLog('WARN', msg)
       return
     }
+    const effectiveConcurrency = isHighRisk ? 1 : Math.max(1, Math.min(5, concurrency || 1))
 
     const idempotencyKey =
       get().idempotencyKey ||
@@ -322,7 +509,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
     })
     get().addLog(
       'INFO',
-      `启动批量${isDryRun ? '【预览演练】' : ''}任务，目标接口: ${apiId}，总记录: ${items.length} 条`
+      `启动批量${isDryRun ? '【预览模式】' : ''}任务，目标: ${serviceId ? `${serviceId}/` : ''}${apiId}，总记录: ${items.length} 条${effectiveConcurrency > 1 ? `，并发: ${effectiveConcurrency}` : ''}`
     )
 
     try {
@@ -331,11 +518,17 @@ export const useBatchStore = create<BatchState>((set, get) => ({
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
         body: JSON.stringify({
           api_id: apiId,
+          service_id: serviceId || undefined,
+          environment_id: environmentId || undefined,
           items,
           delay_sec: delaySec,
           dry_run: isDryRun,
           confirm_high_risk: isHighRisk && highRiskConfirmed,
           approved_high_risk_paths: isHighRisk && highRiskConfirmed ? [apiId] : [],
+          base_request_options: baseRequestOptions || undefined,
+          field_mapping: Object.keys(fieldMapping).length > 0 ? fieldMapping : undefined,
+          concurrency: effectiveConcurrency,
+          extract_fields: extractFields.length > 0 ? extractFields : undefined,
         }),
       })
       if (!res.ok) {
@@ -480,15 +673,37 @@ export const useBatchStore = create<BatchState>((set, get) => ({
                     set((state) => ({
                       failedItems: [
                         ...state.failedItems,
-                        { ...data.item, _status: undefined, _err_code: undefined, _err_info: undefined, _cost_ms: undefined },
+                        stripBatchResultMetadata(data.item),
                       ],
                     }))
                   }
-                  const target = extractBatchTargetLabel(data.item)
+                  const reqFields = get().guidance?.required_fields || []
+                  const target = extractBatchRowLabel(
+                    data.item,
+                    reqFields.length > 0
+                      ? {
+                          fields: reqFields.map((name) => ({
+                            name,
+                            label: name,
+                            type: 'string',
+                            required: true,
+                          })),
+                        }
+                      : undefined
+                  )
+                  const httpPart = data.http_status != null ? ` | HTTP ${data.http_status}` : ''
+                  const extParts = data.item
+                    ? Object.entries(data.item)
+                        .filter(([k, v]) => k.startsWith('_ext_') && v !== '' && v != null)
+                        .slice(0, 3)
+                        .map(([k, v]) => `${k.slice(5)}=${String(v)}`)
+                    : []
+                  const extSuffix = extParts.length > 0 ? ` | ${extParts.join(', ')}` : ''
                   get().addLog(
                     data.is_ok ? 'SUCCESS' : 'FAILED',
-                    `[${data.current}/${data.total}] Target: ${target} | Code: ${data.err_code}`,
-                    data.cost_ms
+                    `[${data.current}/${data.total}] Target: ${target}${httpPart} | Code: ${data.err_code}${extSuffix}`,
+                    data.cost_ms,
+                    { httpStatus: data.http_status, protocolId: data.protocol_id }
                   )
                 }
               } else if (type === 'complete' || type === 'error') {

@@ -120,7 +120,7 @@ function AgentPanelFallback() {
         </div>
         <div className="flex-1 flex flex-col items-center justify-center text-center p-6">
           <Loader2 className="h-7 w-7 text-blue-500 animate-spin mb-3" />
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载智能体工作台...</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">正在加载智能助手...</p>
         </div>
       </section>
     </div>
@@ -247,8 +247,8 @@ export function App() {
     if (status === 'success') {
       showToast({
         type: 'success',
-        message: 'MCP OAuth 授权已完成，请在智能体「我的扩展」中点击“已完成授权，读取工具”。',
-        actionLabel: '前往智能体',
+        message: 'MCP OAuth 授权已完成，请在智能助手「我的扩展」中点击“已完成授权，读取工具”。',
+        actionLabel: '前往智能助手',
         onAction: () => setActiveTab('agent'),
       }, 8000)
     } else if (status === 'unavailable') {
@@ -259,7 +259,7 @@ export function App() {
     } else {
       showToast({
         type: 'error',
-        message: 'MCP OAuth 授权未完成或已过期，请在智能体「我的扩展」中重试。',
+        message: 'MCP OAuth 授权未完成或已过期，请在智能助手「我的扩展」中重试。',
       }, 8000)
     }
     params.delete('extension_oauth')
@@ -473,7 +473,7 @@ export function App() {
           }`}
         >
           <Bot className="h-4 w-4" />
-          <span>AI 智能体</span>
+          <span>智能助手</span>
         </button>
         <button
           type="button"

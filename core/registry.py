@@ -338,13 +338,33 @@ class ApiRegistry:
         except Exception:
             return {}, [], []
 
-        cache_key = (stamp[0], stamp[1], stamp[2])
+        try:
+            from core.protocols.vault import UnifiedCredentialVault
+
+            vault = UnifiedCredentialVault()
+            vault_stamp: tuple = vault.service_env_version_stamp(scope)
+        except Exception:
+            vault = None
+            vault_stamp = ()
+
+        combined_stamp = (stamp, vault_stamp)
+        cache_key = (stamp[0], stamp[1], stamp[2], getattr(scope, "subject", ""))
         with self._lock:
             cached = self._openapi_cache.get(cache_key)
-            if cached is not None and cached[0] == stamp:
+            if cached is not None and cached[0] == combined_stamp:
                 return cached[1], cached[2], cached[3]
 
         rows = store.list_services(scope, include_catalog=True)
+        envs_by_service: dict[str, list[dict]] = {}
+        if vault is not None:
+            try:
+                all_vault_envs = vault.list_service_environments(scope=scope, include_secrets=False)
+                for env in all_vault_envs:
+                    env_sid = str(env.get("service_id") or "").strip().lower()
+                    if env_sid:
+                        envs_by_service.setdefault(env_sid, []).append(env)
+            except Exception:
+                envs_by_service = {}
         lookup: dict[str, BaseTimApi] = {}
         ordered: list[BaseTimApi] = []
         service_defs: list[dict] = []
@@ -363,6 +383,34 @@ class ApiRegistry:
             catalog = svc.get("catalog") or []
             if not sid:
                 continue
+            raw_vault_envs = envs_by_service.get(sid, [])
+            if raw_vault_envs:
+                env_summaries = [
+                    {
+                        "id": str(e.get("env_id") or "default"),
+                        "name": str(e.get("name") or "默认环境"),
+                        "tag": str(e.get("tag") or "PROD"),
+                        "base_url": str(e.get("endpoint") or ""),
+                        "auth_type": str(e.get("auth_scheme") or "none"),
+                        "auth_config": e.get("auth_config") if isinstance(e.get("auth_config"), dict) else {},
+                        "has_credentials": bool(e.get("has_credentials")),
+                        "is_active": bool(e.get("is_active")),
+                        "region": str(e.get("region") or ""),
+                        "provider_profile_id": str(e.get("provider_profile_id") or ""),
+                    }
+                    for e in raw_vault_envs
+                ]
+                active_env = next((e for e in env_summaries if e["is_active"]), env_summaries[0])
+                active_base_url = str(active_env["base_url"] or svc.get("base_url") or "").strip()
+                active_env_id = active_env["id"]
+                active_env_name = active_env["name"]
+                active_env_tag = active_env["tag"]
+            else:
+                env_summaries = svc.get("environments") or []
+                active_base_url = str(svc.get("base_url") or "").strip()
+                active_env_id = svc.get("active_env_id") or "default"
+                active_env_name = svc.get("active_env_name") or "默认环境"
+                active_env_tag = svc.get("active_env_tag") or "PROD"
             service_defs.append(
                 {
                     "id": sid,
@@ -376,16 +424,15 @@ class ApiRegistry:
                     "icon_name": "cloud",
                     "badge_color": "purple",
                     "api_count": len(catalog),
-                    "base_url": svc.get("base_url") or "",
+                    "base_url": active_base_url,
                     "business_group": svc.get("business_group") or "",
                     "tags": svc.get("tags") or [],
-                    "active_env_id": svc.get("active_env_id") or "default",
-                    "active_env_name": svc.get("active_env_name") or "默认环境",
-                    "active_env_tag": svc.get("active_env_tag") or "PROD",
-                    "environments": svc.get("environments") or [],
+                    "active_env_id": active_env_id,
+                    "active_env_name": active_env_name,
+                    "active_env_tag": active_env_tag,
+                    "environments": env_summaries,
                 }
             )
-            active_base_url = str(svc.get("base_url") or "").strip()
             for item in catalog:
                 if not isinstance(item, dict):
                     continue
@@ -407,7 +454,7 @@ class ApiRegistry:
                     _bind_local(f"{sid}_{inst.command}", inst)
 
         with self._lock:
-            self._openapi_cache[cache_key] = (stamp, lookup, ordered, service_defs)
+            self._openapi_cache[cache_key] = (combined_stamp, lookup, ordered, service_defs)
         return lookup, ordered, service_defs
 
     def _protocol_catalog_overlay(self) -> tuple[dict[str, BaseTimApi], list[BaseTimApi], list[dict]]:
@@ -702,9 +749,9 @@ class ApiRegistry:
                 service_defs.append(get_service_descriptor(st).to_service_dict(api_count=count))
 
         _, _, oa_services = self._openapi_overlay()
-        service_defs.extend(oa_services)
+        service_defs.extend(dict(s) for s in oa_services)
         _, _, cat_services = self._protocol_catalog_overlay()
-        service_defs.extend(cat_services)
+        service_defs.extend(dict(s) for s in cat_services)
 
         from core.protocols.registry import protocol_registry
 
