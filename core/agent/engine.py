@@ -1083,11 +1083,14 @@ class AgentEngine:
         command: dict[str, Any] | None = None,
         question_followup: dict[str, Any] | None = None,
         commit_guard: Any | None = None,
+        run_id: str | None = None,
     ):
         # The resource scope includes setup and every generator suspension point.
         # Even a CodeAgent constructor error or disconnected SSE closes files.
         commit_guard = commit_guard or (lambda: nullcontext(True))
         commit_guard_token = _active_commit_guard_var.set(commit_guard)
+        invocation = runtime_agent_invocation.get()
+        effective_run_id = run_id or (invocation[0] if invocation else None)
         pins_to_bind: dict[str, str] | None = None
         if runtime_openapi_env_pins.get() is None:
             with suppress(Exception):
@@ -1107,6 +1110,7 @@ class AgentEngine:
                     command=command,
                     question_followup=question_followup,
                     commit_guard=commit_guard,
+                    run_id=effective_run_id,
                 )
         except Exception as exc:
             logger.exception("Agent initialization failed")
@@ -1114,7 +1118,12 @@ class AgentEngine:
             with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                 if not can_commit or (stop_checker and stop_checker()):
                     return
-                self.manager.append_history(bot_id, "assistant", f"[异常] {error}")
+                self.manager.append_history(
+                    bot_id,
+                    "assistant",
+                    f"[异常] {error}",
+                    metadata={"run_id": effective_run_id} if effective_run_id else None,
+                )
             yield {"event": "error", "data": {"error": error}}
         finally:
             _active_commit_guard_var.reset(commit_guard_token)
@@ -1133,6 +1142,7 @@ class AgentEngine:
         command: dict[str, Any] | None = None,
         question_followup: dict[str, Any] | None = None,
         commit_guard: Any | None = None,
+        run_id: str | None = None,
     ):
         """
         生成器：执行 CodeAgent 并按结构流式产生事件 (Thought, Code, Output, Message)
@@ -1791,6 +1801,7 @@ class AgentEngine:
                         **({"command": command} if command else {}),
                         **({"question_followup": question_followup} if question_followup else {}),
                         **({"execution_guard": execution_guard} if execution_guard else {}),
+                        **({"run_id": run_id} if run_id else {}),
                         "code_count": len(accumulated_code_blocks),
                         "model": llm_cfg.model_name,
                         "metrics": metrics,

@@ -45,6 +45,7 @@ from .models import (
     LearnedGuideline,
     LLMConfig,
     MemoryItem,
+    ProviderProfile,
     ScriptSkillItem,
     now_iso,
 )
@@ -140,27 +141,189 @@ class BotManager:
             with suppress(OSError):
                 os.chmod(self.bot_model_keys_path, 0o600)
         self._migrate_legacy_bot_model_keys()
+        self._migrate_legacy_llm_config()
         self._ensure_default_bot()
 
     # -------------------------------------------------------------
-    # LLM 全局模型配置
+    # LLM 全局模型配置（AES-256-GCM 加密入库，自动迁移旧版 llm_config.json）
     # -------------------------------------------------------------
-    def get_llm_config(self) -> LLMConfig:
-        if os.path.exists(self.llm_config_path):
+    _LLM_CONFIG_SETTING_KEY = "agent.llm_config.v1"
+
+    @staticmethod
+    def _llm_config_scope() -> AuthScope:
+        return AuthScope(issuer="", tenant_id="", subject="llm-config")
+
+    def _load_legacy_llm_config_file(self) -> LLMConfig | None:
+        if not os.path.exists(self.llm_config_path):
+            return None
+        try:
+            with suppress(OSError):
+                os.chmod(self.llm_config_path, 0o600)
+            with open(self.llm_config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return LLMConfig(**data)
+        except Exception:
+            return None
+        return None
+
+    def _remove_legacy_llm_config_files(self) -> None:
+        with suppress(OSError):
+            if os.path.exists(self.llm_config_path):
+                os.remove(self.llm_config_path)
+        lock_path = os.path.join(
+            os.path.dirname(self.llm_config_path),
+            f".{os.path.basename(self.llm_config_path)}.lock",
+        )
+        with suppress(OSError):
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
+
+    def _save_llm_config_to_db(self, config: LLMConfig) -> None:
+        raw_provider_keys: dict[str, str] = {}
+        sanitized_profiles: dict[str, dict[str, Any]] = {}
+        for pid, profile in (config.provider_profiles or {}).items():
+            if profile.api_key:
+                raw_provider_keys[str(pid)] = str(profile.api_key)
+            sanitized_profiles[str(pid)] = {
+                "model_name": profile.model_name or "",
+                "base_url": profile.base_url or "",
+                "summary_model_name": profile.summary_model_name or "",
+                "fallback_models": list(profile.fallback_models or []),
+            }
+
+        secret_payload = {
+            "api_key": config.api_key or "",
+            "provider_api_keys": raw_provider_keys,
+        }
+        secrets_envelope: dict[str, str] = {}
+        if secret_payload["api_key"] or secret_payload["provider_api_keys"]:
+            key_id, ciphertext = self._keyring().seal_json(
+                self._llm_config_scope(),
+                visibility="tenant",
+                record_kind="llm_config",
+                record_id="global",
+                secret_dict=secret_payload,
+            )
+            secrets_envelope = {
+                "key_id": key_id,
+                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            }
+
+        public_data = config.model_dump(exclude={"api_key", "provider_profiles"})
+        payload: dict[str, Any] = {
+            "schema_version": 2,
+            **public_data,
+            "provider_profiles": sanitized_profiles,
+            "secrets": secrets_envelope,
+        }
+        self.settings_store.set(self._LLM_CONFIG_SETTING_KEY, payload)
+
+    def _load_llm_config_from_db(self) -> LLMConfig | None:
+        try:
+            setting = self.settings_store.get(self._LLM_CONFIG_SETTING_KEY)
+        except Exception:
+            return None
+        if not isinstance(setting, dict):
+            return None
+        raw = setting.get("value")
+        if not isinstance(raw, dict):
+            return None
+
+        top_api_key = ""
+        provider_api_keys: dict[str, str] = {}
+        secrets_env = raw.get("secrets")
+        if isinstance(secrets_env, dict) and secrets_env.get("key_id") and secrets_env.get("ciphertext_b64"):
             try:
-                with suppress(OSError):
-                    os.chmod(self.llm_config_path, 0o600)
-                with open(self.llm_config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    return LLMConfig(**data)
+                ciphertext = base64.b64decode(str(secrets_env["ciphertext_b64"]), validate=True)
+                unsealed = self._keyring().unseal_json(
+                    self._llm_config_scope(),
+                    visibility="tenant",
+                    record_kind="llm_config",
+                    record_id="global",
+                    key_id=str(secrets_env["key_id"]),
+                    ciphertext=ciphertext,
+                )
+                if isinstance(unsealed, dict):
+                    top_api_key = str(unsealed.get("api_key") or "")
+                    raw_keys = unsealed.get("provider_api_keys")
+                    if isinstance(raw_keys, dict):
+                        provider_api_keys = {
+                            str(k): str(v)
+                            for k, v in raw_keys.items()
+                            if isinstance(k, str) and isinstance(v, str)
+                        }
             except Exception:
-                pass
+                top_api_key = ""
+                provider_api_keys = {}
+
+        profiles_raw = raw.get("provider_profiles")
+        rehydrated_profiles: dict[str, ProviderProfile] = {}
+        if isinstance(profiles_raw, dict):
+            for pid, entry in profiles_raw.items():
+                if not isinstance(pid, str) or not isinstance(entry, dict):
+                    continue
+                rehydrated_profiles[pid] = ProviderProfile(
+                    model_name=str(entry.get("model_name") or ""),
+                    base_url=str(entry.get("base_url") or ""),
+                    api_key=provider_api_keys.get(pid, ""),
+                    summary_model_name=str(entry.get("summary_model_name") or ""),
+                    fallback_models=[
+                        str(item) for item in (entry.get("fallback_models") or []) if isinstance(item, str)
+                    ],
+                )
+
+        config_fields = {
+            k: v for k, v in raw.items()
+            if k not in {"schema_version", "secrets", "api_key", "provider_profiles"}
+        }
+        try:
+            return LLMConfig(
+                **config_fields,
+                api_key=top_api_key,
+                provider_profiles=rehydrated_profiles,
+            )
+        except Exception:
+            return None
+
+    def _migrate_legacy_llm_config(self) -> None:
+        """Auto-migrate legacy plaintext llm_config.json into encrypted app_settings once VaultKeyring is ready."""
+        if not os.path.exists(self.llm_config_path):
+            return
+        if self._load_llm_config_from_db() is not None:
+            self._remove_legacy_llm_config_files()
+            return
+        legacy = self._load_legacy_llm_config_file()
+        if legacy is None:
+            return
+        with self._lock:
+            try:
+                self._save_llm_config_to_db(legacy)
+            except EnvVaultConfigurationError:
+                return
+            except Exception:
+                return
+            self._remove_legacy_llm_config_files()
+
+    def get_llm_config(self) -> LLMConfig:
+        db_config = self._load_llm_config_from_db()
+        if db_config is not None:
+            return db_config
+        legacy = self._load_legacy_llm_config_file()
+        if legacy is not None:
+            return legacy
         return LLMConfig()
 
     def save_llm_config(self, config: LLMConfig):
         with self._lock:
-            # The API key stays in a 0600 file, but the publication itself
-            # must still serialize across independent local processes.
+            try:
+                self._save_llm_config_to_db(config)
+                self._remove_legacy_llm_config_files()
+                return
+            except EnvVaultConfigurationError:
+                if is_postgres_url(self.database_path):
+                    raise
+            # 仅在未配置主密钥的本地 SQLite 极端回退场景下保留 0600 文件
             atomic_write_json(
                 self.llm_config_path,
                 config.model_dump(),
@@ -170,18 +333,37 @@ class BotManager:
                 os.chmod(self.llm_config_path, 0o600)
 
     def get_masked_llm_config(self) -> dict[str, Any]:
-        cfg = self.get_llm_config().model_dump()
+        model = self.get_llm_config()
+        cfg = model.model_dump()
         key = cfg.get("api_key", "")
-        if key:
-            if len(key) > 8:
-                cfg["api_key_masked"] = key[:3] + "..." + key[-4:]
-            else:
-                cfg["api_key_masked"] = "***"
-        else:
-            cfg["api_key_masked"] = ""
+        cfg["api_key_masked"] = self._mask_secret_value(key)
         # The raw credential must never cross the API boundary.
         cfg["api_key"] = ""
         cfg["has_api_key"] = bool(key)
+
+        masked_profiles: dict[str, dict[str, Any]] = {}
+        for provider_id, profile in (model.provider_profiles or {}).items():
+            raw_profile_key = profile.api_key or ""
+            masked_profiles[provider_id] = {
+                "model_name": profile.model_name or "",
+                "base_url": profile.base_url or "",
+                "api_key": "",
+                "api_key_masked": self._mask_secret_value(raw_profile_key),
+                "has_api_key": bool(raw_profile_key),
+                "summary_model_name": profile.summary_model_name or "",
+                "fallback_models": list(profile.fallback_models or []),
+            }
+        # 确保当前激活厂商始终拥有一份同步档案
+        masked_profiles[model.provider] = {
+            "model_name": model.model_name or "",
+            "base_url": model.base_url or "",
+            "api_key": "",
+            "api_key_masked": self._mask_secret_value(key),
+            "has_api_key": bool(key),
+            "summary_model_name": model.summary_model_name or "",
+            "fallback_models": list(model.fallback_models or []),
+        }
+        cfg["provider_profiles"] = masked_profiles
         return cfg
 
     @staticmethod

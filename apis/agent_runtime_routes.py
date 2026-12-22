@@ -30,7 +30,7 @@ from core.agent.durable_approvals import (
     load_approval_policy,
     save_approval_policy,
 )
-from core.agent.models import LLMConfig
+from core.agent.models import LLMConfig, ProviderProfile
 from core.auth import CurrentUser, current_user, require_admin
 from core.network_settings import (
     NetworkConfigurationError,
@@ -48,6 +48,7 @@ from .agent_schemas import (
     HighRiskKeywordsPayload,
     LLMConfigPayload,
     MAX_MODEL_NAME_CHARS,
+    TestLLMConfigPayload,
 )
 
 
@@ -155,6 +156,7 @@ def update_deployment_network(
             "extension_origin_count": len(policy.extension_private_origins),
             "web_origin_count": len(policy.web_private_origins),
             "allow_proxy_fake_ip": bool(policy.allow_proxy_fake_ip),
+            "local_model_allowed_ports": policy.local_model_allowed_ports,
         },
     )
     return result
@@ -238,11 +240,27 @@ def save_llm_config(
     payload: LLMConfigPayload,
     _user=Depends(require_admin),
 ):
-    """保存大模型连接配置。"""
+    """保存大模型连接配置（支持按厂商独立保存档案，可选是否设为全局默认）。"""
     existing = agent_dependencies.bot_manager.get_llm_config()
+    profiles: dict[str, ProviderProfile] = {
+        pid: profile.model_copy(deep=True)
+        for pid, profile in (getattr(existing, "provider_profiles", None) or {}).items()
+    }
+    # 确保切换前正在生效的厂商档案被完整留存，避免切换后丢失密钥或地址
+    if existing.provider:
+        profiles[existing.provider] = ProviderProfile(
+            model_name=existing.model_name,
+            base_url=existing.base_url,
+            api_key=existing.api_key,
+            summary_model_name=getattr(existing, "summary_model_name", ""),
+            fallback_models=list(getattr(existing, "fallback_models", None) or []),
+        )
+
+    target_provider = payload.provider.strip()
+    prev_profile = profiles.get(target_provider)
     api_key = payload.api_key.strip() if payload.api_key is not None else ""
-    if not api_key and existing.api_key and payload.provider == existing.provider:
-        api_key = existing.api_key
+    if not api_key and prev_profile and prev_profile.api_key:
+        api_key = prev_profile.api_key
 
     primary_model_name = payload.model_name.strip()
     if payload.fallback_models is not None:
@@ -260,45 +278,75 @@ def save_llm_config(
             if len(cleaned_fallbacks) >= 5:
                 break
     else:
+        source_fallbacks = prev_profile.fallback_models if prev_profile else []
         cleaned_fallbacks = [
             name
-            for name in (getattr(existing, "fallback_models", None) or [])
+            for name in (source_fallbacks or [])
             if str(name or "").strip().lower() != primary_model_name.lower()
         ][:5]
 
-    new_config = LLMConfig(
-        provider=payload.provider,
+    resolved_summary_model = (
+        payload.summary_model_name.strip()
+        if payload.summary_model_name is not None
+        else (prev_profile.summary_model_name if prev_profile else "")
+    )
+
+    target_profile = ProviderProfile(
         model_name=primary_model_name,
         base_url=payload.base_url.strip(),
         api_key=api_key,
-        temperature=payload.temperature,
-        max_steps=(
+        summary_model_name=resolved_summary_model,
+        fallback_models=cleaned_fallbacks,
+    )
+    profiles[target_provider] = target_profile
+
+    shared_runtime = {
+        "temperature": payload.temperature,
+        "max_steps": (
             payload.max_steps
             if payload.max_steps is not None
             else DEFAULT_STREAM_MAX_STEPS
         ),
-        context_budget=(
+        "context_budget": (
             payload.context_budget
             if payload.context_budget is not None
             else DEFAULT_WORKING_MEMORY_CHAR_BUDGET
         ),
-        max_context_turns=(
+        "max_context_turns": (
             payload.max_context_turns
             if payload.max_context_turns is not None
             else DEFAULT_WORKING_MEMORY_TURNS
         ),
-        summary_model_name=(
-            payload.summary_model_name.strip()
-            if payload.summary_model_name is not None
-            else getattr(existing, "summary_model_name", "")
-        ),
-        fallback_models=cleaned_fallbacks,
-        topic_idle_timeout_minutes=(
+        "topic_idle_timeout_minutes": (
             payload.topic_idle_timeout_minutes
             if payload.topic_idle_timeout_minutes is not None
             else getattr(existing, "topic_idle_timeout_minutes", DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES)
         ),
-    )
+    }
+
+    if payload.activate or target_provider == existing.provider:
+        new_config = LLMConfig(
+            provider=target_provider,
+            model_name=target_profile.model_name,
+            base_url=target_profile.base_url,
+            api_key=target_profile.api_key,
+            summary_model_name=target_profile.summary_model_name,
+            fallback_models=target_profile.fallback_models,
+            provider_profiles=profiles,
+            **shared_runtime,
+        )
+    else:
+        new_config = LLMConfig(
+            provider=existing.provider,
+            model_name=existing.model_name,
+            base_url=existing.base_url,
+            api_key=existing.api_key,
+            summary_model_name=getattr(existing, "summary_model_name", ""),
+            fallback_models=list(getattr(existing, "fallback_models", None) or []),
+            provider_profiles=profiles,
+            **shared_runtime,
+        )
+
     agent_dependencies.bot_manager.save_llm_config(new_config)
     return {
         "success": True,
@@ -307,9 +355,64 @@ def save_llm_config(
 
 
 @router.post("/config/test")
-def test_llm_connection(_user=Depends(require_admin)):
-    """测试当前大模型连通性。"""
-    config = agent_dependencies.bot_manager.get_llm_config()
+def test_llm_connection(
+    payload: Optional[TestLLMConfigPayload] = None,
+    _user=Depends(require_admin),
+):
+    """测试当前默认或指定厂商档案的大模型连通性。"""
+    saved = agent_dependencies.bot_manager.get_llm_config()
+    if payload is not None and any(
+        value is not None
+        for value in (payload.provider, payload.model_name, payload.base_url, payload.api_key)
+    ):
+        target_provider = (payload.provider or saved.provider).strip()
+        profiles = getattr(saved, "provider_profiles", None) or {}
+        saved_profile = profiles.get(target_provider)
+        if saved_profile is None and target_provider == saved.provider:
+            saved_profile = ProviderProfile(
+                model_name=saved.model_name,
+                base_url=saved.base_url,
+                api_key=saved.api_key,
+                summary_model_name=getattr(saved, "summary_model_name", ""),
+                fallback_models=list(getattr(saved, "fallback_models", None) or []),
+            )
+        target_base_url = (
+            payload.base_url
+            if payload.base_url is not None
+            else (saved_profile.base_url if saved_profile else "")
+        ).strip()
+        target_model = (
+            payload.model_name
+            if payload.model_name is not None
+            else (saved_profile.model_name if saved_profile else "")
+        ).strip()
+        if not target_base_url:
+            return {"success": False, "error": "连接失败: Base URL 不能为空"}
+        if not target_model:
+            return {"success": False, "error": "连接失败: 请先填写或选择模型标识"}
+        _validate_model_base_url(target_base_url)
+        requested_key = (payload.api_key or "").strip()
+        has_user_key = bool(requested_key and "..." not in requested_key)
+        saved_base = (saved_profile.base_url if saved_profile else "").strip().rstrip("/")
+        if has_user_key:
+            target_api_key = requested_key
+        elif (
+            saved_profile
+            and saved_profile.api_key
+            and (payload.base_url is None or target_base_url.rstrip("/") == saved_base)
+        ):
+            target_api_key = saved_profile.api_key
+        else:
+            target_api_key = ""
+        config = LLMConfig(
+            provider=target_provider,
+            model_name=target_model,
+            base_url=target_base_url,
+            api_key=target_api_key,
+            temperature=saved.temperature,
+        )
+    else:
+        config = saved
     model = None
     try:
         model = agent_dependencies.agent_engine.create_model(config)
@@ -342,7 +445,9 @@ def test_llm_connection(_user=Depends(require_admin)):
 def _validate_model_base_url(base_url: str) -> str:
     """校验模型出站地址并转换为 HTTP 异常。"""
     try:
-        return model_url_guard.validate_model_base_url(base_url)
+        settings_store = getattr(agent_dependencies.bot_manager, "settings_store", None)
+        db_path = getattr(settings_store, "path", None)
+        return model_url_guard.validate_model_base_url(base_url, db_path=db_path)
     except model_url_guard.UnsafeModelUrlError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -406,6 +511,10 @@ def fetch_available_models(
     effective_provider = str(provider or "").strip().lower()
     config_base_url = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
     requested_base_url = base_url.rstrip("/")
+    saved_profile = (getattr(config, "provider_profiles", None) or {}).get(provider)
+    saved_profile_base = (
+        str(saved_profile.base_url or "").strip().rstrip("/") if saved_profile else ""
+    )
     if has_user_key:
         api_key = requested_key
     elif (
@@ -417,6 +526,17 @@ def fetch_available_models(
         )
     ):
         api_key = config.api_key
+    elif (
+        user.is_admin
+        and saved_profile is not None
+        and saved_profile.api_key
+        and (
+            not payload
+            or payload.base_url is None
+            or requested_base_url == saved_profile_base
+        )
+    ):
+        api_key = saved_profile.api_key
     else:
         api_key = ""
 

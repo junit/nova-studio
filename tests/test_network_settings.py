@@ -388,3 +388,82 @@ async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, mo
     assert str(public_address("198.18.3.29", allow_proxy_fake_ip=True)) == "198.18.3.29"
     with pytest.raises(WebAccessError):
         public_address("127.0.0.1", allow_proxy_fake_ip=True)
+
+
+def test_local_model_allowed_ports_setting_validation_and_precedence(store, tmp_path, monkeypatch):
+    # Defaults to empty string (delegate to env-based default policy).
+    assert deployment_view(store)["values"]["local_model_allowed_ports"] == ""
+    assert deployment_view(store)["sources"]["local_model_allowed_ports"] == "default"
+
+    # Canonicalizes deduplicated sorted ports and supports wildcard "*".
+    saved = save_deployment_network(
+        store,
+        PrivateOrigins(local_model_allowed_ports="8317, 3245, 8317"),
+        expected_version=0,
+        updated_by="admin",
+    )
+    assert saved["values"]["local_model_allowed_ports"] == "3245,8317"
+    assert saved["sources"]["local_model_allowed_ports"] == "database"
+
+    saved_star = save_deployment_network(
+        store,
+        PrivateOrigins(local_model_allowed_ports=" ALL "),
+        expected_version=1,
+        updated_by="admin",
+    )
+    assert saved_star["values"]["local_model_allowed_ports"] == "*"
+
+    for invalid in ("0", "70000", "abc", "*,8080", True, [True]):
+        with pytest.raises(ValidationError):
+            PrivateOrigins(local_model_allowed_ports=invalid)  # type: ignore[arg-type]
+
+    # File overrides database; environment overrides and locks file.
+    config = tmp_path / "network.toml"
+    config.write_text('[network]\nlocal_model_allowed_ports = "11434, 8080"\n')
+    monkeypatch.setenv("NOVA_STUDIO_NETWORK_CONFIG", str(config))
+    assert deployment_view(store)["values"]["local_model_allowed_ports"] == "8080,11434"
+    assert deployment_view(store)["sources"]["local_model_allowed_ports"] == "file"
+
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "3245")
+    assert deployment_view(store)["values"]["local_model_allowed_ports"] == "3245"
+    assert deployment_view(store)["sources"]["local_model_allowed_ports"] == "environment"
+    with pytest.raises(NetworkSettingsConflict):
+        save_deployment_network(
+            store,
+            PrivateOrigins(local_model_allowed_ports="8080"),
+            expected_version=2,
+            updated_by="admin",
+        )
+
+
+def test_legacy_deployment_issuer_migrates_seamlessly(store):
+    store.set(
+        "network.deployment.v1",
+        {
+            "extension_private_origins": ["https://legacy.example"],
+            "web_private_origins": [],
+            "allow_proxy_fake_ip": True,
+        },
+        issuer="tc-studio:deployment",
+        tenant_id="network",
+        updated_by="legacy-admin",
+        expected_version=0,
+    )
+    view = deployment_view(store)
+    assert view["values"]["extension_private_origins"] == ["https://legacy.example"]
+    assert view["values"]["allow_proxy_fake_ip"] is True
+    assert view["version"] == 1
+
+    saved = save_deployment_network(
+        store,
+        PrivateOrigins(
+            extension_private_origins=["https://legacy.example"],
+            web_private_origins=[],
+            allow_proxy_fake_ip=True,
+            local_model_allowed_ports="3245",
+        ),
+        expected_version=view["version"],
+        updated_by="admin",
+    )
+    assert saved["version"] == 2
+    assert saved["values"]["local_model_allowed_ports"] == "3245"

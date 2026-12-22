@@ -1586,6 +1586,7 @@ class AgentRunManager:
                 question_requester=run.request_question,
                 execution_controller=run.set_execution_terminator,
                 commit_guard=run.commit_guard,
+                run_id=run.run_id,
             )
             for event_obj in stream_gen:
                 if run.is_stopped:
@@ -1656,6 +1657,7 @@ class AgentRunManager:
                 question_requester=run.request_question,
                 execution_controller=run.set_execution_terminator,
                 commit_guard=run.commit_guard,
+                run_id=run.run_id,
                 **({"command": run.command} if run.command else {}),
                 **({"question_followup": run.question_followup} if run.question_followup else {}),
             )

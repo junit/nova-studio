@@ -38,6 +38,7 @@ from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
 from .sandbox_policy import (
     create_local_evaluator,
     harden_static_tools,
+    patch_local_python_executor,
     scrub_worker_environment,
     split_shadowable_tools,
 )
@@ -115,88 +116,8 @@ def _install_worker_print_container() -> None:
 
 
 def _install_local_executor_safety_limits() -> None:
-    """Patch smolagents' cooperative evaluator without claiming hard isolation."""
-    if not getattr(local_python_executor, "_tim_timeout_patched", False):
-
-        def nonblocking_timeout(timeout_seconds: int):
-            def decorator(func):
-                @wraps(func)
-                def wrapper(*args, **kwargs):
-                    executor = ThreadPoolExecutor(max_workers=1)
-                    future: Future = executor.submit(func, *args, **kwargs)
-                    try:
-                        return future.result(timeout=timeout_seconds)
-                    except FuturesTimeoutError as exc:
-                        future.cancel()
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        raise local_python_executor.ExecutionTimeoutError(
-                            "Code execution exceeded the maximum execution time "
-                            f"of {timeout_seconds} seconds"
-                        ) from exc
-                    except BaseException:
-                        executor.shutdown(wait=True, cancel_futures=True)
-                        raise
-                    else:
-                        executor.shutdown(wait=True, cancel_futures=True)
-
-                return wrapper
-
-            return decorator
-
-        local_python_executor.timeout = nonblocking_timeout
-        local_python_executor._tim_timeout_patched = True
-
-    if not getattr(local_python_executor, "_tim_for_loop_patched", False):
-
-        def bounded_evaluate_for(
-            for_loop,
-            state,
-            static_tools,
-            custom_tools,
-            authorized_imports,
-        ):
-            result = None
-            iterator = local_python_executor.evaluate_ast(
-                for_loop.iter,
-                state,
-                static_tools,
-                custom_tools,
-                authorized_imports,
-            )
-            for iteration, counter in enumerate(iterator, start=1):
-                if iteration > MAX_SANDBOX_FOR_ITERATIONS:
-                    raise local_python_executor.InterpreterError(
-                        "Maximum number of "
-                        f"{MAX_SANDBOX_FOR_ITERATIONS} for-loop iterations exceeded"
-                    )
-                local_python_executor.set_value(
-                    for_loop.target,
-                    counter,
-                    state,
-                    static_tools,
-                    custom_tools,
-                    authorized_imports,
-                )
-                for node in for_loop.body:
-                    try:
-                        line_result = local_python_executor.evaluate_ast(
-                            node,
-                            state,
-                            static_tools,
-                            custom_tools,
-                            authorized_imports,
-                        )
-                        if line_result is not None:
-                            result = line_result
-                    except local_python_executor.BreakException:
-                        return result
-                    except local_python_executor.ContinueException:
-                        break
-            return result
-
-        local_python_executor.evaluate_for = bounded_evaluate_for
-        local_python_executor._tim_for_loop_patched = True
-
+    """Delegate all smolagents LocalPythonExecutor patches to sandbox_policy."""
+    patch_local_python_executor()
     if hasattr(local_python_executor, "MAX_WHILE_ITERATIONS"):
         local_python_executor.MAX_WHILE_ITERATIONS = min(
             local_python_executor.MAX_WHILE_ITERATIONS,

@@ -7,7 +7,9 @@ apis/agent.py 的 API 层校验与 core 层（engine / bot_manager）的实际�
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx2
@@ -16,7 +18,16 @@ from core.agent.providers import OFFICIAL_MODEL_HOSTS, TRUSTED_OFFICIAL_HOSTS
 from core.namespace import get_env
 from core.network_rules import is_blocked_public_ip
 
-LOCAL_MODEL_ALLOWED_PORTS = {11434, 8080}
+# 环回地址上默认禁止作为本地模型端口访问的高危基础设施端口
+BLOCKED_LOCAL_INFRA_PORTS: frozenset[int] = frozenset(
+    {22, 25, 53, 2375, 2376, 3306, 5432, 5672, 6379, 9200, 11211, 27017}
+)
+# 生产或开启鉴权模式下的默认常用本地模型/网关端口
+PRODUCTION_LOCAL_MODEL_DEFAULT_PORTS: frozenset[int] = frozenset(
+    {11434, 8080, 1234, 3000, 4000, 8000, 8317, 30000}
+)
+# 向后兼容别名
+LOCAL_MODEL_ALLOWED_PORTS = PRODUCTION_LOCAL_MODEL_DEFAULT_PORTS
 LOCAL_MODEL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 PRIVATE_MODEL_HOSTS_ENV = "ALLOW_PRIVATE_MODEL_HOSTS"
 
@@ -114,23 +125,83 @@ def _is_trusted_official_model_host(host: str, addresses: set[ipaddress._BaseAdd
     return True
 
 
-def _local_model_allowed_ports() -> set[int]:
-    """读取显式配置的本地模型端口白名单，默认不放宽。"""
-    raw_ports = get_env("LOCAL_MODEL_ALLOWED_PORTS", default="") or ""
-    if not raw_ports.strip():
-        return set(LOCAL_MODEL_ALLOWED_PORTS)
-    ports: set[int] = set()
-    for raw_port in raw_ports.split(","):
+def _is_local_dev_unauthenticated_mode() -> bool:
+    """判断当前是否处于本地开发免鉴权模式。"""
+    app_env = (get_env("APP_ENV", default="development") or "development").strip().lower()
+    auth_enabled = (get_env("AUTH_ENABLED", default="false") or "false").strip().lower()
+    return app_env in {"development", "dev", "local", "test"} and auth_enabled not in {"1", "true", "yes", "on"}
+
+
+def _is_local_model_port_allowed(port: int, *, db_path: str | None = None) -> tuple[bool, str]:
+    """分层校验本地模型端口：env > network.toml > SQLite > 环境默认策略。"""
+    from core.network_settings import (
+        NetworkConfigurationError,
+        configured_local_model_allowed_ports,
+        normalize_local_model_allowed_ports,
+    )
+
+    spec = ""
+    if "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS" in os.environ:
+        raw_env = os.environ["NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS"].strip()
         try:
-            port = int(raw_port.strip())
-        except ValueError:
-            continue
-        if 1 <= port <= 65535:
-            ports.add(port)
-    return ports or set(LOCAL_MODEL_ALLOWED_PORTS)
+            spec = normalize_local_model_allowed_ports(raw_env)
+        except ValueError as exc:
+            raise UnsafeModelUrlError(
+                "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置无效，仅支持 1~65535 逗号分隔端口或 *"
+            ) from exc
+    else:
+        try:
+            spec = configured_local_model_allowed_ports(db_path)
+        except NetworkConfigurationError as exc:
+            raise UnsafeModelUrlError(str(exc)) from exc
+        except Exception:
+            spec = ""
+
+    if spec:
+        if spec.lower() in {"*", "all"}:
+            if 1024 <= port <= 65535 and port not in BLOCKED_LOCAL_INFRA_PORTS:
+                return True, ""
+            return (
+                False,
+                f"本地模型端口 {port} 不在允许列表（* 模式仍默认拦截系统保留端口与高危本地基础设施端口）；"
+                "如需显式放行，请在「系统配置 → 网络代理」或通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置具体端口",
+            )
+        try:
+            normalized = normalize_local_model_allowed_ports(spec)
+        except ValueError as exc:
+            raise UnsafeModelUrlError(
+                "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置无效，仅支持 1~65535 逗号分隔端口或 *"
+            ) from exc
+        explicit_ports = {int(item) for item in normalized.split(",") if item}
+        if port in explicit_ports:
+            return True, ""
+        allowed_text = ", ".join(str(item) for item in sorted(explicit_ports))
+        return (
+            False,
+            f"本地模型端口 {port} 不在允许列表，仅支持：{allowed_text}；"
+            "可在「系统配置 → 网络代理」或通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置",
+        )
+
+    if _is_local_dev_unauthenticated_mode():
+        if 1024 <= port <= 65535 and port not in BLOCKED_LOCAL_INFRA_PORTS:
+            return True, ""
+        return (
+            False,
+            f"本地模型端口 {port} 不在允许列表（默认拦截系统保留端口与高危本地基础设施端口）；"
+            "如需显式放行，请在「系统配置 → 网络代理」或通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置",
+        )
+
+    if port in PRODUCTION_LOCAL_MODEL_DEFAULT_PORTS:
+        return True, ""
+    allowed_text = ", ".join(str(item) for item in sorted(PRODUCTION_LOCAL_MODEL_DEFAULT_PORTS))
+    return (
+        False,
+        f"本地模型端口 {port} 不在允许列表，生产环境默认仅支持：{allowed_text}；"
+        "可在「系统配置 → 网络代理」或通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置",
+    )
 
 
-def resolve_safe_model_target(base_url: str) -> tuple[str, str, int, str]:
+def resolve_safe_model_target(base_url: str, *, db_path: str | None = None) -> tuple[str, str, int, str]:
     """Validate a model URL and return (normalized_url, host, port, pinned_ip)."""
     try:
         parsed = urlparse(base_url)
@@ -146,12 +217,9 @@ def resolve_safe_model_target(base_url: str) -> tuple[str, str, int, str]:
     host = host.lower().rstrip(".")
     if host in LOCAL_MODEL_HOSTS:
         effective_port = 11434 if port is None else port
-        allowed = _local_model_allowed_ports()
-        if effective_port not in allowed:
-            allowed_ports = ", ".join(str(item) for item in sorted(allowed))
-            raise UnsafeModelUrlError(
-                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置"
-            )
+        allowed, reason = _is_local_model_port_allowed(effective_port, db_path=db_path)
+        if not allowed:
+            raise UnsafeModelUrlError(reason)
         normalized = base_url.rstrip("/")
         if port is None:
             netloc = parsed.hostname
@@ -197,9 +265,9 @@ def resolve_safe_model_target(base_url: str) -> tuple[str, str, int, str]:
     return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
 
-def validate_model_base_url(base_url: str) -> str:
-    """允许公网模型端点与 Ollama 本地白名单端口，拒绝 SSRF 目标。"""
-    normalized, _host, _port, _pinned_ip = resolve_safe_model_target(base_url)
+def validate_model_base_url(base_url: str, *, db_path: str | None = None) -> str:
+    """允许公网模型端点与分层策略放行的本地端口，拒绝 SSRF 目标。"""
+    normalized, _host, _port, _pinned_ip = resolve_safe_model_target(base_url, db_path=db_path)
     return normalized
 
 

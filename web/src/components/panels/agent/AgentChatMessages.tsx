@@ -1,6 +1,7 @@
 import React, { useMemo, type ReactNode } from 'react'
-import { Archive, Check, Copy, Download, Edit3, Eye, FolderArchive, Loader2, RotateCcw, Sparkles } from 'lucide-react'
+import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FolderArchive, Loader2, RotateCcw, Sparkles } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
+import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { DEFAULT_MODEL_NAME } from '@/lib/defaults'
 import { MarkdownView } from '@/components/common/MarkdownView'
@@ -440,10 +441,27 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             )}
           </div>
 
-          {/* ChatGPT 风格底部操作栏：默认隐藏，鼠标移动到消息或键盘聚焦时才显示，避免UI复杂 */}
-          {!msg.isStreaming && msg.content && (
-            <div className="flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-150">
+          {/* ChatGPT 风格底部操作栏：默认隐藏，鼠标移动到消息或键盘聚焦时才显示；出错消息常显以便一键复制定位 */}
+          {!msg.isStreaming && (msg.content || msg.streamStatus === 'error' || (msg.codeBlocks?.length ?? 0) > 0) && (() => {
+            const activeBotName = bots.find((b) => b.id === activeBotId)?.name
+            const diagRunId =
+              (typeof msg.metadata?.run_id === 'string' && msg.metadata.run_id) ||
+              (isLastAssistantMessage && activeRun?.bot_id === activeBotId ? activeRun.run_id : undefined)
+            const diagText = formatMessageDiagnostics({
+              botId: activeBotId,
+              botName: activeBotName,
+              messageId: msg.id,
+              persistedMessageId: msg.metadata?.persisted_message_id,
+              runId: diagRunId,
+              model: msg.metadata?.metrics?.model || modelName,
+              timestamp: msg.timestamp,
+              streamStatus: msg.streamStatus,
+            })
+            const isErrorTurn = msg.streamStatus === 'error'
+            return (
+            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${isErrorTurn ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
               <div className="flex items-center gap-1">
+                {msg.content && (
                 <button
                   type="button"
                   onClick={() => copyToClipboard(msg.content, `${msg.id}-answer`)}
@@ -457,6 +475,30 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                     </span>
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard(diagText, `${msg.id}-diag`)}
+                  className={`flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors cursor-pointer ${
+                    isErrorTurn
+                      ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                  }`}
+                  title={`复制排障定位信息：${diagText}`}
+                >
+                  {copiedCodeId === `${msg.id}-diag` ? (
+                    <span className="flex items-center gap-1 text-emerald-600 font-medium text-[10px]">
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span>已复制定位</span>
+                    </span>
+                  ) : (
+                    <>
+                      <Bug className="h-3.5 w-3.5" />
+                      {isErrorTurn && <span className="text-[10px] font-medium">复制排障定位</span>}
+                    </>
                   )}
                 </button>
 
@@ -531,7 +573,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 )}
               </div>
             </div>
-          )}
+            )
+          })()}
         </div>
       )}
     </div>

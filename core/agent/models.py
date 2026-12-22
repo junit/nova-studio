@@ -125,6 +125,21 @@ class BotConfig(BaseModel):
     updated_at: str = Field(default_factory=now_iso)
 
 
+class ProviderProfile(BaseModel):
+    """单个模型厂商独立保存的连接档案。"""
+
+    model_name: str = Field(default="", description="模型名称")
+    base_url: str = Field(default="", description="OpenAI 兼容 Base URL")
+    api_key: str = Field(default="", description="API 秘钥（对外脱敏展示）")
+    summary_model_name: str = Field(
+        default="", description="可选：用于后台语义压缩的轻量模型标识，留空则复用主模型"
+    )
+    fallback_models: list[str] = Field(
+        default_factory=list,
+        description="可选：同提供商/网关下的备选降级模型列表",
+    )
+
+
 class LLMConfig(BaseModel):
     """大模型提供商连接配置"""
 
@@ -169,4 +184,8 @@ class LLMConfig(BaseModel):
         ge=0,
         le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES,
         description="话题静默自动切段超时（分钟），0 表示关闭",
+    )
+    provider_profiles: dict[str, ProviderProfile] = Field(
+        default_factory=dict,
+        description="按厂商保存的独立连接档案",
     )

@@ -5,11 +5,17 @@ export type WebsiteMode = 'disabled' | 'allowlist' | 'all_public'
 export type WebsiteRules = { mode: WebsiteMode; allowed_domains: string[]; denied_domains: string[] }
 export type DeploymentNetwork = {
   version: number
-  values: { extension_private_origins: string[]; web_private_origins: string[]; allow_proxy_fake_ip?: boolean }
+  values: {
+    extension_private_origins: string[]
+    web_private_origins: string[]
+    allow_proxy_fake_ip?: boolean
+    local_model_allowed_ports?: string
+  }
   sources: {
     extension_private_origins: 'environment' | 'file' | 'database' | 'default'
     web_private_origins: 'environment' | 'file' | 'database' | 'default'
     allow_proxy_fake_ip?: 'environment' | 'file' | 'database' | 'default'
+    local_model_allowed_ports?: 'environment' | 'file' | 'database' | 'default'
   }
   proxy: string
 }
@@ -57,6 +63,7 @@ export type CapabilityDraft = {
   extensionOriginText: string
   webOriginText: string
   allowProxyFakeIp: boolean
+  localModelAllowedPorts: string
 }
 
 export const defaultWebPolicy: WebReadPolicy = {
@@ -86,6 +93,7 @@ export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
     extensionOriginText: catalog.deployment_network?.values.extension_private_origins.join('\n') || '',
     webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
     allowProxyFakeIp: Boolean(catalog.deployment_network?.values.allow_proxy_fake_ip),
+    localModelAllowedPorts: catalog.deployment_network?.values.local_model_allowed_ports || '',
   }
 }
 
@@ -121,12 +129,45 @@ export function draftExtensionPolicy(draft: CapabilityDraft): WebsiteRules {
   return { ...draft.extensionPolicy, mode: draft.extensionPolicy.mode !== 'disabled' && allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.extensionPolicy.mode,
     allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed, denied_domains: lines(draft.extensionDeniedText) }
 }
+export function parseLocalModelAllowedPorts(text: string): string {
+  const errMsg = '本地模型端口白名单仅支持 1~65535 的逗号分隔端口，或填 * 放行全部非特权端口'
+  const raw = text.trim()
+  if (!raw) return ''
+  const tokens = raw.split(/[\s,]+/).filter(Boolean)
+  if (!tokens.length) return ''
+  if (tokens.length === 1 && ['*', 'all'].includes(tokens[0].toLowerCase())) return '*'
+  const ports = new Set<number>()
+  for (const token of tokens) {
+    if (['*', 'all'].includes(token.toLowerCase()) || !/^\d+$/.test(token)) {
+      throw new SettingsValidationError(errMsg, 'web', 'local-model-ports')
+    }
+    const port = Number(token)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new SettingsValidationError(errMsg, 'web', 'local-model-ports')
+    }
+    ports.add(port)
+    if (ports.size > 64) {
+      throw new SettingsValidationError(errMsg, 'web', 'local-model-ports')
+    }
+  }
+  return [...ports].sort((a, b) => a - b).join(',')
+}
+
 export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
   const saved = catalog.deployment_network
-  return !!saved && (
+  if (!saved) return false
+  const savedPorts = (saved.values.local_model_allowed_ports || '').trim()
+  let portsChanged = false
+  try {
+    portsChanged = parseLocalModelAllowedPorts(draft.localModelAllowedPorts) !== savedPorts
+  } catch {
+    portsChanged = draft.localModelAllowedPorts.trim() !== savedPorts
+  }
+  return (
     JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
     JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins) ||
-    draft.allowProxyFakeIp !== Boolean(saved.values.allow_proxy_fake_ip)
+    draft.allowProxyFakeIp !== Boolean(saved.values.allow_proxy_fake_ip) ||
+    portsChanged
   )
 }
 
@@ -159,6 +200,52 @@ export function modelValues(config: LLMConfigData) {
 
 export function modelChanged(config: LLMConfigData, saved: LLMConfigData, key: string): boolean {
   return !!key.trim() || JSON.stringify(modelValues(config)) !== JSON.stringify(modelValues(saved))
+}
+
+export function providerProfileChanged(
+  config: LLMConfigData,
+  saved: LLMConfigData,
+  key: string,
+  fallbackDefaults?: { model_name: string; base_url: string },
+): boolean {
+  if (key.trim()) return true
+  const runtimeChanged =
+    config.temperature !== saved.temperature ||
+    (config.max_steps ?? 30) !== (saved.max_steps ?? 30) ||
+    (config.context_budget ?? 32000) !== (saved.context_budget ?? 32000) ||
+    (config.max_context_turns ?? 25) !== (saved.max_context_turns ?? 25) ||
+    (config.topic_idle_timeout_minutes ?? 240) !== (saved.topic_idle_timeout_minutes ?? 240)
+  if (runtimeChanged) return true
+
+  const savedProfile =
+    saved.provider_profiles?.[config.provider] ||
+    (config.provider === saved.provider
+      ? {
+          model_name: saved.model_name,
+          base_url: saved.base_url,
+          summary_model_name: saved.summary_model_name ?? '',
+          fallback_models: saved.fallback_models ?? [],
+        }
+      : {
+          model_name: fallbackDefaults?.model_name ?? '',
+          base_url: fallbackDefaults?.base_url ?? '',
+          summary_model_name: '',
+          fallback_models: [],
+        })
+
+  const currentFields = {
+    model_name: config.model_name.trim(),
+    base_url: config.base_url.trim(),
+    summary_model_name: (config.summary_model_name ?? '').trim(),
+    fallback_models: normalizeFallbackModels(config.fallback_models),
+  }
+  const savedFields = {
+    model_name: (savedProfile.model_name ?? '').trim(),
+    base_url: (savedProfile.base_url ?? '').trim(),
+    summary_model_name: (savedProfile.summary_model_name ?? '').trim(),
+    fallback_models: normalizeFallbackModels(savedProfile.fallback_models),
+  }
+  return JSON.stringify(currentFields) !== JSON.stringify(savedFields)
 }
 
 export function policyChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
@@ -263,6 +350,24 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
     ) {
       throw new SettingsValidationError('此字段由部署配置锁定，请修改对应环境变量或配置文件', 'web', 'deployment-fake-ip')
     }
+    const savedPorts = (draft.deploymentPolicy.values.local_model_allowed_ports || '').trim()
+    if (['environment', 'file'].includes(draft.deploymentPolicy.sources.local_model_allowed_ports || '')) {
+      let matches = false
+      try {
+        matches = parseLocalModelAllowedPorts(draft.localModelAllowedPorts) === savedPorts
+      } catch {
+        matches = draft.localModelAllowedPorts.trim() === savedPorts
+      }
+      if (!matches) {
+        throw new SettingsValidationError(
+          '本地模型端口白名单已由部署环境或配置文件锁定，不能在页面覆盖',
+          'web',
+          'local-model-ports',
+        )
+      }
+    } else {
+      parseLocalModelAllowedPorts(draft.localModelAllowedPorts)
+    }
     for (const [text, key, field] of [[draft.extensionOriginText, 'extension_private_origins', 'extension-origins'],
       [draft.webOriginText, 'web_private_origins', 'web-origins']] as const) {
       const values = lines(text)
@@ -338,6 +443,8 @@ export type SaveSettingsOptions = {
   onModelSaved: (model: LLMConfigData) => void
   onDeploymentSaved?: (network: DeploymentNetwork) => void
   fetcher?: typeof fetch
+  activate?: boolean
+  forceModelWrite?: boolean
 }
 
 export class SettingsSaveError extends Error {
@@ -381,7 +488,8 @@ export async function saveSettings(options: SaveSettingsOptions) {
         body: JSON.stringify({ expected_version: draft.deploymentPolicy.version,
           extension_private_origins: lines(draft.extensionOriginText),
           web_private_origins: lines(draft.webOriginText),
-          allow_proxy_fake_ip: draft.allowProxyFakeIp }),
+          allow_proxy_fake_ip: draft.allowProxyFakeIp,
+          local_model_allowed_ports: parseLocalModelAllowedPorts(draft.localModelAllowedPorts) }),
       }, fetcher)
       if (signal.aborted) return
       onDeploymentSaved?.(next)
@@ -389,10 +497,14 @@ export async function saveSettings(options: SaveSettingsOptions) {
       completed.push('部署网络例外')
     }
     page = 'model'
-    if (modelChanged(model, savedModel, apiKey)) {
+    if (options.forceModelWrite || modelChanged(model, savedModel, apiKey)) {
       const next = await settingsRequest<{ success: boolean; config: LLMConfigData }>('/api/agent/config', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-        body: JSON.stringify({ ...modelValues(model), api_key: apiKey.trim() || undefined }),
+        body: JSON.stringify({
+          ...modelValues(model),
+          api_key: apiKey.trim() || undefined,
+          ...(options.activate === false ? { activate: false } : {}),
+        }),
       }, fetcher)
       if (signal.aborted) return
       if (!next.success || !next.config) throw new Error('服务端未确认保存结果')

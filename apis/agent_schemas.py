@@ -126,6 +126,17 @@ class LLMConfigPayload(BaseModel):
     topic_idle_timeout_minutes: Optional[int] = Field(
         default=None, ge=0, le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES, description="话题静默自动切段超时（分钟）"
     )
+    activate: bool = Field(
+        default=True,
+        description="是否设为全局默认厂商；False 时仅保存该厂商档案而不切换当前默认",
+    )
+
+
+class TestLLMConfigPayload(BaseModel):
+    provider: Optional[str] = Field(default=None, max_length=MAX_PROVIDER_NAME_CHARS, description="待测试的模型提供商")
+    model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS, description="待测试的模型名称")
+    base_url: Optional[str] = Field(default=None, max_length=MAX_MODEL_URL_CHARS, description="待测试的 Base URL")
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS, description="待测试的 API Key")
 
 
 class FetchModelsPayload(BaseModel):

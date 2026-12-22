@@ -224,7 +224,7 @@ export function AgentSettingsDialog({ onClose, onModelSaved, returnFocusTo }: Pr
                 </fieldset>
                 <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
                   <div data-model-test-row className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                    <Button type="button" variant="outline" title="向服务器已保存的模型连接发送 Ping 请求" onClick={testConnection} disabled={testing || saving || modelDirty}>{testing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{testing ? '测试中……' : '测试已保存连接'}</Button>
+                    <Button type="button" variant="outline" title="向服务器已保存的模型连接发送 Ping 请求" onClick={() => void testConnection()} disabled={testing || saving || modelDirty}>{testing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{testing ? '测试中……' : '测试已保存连接'}</Button>
                     {testResult && <p data-model-test-result role={testResult.ok ? 'status' : 'alert'} className={`min-w-0 max-w-full text-sm break-words ${testResult.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>{testResult.message}</p>}
                   </div>
                   {modelDirty && <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">先保存模型修改，再测试实际生效的连接。</p>}

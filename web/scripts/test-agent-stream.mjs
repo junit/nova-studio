@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import * as defaults from '../src/lib/defaults.ts'
 import * as questions from '../src/lib/agent-questions.ts'
+import * as diagnostics from '../src/lib/agent-diagnostics.ts'
 import * as commands from '../src/lib/slash-commands.ts'
 import * as sse from '../src/lib/sse.ts'
 import { compileComponent } from './test-mcp-observation.mjs'
@@ -65,7 +66,7 @@ async function mount(t, history = [original], network = {}) {
     ['framer-motion', { motion: viewModule, AnimatePresence: 'AnimatePresence' }],
     ['@/stores/apiStore', { CLOUD_SERVICES: [], DEFAULT_CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
-    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
+    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
     ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
     ['@/lib/clipboard', { copyText: async () => true }],
     ['@/components/common/LazyBoundary', { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'LazyComponent' }],

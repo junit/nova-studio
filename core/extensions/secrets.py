@@ -66,9 +66,19 @@ class SecretVault:
         self.key_id = hashlib.sha256(key).hexdigest()[:16]
         self._keys = {hashlib.sha256(item).hexdigest()[:16]: item for item in keys}
 
-    @staticmethod
-    def associated(scope: AuthScope, asset_id: str, field: str) -> bytes:
-        return encode(["nova-studio-extension-v1", *scope_values(scope), asset_id, field]).encode("utf-8")
+    _CURRENT_AAD_PREFIX = "nova-studio-extension-v1"
+    _LEGACY_AAD_PREFIXES = ("tc-studio-extension-v1",)
+
+    @classmethod
+    def associated(
+        cls,
+        scope: AuthScope,
+        asset_id: str,
+        field: str,
+        *,
+        aad_prefix: str = _CURRENT_AAD_PREFIX,
+    ) -> bytes:
+        return encode([aad_prefix, *scope_values(scope), asset_id, field]).encode("utf-8")
 
     def seal(self, scope: AuthScope, asset_id: str, field: str, plaintext: str) -> tuple[str, bytes]:
         data = plaintext.encode("utf-8")
@@ -82,11 +92,19 @@ class SecretVault:
         key = self._keys.get(key_id)
         if key is None:
             raise SecretConfigurationError("缺少解密所需的历史主密钥")
-        try:
-            data = bytes(ciphertext)
-            return AESGCM(key).decrypt(data[:12], data[12:], self.associated(scope, asset_id, field)).decode("utf-8")
-        except (InvalidTag, ValueError, UnicodeError) as exc:
-            raise SecretConfigurationError("扩展密钥完整性检查失败") from exc
+        data = bytes(ciphertext)
+        aesgcm = AESGCM(key)
+        last_exc: Exception | None = None
+        for prefix in (self._CURRENT_AAD_PREFIX, *self._LEGACY_AAD_PREFIXES):
+            try:
+                return aesgcm.decrypt(
+                    data[:12],
+                    data[12:],
+                    self.associated(scope, asset_id, field, aad_prefix=prefix),
+                ).decode("utf-8")
+            except (InvalidTag, ValueError, UnicodeError) as exc:
+                last_exc = exc
+        raise SecretConfigurationError("扩展密钥完整性检查失败") from last_exc
 
     def put(
         self, scope: AuthScope, asset_id: str, values: dict[str, str | None], *,

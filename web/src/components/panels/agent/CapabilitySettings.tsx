@@ -164,6 +164,41 @@ export function CapabilitySettings({
                 </div>
               )
             })()}
+            {(() => {
+              const portsSource = draft.deploymentPolicy!.sources.local_model_allowed_ports || 'default'
+              const portsLocked = portsSource === 'environment' || portsSource === 'file'
+              return (
+                <div>
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <label htmlFor="local-model-ports" className="text-sm font-medium">
+                      本地模型端口白名单
+                    </label>
+                    {portsLocked && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                        {portsSource === 'environment' ? '环境变量锁定' : '配置文件锁定'}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="local-model-ports"
+                    type="text"
+                    value={draft.localModelAllowedPorts}
+                    readOnly={portsLocked}
+                    disabled={portsLocked || disabled}
+                    aria-invalid={errorField === 'local-model-ports'}
+                    spellCheck={false}
+                    onChange={(event) => onChange({ ...draft, localModelAllowedPorts: event.target.value })}
+                    placeholder="例如 3245, 8317, 11434 或填 * 放行全部非特权端口（留空使用环境默认策略）"
+                    className={`${inputClass} font-mono ${portsLocked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
+                  />
+                  <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
+                    {portsLocked
+                      ? `由${portsSource === 'environment' ? '环境变量 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS ' : '部署配置文件'}锁定，在对应来源修改。`
+                      : '本地开发免鉴权模式默认放行所有非特权端口（自动拦截 22/3306/5432/6379 等高危基础设施端口）；生产或开启鉴权后默认仅放行常用模型与网关端口（11434, 8080, 1234, 3000, 4000, 8000, 8317, 30000），可在此随时追加端口且无需重启。'}
+                  </p>
+                </div>
+              )
+            })()}
             {([
               ['extension_private_origins', 'extension-origins', 'OpenAPI、技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
               ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText'],

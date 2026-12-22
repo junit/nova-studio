@@ -292,3 +292,145 @@ def test_casual_bot_profile_lightweight_scope_and_routes(tmp_path):
 
     deleted = client.delete(f"/api/agent/bots/{created_bot['id']}")
     assert deleted.status_code == 200
+
+
+def test_sandbox_supports_dict_and_sequence_unpacking_with_limits():
+    import pytest
+    from smolagents.local_python_executor import InterpreterError
+
+    from core.agent.sandbox_policy import create_local_evaluator
+
+    evaluator = create_local_evaluator(["json"])
+    evaluator.send_tools({"range": range})
+
+    # Exact failing pattern from production trace: dict unpacking inside a for-loop.
+    code_out = evaluator(
+        """
+streams = [
+    {"AppName": "GLH_BACKEND", "StreamName": "P_LCC_2999"},
+    {"AppName": "LIVE", "StreamName": "S_2", "DomainName": "override.example"},
+]
+result = []
+for s in streams:
+    result.append({"DomainName": "push-live.example", **s})
+merged = {**{"a": 1, "b": 2}, "b": 20, **{"c": 3}}
+seq_list = [0, *[1, 2], 3]
+seq_tuple = (0, *(1, 2), 3)
+seq_set = {1, *{2, 3}}
+(result, merged, seq_list, seq_tuple, seq_set)
+"""
+    )
+    res_list, merged, seq_list, seq_tuple, seq_set = code_out.output
+    assert res_list == [
+        {"DomainName": "push-live.example", "AppName": "GLH_BACKEND", "StreamName": "P_LCC_2999"},
+        {"DomainName": "override.example", "AppName": "LIVE", "StreamName": "S_2"},
+    ]
+    assert merged == {"a": 1, "b": 20, "c": 3}
+    assert seq_list == [0, 1, 2, 3]
+    assert seq_tuple == (0, 1, 2, 3)
+    assert seq_set == {1, 2, 3}
+
+    # Non-mapping dict unpack raises TypeError / InterpreterError.
+    with pytest.raises((TypeError, InterpreterError)):
+        evaluator("{**123}")
+
+    # Safety cap prevents memory blowup on huge starred unpacks.
+    with pytest.raises(InterpreterError, match="超出沙箱限制"):
+        evaluator("[*range(200000)]")
+
+    # Introspection blocking still applies inside unpacked expressions.
+    with pytest.raises(InterpreterError, match="安全拦截"):
+        evaluator("{'a': (lambda x: x.f_globals)}")
+
+
+def test_sandbox_smolagents_semantic_fixes():
+    import pytest
+    from smolagents.local_python_executor import InterpreterError
+
+    from core.agent.sandbox_policy import create_local_evaluator
+
+    evaluator = create_local_evaluator(["json"])
+    evaluator.send_tools({"len": len, "sum": sum, "any": any, "print": print, "ValueError": ValueError})
+
+    # 1. Strict evaluate_name: never silently substitute a similar variable.
+    evaluator("env_dev = 'dev-secret'")
+    with pytest.raises(InterpreterError, match=r"not defined.*env_dev"):
+        evaluator("env_prod")
+
+    # 2. Walrus operator := (including inside comprehension filter); cannot overwrite static tool.
+    walrus = evaluator(
+        """
+if (n := len([1, 2, 3])) > 2:
+    ans = n
+items = [y for x in [{'k': 1}, {}, {'k': 2}] if (y := x.get('k'))]
+(ans, items)
+"""
+    )
+    assert walrus.output == (3, [1, 2])
+    with pytest.raises(InterpreterError, match="Cannot assign to name 'len'"):
+        evaluator("(len := 1)")
+
+    # 3. Starred & list target unpacking + blocked attribute assignment guard.
+    unpacked = evaluator(
+        """
+first, *mid, last = [1, 2, 3, 4]
+[a, b] = [10, 20]
+head, *tail = [42]
+(first, mid, last, a, b, head, tail)
+"""
+    )
+    assert unpacked.output == (1, [2, 3], 4, 10, 20, 42, [])
+    with pytest.raises(InterpreterError, match="安全拦截"):
+        evaluator("obj = {}\nobj.f_globals = 1")
+
+    # 4. Multi-generator expression.
+    gen_out = evaluator(
+        """
+matrix = [[1, 2], [3, 4]]
+(sum(x for row in matrix for x in row), any(x > 3 for row in matrix for x in row))
+"""
+    )
+    assert gen_out.output == (10, True)
+
+    # 5. print(..., sep=..., end=...).
+    printed = evaluator("print('a', 'b', sep=', ', end='!')\nprint('c')")
+    assert printed.logs == "a, b!c\n"
+
+    # 6. for ... else branch runs only when loop completes without break.
+    for_else = evaluator(
+        """
+found_a = None
+for x in [1, 2, 3]:
+    if x == 9:
+        found_a = x
+        break
+else:
+    found_a = 'miss'
+
+found_b = None
+for x in [1, 2, 3]:
+    if x == 2:
+        found_b = x
+        break
+else:
+    found_b = 'miss'
+(found_a, found_b)
+"""
+    )
+    assert for_else.output == ("miss", 2)
+
+    # 7. Bare raise inside except propagates the active exception.
+    with pytest.raises(InterpreterError, match="ValueError: boom"):
+        evaluator(
+            """
+try:
+    raise ValueError('boom')
+except ValueError:
+    print('caught')
+    raise
+"""
+        )
+
+    # 8. f-string conversions !r / !s / !a.
+    fmt_out = evaluator("""f"{'hi'!r} {123!s} {'中'!a}" """)
+    assert fmt_out.output == "'hi' 123 '\\u4e2d'"

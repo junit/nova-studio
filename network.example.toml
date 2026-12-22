@@ -5,6 +5,7 @@
 # Approve exact origins only when your deployment trusts their private/Fake-IP DNS.
 # extension_private_origins = ["https://skills.sh", "https://registry.modelcontextprotocol.io", "https://api.github.com"]
 # web_private_origins = []
+# local_model_allowed_ports = "11434, 8080, 1234, 3000, 4000, 8000, 8317, 30000"
 # extension_proxy_url = "http://127.0.0.1:7890"
 # extension_ca_file = "/etc/nova-studio/ca.pem"
 # extension_client_cert = "/etc/nova-studio/client.pem"

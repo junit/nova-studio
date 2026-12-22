@@ -61,7 +61,111 @@ def test_app_settings_are_shared_and_audited(tmp_path):
     first.save_llm_config(
         LLMConfig(provider="openai", model_name="model", api_key="unit-" + "test-key")
     )
-    assert stat.S_IMODE(os.stat(data_dir / "llm_config.json").st_mode) == 0o600
+    assert not (data_dir / "llm_config.json").exists()
+    connection = sqlite3.connect(data_dir / "nova_studio.sqlite3")
+    try:
+        llm_row = connection.execute(
+            "SELECT value_json FROM app_settings WHERE setting_key = 'agent.llm_config.v1'"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert llm_row is not None
+    assert "unit-test-key" not in llm_row[0]
+    assert first.get_llm_config().api_key == "unit-test-key"
+    assert BotManager(data_dir=str(data_dir)).get_llm_config().api_key == "unit-test-key"
+
+
+def test_legacy_tc_studio_aad_decrypt_compatibility_keeps_scope_binding(tmp_path):
+    """兼容旧命名空间 tc-studio-*-v1 加密的存量密文，同时不放宽租户/记录校验。"""
+    import json
+    import secrets
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from core.env_vault import EnvVaultConfigurationError, VaultKeyring
+    from core.extensions.secrets import SecretConfigurationError, SecretVault
+    from core.extensions.store import ExtensionStore
+    from core.runtime_context import AuthScope
+
+    key = secrets.token_bytes(32)
+    scope = AuthScope(issuer="iss-a", tenant_id="ten-a", subject="alice")
+    other_scope = AuthScope(issuer="iss-a", tenant_id="ten-b", subject="alice")
+
+    # 1. VaultKeyring legacy AAD compatibility + strict scope check + new seal prefix.
+    keyring = VaultKeyring(db_path=str(tmp_path / "vault.sqlite3"), key=key)
+    legacy_aad = VaultKeyring.associated_data(
+        scope,
+        visibility="tenant",
+        record_kind="cloud_env",
+        record_id="env_1",
+        aad_prefix="tc-studio-env-vault-v1",
+    )
+    nonce = secrets.token_bytes(12)
+    plaintext = json.dumps({"secret_key": "legacy-secret-123"}).encode("utf-8")
+    legacy_cipher = nonce + AESGCM(key).encrypt(nonce, plaintext, legacy_aad)
+
+    assert keyring.unseal_json(
+        scope,
+        visibility="tenant",
+        record_kind="cloud_env",
+        record_id="env_1",
+        key_id=keyring.key_id,
+        ciphertext=legacy_cipher,
+    ) == {"secret_key": "legacy-secret-123"}
+
+    with pytest.raises(EnvVaultConfigurationError):
+        keyring.unseal_json(
+            other_scope,
+            visibility="tenant",
+            record_kind="cloud_env",
+            record_id="env_1",
+            key_id=keyring.key_id,
+            ciphertext=legacy_cipher,
+        )
+
+    with pytest.raises(EnvVaultConfigurationError):
+        keyring.unseal_json(
+            scope,
+            visibility="tenant",
+            record_kind="cloud_env",
+            record_id="env_2",
+            key_id=keyring.key_id,
+            ciphertext=legacy_cipher,
+        )
+
+    # Newly sealed values must use the current nova-studio AAD prefix.
+    new_key_id, new_cipher = keyring.seal_json(
+        scope,
+        visibility="tenant",
+        record_kind="cloud_env",
+        record_id="env_1",
+        secret_dict={"secret_key": "new-secret-456"},
+    )
+    current_aad = VaultKeyring.associated_data(
+        scope,
+        visibility="tenant",
+        record_kind="cloud_env",
+        record_id="env_1",
+    )
+    assert json.loads(AESGCM(key).decrypt(new_cipher[:12], new_cipher[12:], current_aad)) == {
+        "secret_key": "new-secret-456"
+    }
+    assert new_key_id == keyring.key_id
+
+    # 2. Extension SecretVault legacy AAD compatibility + strict scope check.
+    ext_store = ExtensionStore(str(tmp_path / "ext.sqlite3"))
+    vault = SecretVault(ext_store, key=key)
+    ext_legacy_aad = SecretVault.associated(
+        scope,
+        "asset-1",
+        "api_key",
+        aad_prefix="tc-studio-extension-v1",
+    )
+    ext_nonce = secrets.token_bytes(12)
+    ext_cipher = ext_nonce + AESGCM(key).encrypt(ext_nonce, b"legacy-ext-token", ext_legacy_aad)
+    assert vault.unseal(scope, "asset-1", "api_key", vault.key_id, ext_cipher) == "legacy-ext-token"
+
+    with pytest.raises(SecretConfigurationError):
+        vault.unseal(other_scope, "asset-1", "api_key", vault.key_id, ext_cipher)
 
 
 def test_history_sqlite_is_authoritative_and_deleted_rows_stay_deleted(

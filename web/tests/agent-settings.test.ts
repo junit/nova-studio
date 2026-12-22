@@ -403,3 +403,58 @@ test('allowProxyFakeIp toggles deployment save and respects environment locks', 
     (error) => error instanceof SettingsValidationError && error.field === 'deployment-fake-ip',
   )
 })
+
+test('localModelAllowedPorts normalizes, validates before writes, and respects environment locks', async () => {
+  const { options, writes } = fixture()
+  const saved = deploymentFixture(options)
+  options.draft.localModelAllowedPorts = '8317, 3245, 8317'
+  assert.equal(deploymentChanged(options.catalog, options.draft), true)
+  await saveSettings(options)
+  assert.deepEqual(writes.map((entry) => entry.path), ['/api/agent/network/deployment'])
+  assert.equal(writes[0].body.local_model_allowed_ports, '3245,8317')
+
+  writes.length = 0
+  options.draft.localModelAllowedPorts = ' * '
+  await saveSettings(options)
+  assert.equal(writes[0].body.local_model_allowed_ports, '*')
+
+  writes.length = 0
+  for (const invalid of ['0', '99999', 'abc', '*,8080']) {
+    options.draft.localModelAllowedPorts = invalid
+    await assert.rejects(
+      saveSettings(options),
+      (error) => error instanceof SettingsValidationError && error.field === 'local-model-ports',
+    )
+    assert.equal(writes.length, 0, invalid)
+  }
+
+  saved.sources.local_model_allowed_ports = 'environment'
+  saved.values.local_model_allowed_ports = '8080'
+  options.draft = capabilityDraft(options.catalog)
+  options.draft.localModelAllowedPorts = '3245'
+  await assert.rejects(
+    saveSettings(options),
+    (error) => error instanceof SettingsValidationError && error.field === 'local-model-ports',
+  )
+})
+
+test('saveSettings supports standby provider profile saves with activate=false without changing default contract', async () => {
+  const { options, writes } = fixture()
+  options.model.provider = 'ollama'
+  options.model.base_url = 'http://localhost:11434/v1'
+  options.model.model_name = 'qwen2.5-coder:7b'
+  options.activate = false
+  options.forceModelWrite = true
+  await saveSettings(options)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].path, '/api/agent/config')
+  assert.equal(writes[0].body.activate, false)
+  assert.equal(writes[0].body.provider, 'ollama')
+
+  writes.length = 0
+  options.activate = true
+  options.forceModelWrite = false
+  options.model.model_name = 'changed-default'
+  await saveSettings(options)
+  assert.equal(Object.hasOwn(writes[0].body, 'activate'), false)
+})

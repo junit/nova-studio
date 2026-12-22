@@ -691,12 +691,26 @@ def test_config_transaction_is_reentrant(tmp_path, monkeypatch):
 
 
 def test_local_model_ports_can_be_explicitly_configured(monkeypatch):
-    """第三方本地运行时端口只能通过显式白名单启用。"""
-    with pytest.raises(HTTPException) as exc_info:
-        _validate_model_base_url("http://localhost:1234")
-    assert exc_info.value.status_code == 422
-    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "11434,1234")
+    """本地开发模式放行非特权端口并拦截高危基础设施端口；生产模式支持显式白名单放行。"""
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.delenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", raising=False)
+
+    assert _validate_model_base_url("http://localhost:3245") == "http://localhost:3245"
+    assert _validate_model_base_url("http://localhost:8317") == "http://localhost:8317"
     assert _validate_model_base_url("http://localhost:1234") == "http://localhost:1234"
+    with pytest.raises(HTTPException) as infra_exc:
+        _validate_model_base_url("http://localhost:6379")
+    assert infra_exc.value.status_code == 422
+    assert "允许列表" in str(infra_exc.value.detail)
+
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_model_base_url("http://localhost:3245")
+    assert exc_info.value.status_code == 422
+    assert "允许列表" in str(exc_info.value.detail)
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "11434,3245")
+    assert _validate_model_base_url("http://localhost:3245") == "http://localhost:3245"
 
 
 def test_high_risk_rejection_exposes_required_path(tmp_path):

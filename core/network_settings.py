@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 import tomllib
@@ -17,16 +17,62 @@ from core.runtime_context import AuthScope, runtime_auth_scope
 
 DEPLOYMENT_KEY = "network.deployment.v1"
 DEPLOYMENT_ISSUER = "nova-studio:deployment"
+LEGACY_DEPLOYMENT_ISSUER = "tc-studio:deployment"
 DEPLOYMENT_TENANT = "network"
 ENV_FIELDS = {
     "extension_private_origins": "NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS",
     "web_private_origins": "NOVA_STUDIO_WEB_PRIVATE_ORIGINS",
     "allow_proxy_fake_ip": "NOVA_STUDIO_ALLOW_PROXY_FAKE_IP",
+    "local_model_allowed_ports": "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS",
     "extension_proxy_url": "NOVA_STUDIO_EXTENSION_PROXY_URL",
     "extension_ca_file": "NOVA_STUDIO_EXTENSION_CA_FILE",
     "extension_client_cert": "NOVA_STUDIO_EXTENSION_CLIENT_CERT",
     "extension_client_key": "NOVA_STUDIO_EXTENSION_CLIENT_KEY",
 }
+
+
+def normalize_local_model_allowed_ports(value: object) -> str:
+    """规范化本地模型端口白名单：返回 ""、"*" 或升序去重的逗号分隔端口列表。"""
+    err_msg = "本地模型端口白名单仅支持 1~65535 的逗号分隔端口，或填 * 放行全部非特权端口"
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        raw_text = value.strip()
+        if not raw_text:
+            return ""
+        tokens: list[object] = [item.strip() for item in raw_text.split(",") if item.strip()]
+    elif isinstance(value, (list, tuple)):
+        tokens = list(value)
+    else:
+        raise ValueError(err_msg)
+
+    if not tokens:
+        return ""
+
+    if len(tokens) == 1 and isinstance(tokens[0], str) and tokens[0].strip().lower() in {"*", "all"}:
+        return "*"
+
+    ports: set[int] = set()
+    for token in tokens:
+        if isinstance(token, bool):
+            raise ValueError(err_msg)
+        if isinstance(token, int):
+            port = token
+        elif isinstance(token, str):
+            text = token.strip()
+            if not text:
+                continue
+            if text.lower() in {"*", "all"} or not text.isdigit():
+                raise ValueError(err_msg)
+            port = int(text, 10)
+        else:
+            raise ValueError(err_msg)
+        if not (1 <= port <= 65535):
+            raise ValueError(err_msg)
+        ports.add(port)
+        if len(ports) > 64:
+            raise ValueError(err_msg)
+    return ",".join(str(p) for p in sorted(ports))
 
 
 def _parse_env_bool(value: str) -> bool:
@@ -84,6 +130,12 @@ class PrivateOrigins(BaseModel):
     extension_private_origins: tuple[str, ...] = ()
     web_private_origins: tuple[str, ...] = ()
     allow_proxy_fake_ip: bool = False
+    local_model_allowed_ports: str = ""
+
+    @field_validator("local_model_allowed_ports", mode="before")
+    @classmethod
+    def validate_local_model_allowed_ports(cls, value):
+        return normalize_local_model_allowed_ports(value)
 
     @field_validator("extension_private_origins", "web_private_origins", mode="before")
     @classmethod
@@ -135,6 +187,20 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
     store = store or network_store()
     file_values = deployment_file()
     row = store.get(DEPLOYMENT_KEY, issuer=DEPLOYMENT_ISSUER, tenant_id=DEPLOYMENT_TENANT)
+    if row is None:
+        legacy_row = store.get(DEPLOYMENT_KEY, issuer=LEGACY_DEPLOYMENT_ISSUER, tenant_id=DEPLOYMENT_TENANT)
+        if legacy_row is not None:
+            with suppress(Exception):
+                legacy_val = PrivateOrigins.model_validate(legacy_row["value"]).model_dump(mode="json")
+                store.set(
+                    DEPLOYMENT_KEY,
+                    legacy_val,
+                    issuer=DEPLOYMENT_ISSUER,
+                    tenant_id=DEPLOYMENT_TENANT,
+                    updated_by=str(legacy_row.get("updated_by") or "migration"),
+                    expected_version=0,
+                )
+            row = store.get(DEPLOYMENT_KEY, issuer=DEPLOYMENT_ISSUER, tenant_id=DEPLOYMENT_TENANT) or legacy_row
     try:
         saved = PrivateOrigins.model_validate(row["value"] if row else {}).model_dump(mode="json")
         effective, sources = {}, {}
@@ -170,7 +236,12 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
 
 def deployment_view(store: SqliteAppSettingsStore) -> dict:
     result = deployment_network(store)
-    exposed_keys = ("extension_private_origins", "web_private_origins", "allow_proxy_fake_ip")
+    exposed_keys = (
+        "extension_private_origins",
+        "web_private_origins",
+        "allow_proxy_fake_ip",
+        "local_model_allowed_ports",
+    )
     values = {key: result["values"][key] for key in exposed_keys}
     proxy = result["values"]["extension_proxy_url"]
     if proxy:
@@ -228,3 +299,10 @@ def web_origin_approved(path: str, url: str) -> bool:
 
 def proxy_fake_ip_allowed(path: str | None = None) -> bool:
     return bool(deployment_network(network_store(path))["values"].get("allow_proxy_fake_ip", False))
+
+
+def configured_local_model_allowed_ports(path: str | None = None) -> str:
+    """读取生效的本地模型端口白名单配置（env > file > sqlite > ""）。"""
+    if "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS" in os.environ:
+        return normalize_local_model_allowed_ports(os.environ["NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS"])
+    return str(deployment_network(network_store(path))["values"].get("local_model_allowed_ports", "") or "").strip()

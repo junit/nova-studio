@@ -375,3 +375,267 @@ def test_bot_model_override_api_key_is_stored_outside_sqlite_and_masked_on_read(
     reloaded = manager.get_bot("secret_override_bot")
     assert reloaded is not None
     assert engine.get_effective_llm_config(reloaded).api_key == "sk-user-owned-secret-9999"
+
+
+def test_layered_local_model_port_policy(tmp_path, monkeypatch):
+    import pytest
+
+    from core.agent.model_url_guard import UnsafeModelUrlError, validate_model_base_url
+    from core.network_settings import PrivateOrigins, save_deployment_network
+    from core.persistence import SqliteAppSettingsStore
+
+    store = SqliteAppSettingsStore(str(tmp_path / "net.sqlite3"))
+    monkeypatch.delenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_NETWORK_CONFIG", raising=False)
+
+    # 1. Local dev unauthenticated mode: popular unprivileged ports work, infra/privileged stay blocked.
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    for port in (1234, 3000, 3245, 4000, 8000, 8080, 8317, 11434, 30000):
+        assert validate_model_base_url(f"http://localhost:{port}/v1", db_path=store.path) == f"http://localhost:{port}/v1"
+    for blocked in (22, 80, 3306, 5432, 6379, 27017):
+        with pytest.raises(UnsafeModelUrlError, match="允许列表"):
+            validate_model_base_url(f"http://localhost:{blocked}/v1", db_path=store.path)
+
+    # 2. Production or auth-enabled mode: curated default allowlist enforced.
+    for env_mode, auth_flag in (("production", "false"), ("development", "true")):
+        monkeypatch.setenv("NOVA_STUDIO_APP_ENV", env_mode)
+        monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", auth_flag)
+        for allowed in (1234, 3000, 4000, 8000, 8080, 8317, 11434, 30000):
+            assert validate_model_base_url(f"http://127.0.0.1:{allowed}/v1", db_path=store.path).endswith(f":{allowed}/v1")
+        for unlisted in (3245, 9999):
+            with pytest.raises(UnsafeModelUrlError, match="允许列表"):
+                validate_model_base_url(f"http://127.0.0.1:{unlisted}/v1", db_path=store.path)
+
+    # 3. Online SQLite deployment setting expands production ports without restart.
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
+    save_deployment_network(
+        store,
+        PrivateOrigins(local_model_allowed_ports="3245, 8317"),
+        expected_version=0,
+        updated_by="network-admin",
+    )
+    assert validate_model_base_url("http://localhost:3245/v1", db_path=store.path) == "http://localhost:3245/v1"
+    with pytest.raises(UnsafeModelUrlError, match="允许列表"):
+        validate_model_base_url("http://localhost:9999/v1", db_path=store.path)
+
+    # 4. Env wildcard "*" permits unprivileged ports even in production while still blocking infra/privileged.
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "*")
+    assert validate_model_base_url("http://localhost:9999/v1", db_path=store.path) == "http://localhost:9999/v1"
+    for blocked in (22, 6379, 5432, 443):
+        with pytest.raises(UnsafeModelUrlError, match="允许列表"):
+            validate_model_base_url(f"http://localhost:{blocked}/v1", db_path=store.path)
+
+    # 5. Explicit env list overrides SQLite setting.
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "8080")
+    assert validate_model_base_url("http://localhost:8080/v1", db_path=store.path) == "http://localhost:8080/v1"
+    with pytest.raises(UnsafeModelUrlError, match="端口"):
+        validate_model_base_url("http://localhost:3245/v1", db_path=store.path)
+
+    # 6. Invalid env fails closed.
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "not-a-port")
+    with pytest.raises(UnsafeModelUrlError, match="NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS"):
+        validate_model_base_url("http://localhost:8080/v1", db_path=store.path)
+
+
+def test_multi_provider_profiles_preserve_keys_and_live_test_is_guarded(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import pytest
+    from fastapi import HTTPException
+
+    from apis import agent_dependencies
+    from apis.agent_runtime_routes import save_llm_config, test_llm_connection
+    from apis.agent_schemas import LLMConfigPayload, TestLLMConfigPayload
+    from core.agent.bot_manager import BotManager
+    from core.auth import CurrentUser
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    admin = CurrentUser("admin-1", frozenset({"admin"}))
+
+    # 1. Save active default provider: deepseek
+    save_llm_config(
+        LLMConfigPayload(
+            provider="deepseek",
+            model_name="deepseek-chat",
+            base_url="https://api.deepseek.com",
+            api_key="sk-deepseek-secret-1111",
+            activate=True,
+        ),
+        admin,
+    )
+
+    # 2. Save standby provider profile (custom) with activate=False -> active remains deepseek
+    save_llm_config(
+        LLMConfigPayload(
+            provider="custom",
+            model_name="my-proxy-model",
+            base_url="http://localhost:8317/v1",
+            api_key="sk-custom-secret-2222",
+            activate=False,
+        ),
+        admin,
+    )
+    masked = manager.get_masked_llm_config()
+    assert masked["provider"] == "deepseek"
+    assert masked["api_key"] == ""
+    assert masked["has_api_key"] is True
+    assert masked["provider_profiles"]["deepseek"]["has_api_key"] is True
+    assert masked["provider_profiles"]["deepseek"]["api_key"] == ""
+    assert masked["provider_profiles"]["custom"]["has_api_key"] is True
+    assert masked["provider_profiles"]["custom"]["api_key"] == ""
+    assert "sk-deepseek-secret-1111" not in str(masked)
+    assert "sk-custom-secret-2222" not in str(masked)
+
+    # 3. Promote custom to active default with blank api_key -> reuses saved custom key, keeps deepseek key
+    save_llm_config(
+        LLMConfigPayload(
+            provider="custom",
+            model_name="my-proxy-model",
+            base_url="http://localhost:8317/v1",
+            api_key="",
+            activate=True,
+        ),
+        admin,
+    )
+    active = manager.get_llm_config()
+    assert active.provider == "custom"
+    assert active.api_key == "sk-custom-secret-2222"
+    assert active.provider_profiles["deepseek"].api_key == "sk-deepseek-secret-1111"
+
+    # 4. Switch back to deepseek with blank api_key -> deepseek key intact
+    save_llm_config(
+        LLMConfigPayload(
+            provider="deepseek",
+            model_name="deepseek-reasoner",
+            base_url="https://api.deepseek.com",
+            api_key="",
+            activate=True,
+        ),
+        admin,
+    )
+    restored = manager.get_llm_config()
+    assert restored.provider == "deepseek"
+    assert restored.model_name == "deepseek-reasoner"
+    assert restored.api_key == "sk-deepseek-secret-1111"
+    assert restored.provider_profiles["custom"].api_key == "sk-custom-secret-2222"
+
+    # 5. Live test standby provider directly: rejects blocked infra port, reuses saved key only when URL matches
+    with pytest.raises(HTTPException) as exc_info:
+        test_llm_connection(
+            TestLLMConfigPayload(
+                provider="custom",
+                model_name="my-proxy-model",
+                base_url="http://localhost:6379/v1",
+            ),
+            admin,
+        )
+    assert exc_info.value.status_code == 422
+
+    captured_cfgs = []
+
+    def fake_create_model(cfg):
+        captured_cfgs.append(cfg)
+        m = MagicMock(return_value="pong")
+        m._owns_client = False
+        return m
+
+    monkeypatch.setattr(agent_dependencies.agent_engine, "create_model", fake_create_model)
+    result = test_llm_connection(
+        TestLLMConfigPayload(
+            provider="custom",
+            model_name="my-proxy-model",
+            base_url="http://localhost:8317/v1",
+        ),
+        admin,
+    )
+    assert result["success"] is True
+    assert captured_cfgs[-1].api_key == "sk-custom-secret-2222"
+
+    # Different URL without explicit api_key must NOT leak saved custom key
+    test_llm_connection(
+        TestLLMConfigPayload(
+            provider="custom",
+            model_name="other-model",
+            base_url="http://localhost:3245/v1",
+        ),
+        admin,
+    )
+    assert captured_cfgs[-1].api_key == ""
+
+
+def test_llm_config_encrypted_in_db_and_auto_migrates_legacy_file(tmp_path):
+    import json
+    import sqlite3
+
+    from core.agent.bot_manager import BotManager
+    from core.agent.models import LLMConfig, ProviderProfile
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    legacy_path = data_dir / "llm_config.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "provider": "deepseek",
+                "model_name": "deepseek-chat",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-legacy-deepseek-7777",
+                "provider_profiles": {
+                    "custom": {
+                        "model_name": "proxy-m",
+                        "base_url": "http://localhost:8317/v1",
+                        "api_key": "sk-legacy-custom-8888",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Instantiating BotManager auto-migrates legacy plaintext JSON into encrypted DB storage and removes the file.
+    manager = BotManager(data_dir=str(data_dir))
+    assert not legacy_path.exists()
+
+    conn = sqlite3.connect(data_dir / "nova_studio.sqlite3")
+    try:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE setting_key = 'agent.llm_config.v1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    raw_db_json = row[0]
+    assert "sk-legacy-deepseek-7777" not in raw_db_json
+    assert "sk-legacy-custom-8888" not in raw_db_json
+    assert json.loads(raw_db_json)["secrets"]["ciphertext_b64"]
+
+    loaded = manager.get_llm_config()
+    assert loaded.api_key == "sk-legacy-deepseek-7777"
+    assert loaded.provider_profiles["custom"].api_key == "sk-legacy-custom-8888"
+    masked = manager.get_masked_llm_config()
+    assert "sk-legacy-deepseek-7777" not in str(masked)
+    assert "sk-legacy-custom-8888" not in str(masked)
+
+    # Subsequent saves stay encrypted in DB and do not recreate llm_config.json.
+    manager.save_llm_config(
+        LLMConfig(
+            provider="custom",
+            model_name="proxy-m2",
+            base_url="http://localhost:8317/v1",
+            api_key="sk-new-custom-9999",
+            provider_profiles={
+                "deepseek": ProviderProfile(
+                    model_name="deepseek-chat",
+                    base_url="https://api.deepseek.com",
+                    api_key="sk-legacy-deepseek-7777",
+                )
+            },
+        )
+    )
+    assert not legacy_path.exists()
+    reloaded = BotManager(data_dir=str(data_dir)).get_llm_config()
+    assert reloaded.api_key == "sk-new-custom-9999"
+    assert reloaded.provider_profiles["deepseek"].api_key == "sk-legacy-deepseek-7777"

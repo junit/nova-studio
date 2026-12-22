@@ -52,6 +52,15 @@ export interface KnowledgeDoc {
   preview?: string
 }
 
+export interface ProviderProfileData {
+  model_name: string
+  base_url: string
+  api_key_masked?: string
+  has_api_key?: boolean
+  summary_model_name?: string
+  fallback_models?: string[]
+}
+
 export interface LLMConfigData {
   provider: string
   model_name: string
@@ -65,6 +74,7 @@ export interface LLMConfigData {
   summary_model_name?: string
   fallback_models?: string[]
   topic_idle_timeout_minutes?: number
+  provider_profiles?: Record<string, ProviderProfileData>
 }
 
 export interface RuntimeVisibleService {

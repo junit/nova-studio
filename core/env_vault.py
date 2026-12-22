@@ -182,18 +182,23 @@ class VaultKeyring:
             hashlib.sha256(item).hexdigest()[:16]: item for item in keys
         }
 
-    @staticmethod
+    _CURRENT_AAD_PREFIX = "nova-studio-env-vault-v1"
+    _LEGACY_AAD_PREFIXES = ("tc-studio-env-vault-v1",)
+
+    @classmethod
     def associated_data(
+        cls,
         scope: AuthScope,
         *,
         visibility: str,
         record_kind: str,
         record_id: str,
+        aad_prefix: str = _CURRENT_AAD_PREFIX,
     ) -> bytes:
         owner_aad = "" if visibility == "tenant" else str(scope.subject or "")
         payload = json.dumps(
             [
-                "nova-studio-env-vault-v1",
+                aad_prefix,
                 str(scope.issuer or ""),
                 str(scope.tenant_id or ""),
                 owner_aad,
@@ -248,16 +253,27 @@ class VaultKeyring:
         key = self._keys.get(key_id)
         if key is None:
             raise EnvVaultConfigurationError("缺少解密环境凭据所需的历史主密钥")
-        aad = self.associated_data(
-            scope,
-            visibility=visibility,
-            record_kind=record_kind,
-            record_id=record_id,
-        )
+        aesgcm = AESGCM(key)
+        last_exc: Exception | None = None
+        plaintext: str | None = None
+        for prefix in (self._CURRENT_AAD_PREFIX, *self._LEGACY_AAD_PREFIXES):
+            aad = self.associated_data(
+                scope,
+                visibility=visibility,
+                record_kind=record_kind,
+                record_id=record_id,
+                aad_prefix=prefix,
+            )
+            try:
+                plaintext = aesgcm.decrypt(raw[:12], raw[12:], aad).decode("utf-8")
+                break
+            except (InvalidTag, UnicodeError) as exc:
+                last_exc = exc
+        if plaintext is None:
+            raise EnvVaultConfigurationError("环境凭据完整性或租户上下文校验失败") from last_exc
         try:
-            plaintext = AESGCM(key).decrypt(raw[:12], raw[12:], aad).decode("utf-8")
             parsed = json.loads(plaintext)
-        except (InvalidTag, ValueError, UnicodeError) as exc:
+        except ValueError as exc:
             raise EnvVaultConfigurationError("环境凭据完整性或租户上下文校验失败") from exc
         if not isinstance(parsed, dict):
             raise EnvVaultConfigurationError("解密后的凭据格式无效")
