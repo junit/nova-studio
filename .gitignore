@@ -45,6 +45,7 @@ data/*
 
 # Local runtime storage & execution ledger
 storage/history.json
+storage/docs/
 storage/docs_cache/
 storage/catalogs/
 storage/official_live_tree.json
@@ -55,9 +56,10 @@ storage/tc_studio.sqlite3*
 storage/batch_idempotency.sqlite3*
 storage/batch_results/
 storage/extension-blobs/
+# Local dev credential-vault master key (auto-generated, must never be committed)
+storage/.env_vault.key
 # Atomic JSON publication lock files generated beside cache snapshots.
 storage/.*.json.lock
-storage/docs/.*.json.lock
 core/.*.json.lock
 
 # Log files
