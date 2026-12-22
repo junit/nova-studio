@@ -107,9 +107,9 @@ def test_variables_crud_validation_upsert_and_scoping(tmp_path):
 
 
 def test_workbench_http_routes_round_trip(monkeypatch, tmp_path):
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "routes.sqlite3"))
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(tmp_path / "routes.sqlite3"))
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     from core import auth as auth_module
     auth_module.reload_auth_settings()
     import app as app_module
@@ -205,9 +205,9 @@ def test_preset_round_trips_assertions(tmp_path):
 
 
 def _make_dev_workbench_client(monkeypatch, tmp_path):
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "adhoc.sqlite3"))
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(tmp_path / "adhoc.sqlite3"))
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     from core import auth as auth_module
     auth_module.reload_auth_settings()
     import app as app_module

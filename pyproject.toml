@@ -1,7 +1,7 @@
 [project]
-name = "tc-studio"
+name = "nova-studio"
 version = "0.1.0"
-description = "TC Studio backend for Tencent Cloud multi-service APIs"
+description = "Nova Studio backend for multi-protocol API workbench, batch engine, AI assistant, and MCP gateway"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi>=0.110,<1",

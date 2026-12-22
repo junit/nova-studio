@@ -25,11 +25,11 @@ logger = logging.getLogger(__name__)
 
 def configured_grace_hours() -> int:
     try:
-        hours = int(os.getenv("TC_STUDIO_EXTENSION_GC_GRACE_HOURS", str(DEFAULT_GRACE_HOURS)))
+        hours = int(os.getenv("NOVA_STUDIO_EXTENSION_GC_GRACE_HOURS", str(DEFAULT_GRACE_HOURS)))
     except ValueError:
-        raise ValueError("TC_STUDIO_EXTENSION_GC_GRACE_HOURS 必须为 1–8760 的整数") from None
+        raise ValueError("NOVA_STUDIO_EXTENSION_GC_GRACE_HOURS 必须为 1–8760 的整数") from None
     if not 1 <= hours <= 8760:
-        raise ValueError("TC_STUDIO_EXTENSION_GC_GRACE_HOURS 必须为 1–8760 的整数")
+        raise ValueError("NOVA_STUDIO_EXTENSION_GC_GRACE_HOURS 必须为 1–8760 的整数")
     return hours
 
 
@@ -83,7 +83,7 @@ async def blob_janitor(store: ExtensionStore, blobs: BundleStore) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="检查或回收无引用的技能包；默认只预览")
-    parser.add_argument("--database", help="当前 TC Studio SQLite 数据库路径；默认采用部署配置")
+    parser.add_argument("--database", help="当前 Nova Studio SQLite 数据库路径；默认采用部署配置")
     parser.add_argument("--apply", action="store_true", help="实际删除超过保留期的无引用包")
     parser.add_argument("--grace-hours", type=int, default=None)
     parser.add_argument("--limit", type=int, default=100)

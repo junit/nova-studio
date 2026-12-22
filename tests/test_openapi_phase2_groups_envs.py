@@ -67,14 +67,14 @@ _MINI_OPENAPI_SPEC = json.dumps(
 
 def _setup_env(monkeypatch, tmp_path: Path, key_byte: bytes = b"m") -> Path:
     db_file = tmp_path / "phase2.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "legacy_config.json"))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(key_byte * 32).decode("ascii"),
     )
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     reset_openapi_schema_cache()
     return db_file
@@ -267,7 +267,7 @@ def test_openapi_phase2_groups_multi_env_routes_and_per_service_apis(tmp_path, m
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
 
     try:
         import app as app_module
@@ -500,7 +500,7 @@ def test_openapi_per_run_pinning_and_durable_approval_environment_isolation(tmp_
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
 
     try:
         import app as app_module

@@ -580,7 +580,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
         <p className="font-medium">{extra.market_package.registry_type} · {extra.market_package.identifier}</p>
         <p className="break-all text-xs text-slate-500 dark:text-slate-400">版本 {extra.market_package.version} · {extra.market_package.server_name}</p>
         <p className="text-sm leading-6 text-slate-500 dark:text-slate-400">这是给此包准备的服务器运行环境。将审核过的软件和依赖预装进镜像，填写下面的镜像与启动程序并保存。完成后，用户在发现列表中点击“添加”即可创建个人连接，无需再选择模板或输入命令。</p>
-        <details className="text-xs leading-6 text-slate-500 dark:text-slate-400"><summary className="w-fit cursor-pointer">服务器部署要求</summary><p>服务进程需要 Docker 客户端和受控容器权限，并设置 TC_STUDIO_EXTENSION_DOCKER_ENABLED=true。此手工模板的镜像需提前准备完整依赖；标准 npm / PyPI 包可以直接添加并由系统自动准备。需要联网的服务使用部署批准的隔离网络。</p></details>
+        <details className="text-xs leading-6 text-slate-500 dark:text-slate-400"><summary className="w-fit cursor-pointer">服务器部署要求</summary><p>服务进程需要 Docker 客户端和受控容器权限，并设置 NOVA_STUDIO_EXTENSION_DOCKER_ENABLED=true。此手工模板的镜像需提前准备完整依赖；标准 npm / PyPI 包可以直接添加并由系统自动准备。需要联网的服务使用部署批准的隔离网络。</p></details>
       </section>}
       <label className="block space-y-1 text-sm">容器镜像（固定 SHA-256）<input aria-label="启动模板镜像" className={input} value={typeof extra.image === 'string' ? extra.image : ''} placeholder="registry.example/mcp@sha256:…" onChange={event => change('image', event.target.value)} /></label>
       <label className="block space-y-1 text-sm">启动命令与参数（每行一项）<textarea aria-label="启动模板命令" className={input + ' font-mono text-xs'} rows={4} value={Array.isArray(extra.command) ? extra.command.join('\n') : ''} placeholder={'/usr/local/bin/node\n/app/server.js'} onChange={event => change('command', event.target.value.split('\n'))} /></label>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Migrate existing TC Studio SQLite data into PostgreSQL safely and idempotently."""
+"""Migrate existing Nova Studio SQLite data into PostgreSQL safely and idempotently."""
 
 from __future__ import annotations
 
@@ -227,7 +227,7 @@ def migrate_sqlite_to_postgres(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="将 TC Studio 本地 SQLite 数据平滑迁移至 PostgreSQL（幂等、按外键顺序导入并核对行数）",
+        description="将 Nova Studio 本地 SQLite 数据平滑迁移至 PostgreSQL（幂等、按外键顺序导入并核对行数）",
     )
     parser.add_argument("--sqlite", required=True, help="源 SQLite 数据库文件路径")
     parser.add_argument("--postgres", required=True, help="目标 PostgreSQL 连接串 (postgresql://...)")

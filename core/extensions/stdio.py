@@ -106,7 +106,7 @@ class StdioTemplate(BaseModel):
     @field_validator("network")
     @classmethod
     def approved_network(cls, value):
-        allowed = {"none", *os.getenv("TC_STUDIO_EXTENSION_DOCKER_NETWORKS", "").split(",")}
+        allowed = {"none", *os.getenv("NOVA_STUDIO_EXTENSION_DOCKER_NETWORKS", "").split(",")}
         if value not in allowed or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value) or value in {"host", "bridge"}:
             raise ValueError("stdio 网络必须是 none 或部署批准的隔离网络")
         return value
@@ -146,7 +146,7 @@ async def open_stdio(store: ExtensionStore, vault: SecretVault | None, scope: Au
                      operation_timeout: float, artifact_id: str = ""):
     if not math.isfinite(operation_timeout) or operation_timeout <= 0:
         raise ValueError("stdio 连接生命周期无效")
-    if os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() != "true":
+    if os.getenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() != "true":
         raise StdioUnavailable("stdio_disabled", "部署尚未启用受控 stdio 容器，请管理员启用本机服务运行环境。")
     docker = shutil.which("docker")
     if not docker:
@@ -188,14 +188,14 @@ async def open_stdio(store: ExtensionStore, vault: SecretVault | None, scope: Au
                     recovery_id=recovery["id"],
                 ) from None
         raise
-    name = "tc-studio-mcp-" + uuid.uuid4().hex
+    name = "nova-studio-mcp-" + uuid.uuid4().hex
     instance = extension_instance_label(store.path)
     env = {**client_env, "LANG": "C.UTF-8"}
     args = [
         "run", "--rm", "--pull=never", "--init", "--no-healthcheck", "--log-driver=none", "--ipc=none",
-        "--name", name, "--label", "tc-studio.extension=mcp",
-        "--label", "tc-studio.instance=" + instance,
-        "--label", "tc-studio.expires-at=" + str(time.time() + operation_timeout + _CLEANUP_SECONDS),
+        "--name", name, "--label", "nova-studio.extension=mcp",
+        "--label", "nova-studio.instance=" + instance,
+        "--label", "nova-studio.expires-at=" + str(time.time() + operation_timeout + _CLEANUP_SECONDS),
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=32",
         "--memory=512m", "--memory-swap=512m", "--cpus=1", "--ulimit", "nofile=128:128",
         "--user=65534:65534", "--network", template.network,
@@ -240,31 +240,31 @@ async def reap_expired_containers(store: ExtensionStore) -> int:
     count = 0
     with anyio.move_on_after(15):
         listed = await anyio.run_process([
-            docker, "ps", "-a", "--filter", "label=tc-studio.extension",
-            "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}",
+            docker, "ps", "-a", "--filter", "label=nova-studio.extension",
+            "--filter", "label=nova-studio.instance=" + instance, "--format", "{{.Names}}",
         ], stderr=-3, env=client_env, check=False)
         if listed.returncode:
             return 0
         for name in listed.stdout.decode().splitlines()[:256]:
-            if not re.fullmatch(r"tc-studio-(?:(?:mcp|skill-package)-[0-9a-f]{32}|build-[0-9a-f]{16}-[0-9a-f]{32})", name):
+            if not re.fullmatch(r"nova-studio-(?:(?:mcp|skill-package)-[0-9a-f]{32}|build-[0-9a-f]{16}-[0-9a-f]{32})", name):
                 continue
             inspected = await anyio.run_process([docker, "inspect", name, "--format", "{{json .Config.Labels}}"], stderr=-3, env=client_env, check=False)
             if inspected.returncode:
                 continue
             try:
                 labels = json.loads(inspected.stdout)
-                expired = float(labels["tc-studio.expires-at"]) < time.time()
+                expired = float(labels["nova-studio.expires-at"]) < time.time()
             except (ValueError, KeyError, TypeError):
                 continue
-            if labels.get("tc-studio.extension") == "build" and labels.get("tc-studio.instance") == instance:
+            if labels.get("nova-studio.extension") == "build" and labels.get("nova-studio.instance") == instance:
                 # Recover canceled and crashed builders without waiting the full
                 # absolute timeout. A live lease protects the current generation.
                 with store.connection() as connection:
                     exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_package_builds'").fetchone()
                     live = connection.execute("SELECT 1 FROM extension_package_builds WHERE id=? AND lease_id=? AND generation=? AND lease_until>=? AND state IN ('preparing','resolving','installing','packaging')",
-                                              (labels.get("tc-studio.build-id"), labels.get("tc-studio.build-lease"), labels.get("tc-studio.build-generation"), time.time())).fetchone() if exists else None
+                                              (labels.get("nova-studio.build-id"), labels.get("nova-studio.build-lease"), labels.get("nova-studio.build-generation"), time.time())).fetchone() if exists else None
                 expired = expired or not live
-            if labels.get("tc-studio.instance") == instance and labels.get("tc-studio.extension") in {"mcp", "skill_package", "build"} and expired:
+            if labels.get("nova-studio.instance") == instance and labels.get("nova-studio.extension") in {"mcp", "skill_package", "build"} and expired:
                 removed = await anyio.run_process([docker, "rm", "-f", name], stdout=-3, stderr=-3, env=client_env, check=False)
                 count += removed.returncode == 0
     return count

@@ -43,18 +43,18 @@ def _scoped(issuer: str, tenant_id: str, subject: str):
 def _setup_vault_env(monkeypatch, tmp_path: Path, master_key_bytes: bytes | None = None):
     db_file = tmp_path / "vault.sqlite3"
     legacy_cfg = tmp_path / "legacy_config.json"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(legacy_cfg))
     if master_key_bytes is not None:
         encoded = base64.urlsafe_b64encode(master_key_bytes).decode("ascii")
-        monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", encoded)
+        monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", encoded)
     else:
-        monkeypatch.delenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", raising=False)
-        monkeypatch.delenv("TC_STUDIO_EXTENSION_MASTER_KEY", raising=False)
-    monkeypatch.delenv("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
-    monkeypatch.delenv("TC_STUDIO_EXTENSION_PREVIOUS_KEYS", raising=False)
+        monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", raising=False)
+        monkeypatch.delenv("NOVA_STUDIO_EXTENSION_MASTER_KEY", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", raising=False)
     return db_file, legacy_cfg
 
 
@@ -170,8 +170,8 @@ def test_env_vault_personal_vs_tenant_visibility(tmp_path, monkeypatch):
 
 def test_env_vault_production_requires_master_key_and_supports_rotation(tmp_path, monkeypatch):
     _setup_vault_env(monkeypatch, tmp_path, None)
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
 
     with _scoped("https://idp.example.com", "tenant-prod", "admin"):
         with pytest.raises(EnvVaultConfigurationError):
@@ -180,13 +180,13 @@ def test_env_vault_production_requires_master_key_and_supports_rotation(tmp_path
     # Enable key v1, write secret, then rotate to key v2 keeping v1 in PREVIOUS_KEYS
     key_v1 = base64.urlsafe_b64encode(b"1" * 32).decode("ascii")
     key_v2 = base64.urlsafe_b64encode(b"2" * 32).decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", key_v1)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", key_v1)
 
     with _scoped("https://idp.example.com", "tenant-prod", "admin"):
         config_module.save_environment({"id": "env_rot", "name": "Rotate", "secret_key": "rot-secret-123"})
 
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", key_v2)
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", json.dumps([key_v1]))
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", key_v2)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", json.dumps([key_v1]))
 
     with _scoped("https://idp.example.com", "tenant-prod", "admin"):
         cfg = config_module.load_config_for_env("env_rot")
@@ -544,7 +544,7 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
             policy_strict.check_resolved(f"http://127.0.0.1:{port}/orders", "127.0.0.1")
 
         # Approve explicit local test server origin via OpenAPI private origin allowlist
-        monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
         spec = {
             "openapi": "3.0.3",
             "info": {"title": "Local Order API", "version": "1.0.0"},
@@ -645,7 +645,7 @@ def test_openapi_client_execution_preview_redaction_and_ssrf_guard(tmp_path, mon
 
 def test_openapi_fastapi_routes_and_agent_cloud_call(tmp_path, monkeypatch):
     _setup_vault_env(monkeypatch, tmp_path, b"w" * 32)
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
     import app as app_module

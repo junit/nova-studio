@@ -17,7 +17,7 @@ def main() -> int:
     allowed_dirs = {"core", "apis", "tests", "scripts", "web", "docs", "static", "storage", "LICENSES", "examples"}
     allowed_root = {"app.py", "pyproject.toml", "uv.lock", "requirements.txt", "requirements-dev.txt",
                     "Dockerfile", "compose.yaml", ".dockerignore", "LICENSE", "THIRD_PARTY_NOTICES.md", "network.example.toml"}
-    with tempfile.TemporaryDirectory(prefix="tc-studio-checks-") as directory:
+    with tempfile.TemporaryDirectory(prefix="nova-studio-checks-") as directory:
         target = Path(directory).resolve()
         for name in {*tracked, *untracked, *compiled}:
             parts = Path(name).parts
@@ -35,16 +35,16 @@ def main() -> int:
             shutil.copy2(source, destination)
         environment = {key: value for key, value in os.environ.items() if key in {
             "PATH", "HOME", "TMPDIR", "SYSTEMROOT", "VIRTUAL_ENV", "LANG", "LC_ALL", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
-            "TC_STUDIO_TEST_MCP_IMAGE",
-            "TC_STUDIO_TEST_SKILL_IMAGE",
+            "NOVA_STUDIO_TEST_MCP_IMAGE",
+            "NOVA_STUDIO_TEST_SKILL_IMAGE",
         }}
         scratch = target / ".check-tmp"
         scratch.mkdir()
         environment.update(
             PYTHONPATH=str(target),
             TMPDIR=str(scratch),
-            TC_STUDIO_APP_ENV="development",
-            TC_STUDIO_AUTH_ENABLED="false",
+            NOVA_STUDIO_APP_ENV="development",
+            NOVA_STUDIO_AUTH_ENABLED="false",
             PYTHONDONTWRITEBYTECODE="1",
         )
         command = sys.argv[1:] or ["pytest", "-q"]

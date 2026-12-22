@@ -119,9 +119,9 @@ def test_batch_create_returns_503_when_local_sqlite_is_unavailable(monkeypatch):
 
 
 def test_production_fails_closed_when_auth_disabled(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
-    monkeypatch.delenv("TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.delenv("NOVA_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
@@ -129,34 +129,34 @@ def test_production_fails_closed_when_auth_disabled(monkeypatch):
 
 def test_unrecognized_environment_fails_closed_when_auth_disabled(monkeypatch):
     """未知/拼写错误的环境名（如 qa、preprod、prodcution）不得静默回到本地管理员模式。"""
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "qa")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
-    monkeypatch.delenv("TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "qa")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.delenv("NOVA_STUDIO_ALLOW_INSECURE_LOCAL_AUTH", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
     auth.reload_auth_settings()
 
 
 def test_missing_auth_environment_fails_closed(monkeypatch):
-    monkeypatch.delenv("TC_STUDIO_APP_ENV", raising=False)
-    monkeypatch.delenv("TC_STUDIO_AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_APP_ENV", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_AUTH_ENABLED", raising=False)
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_blank_auth_enabled_fails_closed(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", " ")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", " ")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 503
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
@@ -251,37 +251,37 @@ def test_regenerate_does_not_duplicate_user_message(monkeypatch, tmp_path):
 
 
 def test_auth_disabled_preserves_local_mode(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 200
 
 
 def test_oidc_mode_rejects_anonymous_api_request(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_AUTH_PROVIDER", "oidc")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_PROVIDER", "oidc")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/services")
     assert response.status_code == 401
     assert response.headers.get("www-authenticate") == "Bearer"
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_archived_task_access_falls_back_to_history(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
     auth.reload_auth_settings()
     monkeypatch.setattr(app_module.task_runner, "get_task", lambda _task_id: None)
     monkeypatch.setattr(app_module, "load_history", lambda: [{"task_id": "old-1", "owner_id": "user-1"}])
     result = app_module.require_batch_task("old-1", CurrentUser("user-1", frozenset({"operator"})))
     assert isinstance(result, dict)
     assert result["task_id"] == "old-1"
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_archived_task_denies_wrong_owner(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
     auth.reload_auth_settings()
     monkeypatch.undo()
     auth.reload_auth_settings()
@@ -301,12 +301,12 @@ def test_history_detail_paginates_result_rows(monkeypatch):
     monkeypatch.setattr(app_module, "load_history", lambda: [{"task_id": "old-2", "owner_id": "user-1"}])
     with pytest.raises(HTTPException):
         app_module.require_batch_task("old-2", CurrentUser("user-2", frozenset({"operator"})))
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
 
 def test_disabled_mode_grants_local_admin_for_sensitive_dependency(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     response = TestClient(app).get("/api/agent/config")
     assert response.status_code == 200

@@ -25,18 +25,18 @@ from core.runtime_context import AuthScope
 
 
 async def main(args):
-    if not Path(__file__).resolve().parents[1].name.startswith("tc-studio-checks-"):
+    if not Path(__file__).resolve().parents[1].name.startswith("nova-studio-checks-"):
         raise RuntimeError("Run through scripts/run_isolated_checks.py")
-    os.environ["TC_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
+    os.environ["NOVA_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
     if args.approve_test_proxy_dns:
-        os.environ["TC_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = "https://pypi.org,https://files.pythonhosted.org"
+        os.environ["NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = "https://pypi.org,https://files.pythonhosted.org"
     with tempfile.TemporaryDirectory(prefix="tc-runtime-versions-") as directory:
         store = ExtensionStore(str(Path(directory) / "facts.db"))
         service = ExtensionService(store, BundleStore(Path(directory) / "blobs"), SecretVault(store, key=b"v" * 32))
         builds, versions = PackageBuilds(store), RuntimeVersions(service)
         scope = AuthScope("runtime-versions-probe", "temporary", "tester")
         instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
-        prefix = "tc-studio-mcp-build-" + instance[:12] + ":"
+        prefix = "nova-studio-mcp-build-" + instance[:12] + ":"
         async def build_pending():
             job = builds.claim()
             assert job
@@ -125,12 +125,12 @@ async def main(args):
                                   "changed_tool_requires_review": bool(definition_changes), "tool_definition_changed_fields": definition_changes,
                                   "tool_count": len(catalog["tools"]), "get_current_time": result}, ensure_ascii=False), flush=True)
         finally:
-            for name in docker("ps", "-a", "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}").stdout.splitlines():
+            for name in docker("ps", "-a", "--filter", "label=nova-studio.instance=" + instance, "--format", "{{.Names}}").stdout.splitlines():
                 docker("rm", "-f", name, check=False)
             for tag in docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").stdout.splitlines():
                 if tag.startswith(prefix):
                     docker("image", "rm", tag, check=False)
-            assert not docker("ps", "-a", "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}").stdout.strip()
+            assert not docker("ps", "-a", "--filter", "label=nova-studio.instance=" + instance, "--format", "{{.Names}}").stdout.strip()
             print(json.dumps({"orphan_containers": 0, "cleanup_scope": "temporary database instance only"}), flush=True)
 
 

@@ -2,7 +2,7 @@
 
 `core/mcp_server` 将 Nova Studio 已接入的多协议服务能力（内置腾讯云 IM / 云直播，以及阿里云、OpenAPI、自定义 HTTP/RPC 服务；包括接口目录文档、公共规范、请求签名预览、真实调用与云直播推拉流签名）封装为**完全脱离内置智能助手（`smolagents`）**的标准 MCP Server，供 Claude Code、Cursor、Codex、Antigravity 或任意兼容 MCP 的本地客户端直接接入。
 
-> **兼容性说明**：底层 CLI 入口 `tc_mcp_server.py`、环境变量 `TC_STUDIO_MCP_*`、策略资源 URI `tc://policy` 以及挂载的 MCP `serverInfo.name` 均保持原名不变。
+> **命名空间说明**：底层 CLI 入口已统一为 `nova_mcp_server.py`，环境变量为 `NOVA_STUDIO_MCP_*`，策略资源 URI 为 `nova://policy`，直连工具前缀为 `nova_<api_id>`（见 [ADR-0006](adr/0006-nova-studio-namespace-cutover.md)）。
 
 ## 核心设计特点
 
@@ -18,7 +18,7 @@
    - `deny_apis`：接口黑名单（最高优先级，随时覆盖白名单与模式）。
    - `dry_run_only`：全局只演练不发包，强制所有调用仅返回脱敏后的请求预览与 cURL。
    - `env_id` / `allowed_env_ids`：固定默认云环境或限制单次调用可切换的环境白名单（绝不向工具返回密钥）。
-   - `expose_direct_tools`：当设置精确白名单且命中数量在 `1..20` 个时，自动把每个命中 API 额外注册为 `tc_<api_id>` 独立直连工具，方便小范围任务开箱即用；默认仍由 Meta-Tools 覆盖全量目录。
+   - `expose_direct_tools`：当设置精确白名单且命中数量在 `1..20` 个时，自动把每个命中 API 额外注册为 `nova_<api_id>` 独立直连工具，方便小范围任务开箱即用；默认仍由 Meta-Tools 覆盖全量目录。
    - **全量调用审计**：每次 `invoke_cloud_api` 都会向 `SqliteAuditStore` 写入只含元数据的审计记录（`mcp_server.cloud.invoke`，区分 `SUCCESS` / `DRY_RUN` / `BLOCKED` / `ERROR`，不记录请求体与密钥）。
 4. **双运行形态**：
    - **独立进程**：`stdio`（适合本地 IDE/CLI 启动子进程）或 `streamable-http`（适合独立网关服务）。
@@ -26,7 +26,7 @@
 
 ## 暴露的 MCP 能力
 
-- **Resource**：`tc://policy` —— 读取当前有效策略 JSON 与目录开放覆盖统计。
+- **Resource**：`nova://policy` —— 读取当前有效策略 JSON 与目录开放覆盖统计。
 - **Meta-Tools（8 个）**：
   1. `list_cloud_services` —— 列出已注册服务（内置及已接入的多协议服务）及当前策略开放统计
   2. `list_cloud_environments` —— 列出可用环境摘要（仅返回 ID/名称/标签与已配置服务标志，绝不返回密钥）
@@ -36,7 +36,7 @@
   6. `preview_cloud_api` —— 组装签名/鉴权参数并返回脱敏预览（不发真实网络请求，支持按白名单传 `env_id`）
   7. `invoke_cloud_api` —— 受策略控制的统一执行入口（支持 `dry_run`、`confirm_high_risk` 与按白名单传 `env_id`，自动记审计日志）
   8. `generate_live_stream_urls` —— 本地计算云直播 RTMP/WebRTC 推流与 FLV/HLS 播放鉴权 URL
-- **Direct Tools（可选）**：开启 `expose_direct_tools` 且白名单精确匹配 `1..20` 个接口时，动态注册 `tc_<api_id>`。
+- **Direct Tools（可选）**：开启 `expose_direct_tools` 且白名单精确匹配 `1..20` 个接口时，动态注册 `nova_<api_id>`。
 
 ## 启动与配置方式
 
@@ -44,10 +44,10 @@
 
 ```bash
 # 只读模式运行 stdio 网关（适合 Claude Code / Cursor）
-.venv/bin/python tc_mcp_server.py --mode readonly --services live,im
+.venv/bin/python nova_mcp_server.py --mode readonly --services live,im
 
 # 仅查看当前有效策略与放行覆盖统计
-.venv/bin/python tc_mcp_server.py --no-store --mode readonly --services live --allow-api "live/Describe*" --print-policy
+.venv/bin/python nova_mcp_server.py --no-store --mode readonly --services live --allow-api "live/Describe*" --print-policy
 
 # 启动独立 Streamable HTTP 网关
 .venv/bin/python -m core.mcp_server --transport streamable-http --host 127.0.0.1 --port 8765 --mode standard --services live
@@ -57,8 +57,8 @@
 
 1. 默认安全值（`enabled=true`, `mode="readonly"`, `require_high_risk_confirmation=true`）
 2. SQLite 持久化策略（`SqliteAppSettingsStore` key: `mcp_server.policy.v1`，可用 `--no-store` 跳过）
-3. JSON 配置文件（`--config path/to/policy.json` 或环境变量 `TC_STUDIO_MCP_CONFIG`）
-4. 环境变量：`TC_STUDIO_MCP_ENABLED`、`TC_STUDIO_MCP_MODE`、`TC_STUDIO_MCP_SERVICES`、`TC_STUDIO_MCP_ALLOW_APIS`、`TC_STUDIO_MCP_DENY_APIS`、`TC_STUDIO_MCP_DRY_RUN`、`TC_STUDIO_MCP_REQUIRE_HIGH_RISK_CONFIRMATION`、`TC_STUDIO_MCP_EXPOSE_DIRECT_TOOLS`、`TC_STUDIO_MCP_ENV_ID`、`TC_STUDIO_MCP_ALLOWED_ENV_IDS`
+3. JSON 配置文件（`--config path/to/policy.json` 或环境变量 `NOVA_STUDIO_MCP_CONFIG`）
+4. 环境变量：`NOVA_STUDIO_MCP_ENABLED`、`NOVA_STUDIO_MCP_MODE`、`NOVA_STUDIO_MCP_SERVICES`、`NOVA_STUDIO_MCP_ALLOW_APIS`、`NOVA_STUDIO_MCP_DENY_APIS`、`NOVA_STUDIO_MCP_DRY_RUN`、`NOVA_STUDIO_MCP_REQUIRE_HIGH_RISK_CONFIRMATION`、`NOVA_STUDIO_MCP_EXPOSE_DIRECT_TOOLS`、`NOVA_STUDIO_MCP_ENV_ID`、`NOVA_STUDIO_MCP_ALLOWED_ENV_IDS`
 5. CLI 参数：`--mode`、`--services`、`--allow-api`、`--deny-api`、`--dry-run`、`--expose-direct-tools`、`--no-high-risk-confirm`、`--env-id`、`--allowed-envs`
 
 ### 3. 本地智能体接入示例
@@ -71,7 +71,7 @@
     "tc-cloud": {
       "command": "/Users/wifibaby4u/IdeaProjects/tim/.venv/bin/python",
       "args": [
-        "/Users/wifibaby4u/IdeaProjects/tim/tc_mcp_server.py",
+        "/Users/wifibaby4u/IdeaProjects/tim/nova_mcp_server.py",
         "--mode",
         "readonly",
         "--services",

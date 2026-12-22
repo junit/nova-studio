@@ -70,7 +70,7 @@ class ScriptProfile(BaseModel):
 
 
 def profiles() -> list[ScriptProfile]:
-    raw = os.getenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", "[]")
+    raw = os.getenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", "[]")
     try:
         if len(raw.encode()) > 64 * 1024:
             raise ValueError()
@@ -90,7 +90,7 @@ def profile_for(script: str) -> ScriptProfile:
     path = safe_path(script)
     if not path.startswith("scripts/"):
         raise ValueError("只能执行技能 scripts/ 目录内的脚本")
-    if os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() != "true":
+    if os.getenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "").lower() != "true":
         raise ValueError("部署尚未启用技能容器运行时")
     profile = next((p for p in profiles() if PurePosixPath(path).suffix in p.suffixes), None)
     if profile is None:
@@ -99,7 +99,7 @@ def profile_for(script: str) -> ScriptProfile:
 
 
 def runtime_catalog() -> dict:
-    enabled = os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true"
+    enabled = os.getenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true"
     return {"python": "controlled", "container_enabled": enabled,
             "profiles": [{"id": p.id, "label": p.label, "suffixes": p.suffixes, "timeout": p.timeout,
                           "fingerprint": p.fingerprint()} for p in profiles()] if enabled else []}
@@ -211,13 +211,13 @@ async def execute_script(service, scope, install: dict, script: str, arguments: 
         raise ValueError("部署未安装 Docker 客户端")
     payload = execution_payload(service, install, script, arguments, profile)
     launcher = Path(__file__).with_name("script_worker.py").read_text()
-    name = "tc-studio-skill-package-" + uuid.uuid4().hex
+    name = "nova-studio-skill-package-" + uuid.uuid4().hex
     from .bundles import extension_instance_label
 
     instance = extension_instance_label(service.store.path)
     args = [docker, "run", "--rm", "--pull=never", "--init", "--no-healthcheck", "--log-driver=none", "--ipc=none", "--name", name,
-            "--label", "tc-studio.extension=skill_package", "--label", "tc-studio.instance=" + instance,
-            "--label", "tc-studio.expires-at=" + str(time.time() + 45), "--read-only", "--cap-drop=ALL",
+            "--label", "nova-studio.extension=skill_package", "--label", "nova-studio.instance=" + instance,
+            "--label", "nova-studio.expires-at=" + str(time.time() + 45), "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=32", "--memory=512m", "--memory-swap=512m", "--cpus=1",
             "--ulimit", "nofile=128:128", "--user=65534:65534", "--network=none",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",

@@ -23,7 +23,7 @@
 
 ## 1. 接入背景与核心设计原则
 
-TC Studio (原 TIM Studio) 早期仅面向腾讯云即时通信 IM（166 项自定义 REST API）。在引入腾讯云直播 (CSS) 261 项 API 3.0 之后，系统已全面演进为**腾讯云多业务即插即用型控制台与智能体协同架构**。
+Nova Studio (原 TIM Studio) 早期仅面向腾讯云即时通信 IM（166 项自定义 REST API）。在引入腾讯云直播 (CSS) 261 项 API 3.0 之后，系统已全面演进为**腾讯云多业务即插即用型控制台与智能体协同架构**。
 
 云直播 (CSS) 拥有 API 3.0 的全部典型特征：
 - 严格遵循 `TC3-HMAC-SHA256` 签名规范；
@@ -104,7 +104,7 @@ TC Studio (原 TIM Studio) 早期仅面向腾讯云即时通信 IM（166 项自�
    - 使用 `ThreadPoolExecutor`（并发数建议 8~12，搭配 `random.uniform(0.1, 0.3)` 抖动延时，防止触发 WAF 限频）；
    - 提取 Markdown 正文中的“接口描述”、“请求参数表格”、“返回参数表格”与“示例代码”。
 3. **本地磁盘缓存**：
-   - 缓存目录：`${TC_STUDIO_STORAGE_DIR}/docs_cache/{service}/{doc_id}.json`；
+   - 缓存目录：`${NOVA_STUDIO_STORAGE_DIR}/docs_cache/{service}/{doc_id}.json`；
    - 存在缓存文件时跳过网络请求，支持断点续传与离线复现。
 
 ---
@@ -114,9 +114,9 @@ TC Studio (原 TIM Studio) 早期仅面向腾讯云即时通信 IM（166 项自�
 ### 4.1 全量接口目录：发布包 fallback 与运行期覆盖
 
 随代码发布的 `core/{service}_full_catalog.json` 是只读 fallback。在线同步任务应将
-覆盖文件写入 `${TC_STUDIO_STORAGE_DIR}/catalogs/{service}_full_catalog.json`；
+覆盖文件写入 `${NOVA_STUDIO_STORAGE_DIR}/catalogs/{service}_full_catalog.json`；
 注册中心优先读取运行期覆盖，缺少覆盖时才读取 `core/` 文件。这样 systemd 的
-`ProtectSystem=strict` 可以继续保持，运行期同步也不会修改 `/opt/tc-studio/core`。
+`ProtectSystem=strict` 可以继续保持，运行期同步也不会修改 `/opt/nova-studio/core`。
 
 标准 JSON Array 格式，每个元素定义一个 API 节点：
 
@@ -201,8 +201,8 @@ API 3.0 中大量参数是结构体对象或结构体数组（如 `WatermarkInfo
 
 发布包中的 `core/{service}_common_specs.json` 和 `core/{service}_data_types.json`
 只读使用。同步任务将公共规范和结构体字典写入
-`${TC_STUDIO_STORAGE_DIR}/{service}_common_specs.json` 与
-`${TC_STUDIO_STORAGE_DIR}/{service}_data_types.json`。
+`${NOVA_STUDIO_STORAGE_DIR}/{service}_common_specs.json` 与
+`${NOVA_STUDIO_STORAGE_DIR}/{service}_data_types.json`。
 
 由 [`core/common_specs_syncer.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/common_specs_syncer.py) 生成，必须包含：
 - `errors`：提取该业务专有错误码（如 `FailedOperation.StreamNotExist`）与 API 3.0 全局通用错误码；
@@ -210,7 +210,7 @@ API 3.0 中大量参数是结构体对象或结构体数组（如 `WatermarkInfo
 - `signature_rules`：TC3 HMAC-SHA256 规范；
 - `endpoints`：地域接入域名与默认接入域名。
 
-### 4.4 详情文档缓存存储：`${TC_STUDIO_STORAGE_DIR}/docs/{doc_id}.json`
+### 4.4 详情文档缓存存储：`${NOVA_STUDIO_STORAGE_DIR}/docs/{doc_id}.json`
 
 在进入 API 文档中心时，程序优先读取运行期 docs 缓存；运行期缓存缺失时，可以只读使用
 发布包按需携带的 `storage/docs/{doc_id}.json`，实现离线渲染。该目录属于可重建的
@@ -390,16 +390,16 @@ export const CLOUD_SERVICES: CloudService[] = [
 # 步骤 1：确认官方概览文档 ID 并执行拉取
 python3 scripts/sync_trtc_catalog.py
 # -> 发布构建产出 core/trtc_full_catalog.json；线上同步覆盖写入
-#    ${TC_STUDIO_STORAGE_DIR}/catalogs/trtc_full_catalog.json
+#    ${NOVA_STUDIO_STORAGE_DIR}/catalogs/trtc_full_catalog.json
 
 # 步骤 2：抓取官方文档与结构体字典
 python3 scripts/audit_and_sync_trtc_docs.py
-# -> 产出 ${TC_STUDIO_STORAGE_DIR}/trtc_data_types.json 与
-#    ${TC_STUDIO_STORAGE_DIR}/docs/xxx.json
+# -> 产出 ${NOVA_STUDIO_STORAGE_DIR}/trtc_data_types.json 与
+#    ${NOVA_STUDIO_STORAGE_DIR}/docs/xxx.json
 
 # 步骤 3：同步错误码与公共规范
 python3 scripts/sync_trtc_common_specs.py
-# -> 产出 ${TC_STUDIO_STORAGE_DIR}/trtc_common_specs.json
+# -> 产出 ${NOVA_STUDIO_STORAGE_DIR}/trtc_common_specs.json
 
 # 步骤 4：在高危拦截表中登记敏感 Action
 # 编辑 core/agent/tools.py 中的 HIGH_RISK_ACTIONS，加入 trtc 高危行为

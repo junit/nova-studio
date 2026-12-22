@@ -276,9 +276,9 @@ def test_delegation_reconcile_startup_anti_replay_and_prune(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_engine_execute_subtask_tracks_nested_tree_steps_failure_and_cancel(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("TC_STUDIO_DELEGATION_MAX_DEPTH", "3")
-    monkeypatch.setenv("TC_STUDIO_DELEGATION_MAX_NODES", "6")
-    monkeypatch.setenv("TC_STUDIO_DELEGATION_MAX_STEPS", "30")
+    monkeypatch.setenv("NOVA_STUDIO_DELEGATION_MAX_DEPTH", "3")
+    monkeypatch.setenv("NOVA_STUDIO_DELEGATION_MAX_NODES", "6")
+    monkeypatch.setenv("NOVA_STUDIO_DELEGATION_MAX_STEPS", "30")
 
     manager = BotManager(data_dir=str(tmp_path / "bots"))
     tok = _with_scope("iss-eng", "t-eng", "alice", is_admin=True)

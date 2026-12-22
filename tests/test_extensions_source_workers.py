@@ -87,7 +87,7 @@ def test_two_tcp_workers_revoke_private_download_and_share_market_budget(tmp_pat
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=upstream.serve_forever, daemon=True); thread.start()
     origin = f"http://127.0.0.1:{upstream.server_port}"
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS", origin)
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS", origin)
     scope = AuthScope("https://issuer.test", "tenant", "alice")
     store = ExtensionStore(tmp_path / "facts.db")
     service = ExtensionService(store, BundleStore(tmp_path / "blobs"), SecretVault(store, key=b"s" * 32))

@@ -40,7 +40,7 @@ async def test_refresh_keeps_reviewed_catalog_but_not_prior_invalidation(extensi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth", ["oauth", "client-credentials", "private-key-jwt"])
 async def test_preregistered_client_uses_pinned_issuer_without_prm(extensions, identity, auth, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_PUBLIC_URL", "https://studio.example")
+    monkeypatch.setenv("NOVA_STUDIO_PUBLIC_URL", "https://studio.example")
     config = McpConfig(url="https://resource.example/mcp", auth_type=auth, client_id="audit-client",
                        oauth_issuer="https://auth.example/as", scopes=["read"],
                        token_endpoint_auth_method="client_secret_post" if auth == "client-credentials" else "none")
@@ -100,7 +100,7 @@ async def test_preregistered_client_uses_pinned_issuer_without_prm(extensions, i
 @pytest.mark.parametrize("auth", ["oauth", "client-credentials"])
 @pytest.mark.parametrize("supported", [None, ["read", "write", "admin"]])
 async def test_configured_scopes_survive_supported_metadata(extensions, identity, auth, supported, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_PUBLIC_URL", "https://studio.example")
+    monkeypatch.setenv("NOVA_STUDIO_PUBLIC_URL", "https://studio.example")
     config = McpConfig(url="https://resource.example/mcp", auth_type=auth, client_id="audit-client",
                        oauth_issuer="https://auth.example/as", scopes=["read"],
                        token_endpoint_auth_method="client_secret_post")

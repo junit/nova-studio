@@ -1,6 +1,6 @@
 # SQLite 单机运行与验收手册
 
-本文档定义 TC Studio 当前支持的 SQLite 部署边界。它解决的是“单机可以稳定运行、进程重启后状态可恢复、备份可以验真”的问题，不把 SQLite 宣称成多主机数据库。
+本文档定义 Nova Studio 当前支持的 SQLite 部署边界。它解决的是“单机可以稳定运行、进程重启后状态可恢复、备份可以验真”的问题，不把 SQLite 宣称成多主机数据库。
 
 ## 先说结论
 
@@ -18,8 +18,8 @@
 新部署的生产单机建议：
 
 ```text
-/var/lib/tc-studio/
-├── tc_studio.sqlite3
+/var/lib/nova-studio/
+├── nova_studio.sqlite3
 ├── blobs/
 ├── backups/
 └── logs/
@@ -30,13 +30,13 @@
 启动前设置：
 
 ```bash
-export TC_STUDIO_APP_ENV=production
-export TC_STUDIO_AUTH_ENABLED=true
-export TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3
-export TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json
-export TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data
-export TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage
-export TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
+export NOVA_STUDIO_APP_ENV=production
+export NOVA_STUDIO_AUTH_ENABLED=true
+export NOVA_STUDIO_DATABASE_URL=sqlite:////var/lib/nova-studio/nova_studio.sqlite3
+export NOVA_STUDIO_CONFIG_PATH=/var/lib/nova-studio/config.json
+export NOVA_STUDIO_DATA_DIR=/var/lib/nova-studio/data
+export NOVA_STUDIO_STORAGE_DIR=/var/lib/nova-studio/storage
+export NOVA_STUDIO_RESULTS_DIR=/var/lib/nova-studio/storage/batch_results
 ```
 
 当前 BOT/RAG 的结构化元数据已经由 SQLite 管理。Blob 根目录通过启动检查命令的
@@ -56,78 +56,78 @@ BOT 准则已经拆到 `bot_guidelines` 表，新增和删除只修改单行，�
 必须由应用和部署脚本保持 `0600`，父目录保持 `0700`；API Key 不进入普通 SQLite
 设置表。
 
-多进程部署必须让所有进程使用同一个 `TC_STUDIO_DATABASE_URL`、`TC_STUDIO_DATA_DIR`、
-`TC_STUDIO_STORAGE_DIR` 和 Blob 根目录。SQLite 保存 BOT/RAG 元数据和任务事实，配置、
+多进程部署必须让所有进程使用同一个 `NOVA_STUDIO_DATABASE_URL`、`NOVA_STUDIO_DATA_DIR`、
+`NOVA_STUDIO_STORAGE_DIR` 和 Blob 根目录。SQLite 保存 BOT/RAG 元数据和任务事实，配置、
 原始文件、RAG 原文档、技能源码以及批处理结果也必须落在同一个本机持久化卷上；
 不能让不同进程各自使用容器内默认的 `data/` 目录。
 
-`TC_STUDIO_AUTH_ENABLED=false` 只允许显式的本地开发环境使用。生产和预发布环境缺少
-`TC_STUDIO_APP_ENV` 或 `TC_STUDIO_AUTH_ENABLED` 时应保持 fail-closed。
+`NOVA_STUDIO_AUTH_ENABLED=false` 只允许显式的本地开发环境使用。生产和预发布环境缺少
+`NOVA_STUDIO_APP_ENV` 或 `NOVA_STUDIO_AUTH_ENABLED` 时应保持 fail-closed。
 
 ## Linux 多实例启动方式
 
-仓库提供了 [TC Studio systemd 模板](../../deploy/systemd/tc-studio-api@.service)。它把每个端口作为
+仓库提供了 [Nova Studio systemd 模板](../../deploy/systemd/nova-studio-api@.service)。它把每个端口作为
 一个独立服务实例，默认使用 `KillMode=control-group`，这样停止或重启 API 时会回收
 同一服务组内的子进程；`UMask=0077`、`ProtectSystem=strict` 和 `ReadWritePaths`
-把运行期写入限制在 `/var/lib/tc-studio`。所有实例都必须使用同一套 TC Studio
+把运行期写入限制在 `/var/lib/nova-studio`。所有实例都必须使用同一套 Nova Studio
 路径和同一个 SQLite 文件。
 
 部署方需要先创建固定应用用户、代码目录和共享运行期目录，并创建
-`/etc/tc-studio/tc-studio.env`（权限 `0600`）：
+`/etc/nova-studio/nova-studio.env`（权限 `0600`）：
 
 ```bash
-useradd --system --home-dir /opt/tc-studio --shell /usr/sbin/nologin tc-studio
-install -d -o tc-studio -g tc-studio -m 0755 /opt/tc-studio
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio/data
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio/storage
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio/blobs
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio/backups
-install -d -o tc-studio -g tc-studio -m 0700 /var/lib/tc-studio/acceptance
-install -d -m 0755 /etc/tc-studio
-install -m 0600 /dev/null /etc/tc-studio/tc-studio.env
+useradd --system --home-dir /opt/nova-studio --shell /usr/sbin/nologin nova-studio
+install -d -o nova-studio -g nova-studio -m 0755 /opt/nova-studio
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio/data
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio/storage
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio/blobs
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio/backups
+install -d -o nova-studio -g nova-studio -m 0700 /var/lib/nova-studio/acceptance
+install -d -m 0755 /etc/nova-studio
+install -m 0600 /dev/null /etc/nova-studio/nova-studio.env
 ```
 
 如果已有代码目录中的 `config.json`，先复制到共享运行期目录并收紧权限：
 
 ```bash
-if [ -f /opt/tc-studio/config.json ]; then
-  install -o tc-studio -g tc-studio -m 0600 /opt/tc-studio/config.json /var/lib/tc-studio/config.json
+if [ -f /opt/nova-studio/config.json ]; then
+  install -o nova-studio -g nova-studio -m 0600 /opt/nova-studio/config.json /var/lib/nova-studio/config.json
 else
-  install -o tc-studio -g tc-studio -m 0600 /dev/null /var/lib/tc-studio/config.json
+  install -o nova-studio -g nova-studio -m 0600 /dev/null /var/lib/nova-studio/config.json
 fi
 ```
 
 环境文件至少应包含：
 
 ```bash
-TC_STUDIO_APP_ENV=production
-TC_STUDIO_AUTH_ENABLED=true
-TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3
-TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json
-TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data
-TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage
-TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
+NOVA_STUDIO_APP_ENV=production
+NOVA_STUDIO_AUTH_ENABLED=true
+NOVA_STUDIO_DATABASE_URL=sqlite:////var/lib/nova-studio/nova_studio.sqlite3
+NOVA_STUDIO_CONFIG_PATH=/var/lib/nova-studio/config.json
+NOVA_STUDIO_DATA_DIR=/var/lib/nova-studio/data
+NOVA_STUDIO_STORAGE_DIR=/var/lib/nova-studio/storage
+NOVA_STUDIO_RESULTS_DIR=/var/lib/nova-studio/storage/batch_results
 ```
 
 本阶段把 OIDC/JWKS 验收后置，所以本手册的 Linux SQLite 探针会显式使用
-`TC_STUDIO_APP_ENV=development`、`TC_STUDIO_AUTH_ENABLED=false` 和临时本地认证；这只用于受控的本机
+`NOVA_STUDIO_APP_ENV=development`、`NOVA_STUDIO_AUTH_ENABLED=false` 和临时本地认证；这只用于受控的本机
 存储与进程验收。服务对公网或不可信用户开放前，必须先补齐生产 OIDC 配置并单独完成
 OIDC 回归验收，不能把本次本地认证结果当成身份系统验收。
 
 将本模板安装后启动两个实例：
 
 ```bash
-install -m 0644 deploy/systemd/tc-studio-api@.service /etc/systemd/system/tc-studio-api@.service
+install -m 0644 deploy/systemd/nova-studio-api@.service /etc/systemd/system/nova-studio-api@.service
 systemctl daemon-reload
-systemctl enable --now tc-studio-api@8100.service tc-studio-api@8101.service
-systemctl status tc-studio-api@8100.service tc-studio-api@8101.service
+systemctl enable --now nova-studio-api@8100.service nova-studio-api@8101.service
+systemctl status nova-studio-api@8100.service nova-studio-api@8101.service
 ```
 
 反向代理只需把同一主机的两个后端加入 upstream，例如
 `127.0.0.1:8100` 和 `127.0.0.1:8101`。两个实例必须使用相同的
-`TC_STUDIO_DATABASE_URL`、`TC_STUDIO_CONFIG_PATH`、`TC_STUDIO_DATA_DIR`、
-`TC_STUDIO_STORAGE_DIR` 和 `TC_STUDIO_RESULTS_DIR`；不同数据根目录会让共享状态和
+`NOVA_STUDIO_DATABASE_URL`、`NOVA_STUDIO_CONFIG_PATH`、`NOVA_STUDIO_DATA_DIR`、
+`NOVA_STUDIO_STORAGE_DIR` 和 `NOVA_STUDIO_RESULTS_DIR`；不同数据根目录会让共享状态和
 幂等验收失去意义。
 
 > **重要运行期限制（AI 智能体工作负载）**：当前 AI 智能体的实时运行态、高危审批（Consent Gate）、交互提问与停止控制由进程内的 `AgentRunManager` 持有。因此，在多实例 systemd 拓扑中若启用 AI 智能体功能，反向代理必须配置按用户/会话的粘滞路由（sticky session），或为智能体工作负载单独固定为单实例，以免审批/提问/停止请求落到另一个进程返回 404。
@@ -139,8 +139,8 @@ systemd 模板提供进程生命周期契约，但它不会替代发布前的 SQ
 
 仓库中的 `Dockerfile` 和 `compose.yaml` 提供了可重复构建的单机运行路径。构建时
 使用 Python 3.13、Node 22、`uv.lock` 和 `web/pnpm-lock.yaml`；运行时使用
-`tcstudio:10001` 非 root 用户、只读根文件系统、`/tmp` 临时文件系统和独立的
-`/var/lib/tc-studio` 数据卷。
+`novastudio:10001` 非 root 用户、只读根文件系统、`/tmp` 临时文件系统和独立的
+`/var/lib/nova-studio` 数据卷。
 
 首次构建和启动：
 
@@ -156,15 +156,15 @@ curl -fsS http://127.0.0.1:8000/healthz
 运行身份和只读根文件系统：
 
 ```bash
-docker compose exec tc-studio id
+docker compose exec nova-studio id
 docker inspect --format \
   'user={{.Config.User}} read_only={{.HostConfig.ReadonlyRootfs}} pids={{.HostConfig.PidsLimit}} mem={{.HostConfig.Memory}} nano_cpus={{.HostConfig.NanoCpus}}' \
-  "$(docker compose ps -q tc-studio)"
+  "$(docker compose ps -q nova-studio)"
 ```
 
 Compose 默认打开生产认证开关，因此正式接入前必须提供完整的认证配置；本阶段的
-本地 SQLite 验收脚本会显式设置 `TC_STUDIO_APP_ENV=development` 和
-`TC_STUDIO_AUTH_ENABLED=false`，不能用验收环境代替公网身份系统验收。停止容器时
+本地 SQLite 验收脚本会显式设置 `NOVA_STUDIO_APP_ENV=development` 和
+`NOVA_STUDIO_AUTH_ENABLED=false`，不能用验收环境代替公网身份系统验收。停止容器时
 使用 `docker compose down`；不要随意加 `-v`，否则会删除单机 SQLite 数据卷。
 
 ## 启动前检查
@@ -173,12 +173,12 @@ Compose 默认打开生产认证开关，因此正式接入前必须提供完整
 
 ```bash
 PYTHONPATH=. python scripts/check_sqlite_deployment.py \
-  --database /var/lib/tc-studio/tc_studio.sqlite3 \
-  --blob-root /var/lib/tc-studio/blobs \
-  --results-root /var/lib/tc-studio/storage/batch_results \
-  --backup-root /var/lib/tc-studio/backups \
-  --data-root /var/lib/tc-studio/data \
-  --storage-root /var/lib/tc-studio/storage \
+  --database /var/lib/nova-studio/nova_studio.sqlite3 \
+  --blob-root /var/lib/nova-studio/blobs \
+  --results-root /var/lib/nova-studio/storage/batch_results \
+  --backup-root /var/lib/nova-studio/backups \
+  --data-root /var/lib/nova-studio/data \
+  --storage-root /var/lib/nova-studio/storage \
   --min-free-bytes 10737418240
 ```
 
@@ -189,9 +189,9 @@ PYTHONPATH=. python scripts/check_sqlite_deployment.py \
 - `foreign_keys` 为 `true`。
 - `integrity` 为 `ok`。
 - 数据库和父目录权限符合 `0600/0700`。
-- 如果存在 `tc_studio.sqlite3-wal` 或 `tc_studio.sqlite3-shm`，它们的权限也必须符合 `0600`。
+- 如果存在 `nova_studio.sqlite3-wal` 或 `nova_studio.sqlite3-shm`，它们的权限也必须符合 `0600`。
 - 结果目录、备份目录符合 `0700`；已有备份文件符合 `0600`。
-- `TC_STUDIO_DATA_DIR` 和 `TC_STUDIO_STORAGE_DIR` 符合 `0700`，并与 SQLite 位于同一台主机的本地存储。
+- `NOVA_STUDIO_DATA_DIR` 和 `NOVA_STUDIO_STORAGE_DIR` 符合 `0700`，并与 SQLite 位于同一台主机的本地存储。
 - 数据库和 Blob 不在网络文件系统。
 - SQLite 与 Blob 位于当前主机管理的同一存储边界。
 - SQLite 与结果目录位于当前主机管理的同一存储边界。
@@ -206,7 +206,7 @@ PYTHONPATH=. python scripts/check_sqlite_deployment.py \
 
 ```bash
 PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py \
-  --work-dir /var/lib/tc-studio/acceptance/sqlite-multiprocess \
+  --work-dir /var/lib/nova-studio/acceptance/sqlite-multiprocess \
   --timeout 60
 ```
 
@@ -232,7 +232,7 @@ OIDC 身份系统、容器强杀或多主机故障转移。
 
 ```bash
 PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py \
-  --work-dir /var/lib/tc-studio/acceptance/sqlite-hard-faults \
+  --work-dir /var/lib/nova-studio/acceptance/sqlite-hard-faults \
   --timeout 60 \
   --hard-kill \
   --file-faults \
@@ -245,7 +245,7 @@ PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py \
 
 ```bash
 PYTHONPATH=. python scripts/acceptance_http_multiprocess.py \
-  --work-dir /var/lib/tc-studio/acceptance/http-multiprocess \
+  --work-dir /var/lib/nova-studio/acceptance/http-multiprocess \
   --timeout 60
 ```
 
@@ -279,12 +279,12 @@ docker run --rm \
   python:3.13-slim \
   sh -lc '
     python -m pip install --disable-pip-version-check --require-hashes -r requirements.lock &&
-    useradd --create-home --uid 1000 tc-studio-acceptance &&
-    mkdir -p /tmp/tc-studio-acceptance &&
-    chown -R 1000:1000 /tmp/tc-studio-acceptance &&
-    su -s /bin/sh tc-studio-acceptance -c \
+    useradd --create-home --uid 1000 nova-studio-acceptance &&
+    mkdir -p /tmp/nova-studio-acceptance &&
+    chown -R 1000:1000 /tmp/nova-studio-acceptance &&
+    su -s /bin/sh nova-studio-acceptance -c \
       "PYTHONPATH=. python scripts/acceptance_sqlite_multiprocess.py \
-       --work-dir /tmp/tc-studio-acceptance \
+       --work-dir /tmp/nova-studio-acceptance \
        --timeout 60 \
        --hard-kill \
        --file-faults \
@@ -293,7 +293,7 @@ docker run --rm \
 ```
 
 容器命令只证明 Linux 用户态下的真实独立进程、SQLite 锁和本地文件权限语义；
-发布前仍必须在实际 `/var/lib/tc-studio` 挂载点执行启动检查和一次同样的探针。
+发布前仍必须在实际 `/var/lib/nova-studio` 挂载点执行启动检查和一次同样的探针。
 
 如果要在容器中运行全量回归，必须安装开发锁文件，并使用非 root 用户运行测试。
 否则 root 可以读取 `chmod 000` 的文件，导致文件权限测试出现环境假通过：
@@ -305,13 +305,13 @@ docker run --rm \
   python:3.13-slim \
   sh -lc '
     python -m pip install --disable-pip-version-check --require-hashes -r requirements-dev.lock &&
-    useradd --create-home --uid 1000 tc-studio-test &&
-    test_root=$(mktemp -d /tmp/tc-studio-test.XXXXXX) &&
+    useradd --create-home --uid 1000 nova-studio-test &&
+    test_root=$(mktemp -d /tmp/nova-studio-test.XXXXXX) &&
     mkdir -p "$test_root/repo" &&
     tar --exclude=.git --exclude=.venv --exclude=.pytest_cache --exclude=__pycache__ \
       -cf - -C /workspace . | tar -xf - -C "$test_root/repo" &&
-    chown -R tc-studio-test:tc-studio-test "$test_root" &&
-    su -s /bin/sh tc-studio-test -c \
+    chown -R nova-studio-test:nova-studio-test "$test_root" &&
+    su -s /bin/sh nova-studio-test -c \
       "cd $test_root/repo && PYTHONPATH=. python -m pytest -q"
   '
 ```
@@ -328,18 +328,18 @@ Docker 镜像也已实际通过 `uv sync --frozen --no-dev`、`pnpm install --fr
 
 ```bash
 PYTHONPATH=. python scripts/backup_sqlite.py \
-  --database /var/lib/tc-studio/tc_studio.sqlite3 \
-  --output /var/lib/tc-studio/backups/tc-studio-before-release.sqlite3
+  --database /var/lib/nova-studio/nova_studio.sqlite3 \
+  --output /var/lib/nova-studio/backups/nova-studio-before-release.sqlite3
 ```
 
 备份脚本会执行完整性检查并将备份权限收紧到 `0600`。备份文件必须复制到独立介质或对象存储，并至少保留一份异机副本。
 
-恢复前应停止所有 TC Studio 进程，确认没有其他进程打开目标数据库，然后执行：
+恢复前应停止所有 Nova Studio 进程，确认没有其他进程打开目标数据库，然后执行：
 
 ```bash
 PYTHONPATH=. python scripts/restore_sqlite.py \
-  /var/lib/tc-studio/backups/tc-studio-before-release.sqlite3 \
-  --database /var/lib/tc-studio/tc_studio.sqlite3 \
+  /var/lib/nova-studio/backups/nova-studio-before-release.sqlite3 \
+  --database /var/lib/nova-studio/nova_studio.sqlite3 \
   --force
 ```
 
@@ -369,7 +369,7 @@ storage/history.json
 storage/batch_idempotency.sqlite3
 ```
 
-删除后只保留 `tc_studio.sqlite3`、Blob 文件、技能 Python 源码和批处理结果文件。
+删除后只保留 `nova_studio.sqlite3`、Blob 文件、技能 Python 源码和批处理结果文件。
 `data/security_config.json` 也不会作为高危规则来源，规则事实以 SQLite
 `app_settings` 为准。
 
@@ -388,12 +388,12 @@ storage/batch_idempotency.sqlite3
 `UNKNOWN` 是有意的安全边界。腾讯云请求可能已经成功，但进程可能在收到响应前退出；自动重试会把一次不确定请求变成重复写操作。人工核对完成后，再由业务方决定是否重新创建任务。
 
 文档批量同步的正文仍保存在
-`${TC_STUDIO_STORAGE_DIR}/docs/*.json` 文件缓存中，写入使用临时文件、
+`${NOVA_STUDIO_STORAGE_DIR}/docs/*.json` 文件缓存中，写入使用临时文件、
 `fsync`、`os.replace` 和跨进程锁；发布包可以按需提供只读的
 `storage/docs/*.json` fallback。目录同步写入
-`${TC_STUDIO_STORAGE_DIR}/catalogs/*_full_catalog.json`，公共规范写入
-`${TC_STUDIO_STORAGE_DIR}/*_common_specs.json` 和 `*_data_types.json`，不会修改
-`/opt/tc-studio/core`。任务句柄、租约、进度和取消标志保存在 `sync_jobs`。
+`${NOVA_STUDIO_STORAGE_DIR}/catalogs/*_full_catalog.json`，公共规范写入
+`${NOVA_STUDIO_STORAGE_DIR}/*_common_specs.json` 和 `*_data_types.json`，不会修改
+`/opt/nova-studio/core`。任务句柄、租约、进度和取消标志保存在 `sync_jobs`。
 因此两个 API 进程查询同一个同步任务会看到同一状态，目录注册器和公共规范缓存也会
 在发现运行期文件版本变化后刷新。
 
@@ -445,10 +445,10 @@ python -m pip install --require-hashes -r requirements.lock
 
 ```bash
 uv lock --check
-UV_PROJECT_ENVIRONMENT=/tmp/tc-studio-lock-a uv sync --locked --no-dev
-UV_PROJECT_ENVIRONMENT=/tmp/tc-studio-lock-b uv sync --locked --no-dev
-uv pip freeze --python /tmp/tc-studio-lock-a/bin/python
-uv pip freeze --python /tmp/tc-studio-lock-b/bin/python
+UV_PROJECT_ENVIRONMENT=/tmp/nova-studio-lock-a uv sync --locked --no-dev
+UV_PROJECT_ENVIRONMENT=/tmp/nova-studio-lock-b uv sync --locked --no-dev
+uv pip freeze --python /tmp/nova-studio-lock-a/bin/python
+uv pip freeze --python /tmp/nova-studio-lock-b/bin/python
 ```
 
 `requirements.txt` 使用范围版本，只用于兼容安装和旧环境过渡，不能作为生产

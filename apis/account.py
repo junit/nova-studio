@@ -4,7 +4,7 @@
 对应文档: https://cloud.tencent.com/document/product/269/1520#account
 """
 
-from .base import BaseTimApi, Field
+from .base import BaseApi, Field
 
 
 def _normalize_account_items(input_data: dict, target_field: str) -> dict:
@@ -34,7 +34,7 @@ def _normalize_account_items(input_data: dict, target_field: str) -> dict:
     return {target_field: [{"UserID": value} for value in values]}
 
 
-class AccountImportApi(BaseTimApi):
+class AccountImportApi(BaseApi):
     api_id = "account_import"
     name = "导入单个帐号"
     category = "帐号管理"
@@ -57,7 +57,7 @@ class AccountImportApi(BaseTimApi):
     }
 
 
-class MultiAccountImportApi(BaseTimApi):
+class MultiAccountImportApi(BaseApi):
     api_id = "multiaccount_import"
     name = "导入多个帐号"
     category = "帐号管理"
@@ -76,7 +76,7 @@ class MultiAccountImportApi(BaseTimApi):
     }
 
 
-class AccountDeleteApi(BaseTimApi):
+class AccountDeleteApi(BaseApi):
     api_id = "account_delete"
     name = "删除帐号"
     category = "帐号管理"
@@ -98,7 +98,7 @@ class AccountDeleteApi(BaseTimApi):
         return _normalize_account_items(input_data, "DeleteItem")
 
 
-class AccountCheckApi(BaseTimApi):
+class AccountCheckApi(BaseApi):
     api_id = "account_check"
     name = "查询帐号"
     category = "帐号管理"
@@ -120,7 +120,7 @@ class AccountCheckApi(BaseTimApi):
         return _normalize_account_items(input_data, "CheckItem")
 
 
-class KickApi(BaseTimApi):
+class KickApi(BaseApi):
     api_id = "account_kick"
     name = "失效帐号登录态 (踢下线)"
     category = "帐号管理"
@@ -139,7 +139,7 @@ class KickApi(BaseTimApi):
     }
 
 
-class QueryStateApi(BaseTimApi):
+class QueryStateApi(BaseApi):
     api_id = "account_query_state"
     name = "查询帐号在线状态"
     category = "帐号管理"
@@ -158,7 +158,7 @@ class QueryStateApi(BaseTimApi):
     }
 
 
-class QueryOnlineStatusApi(BaseTimApi):
+class QueryOnlineStatusApi(BaseApi):
     api_id = "account_query_online_status"
     name = "查询帐号在线状态 (高级)"
     category = "帐号管理"

@@ -24,7 +24,7 @@ RUNTIME = {"image": "sha256:" + "a" * 64, "command": ["/usr/bin/example"],
 
 @pytest.fixture
 def builds(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setattr(PackageBuilds, "check_policy", lambda *_args: None)
     return PackageBuilds(ExtensionStore(tmp_path / "facts.db"))
 
@@ -56,7 +56,7 @@ async def test_orphan_image_scan_advances_past_referenced_legacy_images(builds, 
     builds.submit(ALICE, request())
     finish(builds)
     instance = hashlib.sha256(os.path.realpath(builds.store.path).encode()).hexdigest()
-    tags = ["tc-studio-mcp-build-" + instance[:12] + ":" + f"{index:032x}" for index in range(40)]
+    tags = ["nova-studio-mcp-build-" + instance[:12] + ":" + f"{index:032x}" for index in range(40)]
     removed = []
 
     async def docker(args, **_kwargs):
@@ -64,7 +64,7 @@ async def test_orphan_image_scan_advances_past_referenced_legacy_images(builds, 
             return "\n".join(tags).encode()
         if args[:2] == ["image", "inspect"]:
             return json.dumps([{"Id": RUNTIME["image"] if args[2] != tags[-1] else "sha256:" + "b" * 64,
-                                "Config": {"Labels": {"tc-studio.instance": instance, "tc-studio.expires-at": "1"}}}]).encode()
+                                "Config": {"Labels": {"nova-studio.instance": instance, "nova-studio.expires-at": "1"}}}]).encode()
         if args[:2] == ["image", "rm"]:
             removed.append(args[2])
 
@@ -109,7 +109,7 @@ async def test_committed_runtime_image_has_distinct_lifecycle_label(builds, monk
     monkeypatch.setattr(build_recipes.anyio, "open_process", process)
     await build_recipes.build_package(builds.store, builds, job)
     commit = next(args for args in calls if args[0] == "commit")
-    assert "LABEL tc-studio.extension=runtime" in commit
+    assert "LABEL nova-studio.extension=runtime" in commit
 
 
 def test_terminal_personal_intent_expires_while_another_owner_uses_build(builds):

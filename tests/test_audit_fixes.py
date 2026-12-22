@@ -695,7 +695,7 @@ def test_local_model_ports_can_be_explicitly_configured(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         _validate_model_base_url("http://localhost:1234")
     assert exc_info.value.status_code == 422
-    monkeypatch.setenv("TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "11434,1234")
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "11434,1234")
     assert _validate_model_base_url("http://localhost:1234") == "http://localhost:1234"
 
 
@@ -738,16 +738,16 @@ def test_killable_executor_extends_deadline_for_tool_execution():
 
 def test_code_executor_supports_unconfined_env_override(monkeypatch):
     import core.agent.executor_runtime as executor_module
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "spawn")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "spawn")
     monkeypatch.setattr(executor_module.sys, "platform", "linux")
     monkeypatch.setattr(executor_module.os, "name", "posix")
 
-    monkeypatch.delenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", raising=False)
-    with pytest.raises(RuntimeError, match="TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR"):
+    monkeypatch.delenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", raising=False)
+    with pytest.raises(RuntimeError, match="NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR"):
         executor_module._create_code_executor([])
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
     executor = executor_module._create_code_executor([])
     assert isinstance(executor, executor_module.KillablePythonExecutor)
 

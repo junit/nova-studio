@@ -32,7 +32,7 @@ class QuotaPolicy:
     def from_environment(cls) -> QuotaPolicy:
         values = {}
         for field in fields(cls):
-            name = "TC_STUDIO_EXTENSION_QUOTA_" + field.name.upper()
+            name = "NOVA_STUDIO_EXTENSION_QUOTA_" + field.name.upper()
             try:
                 value = int(os.getenv(name, str(field.default)))
             except ValueError:

@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 
 def isolated_main(root: Path) -> None:
-    if not root.name.startswith("tc-studio-checks-"):
+    if not root.name.startswith("nova-studio-checks-"):
         raise RuntimeError("This verifier must run inside the isolated source-copy runner")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -171,7 +171,7 @@ def isolated_main(root: Path) -> None:
             browser("fill", '[aria-label="扩展搜索词"]', "pdf")
             click("搜索")
             browser("wait", "--text", "私网例外不能覆盖拒绝域名")
-            checked("market website denial points to the correct settings", evaluate('document.querySelector("dialog").innerText.includes("配置 → 网络访问 → 技能来源与 MCP HTTP") && !document.querySelector("dialog").innerText.includes("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS")'))
+            checked("market website denial points to the correct settings", evaluate('document.querySelector("dialog").innerText.includes("配置 → 网络访问 → 技能来源与 MCP HTTP") && !document.querySelector("dialog").innerText.includes("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS")'))
             click("关闭我的扩展")
             browser("set", "viewport", "390", "844")
             browser("open", base + "/?network-mobile=1#agent")

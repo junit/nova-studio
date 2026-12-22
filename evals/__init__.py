@@ -1,4 +1,4 @@
-"""Business regression evaluation harness for TC Studio."""
+"""Business regression evaluation harness for Nova Studio."""
 
 from .runner import (
     DEFAULT_GOLDEN_PATH,

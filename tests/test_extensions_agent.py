@@ -167,8 +167,8 @@ def test_container_script_requires_exact_consent_and_current_binding(setup, monk
     scope, service, context = setup
     profile = {"id": "bash", "label": "Bash", "image": "sha256:" + "a" * 64,
                "command": ["/bin/bash", "--noprofile", "--norc", "{script}"], "suffixes": [".sh"]}
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile]))
     imported = service.import_files(scope, [("SKILL.md", b"---\nname: synthetic\ndescription: runtime\n---\nRun\n"),
                                            ("scripts/report.sh", b"printf '{}'\\n")])
     asset_id = imported["asset"]["id"]
@@ -184,7 +184,7 @@ def test_container_script_requires_exact_consent_and_current_binding(setup, monk
         assert payload["kind"] == "extension_script" and payload["payload"]["arguments"] == {"value": 7}
         arguments["value"] = 999  # Mutation cannot replace the approved payload.
         if decision == "runtime-changed":
-            monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([{**profile, "timeout": 1}]))
+            monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([{**profile, "timeout": 1}]))
         if decision == "binding-revoked":
             service.store.replace_bindings(scope, context.bot_id, [])
         return "reject" if decision == "reject" else "approve"

@@ -153,7 +153,7 @@ def test_configured_private_ip_is_allowed_only_when_explicitly_allowlisted(monke
     with pytest.raises(UnsafeModelUrlError):
         validate_model_base_url(url)
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "10.0.0.5")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "10.0.0.5")
     assert validate_model_base_url(url) == url
 
 
@@ -170,7 +170,7 @@ def test_configured_private_dns_host_requires_private_resolution(monkeypatch):
     with pytest.raises(UnsafeModelUrlError):
         validate_model_base_url(url)
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "gpu.internal")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "gpu.internal")
     assert validate_model_base_url(url) == url
 
 
@@ -179,7 +179,7 @@ def test_private_host_allowlist_supports_cidr_without_allowing_public_dns(monkey
 
     from core.agent.model_url_guard import UnsafeModelUrlError, validate_model_base_url
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "192.168.20.0/24")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "192.168.20.0/24")
     assert validate_model_base_url("http://192.168.20.10:8000/v1").endswith("/v1")
 
     with pytest.raises(UnsafeModelUrlError):
@@ -208,7 +208,7 @@ def test_official_model_hosts_support_transparent_proxy_fake_ip_out_of_the_box(m
 
     from core.agent.model_url_guard import UnsafeModelUrlError, validate_model_base_url
 
-    monkeypatch.delenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", raising=False)
 
     # 1. 官方域名解析为 Clash/Surge 常见的 198.18.x.x -> 自动信任放行
     monkeypatch.setattr(

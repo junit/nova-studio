@@ -1,4 +1,4 @@
-"""Deterministic offline & optional live evaluation runner for TC Studio."""
+"""Deterministic offline & optional live evaluation runner for Nova Studio."""
 
 from __future__ import annotations
 
@@ -795,7 +795,7 @@ def format_eval_summary(
 ) -> str:
     data = report.to_dict() if isinstance(report, EvalReport) else dict(report)
     lines = [
-        f"TC Studio Eval Report ({data['version']} | {data['mode']} | {data['duration_ms']} ms)",
+        f"Nova Studio Eval Report ({data['version']} | {data['mode']} | {data['duration_ms']} ms)",
         f"Overall: {data['passed']}/{data['total']} passed ({data['overall_score'] * 100:.1f}%)",
         "",
         "Category Breakdown:",

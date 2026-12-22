@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { readTcStorage, writeTcStorage } from '@/lib/storage'
+import { readAppStorage, writeAppStorage } from '@/lib/storage'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
 
@@ -12,7 +12,7 @@ interface ThemeState {
 
 function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light'
-  const saved = readTcStorage(localStorage, 'theme') as ThemeMode
+  const saved = readAppStorage(localStorage, 'theme') as ThemeMode
   if (saved === 'light' || saved === 'dark' || saved === 'system') {
     return saved
   }
@@ -56,14 +56,14 @@ export const useThemeStore = create<ThemeState>((set, get) => {
     theme: initial,
     isDark,
     setTheme: (theme: ThemeMode) => {
-      writeTcStorage(localStorage, 'theme', theme)
+      writeAppStorage(localStorage, 'theme', theme)
       const dark = applyThemeToDocument(theme)
       set({ theme, isDark: dark })
     },
     toggleTheme: () => {
       const current = get().theme
       const next: ThemeMode = current === 'dark' ? 'light' : 'dark'
-      writeTcStorage(localStorage, 'theme', next)
+      writeAppStorage(localStorage, 'theme', next)
       const dark = applyThemeToDocument(next)
       set({ theme: next, isDark: dark })
     },

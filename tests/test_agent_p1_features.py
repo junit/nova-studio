@@ -71,7 +71,7 @@ def _reset_scope(tokens):
 
 def _seed_master_key(monkeypatch: pytest.MonkeyPatch):
     key = base64.urlsafe_b64encode(b"p1-test-vault-master-key-32bytes").decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", key)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", key)
 
 
 # ---------------------------------------------------------------------------

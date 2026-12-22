@@ -1,4 +1,4 @@
-"""Tests for the decoupled TC Studio Cloud MCP Server (`core/mcp_server`)."""
+"""Tests for the decoupled Nova Studio Cloud MCP Server (`core/mcp_server`)."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ def test_direct_tools_exposure_respects_max_threshold() -> None:
     server, sync_direct_tools, _gateway = build_mcp_server(lambda: small_policy)
     registered_names = sync_direct_tools()
     assert len(registered_names) == len(sample_reads)
-    assert all(name.startswith("tc_") for name in registered_names)
+    assert all(name.startswith("nova_") for name in registered_names)
 
     # Matching > MAX_DIRECT_TOOLS suppresses direct tools.
     too_many = CloudMcpPolicy(
@@ -262,7 +262,7 @@ def test_policy_store_roundtrip_and_precedence(
     assert loaded_store.mode == "full"
     assert loaded_store.allow_apis == ["sendmsg"]
 
-    monkeypatch.setenv("TC_STUDIO_MCP_MODE", "readonly")
+    monkeypatch.setenv("NOVA_STUDIO_MCP_MODE", "readonly")
     effective = load_policy(
         config_path=str(cfg_file),
         cli_overrides={"env_id": "prod-live"},
@@ -278,8 +278,8 @@ def test_policy_store_roundtrip_and_precedence(
 def test_fastapi_mcp_routes_and_mounted_streamable_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_test.db"))
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_test.db"))
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
     import app as app_module
@@ -343,7 +343,7 @@ def test_fastapi_mcp_routes_and_mounted_streamable_http(
             )
             assert init_resp.status_code == 200
             init_payload = init_resp.json()
-            assert init_payload["result"]["serverInfo"]["name"] == "TC Studio Cloud Gateway (Mounted)"
+            assert init_payload["result"]["serverInfo"]["name"] == "Nova Studio Cloud Gateway (Mounted)"
 
             list_resp = client.post(
                 "/mcp",
@@ -362,7 +362,7 @@ def test_fastapi_mcp_routes_and_mounted_streamable_http(
                 "invoke_cloud_api",
                 "generate_live_stream_urls",
             }.issubset(tool_names)
-            assert any(name.startswith("tc_") for name in tool_names)
+            assert any(name.startswith("nova_") for name in tool_names)
     finally:
         monkeypatch.undo()
         auth.reload_auth_settings()
@@ -371,10 +371,10 @@ def test_fastapi_mcp_routes_and_mounted_streamable_http(
 def test_mounted_mcp_requires_auth_when_auth_mode_enabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_auth.db"))
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(tmp_path / "app_mcp_auth.db"))
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "true")
     monkeypatch.setenv("OIDC_ISSUER", "https://issuer.example.test")
-    monkeypatch.setenv("OIDC_AUDIENCE", "tc-studio")
+    monkeypatch.setenv("OIDC_AUDIENCE", "nova-studio")
     auth.reload_auth_settings()
 
     import app as app_module
@@ -399,7 +399,7 @@ def test_standalone_cli_print_policy_subprocess() -> None:
     res = subprocess.run(
         [
             sys.executable,
-            "tc_mcp_server.py",
+            "nova_mcp_server.py",
             "--no-store",
             "--mode",
             "readonly",
@@ -472,7 +472,7 @@ def test_mcp_environments_metadata_switching_and_invoke_audit(
 ) -> None:
     from core.persistence import SqliteAuditStore
 
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(tmp_path / "mcp_env_audit.db"))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(tmp_path / "mcp_env_audit.db"))
     env_file = tmp_path / "envs.json"
     monkeypatch.setattr("core.config.CONFIG_PATH", str(env_file))
 
@@ -702,9 +702,9 @@ def test_mounted_mcp_multi_tenant_isolation_and_non_admin_hides_configs(
     from core.runtime_context import AuthScope, runtime_auth_scope, runtime_is_admin, runtime_is_operator
 
     db_file = tmp_path / "mcp_tenants.db"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
 
     import app as app_module
@@ -748,8 +748,8 @@ def test_mounted_mcp_multi_tenant_isolation_and_non_admin_hides_configs(
             assert e1 is not e2
             tools1 = {t.name for t in e1.server._tool_manager.list_tools()}
             tools2 = {t.name for t in e2.server._tool_manager.list_tools()}
-            assert any(name.startswith("tc_") for name in tools1)
-            assert not any(name.startswith("tc_") for name in tools2)
+            assert any(name.startswith("nova_") for name in tools1)
+            assert not any(name.startswith("nova_") for name in tools2)
 
         # Non-admin hides client_configs in GET and preview routes
         class _DummyURL:

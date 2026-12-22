@@ -52,6 +52,7 @@ storage/official_live_tree.json
 storage/*_common_specs.json
 storage/*_data_types.json
 storage/tim.sqlite3*
+storage/nova_studio.sqlite3*
 storage/tc_studio.sqlite3*
 storage/batch_idempotency.sqlite3*
 storage/batch_results/

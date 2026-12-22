@@ -1,6 +1,6 @@
 # ADR-0002：TC Studio 运行命名空间收口
 
-- 状态：已完成
+- 状态：Superseded by [ADR-0006](0006-nova-studio-namespace-cutover.md)（历史已完成）
 - 日期：2026-12-06
 - 范围：应用运行时环境变量、SQLite 路径和部署目录
 

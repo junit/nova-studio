@@ -133,9 +133,9 @@ export function ExtensionMarketPanel({ provider, onChanged, onManage, onPrepareS
       <summary className="cursor-pointer font-medium">部署网络配置在哪里？</summary>
       <p className="text-slate-500 dark:text-slate-400">这是 Nova Studio 后端发出的请求。部署管理员可在「配置 → 网络访问 → 部署级私网例外」管理；也支持独立的 network.toml 配置文件和环境变量。页面会说明哪些字段已被部署配置锁定。</p>
       <p className="text-slate-500 dark:text-slate-400">先检查 DNS 是否返回正常公网地址。如果使用可信代理的 Fake-IP 或内部解析，管理员可批准下面的准确来源：</p>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-slate-200 p-3 text-xs dark:border-slate-700">TC_STUDIO_EXTENSION_PRIVATE_ORIGINS=https://skills.sh,https://registry.modelcontextprotocol.io,https://api.github.com</pre>
-      <p className="text-slate-500 dark:text-slate-400">该设置只批准列出的来源，目录请求不跟随跳转，TLS 校验仍然生效。技能解析还会访问 GitHub API。需要 HTTP 代理时另设 TC_STUDIO_EXTENSION_PROXY_URL；通用 HTTPS_PROXY / ALL_PROXY 不会被扩展请求自动读取。</p>
-      <p className="text-slate-500 dark:text-slate-400">页面保存无需重启；修改挂载的 network.toml 后，后续请求会读取新值。Docker 使用环境变量时，可放在项目根目录 .env，修改后运行 docker compose up -d --force-recreate tc-studio。直接启动使用 export 时需重启后端；本机浏览器的网络设置不影响容器。</p>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-slate-200 p-3 text-xs dark:border-slate-700">NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS=https://skills.sh,https://registry.modelcontextprotocol.io,https://api.github.com</pre>
+      <p className="text-slate-500 dark:text-slate-400">该设置只批准列出的来源，目录请求不跟随跳转，TLS 校验仍然生效。技能解析还会访问 GitHub API。需要 HTTP 代理时另设 NOVA_STUDIO_EXTENSION_PROXY_URL；通用 HTTPS_PROXY / ALL_PROXY 不会被扩展请求自动读取。</p>
+      <p className="text-slate-500 dark:text-slate-400">页面保存无需重启；修改挂载的 network.toml 后，后续请求会读取新值。Docker 使用环境变量时，可放在项目根目录 .env，修改后运行 docker compose up -d --force-recreate nova-studio。直接启动使用 export 时需重启后端；本机浏览器的网络设置不影响容器。</p>
     </details>}
     {page && <p role="status" className="text-sm text-slate-500 dark:text-slate-400">{page.items.length ? `“${searched}” · ${page.items.length} 个结果` : `未找到与“${searched}”匹配的结果。`}</p>}
     <ul className="divide-y divide-slate-200 dark:divide-slate-800">{(page?.items || []).map(item => {

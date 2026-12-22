@@ -13,21 +13,21 @@ import tempfile
 
 import pytest
 
-os.environ.setdefault("TC_STUDIO_APP_ENV", "development")
-os.environ.setdefault("TC_STUDIO_AUTH_ENABLED", "false")
+os.environ.setdefault("NOVA_STUDIO_APP_ENV", "development")
+os.environ.setdefault("NOVA_STUDIO_AUTH_ENABLED", "false")
 
 _ISOLATED_WORKER = os.environ.get("PYTEST_XDIST_WORKER") or f"main_{os.getpid()}"
-if not os.environ.get("TC_STUDIO_SQLITE_PATH") and not os.environ.get("TC_STUDIO_DATABASE_URL"):
-    _worker_root = tempfile.mkdtemp(prefix=f"tc_studio_{_ISOLATED_WORKER}_")
+if not os.environ.get("NOVA_STUDIO_SQLITE_PATH") and not os.environ.get("NOVA_STUDIO_DATABASE_URL"):
+    _worker_root = tempfile.mkdtemp(prefix=f"nova_studio_{_ISOLATED_WORKER}_")
     _worker_data = os.path.join(_worker_root, "data")
     _worker_storage = os.path.join(_worker_root, "storage")
     os.makedirs(_worker_data, exist_ok=True)
     os.makedirs(_worker_storage, exist_ok=True)
-    os.environ.setdefault("TC_STUDIO_DATA_DIR", _worker_data)
-    os.environ.setdefault("TC_STUDIO_STORAGE_DIR", _worker_storage)
-    os.environ.setdefault("TC_STUDIO_CONFIG_PATH", os.path.join(_worker_root, "config.json"))
-    os.environ.setdefault("TC_STUDIO_RESULTS_DIR", os.path.join(_worker_storage, "batch_results"))
-    os.environ.setdefault("TC_STUDIO_SQLITE_PATH", os.path.join(_worker_data, "tc_studio.sqlite3"))
+    os.environ.setdefault("NOVA_STUDIO_DATA_DIR", _worker_data)
+    os.environ.setdefault("NOVA_STUDIO_STORAGE_DIR", _worker_storage)
+    os.environ.setdefault("NOVA_STUDIO_CONFIG_PATH", os.path.join(_worker_root, "config.json"))
+    os.environ.setdefault("NOVA_STUDIO_RESULTS_DIR", os.path.join(_worker_storage, "batch_results"))
+    os.environ.setdefault("NOVA_STUDIO_SQLITE_PATH", os.path.join(_worker_data, "nova_studio.sqlite3"))
     atexit.register(shutil.rmtree, _worker_root, True)
 
 

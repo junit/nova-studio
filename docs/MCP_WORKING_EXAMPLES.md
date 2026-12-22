@@ -1,6 +1,6 @@
 # 两个可以直接试用的 MCP 示例
 
-**2026-11-16 状态补充：** 下文保留 11 月 14 日的历史验收记录。本轮检查发现，当时固定的时间服务镜像 `sha256:3edb4497b9fc6232c646a5706bf44196c08300bc9371d52575889d4df27ce7c5` 已不在本机 Docker 中。按文档定义建立的隔离连接可复现“连续失败 → 熔断”。已重新准备时间服务镜像 `tc-studio-mcp-time:2026.11.11`，新摘要为 `sha256:5630f54d50672740e14f32436ea194cdec9155706e7824c0ca64d636deb2e0c5`，并通过独立临时数据库和真实容器调用验证。本轮没有读取或修改开发实例的个人连接／管理员模板；如果实例仍固定旧摘要，需由管理员明确切换运行环境，并让个人连接重新选择更新后的模板、读取目录和核对工具权限。同名标签存在不会使旧摘要自动恢复。详见 [本轮问题复核](archive/MCP_CONNECTION_REVIEW_2026-11-16.md)。
+**2026-11-16 状态补充：** 下文保留 11 月 14 日的历史验收记录。本轮检查发现，当时固定的时间服务镜像 `sha256:3edb4497b9fc6232c646a5706bf44196c08300bc9371d52575889d4df27ce7c5` 已不在本机 Docker 中。按文档定义建立的隔离连接可复现“连续失败 → 熔断”。已重新准备时间服务镜像 `nova-studio-mcp-time:2026.11.11`，新摘要为 `sha256:5630f54d50672740e14f32436ea194cdec9155706e7824c0ca64d636deb2e0c5`，并通过独立临时数据库和真实容器调用验证。本轮没有读取或修改开发实例的个人连接／管理员模板；如果实例仍固定旧摘要，需由管理员明确切换运行环境，并让个人连接重新选择更新后的模板、读取目录和核对工具权限。同名标签存在不会使旧摘要自动恢复。详见 [本轮问题复核](archive/MCP_CONNECTION_REVIEW_2026-11-16.md)。
 
 本机开发实例实测：2026-11-14。连接已添加到当前本地用户的个人扩展，并用于现有“普通聊天”智能体；原有技能关联保留。示例不是预置给其他用户的公共授权，也不修改公共智能体的配置。
 
@@ -30,13 +30,13 @@
 
 本机代理将 `learn.microsoft.com` 解析为 `198.18.8.118`，因此在部署网络设置中只新增了准确来源 `https://learn.microsoft.com`。原先三个已授权目录来源保留，扩展网站范围仍是所有公网、无拒绝项。扩展私网例外现由 SQLite 保存、版本 2，可在“配置 → 网络访问 → 部署级私网例外”管理；已移除当前进程中覆盖这一字段的旧环境变量。没有放行通配域名、任意私网或网页读取例外。
 
-公网 DNS 正常解析的部署通常无需该例外。以后若重新给进程设置 `TC_STUDIO_EXTENSION_PRIVATE_ORIGINS`，环境优先级仍会锁定并覆盖数据库值；相应变量需要包含完整的准确来源列表。
+公网 DNS 正常解析的部署通常无需该例外。以后若重新给进程设置 `NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS`，环境优先级仍会锁定并覆盖数据库值；相应变量需要包含完整的准确来源列表。
 
-来源：[Microsoft Learn 官方接入说明](https://learn.microsoft.com/en-us/training/support/mcp)。本次实际握手确认服务名 `Microsoft Learn MCP Server`，工具列表与调用均经 TC Studio 的网络策略、目录和权限校验。
+来源：[Microsoft Learn 官方接入说明](https://learn.microsoft.com/en-us/training/support/mcp)。本次实际握手确认服务名 `Microsoft Learn MCP Server`，工具列表与调用均经 Nova Studio 的网络策略、目录和权限校验。
 
 ## 示例二：世界时间与时区 · stdio 示例
 
-`stdio` 不是“STUDIO”。它表示通过程序的标准输入／输出传递 MCP 消息；程序由 TC Studio 服务器按需启动，在容器中运行，不需要提供 HTTP 地址。
+`stdio` 不是“STUDIO”。它表示通过程序的标准输入／输出传递 MCP 消息；程序由 Nova Studio 服务器按需启动，在容器中运行，不需要提供 HTTP 地址。
 
 | 配置项 | 实际值 |
 | --- | --- |
@@ -58,17 +58,17 @@
 
 管理员运行环境已经准备好，普通用户不需要再选模板或编辑命令。运行时仍固定镜像摘要、非 root、只读根文件系统、无 capabilities、512 MiB 内存、1 CPU、32 pids、64 MiB 临时空间。已明确保存这三个工具为只读、无需逐次确认；其他连接或新工具不继承这个许可。
 
-当前镜像为 `tc-studio-mcp-time:2026.11.11`，实际连接固定到 `sha256:3edb4497b9fc6232c646a5706bf44196c08300bc9371d52575889d4df27ce7c5`，运行命令：
+当前镜像为 `nova-studio-mcp-time:2026.11.11`，实际连接固定到 `sha256:3edb4497b9fc6232c646a5706bf44196c08300bc9371d52575889d4df27ce7c5`，运行命令：
 
 ```text
 /app/.venv/bin/python -m mcp_server_time --local-timezone=Asia/Shanghai
 ```
 
-构建文件及准备脚本位于 [examples/mcp/time-server](../examples/mcp/time-server/prepare.py)。在有当前 TC Studio 已锁定依赖的本地镜像时：
+构建文件及准备脚本位于 [examples/mcp/time-server](../examples/mcp/time-server/prepare.py)。在有当前 Nova Studio 已锁定依赖的本地镜像时：
 
 ```sh
 rtk proxy .venv/bin/python examples/mcp/time-server/prepare.py \
-  --base-image tc-studio-mcp-probe:local
+  --base-image nova-studio-mcp-probe:local
 ```
 
 脚本把本地基础镜像解析为 SHA-256，用内容寻址标签提供给 BuildKit；宿主只下载并验证两个固定 wheel，不安装到宿主 Python。镜像构建阶段使用已验证的本地 wheel、`--no-index --no-deps --require-hashes` 和无网构建，并检查整体依赖兼容。基础镜像须预先存在；这不是任意市场软件的自动构建器。新机器重建得到的镜像 ID 以实际输出为准，管理员运行环境需固定该 ID。
@@ -82,7 +82,7 @@ rtk proxy .venv/bin/python examples/mcp/time-server/prepare.py \
 - 查询：你问“纽约现在几点”，智能体连接服务、调用工具、收到答案。这两个示例都走这条路径。
 - 监听：另开一条持续连接，接收服务主动发送的“工具清单变了”“某份资源更新了”通知。它不替你执行查询，也不是“开启 MCP”的开关。
 
-例如外部服务新增／删除工具时，监听可以提醒 TC Studio 重新读取工具，仍需检查新权限。有些服务不提供变化通知；本次官方时间服务的工具在启动时固定，源码明确关闭订阅，不需要也不支持这种监听。
+例如外部服务新增／删除工具时，监听可以提醒 Nova Studio 重新读取工具，仍需检查新权限。有些服务不提供变化通知；本次官方时间服务的工具在启动时固定，源码明确关闭订阅，不需要也不支持这种监听。
 
 这两个示例**都未启动监听**。HTTP 内部使用 SSE 返回消息，也不意味着需要用户再点一个“启动监听”。日常使用直接提问即可，想手动更新工具时用“重新读取工具”。
 

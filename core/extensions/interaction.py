@@ -191,7 +191,7 @@ class McpInteraction:
         try:
             self.preflight(types.ListRootsRequest())
             roots = [root.model_dump() for root in self.config.roots]
-            await self._consent("roots", "允许将以下工作区 URI 告知此外部服务？此操作不读取或挂载 TC Studio 宿主文件。", {"roots": roots})
+            await self._consent("roots", "允许将以下工作区 URI 告知此外部服务？此操作不读取或挂载 Nova Studio 宿主文件。", {"roots": roots})
             return types.ListRootsResult(roots=[types.Root(**root) for root in roots])
         except BaseException as exc:
             return self._resource_failure(exc, _context)

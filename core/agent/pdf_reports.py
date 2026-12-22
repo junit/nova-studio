@@ -217,7 +217,7 @@ def render_pdf_report(title: str, content: str) -> bytes:
     buffer = BytesIO()
     doc = SimpleDocTemplate(
         buffer, pagesize=A4, leftMargin=42, rightMargin=42,
-        topMargin=42, bottomMargin=44, title=title, author="TC Studio",
+        topMargin=42, bottomMargin=44, title=title, author="Nova Studio",
     )
     base = ParagraphStyle(
         "ReportBody", fontName=_FONT_NAME, fontSize=10.5, leading=17,
@@ -301,7 +301,7 @@ def render_pdf_report(title: str, content: str) -> bytes:
         canvas.saveState()
         canvas.setFont(_FONT_NAME, 8)
         canvas.setFillColor(colors.HexColor("#61728a"))
-        canvas.drawString(42, 23, "TC Studio")
+        canvas.drawString(42, 23, "Nova Studio")
         canvas.drawRightString(A4[0] - 42, 23, f"第 {canvas.getPageNumber()} 页")
         canvas.restoreState()
 

@@ -52,7 +52,7 @@ def runtime_probe(tmp_path, monkeypatch):
         original_record(feedback, error, **kwargs)
 
     monkeypatch.setattr(McpFeedback, "record", record)
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setattr(stdio_module.shutil, "which", lambda _name: "/fake/docker")
     monkeypatch.setattr(stdio_module, "time", SimpleNamespace(time=lambda: state.now))
 
@@ -179,7 +179,7 @@ async def test_stdio_janitor_uses_the_runtime_budget(runtime_probe, connect_time
     try:
         async with probe.runtime.connect(probe.scope, probe.asset["id"], lifetime=lifetime):
             labels = next(iter(probe.containers.values()))
-            expires = float(labels["tc-studio.expires-at"])
+            expires = float(labels["nova-studio.expires-at"])
             probe.now = started + (601 if lifetime else budget - 1)
             early_reaped = await stdio_module.reap_expired_containers(probe.store)
             early_live = bool(probe.containers)

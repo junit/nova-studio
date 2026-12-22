@@ -68,10 +68,10 @@ def load_approval_policy(
 ) -> ApprovalPolicyConfig:
     """Resolve global approval policy from SQLite settings store -> env -> defaults."""
     merged: dict[str, Any] = {}
-    env_inline = _env_int("TC_STUDIO_APPROVAL_INLINE_WAIT_SECONDS")
+    env_inline = _env_int("NOVA_STUDIO_APPROVAL_INLINE_WAIT_SECONDS")
     if env_inline is not None:
         merged["inline_wait_seconds"] = env_inline
-    env_ttl = _env_int("TC_STUDIO_APPROVAL_TTL_HOURS")
+    env_ttl = _env_int("NOVA_STUDIO_APPROVAL_TTL_HOURS")
     if env_ttl is not None:
         merged["ttl_hours"] = env_ttl
 

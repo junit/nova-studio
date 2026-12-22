@@ -135,9 +135,9 @@ def test_auth_test_token_endpoint_and_redaction(tmp_path, monkeypatch):
 
     # 5. Route merges saved vault secrets when editing existing service without retyping password
     db_file = tmp_path / "auth_test_route.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"a" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
@@ -228,9 +228,9 @@ def test_service_presets_catalog_and_route():
 def test_custom_service_fields_and_summary_fields_in_approval_card(tmp_path, monkeypatch):
     """Verify custom fields & summary_fields roundtrip on edit and appear in AI Agent approval cards."""
     db_file = tmp_path / "summary_fields.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"s" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
@@ -306,9 +306,9 @@ def test_custom_service_dry_run_preview_is_offline_redacted_and_tracks_active_en
     from core.protocols.vault import UnifiedCredentialVault
 
     db_file = tmp_path / "wecom_preview_env.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"w" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))

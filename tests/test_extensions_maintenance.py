@@ -212,6 +212,6 @@ def test_collection_rejects_unbounded_or_unsafe_policy(service, hours, limit):
 
 def test_invalid_deployment_retention_is_not_silently_accepted(monkeypatch):
     for value in ("0", "-1", "forever", "8761"):
-        monkeypatch.setenv("TC_STUDIO_EXTENSION_GC_GRACE_HOURS", value)
+        monkeypatch.setenv("NOVA_STUDIO_EXTENSION_GC_GRACE_HOURS", value)
         with pytest.raises(ValueError):
             configured_grace_hours()

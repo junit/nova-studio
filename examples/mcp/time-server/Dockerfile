@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=tc-studio-mcp-example-base:unprepared
+ARG BASE_IMAGE=nova-studio-mcp-example-base:unprepared
 FROM ${BASE_IMAGE}
 
 USER root

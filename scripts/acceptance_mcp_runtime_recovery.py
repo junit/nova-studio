@@ -55,19 +55,19 @@ async def run_probe_build(builds, job):
 
 async def main(args):
     root = Path(__file__).resolve().parents[1]
-    if not root.name.startswith("tc-studio-checks-"):
+    if not root.name.startswith("nova-studio-checks-"):
         raise RuntimeError("Run through the isolated source-copy runner")
-    os.environ["TC_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
+    os.environ["NOVA_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
     if args.approve_test_proxy_dns:
-        os.environ["TC_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = "https://pypi.org,https://files.pythonhosted.org"
-    with tempfile.TemporaryDirectory(prefix="tc-studio-recovery-acceptance-") as directory:
+        os.environ["NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = "https://pypi.org,https://files.pythonhosted.org"
+    with tempfile.TemporaryDirectory(prefix="nova-studio-recovery-acceptance-") as directory:
         store = ExtensionStore(str(Path(directory) / "facts.db"))
         vault = SecretVault(store, key=b"r" * 32)
         service = ExtensionService(store, BundleStore(Path(directory) / "blobs"), vault)
         builds = PackageBuilds(store)
         scope = AuthScope("recovery-acceptance", "temporary", "tester")
         instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
-        prefix = "tc-studio-mcp-build-" + instance[:12] + ":"
+        prefix = "nova-studio-mcp-build-" + instance[:12] + ":"
         try:
             with network_context(scope, store.path):
                 intent = builds.submit(scope, BuildRequest(name="Time recovery probe", package=PackageBuild(
@@ -128,7 +128,7 @@ async def main(args):
                     "credentials_policies_bindings_preserved": True, "catalog_tools": len(reread["tools"]),
                     "get_current_time": result}, ensure_ascii=False), flush=True)
         finally:
-            containers = docker("ps", "-a", "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}").stdout.splitlines()
+            containers = docker("ps", "-a", "--filter", "label=nova-studio.instance=" + instance, "--format", "{{.Names}}").stdout.splitlines()
             for name in containers:
                 docker("rm", "-f", name, check=False)
             for tag in docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").stdout.splitlines():

@@ -5,10 +5,10 @@
 """
 
 import random
-from .base import BaseTimApi, Field, safe_int
+from .base import BaseApi, Field, safe_int
 
 
-class CreateOfficialAccountApi(BaseTimApi):
+class CreateOfficialAccountApi(BaseApi):
     api_id = "official_create"
     name = "创建公众号"
     category = "公众号管理"
@@ -32,7 +32,7 @@ class CreateOfficialAccountApi(BaseTimApi):
     }
 
 
-class DestroyOfficialAccountApi(BaseTimApi):
+class DestroyOfficialAccountApi(BaseApi):
     api_id = "official_destroy"
     name = "解散公众号"
     category = "公众号管理"
@@ -51,7 +51,7 @@ class DestroyOfficialAccountApi(BaseTimApi):
     }
 
 
-class SendOfficialAccountMsgApi(BaseTimApi):
+class SendOfficialAccountMsgApi(BaseApi):
     api_id = "official_send_msg"
     name = "发送公众号消息"
     category = "公众号管理"
@@ -88,7 +88,7 @@ class SendOfficialAccountMsgApi(BaseTimApi):
         }
 
 
-class OfficialAccountMsgRecallApi(BaseTimApi):
+class OfficialAccountMsgRecallApi(BaseApi):
     api_id = "official_msg_recall"
     name = "撤回公众号消息"
     category = "公众号管理"
@@ -109,7 +109,7 @@ class OfficialAccountMsgRecallApi(BaseTimApi):
     }
 
 
-class AddSubscriberApi(BaseTimApi):
+class AddSubscriberApi(BaseApi):
     api_id = "official_add_subscriber"
     name = "添加公众号订阅者"
     category = "公众号管理"

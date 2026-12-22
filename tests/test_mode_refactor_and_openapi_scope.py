@@ -54,9 +54,9 @@ def _scoped(issuer: str = "", tenant_id: str = "", subject: str = "local"):
 def _setup_isolated_db(monkeypatch, tmp_path):
     db_file = tmp_path / "mode_refactor.sqlite3"
     master_key = base64.urlsafe_b64encode(b"z" * 32).decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", master_key)
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", master_key)
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "legacy_config.json"))
     return db_file
 

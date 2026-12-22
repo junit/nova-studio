@@ -36,11 +36,11 @@ def _scoped(issuer: str, tenant_id: str, subject: str):
 def _setup_isolated_db(monkeypatch, tmp_path: Path) -> Path:
     db_file = tmp_path / "phase4.sqlite3"
     legacy_cfg = tmp_path / "legacy_config.json"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     encoded_key = base64.urlsafe_b64encode(b"A" * 32).decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
-    monkeypatch.delenv("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(legacy_cfg))
     reset_unified_vault_schema_cache()
     reset_openapi_schema_cache()

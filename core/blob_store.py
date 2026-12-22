@@ -57,8 +57,8 @@ def _ensure_blob_schema(db_path: str) -> Any:
 
 
 def is_db_blob_store_enabled(db_path: str | None = None) -> bool:
-    """Enable shared DB blobs automatically on PostgreSQL or when TC_STUDIO_BLOB_STORE=db."""
-    mode = os.environ.get("TC_STUDIO_BLOB_STORE", "").strip().lower()
+    """Enable shared DB blobs automatically on PostgreSQL or when NOVA_STUDIO_BLOB_STORE=db."""
+    mode = os.environ.get("NOVA_STUDIO_BLOB_STORE", "").strip().lower()
     if mode in {"local", "disk", "off", "false", "0"}:
         return False
     if mode in {"db", "database", "shared"}:

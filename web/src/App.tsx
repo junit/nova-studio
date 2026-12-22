@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { Header } from '@/components/common/Header'
 import { useApiStore } from '@/stores/apiStore'
-import { readTcStorage, writeTcStorage } from '@/lib/storage'
+import { readAppStorage, writeAppStorage } from '@/lib/storage'
 
 export type MainNavTab = 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
 
@@ -138,7 +138,7 @@ function getInitialNavTab(): MainNavTab {
 
   // 2. 读取持久化缓存
   try {
-    const saved = readTcStorage(localStorage, NAV_STORAGE_KEY)
+    const saved = readAppStorage(localStorage, NAV_STORAGE_KEY)
     if (saved && VALID_TABS.includes(saved as MainNavTab)) {
       return saved as MainNavTab
     }
@@ -192,7 +192,7 @@ export function App() {
   // 持久化当前激活的顶部主导航 Tab 并静默同步 URL hash
   useEffect(() => {
     try {
-      writeTcStorage(localStorage, NAV_STORAGE_KEY, activeTab)
+      writeAppStorage(localStorage, NAV_STORAGE_KEY, activeTab)
       if (typeof window !== 'undefined' && window.location.hash.replace(/^#/, '') !== activeTab) {
         window.history.replaceState(null, '', `#${activeTab}`)
       }

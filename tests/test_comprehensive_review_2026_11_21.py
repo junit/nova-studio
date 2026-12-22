@@ -233,10 +233,10 @@ def test_resolve_approval_requires_run_initiator():
 
 
 def test_auth_required_role_matches_mixed_case(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_AUTH_REQUIRED_ROLE", "TC_Studio_Operator")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_REQUIRED_ROLE", "Nova_Studio_Operator")
     settings = AuthSettings()
-    assert settings.required_role == "tc_studio_operator"
-    roles = _extract_roles({"roles": ["TC_Studio_Operator"]}, settings)
+    assert settings.required_role == "nova_studio_operator"
+    roles = _extract_roles({"roles": ["Nova_Studio_Operator"]}, settings)
     assert settings.required_role in roles
 
 
@@ -469,7 +469,7 @@ def test_build_require_runtime_survives_candidate_discard_when_another_asset_use
     builds = PackageBuilds(service.store)
     versions = RuntimeVersions(service)
     now = time.time()
-    runtime_json = encode({"image": "tc-studio-mcp-build-test@sha256:" + "a" * 64, "command": ["/bin/true"], "secret_env_names": [], "network": "none"})
+    runtime_json = encode({"image": "nova-studio-mcp-build-test@sha256:" + "a" * 64, "command": ["/bin/true"], "secret_env_names": [], "network": "none"})
     art1 = "1" * 64
     art2 = "2" * 64
     with service.store.connection(write=True) as conn:

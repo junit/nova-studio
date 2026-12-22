@@ -1,6 +1,6 @@
 """Capture sanitized Nova Studio screenshots against an isolated temporary instance.
 
-Never reads or writes the user's real config.json or storage/tc_studio.sqlite3.
+Never reads or writes the user's real config.json or storage/nova_studio.sqlite3.
 Usage:
     python3 scripts/capture_all_screenshots.py
 """
@@ -281,13 +281,13 @@ def main() -> None:
         env = os.environ.copy()
         env.update(
             {
-                "TC_STUDIO_APP_ENV": "development",
-                "TC_STUDIO_AUTH_ENABLED": "false",
-                "TC_STUDIO_SQLITE_PATH": str(tmp_path / "tc_studio.sqlite3"),
-                "TC_STUDIO_DATA_DIR": str(tmp_path / "data"),
-                "TC_STUDIO_STORAGE_DIR": str(tmp_path / "storage"),
-                "TC_STUDIO_CONFIG_PATH": str(tmp_path / "config.json"),
-                "TC_STUDIO_CREDENTIAL_MASTER_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+                "NOVA_STUDIO_APP_ENV": "development",
+                "NOVA_STUDIO_AUTH_ENABLED": "false",
+                "NOVA_STUDIO_SQLITE_PATH": str(tmp_path / "nova_studio.sqlite3"),
+                "NOVA_STUDIO_DATA_DIR": str(tmp_path / "data"),
+                "NOVA_STUDIO_STORAGE_DIR": str(tmp_path / "storage"),
+                "NOVA_STUDIO_CONFIG_PATH": str(tmp_path / "config.json"),
+                "NOVA_STUDIO_CREDENTIAL_MASTER_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
             }
         )
         # Copy pre-synced doc cache read-only if present so Docs Center renders rich content

@@ -42,7 +42,7 @@ from core.persistence import SqliteBotMetadataStore
 @pytest.fixture()
 def isolated_db(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "shared_cluster.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     reset_run_state_schema_cache()
     reset_blob_store_schema_cache()
     yield db_file
@@ -366,7 +366,7 @@ def test_stale_heartbeat_reconciliation_and_multinode_startup_safety(isolated_db
 
 
 def test_cross_node_shared_blob_hydration_without_nfs(isolated_db, tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_BLOB_STORE", "db")
+    monkeypatch.setenv("NOVA_STUDIO_BLOB_STORE", "db")
     dir_a = tmp_path / "node_a"
     dir_b = tmp_path / "node_b"
     bm_a = BotManager(data_dir=str(dir_a), database_url=str(isolated_db))

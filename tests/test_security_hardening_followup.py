@@ -126,7 +126,7 @@ def test_batch_idempotency_is_deduplicated_and_conflicts_are_rejected(tmp_path, 
     monkeypatch.setattr(
         task_runner_module,
         "IDEMPOTENCY_DB_PATH",
-        str(storage_dir / "tc_studio.sqlite3"),
+        str(storage_dir / "nova_studio.sqlite3"),
     )
 
     first_runner = task_runner_module.TaskRunner()

@@ -15,7 +15,7 @@ def test_package_install_is_async_idempotent_scoped_and_no_credentials_enter_bui
     client, monkeypatch
 ):
     http, actor, _manager, extensions = client
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     first = http.post("/api/extensions/mcp/installations", json=PAYLOAD)
     assert first.status_code == 202 and first.headers["Cache-Control"] == "no-store"
     intent = first.json()["installation"]
@@ -54,7 +54,7 @@ def test_package_api_cancel_retry_no_inline_docker_and_malformed_top_level(
     client, monkeypatch
 ):
     http, actor, _manager, extensions = client
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     for value in [
         [],
         [1, 2],
@@ -96,7 +96,7 @@ def test_auto_artifact_is_personal_and_does_not_auto_authorize_tools(
     client, monkeypatch
 ):
     http, actor, _manager, extensions = client
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     intent = http.post("/api/extensions/mcp/installations", json=PAYLOAD).json()[
         "installation"
     ]

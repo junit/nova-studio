@@ -31,7 +31,7 @@ async def test_local_stdio_setup_failure_is_actionable_and_does_not_open_remote_
         "image": "sha256:" + "a" * 64, "command": ["/app/server"], "network": "none",
     })
     asset = service.save_mcp(scope, name="Time fixture", config={"transport": "stdio", "stdio_template_id": template["id"], "failure_threshold": 1})
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "false" if problem == "disabled" else "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "false" if problem == "disabled" else "true")
     monkeypatch.setattr(stdio.shutil, "which", lambda _name: None if problem == "client" else "/fake/docker")
     started = []
 
@@ -101,7 +101,7 @@ async def test_missing_approved_template_image_queues_background_recovery(tmp_pa
         name="Recoverable connection",
         config={"transport": "stdio", "stdio_template_id": template["id"], "failure_threshold": 1},
     )
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setattr(stdio.shutil, "which", lambda _name: "/fake/docker")
     queued = {"id": "r" * 32, "state": "queued"}
     called = []
@@ -150,7 +150,7 @@ async def test_missing_image_rebuilds_original_lock_and_launches_repaired_runtim
     from core.extensions.secrets import SecretVault
     from tests.test_extensions_package_builds import ALICE, _approved_template, _locked_install
 
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     store = ExtensionStore(str(tmp_path / "facts.db"))
     vault = SecretVault(store, key=b"k" * 32)
     service = ExtensionService(store, BundleStore(tmp_path / "blobs"), vault)

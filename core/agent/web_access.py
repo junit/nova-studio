@@ -197,7 +197,7 @@ def _fetch_page(url: str, policy: WebReadPolicy, *, guard=None, fake_ip_guard=No
         recheck()
         connection.request("GET", target, headers={
             "Host": host, "Accept": "text/html, text/plain", "Accept-Encoding": "identity",
-            "User-Agent": "TC-Studio-WebRead/1.0", "Connection": "close",
+            "User-Agent": "Nova-Studio-WebRead/1.0", "Connection": "close",
         })
         response = connection.getresponse()
         if not 200 <= response.status < 300:

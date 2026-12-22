@@ -141,7 +141,7 @@ def test_public_bot_memory_is_scoped_by_runtime_subject(tmp_path):
 
 
 def test_rag_document_id_is_scoped_by_bot_and_owner(tmp_path):
-    database = tmp_path / "tc_studio.sqlite3"
+    database = tmp_path / "nova_studio.sqlite3"
     store = SqliteBotMetadataStore(str(database))
 
     store.replace_rag_document(

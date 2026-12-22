@@ -141,19 +141,19 @@ def load_delegation_limits() -> DelegationLimits:
     """Read optional environment overrides for delegation safety bounds."""
     return DelegationLimits(
         max_depth=_parse_bounded_int_env(
-            "TC_STUDIO_DELEGATION_MAX_DEPTH",
+            "NOVA_STUDIO_DELEGATION_MAX_DEPTH",
             DEFAULT_MAX_DELEGATION_DEPTH,
             minimum=1,
             maximum=10,
         ),
         max_tree_nodes=_parse_bounded_int_env(
-            "TC_STUDIO_DELEGATION_MAX_NODES",
+            "NOVA_STUDIO_DELEGATION_MAX_NODES",
             DEFAULT_MAX_TREE_NODES,
             minimum=1,
             maximum=100,
         ),
         max_tree_steps=_parse_bounded_int_env(
-            "TC_STUDIO_DELEGATION_MAX_STEPS",
+            "NOVA_STUDIO_DELEGATION_MAX_STEPS",
             DEFAULT_MAX_TREE_STEPS,
             minimum=1,
             maximum=500,

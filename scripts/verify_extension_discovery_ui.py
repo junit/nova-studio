@@ -25,7 +25,7 @@ import zipfile
 def fixture_server(port):
     import asyncio
     import os
-    os.environ["TC_STUDIO_EXTENSION_MASTER_KEY"] = base64.b64encode(b"v" * 32).decode()
+    os.environ["NOVA_STUDIO_EXTENSION_MASTER_KEY"] = base64.b64encode(b"v" * 32).decode()
     import uvicorn
     from app import app
     from apis import extensions as api
@@ -249,9 +249,9 @@ def fixture_server(port):
 
 
 def isolated_main(root, *, scroll_only=False):
-    if not root.name.startswith("tc-studio-checks-"):
+    if not root.name.startswith("nova-studio-checks-"):
         raise RuntimeError("Run through the isolated source-copy runner")
-    with tempfile.TemporaryDirectory(prefix="tc-studio-review-ui-") as screenshots:
+    with tempfile.TemporaryDirectory(prefix="nova-studio-review-ui-") as screenshots:
         _verify_ui(root, Path(screenshots), scroll_only=scroll_only)
 
 

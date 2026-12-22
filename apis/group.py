@@ -5,11 +5,11 @@
 """
 
 import random
-from .base import BaseTimApi, Field, safe_int
+from .base import BaseApi, Field, safe_int
 
 
 # ---------------- 群基础资料 ----------------
-class GetAppidGroupListApi(BaseTimApi):
+class GetAppidGroupListApi(BaseApi):
     api_id = "group_get_appid_list"
     name = "获取 App 中的所有群组"
     category = "群组管理"
@@ -31,7 +31,7 @@ class GetAppidGroupListApi(BaseTimApi):
     }
 
 
-class CreateGroupApi(BaseTimApi):
+class CreateGroupApi(BaseApi):
     api_id = "group_create"
     name = "创建群组"
     category = "群组管理"
@@ -58,7 +58,7 @@ class CreateGroupApi(BaseTimApi):
     }
 
 
-class GetGroupInfoApi(BaseTimApi):
+class GetGroupInfoApi(BaseApi):
     api_id = "group_get_info"
     name = "获取群详细资料"
     category = "群组管理"
@@ -99,7 +99,7 @@ class GetGroupInfoApi(BaseTimApi):
         return {"GroupIdList": group_ids}
 
 
-class ModifyGroupBaseInfoApi(BaseTimApi):
+class ModifyGroupBaseInfoApi(BaseApi):
     api_id = "group_modify_base_info"
     name = "修改群基础资料"
     category = "群组管理"
@@ -123,7 +123,7 @@ class ModifyGroupBaseInfoApi(BaseTimApi):
     }
 
 
-class DestroyGroupApi(BaseTimApi):
+class DestroyGroupApi(BaseApi):
     api_id = "group_destroy"
     name = "解散群组"
     category = "群组管理"
@@ -142,7 +142,7 @@ class DestroyGroupApi(BaseTimApi):
     }
 
 
-class ChangeGroupOwnerApi(BaseTimApi):
+class ChangeGroupOwnerApi(BaseApi):
     api_id = "group_change_owner"
     name = "转让群主"
     category = "群组管理"
@@ -164,7 +164,7 @@ class ChangeGroupOwnerApi(BaseTimApi):
 
 
 # ---------------- 群成员管理 ----------------
-class GetGroupMemberInfoApi(BaseTimApi):
+class GetGroupMemberInfoApi(BaseApi):
     api_id = "group_get_member_info"
     name = "获取群成员详细资料"
     category = "群组管理"
@@ -187,7 +187,7 @@ class GetGroupMemberInfoApi(BaseTimApi):
     }
 
 
-class AddGroupMemberApi(BaseTimApi):
+class AddGroupMemberApi(BaseApi):
     api_id = "group_add_member"
     name = "增加群成员"
     category = "群组管理"
@@ -231,7 +231,7 @@ class AddGroupMemberApi(BaseTimApi):
         }
 
 
-class DeleteGroupMemberApi(BaseTimApi):
+class DeleteGroupMemberApi(BaseApi):
     api_id = "group_delete_member"
     name = "删除群成员 (踢人)"
     category = "群组管理"
@@ -254,7 +254,7 @@ class DeleteGroupMemberApi(BaseTimApi):
     }
 
 
-class ModifyAdminApi(BaseTimApi):
+class ModifyAdminApi(BaseApi):
     api_id = "group_modify_admin"
     name = "设置/取消群管理员"
     category = "群组管理"
@@ -277,7 +277,7 @@ class ModifyAdminApi(BaseTimApi):
     }
 
 
-class GetJoinedGroupListApi(BaseTimApi):
+class GetJoinedGroupListApi(BaseApi):
     api_id = "group_get_joined_list"
     name = "获取用户所加入的群组"
     category = "群组管理"
@@ -296,7 +296,7 @@ class GetJoinedGroupListApi(BaseTimApi):
     }
 
 
-class GetOnlineMemberNumApi(BaseTimApi):
+class GetOnlineMemberNumApi(BaseApi):
     api_id = "group_get_online_member_num"
     name = "获取直播群在线人数"
     category = "群组管理"
@@ -316,7 +316,7 @@ class GetOnlineMemberNumApi(BaseTimApi):
 
 
 # ---------------- 群消息与撤回 ----------------
-class GroupMsgRecallApi(BaseTimApi):
+class GroupMsgRecallApi(BaseApi):
     api_id = "group_msg_recall"
     name = "撤回群聊消息"
     category = "群组管理"
@@ -352,7 +352,7 @@ class GroupMsgRecallApi(BaseTimApi):
         }
 
 
-class SendGroupMsgApi(BaseTimApi):
+class SendGroupMsgApi(BaseApi):
     api_id = "group_send_msg"
     name = "在群组中发送普通消息"
     category = "群组管理"
@@ -396,7 +396,7 @@ class SendGroupMsgApi(BaseTimApi):
         return payload
 
 
-class SendGroupSystemNotificationApi(BaseTimApi):
+class SendGroupSystemNotificationApi(BaseApi):
     api_id = "group_send_sys_notification"
     name = "在群组中发送系统通知"
     category = "群组管理"
@@ -417,7 +417,7 @@ class SendGroupSystemNotificationApi(BaseTimApi):
     }
 
 
-class GroupMsgGetSimpleApi(BaseTimApi):
+class GroupMsgGetSimpleApi(BaseApi):
     api_id = "group_get_history_msg"
     name = "拉取群历史消息"
     category = "群组管理"
@@ -439,7 +439,7 @@ class GroupMsgGetSimpleApi(BaseTimApi):
     }
 
 
-class DeleteGroupMsgBySenderApi(BaseTimApi):
+class DeleteGroupMsgBySenderApi(BaseApi):
     api_id = "group_delete_msg_by_sender"
     name = "删除指定用户发送的群消息"
     category = "群组管理"
@@ -461,7 +461,7 @@ class DeleteGroupMsgBySenderApi(BaseTimApi):
 
 
 # ---------------- 群禁言管理 ----------------
-class ForbidSendMsgApi(BaseTimApi):
+class ForbidSendMsgApi(BaseApi):
     api_id = "group_forbid_send_msg"
     name = "批量禁言和取消禁言"
     category = "群组管理"
@@ -484,7 +484,7 @@ class ForbidSendMsgApi(BaseTimApi):
     }
 
 
-class GetGroupMutedAccountApi(BaseTimApi):
+class GetGroupMutedAccountApi(BaseApi):
     api_id = "group_get_muted_account"
     name = "获取群组被禁言用户列表"
     category = "群组管理"
@@ -504,7 +504,7 @@ class GetGroupMutedAccountApi(BaseTimApi):
 
 
 # ---------------- 群话题 (Topic) ----------------
-class CreateTopicApi(BaseTimApi):
+class CreateTopicApi(BaseApi):
     api_id = "group_create_topic"
     name = "创建群话题"
     category = "群组管理"
@@ -525,7 +525,7 @@ class CreateTopicApi(BaseTimApi):
     }
 
 
-class DestroyTopicApi(BaseTimApi):
+class DestroyTopicApi(BaseApi):
     api_id = "group_destroy_topic"
     name = "解散群话题"
     category = "群组管理"

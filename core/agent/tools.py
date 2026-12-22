@@ -773,7 +773,7 @@ class PythonScriptRunner:
         if _exec_mode == "nsjail" and _app_env in {"production", "prod", "staging"} and os.name == "posix" and _sys.platform.startswith("linux") and not _allow_unconfined:
             return {
                 "success": False,
-                "error": "生产环境启用了 TC_STUDIO_CODE_EXECUTOR_MODE=nsjail，脚本技能进程隔离尚未绑定 nsjail；请显式配置受控策略或使用受限技能包容器运行时",
+                "error": "生产环境启用了 NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail，脚本技能进程隔离尚未绑定 nsjail；请显式配置受控策略或使用受限技能包容器运行时",
             }
         functions = [name for name, value in session.scope.items() if callable(value)]
         constants = {name: value for name, value in session.scope.items() if not callable(value)}

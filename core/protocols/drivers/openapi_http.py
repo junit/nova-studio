@@ -67,7 +67,7 @@ def _sanitize_disposition_token(raw: str, fallback: str) -> str:
 
 
 def _encode_multipart_form_data(parts: list[tuple[Any, ...]]) -> tuple[str, bytes]:
-    boundary = f"----TCStudioBoundary{uuid.uuid4().hex}"
+    boundary = f"----NovaStudioBoundary{uuid.uuid4().hex}"
     chunks: list[bytes] = []
     b_bytes = boundary.encode("ascii")
     for part in parts:

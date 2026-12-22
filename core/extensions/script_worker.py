@@ -41,7 +41,7 @@ def main():
         with path.open("xb") as stream:
             stream.write(base64.b64decode(content, validate=True))
     argv = [str(package / payload["script"]) if value == "{script}" else value for value in payload["command"]]
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(root), "TMPDIR": "/tmp", "TC_STUDIO_OUTPUT_DIR": str(output)}
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(root), "TMPDIR": "/tmp", "NOVA_STUDIO_OUTPUT_DIR": str(output)}
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                cwd=package, env=env, start_new_session=True)
     stdout, stderr, overflow = bytearray(), bytearray(), threading.Event()

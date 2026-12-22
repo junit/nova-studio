@@ -42,7 +42,7 @@ RUNTIME = {
 
 @pytest.fixture
 def builds(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     return PackageBuilds(ExtensionStore(str(tmp_path / "facts.db")))
 
 
@@ -542,8 +542,8 @@ def test_artifact_recovery_keeps_original_profile_lock_credentials_policies_and_
         before_binding_rows = [tuple(row) for row in connection.execute("SELECT * FROM extension_bindings WHERE asset_id=?", (asset["id"],))]
     before_usage = builds.store.storage_usage(ALICE)["personal"]
 
-    monkeypatch.setenv("TC_STUDIO_MCP_BUILD_" + registry.upper() + "_IMAGE", "sha256:" + "f" * 64)
-    monkeypatch.setenv("TC_STUDIO_MCP_BUILD_PLATFORM", "linux/amd64" if source["profile"]["platform"] == "linux/arm64" else "linux/arm64")
+    monkeypatch.setenv("NOVA_STUDIO_MCP_BUILD_" + registry.upper() + "_IMAGE", "sha256:" + "f" * 64)
+    monkeypatch.setenv("NOVA_STUDIO_MCP_BUILD_PLATFORM", "linux/amd64" if source["profile"]["platform"] == "linux/arm64" else "linux/arm64")
     intent = builds.request_artifact_recovery(ALICE, asset["id"], asset["config"]["build_artifact_id"])
     assert intent["kind"] == "artifact_repair" and intent["target_asset_id"] == asset["id"]
     job = builds.claim()
@@ -736,7 +736,7 @@ def test_recovery_respects_personal_record_quota_without_changing_connection(bui
 
 
 def test_cache_expanded_byte_quota_prevents_publication_atomically(builds, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_MCP_BUILD_CACHE_BYTES", str(256 * 1024**2))
+    monkeypatch.setenv("NOVA_STUDIO_MCP_BUILD_CACHE_BYTES", str(256 * 1024**2))
     intent = builds.submit(ALICE, request())
     job = builds.claim()
     builds.heartbeat(job, "packaging")

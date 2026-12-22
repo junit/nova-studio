@@ -1,4 +1,4 @@
-"""Restore a TC Studio SQLite backup into an approved database path."""
+"""Restore a Nova Studio SQLite backup into an approved database path."""
 
 from __future__ import annotations
 

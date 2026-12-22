@@ -22,12 +22,12 @@
 
 ## 项目简介
 
-**Nova Studio**（原 `TC Studio`）是一套面向多云服务与内部业务接口的一体化可视化平台。它基于统一的多协议内核（`ProtocolDriver` / `AuthSigner` / `GuardedHttpTransport` / 两级 AES-256-GCM Vault），将**接口调试、文档中心、批量调用、智能助手、系统配置与 MCP 网关**收敛在同一套工作台中。
+**Nova Studio**（原 `Nova Studio`）是一套面向多云服务与内部业务接口的一体化可视化平台。它基于统一的多协议内核（`ProtocolDriver` / `AuthSigner` / `GuardedHttpTransport` / 两级 AES-256-GCM Vault），将**接口调试、文档中心、批量调用、智能助手、系统配置与 MCP 网关**收敛在同一套工作台中。
 
 平台默认内置**腾讯云 IM v4（166 项）**与**腾讯云直播 CSS API 3.0（261 项）**作为开箱服务，同时支持在线或离线接入**阿里云 ACS3（RPC/ROA）**、**OpenAPI 3 / Swagger 2 / Postman** 以及**自定义 HTTP / RPC 网关**。
 
 - **开箱即用**：前端生产产物预编译至 `static/`，仅需 Python 3.11+ 即可启动完整 Web 服务，无需 Node.js 环境。
-- **底层命名空间兼容**：为保持部署与升级平滑，展示名已统一为 `Nova Studio`，运行期环境变量、数据库与配置仍沿用 `TC_STUDIO_*` / `tc_studio.sqlite3`（见 [ADR-0002](docs/adr/0002-tc-studio-namespace-compatibility.md)）。
+- **统一运行命名空间**：展示名、环境变量、数据库与部署标识已统一为 `Nova Studio` / `NOVA_STUDIO_*` / `nova_studio.sqlite3`（见 [ADR-0006](docs/adr/0006-nova-studio-namespace-cutover.md)；原 `TC_STUDIO_*` 不再读取，腾讯云协议字段与 `OIDC_*` 保持原名）。
 
 ---
 
@@ -85,7 +85,7 @@
 ```text
 .
 ├── app.py                        # FastAPI 入口、路由挂载、认证中间件与 SPA 托管
-├── tc_mcp_server.py              # 独立 MCP Server CLI 入口
+├── nova_mcp_server.py              # 独立 MCP Server CLI 入口
 ├── apis/                         # REST 路由层
 │   ├── unified_config_routes.py  # 统一服务 / 环境 / 风险配置 API (/api/config/*)
 │   ├── protocol_routes.py        # 协议能力、两级 Vault 与导入 API (/api/protocols/*)
@@ -114,7 +114,7 @@
 │   ├── agent/                    # 智能助手引擎、记忆、PDF 报告与代码执行沙箱
 │   ├── extensions/               # 技能包、MCP 客户端与受控构建器
 │   ├── persistence*.py           # SQLite / PostgreSQL 持久化与任务状态存储
-│   └── namespace.py              # TC_STUDIO_* 命名空间与展示名常量
+│   └── namespace.py              # NOVA_STUDIO_* 命名空间与展示名常量
 ├── web/                          # React 19 + Vite + TailwindCSS v4 前端源码
 │   ├── src/components/common/    # Header / UnifiedEnvSwitcher / ApiSidebarShell
 │   ├── src/components/panels/    # workbench / docs / batch / settings / connect / agent
@@ -156,11 +156,11 @@ pip install -r requirements.txt
 系统对缺失的认证配置默认 fail-closed，启动前必须显式声明运行环境与认证开关：
 
 ```bash
-export TC_STUDIO_APP_ENV=development
-export TC_STUDIO_AUTH_ENABLED=false
+export NOVA_STUDIO_APP_ENV=development
+export NOVA_STUDIO_AUTH_ENABLED=false
 
 # 可选：用于加密保存服务环境凭据与扩展密钥（32 字节 Base64）
-# export TC_STUDIO_CREDENTIAL_MASTER_KEY="$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+# export NOVA_STUDIO_CREDENTIAL_MASTER_KEY="$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
 
 uv run --locked --no-dev uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
@@ -203,9 +203,9 @@ cd ..
 生产环境必须显式开启 OIDC 认证，推荐前置 `oauth2-proxy` 或企业 SSO 网关注入 `Authorization: Bearer <token>`：
 
 ```bash
-export TC_STUDIO_APP_ENV=production
-export TC_STUDIO_AUTH_ENABLED=true
-export TC_STUDIO_AUTH_PROVIDER=oidc
+export NOVA_STUDIO_APP_ENV=production
+export NOVA_STUDIO_AUTH_ENABLED=true
+export NOVA_STUDIO_AUTH_PROVIDER=oidc
 export OIDC_ISSUER_URL=https://sso.example.com/realms/ops
 export OIDC_AUDIENCE=tim-studio
 export OIDC_CLIENT_ID=tim-studio
@@ -220,9 +220,9 @@ export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/
 
 ### 2. 代码执行隔离与持久化边界
 
-- **Linux 生产环境**：CodeAgent 执行必须启用 `nsjail`（`TC_STUDIO_CODE_EXECUTOR_MODE=nsjail`，配合只读 rootfs 与 Kafel seccomp 策略）。
+- **Linux 生产环境**：CodeAgent 执行必须启用 `nsjail`（`NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail`，配合只读 rootfs 与 Kafel seccomp 策略）。
 - **macOS / Windows**：支持 `spawn` + JSON RPC 执行路径（不提供内核级 namespace/seccomp 隔离，面向公网或多租户生产环境请部署至 Linux `nsjail`）。
-- **持久化存储**：单机默认使用 SQLite（`storage/tc_studio.sqlite3`），多主机部署可切换至 PostgreSQL。详见 [SQLite 单机运维手册](docs/operations/sqlite-single-host-runbook.md) 与 [PostgreSQL 部署手册](docs/operations/postgres-deployment-runbook.md)。
+- **持久化存储**：单机默认使用 SQLite（`storage/nova_studio.sqlite3`），多主机部署可切换至 PostgreSQL。详见 [SQLite 单机运维手册](docs/operations/sqlite-single-host-runbook.md) 与 [PostgreSQL 部署手册](docs/operations/postgres-deployment-runbook.md)。
 
 ---
 

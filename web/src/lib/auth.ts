@@ -1,8 +1,8 @@
-import { readTcStorage } from './storage'
+import { readAppStorage } from './storage'
 import { extractApiError } from './http'
 
 export function getAccessToken(): string {
-  const sessionToken = readTcStorage(sessionStorage, 'access_token') || ''
+  const sessionToken = readAppStorage(sessionStorage, 'access_token') || ''
   if (sessionToken) return sessionToken
   if (import.meta.env.DEV) return import.meta.env.VITE_OIDC_DEV_ACCESS_TOKEN || ''
   return ''

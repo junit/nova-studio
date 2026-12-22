@@ -131,11 +131,11 @@ def verify_settings_dialog(browser, evaluate, click, wait_for):
     browser('fill', '#model-name', 'synthetic-v2')
     unload = evaluate('''(() => {
       const same = new Event('beforeunload', {cancelable:true}); window.dispatchEvent(same);
-      const previous = sessionStorage.getItem('tc_studio_access_token');
-      sessionStorage.setItem('tc_studio_access_token', 'synthetic-different-identity');
+      const previous = sessionStorage.getItem('nova_studio_access_token');
+      sessionStorage.setItem('nova_studio_access_token', 'synthetic-different-identity');
       const changed = new Event('beforeunload', {cancelable:true}); window.dispatchEvent(changed);
-      if (previous === null) sessionStorage.removeItem('tc_studio_access_token');
-      else sessionStorage.setItem('tc_studio_access_token', previous);
+      if (previous === null) sessionStorage.removeItem('nova_studio_access_token');
+      else sessionStorage.setItem('nova_studio_access_token', previous);
       return {same:same.defaultPrevented, changed:changed.defaultPrevented};
     })()''')
     assert unload == {'same': True, 'changed': False}, unload

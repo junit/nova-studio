@@ -67,7 +67,7 @@ def build_guarded_network_policy(
     active_scope = ctx.auth_scope if ctx is not None else runtime_auth_scope.get()
     deployment_vals = deployment_network(network_store(db_path))["values"]
     approved: list[str] = list(deployment_vals.get("extension_private_origins") or [])
-    extra_raw = os.environ.get("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", "")
+    extra_raw = os.environ.get("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", "")
     for item in extra_raw.split(","):
         cleaned = item.strip()
         if cleaned:

@@ -268,9 +268,9 @@ def test_production_executor_selection_fails_closed_without_nsjail(monkeypatch):
 
     monkeypatch.setattr(executor_module.sys, "platform", "linux")
     monkeypatch.setattr(executor_module.os, "name", "posix")
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
-    with pytest.raises(RuntimeError, match="TC_STUDIO_CODE_EXECUTOR_MODE=nsjail"):
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    with pytest.raises(RuntimeError, match="NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail"):
         executor_module._create_code_executor([])
 
 
@@ -278,8 +278,8 @@ def test_non_linux_production_uses_spawn_rpc_with_explicit_warning(monkeypatch, 
     import core.agent.executor_runtime as executor_module
 
     monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
     executor = executor_module._create_code_executor([])
     try:
         assert isinstance(executor, executor_module.KillablePythonExecutor)
@@ -297,8 +297,8 @@ def test_spawn_mode_selects_controlled_executor(monkeypatch):
     import core.agent.executor_runtime as executor_module
 
     monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "spawn")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "spawn")
     executor = executor_module._create_code_executor([])
     try:
         assert isinstance(executor, executor_module.KillablePythonExecutor)
@@ -311,8 +311,8 @@ def test_non_linux_production_rejects_nsjail_mode(monkeypatch):
     import core.agent.executor_runtime as executor_module
 
     monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "nsjail")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "nsjail")
     with pytest.raises(RuntimeError, match="只支持 Linux 部署"):
         executor_module._create_code_executor([])
 
@@ -320,8 +320,8 @@ def test_non_linux_production_rejects_nsjail_mode(monkeypatch):
 def test_executor_mode_rejects_unknown_value(monkeypatch):
     from core.agent.executor_runtime import _create_code_executor
 
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "docker")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "docker")
     with pytest.raises(RuntimeError, match="fork 或 nsjail"):
         _create_code_executor([])
 
@@ -597,9 +597,9 @@ def test_linux_production_allows_only_explicit_unconfined_spawn(monkeypatch, cap
 
     monkeypatch.setattr(executor_module.sys, "platform", "linux")
     monkeypatch.setattr(executor_module.os, "name", "posix")
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("TC_STUDIO_CODE_EXECUTOR_MODE", "fork")
-    monkeypatch.setenv("TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
     executor = executor_module._create_code_executor([])
     try:
         assert isinstance(executor, executor_module.KillablePythonExecutor)

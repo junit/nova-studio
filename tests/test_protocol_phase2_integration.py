@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from apis.base import BaseTimApi, Field
+from apis.base import BaseApi, Field
 from core import config as config_module
 from core import task_runner as task_runner_mod
 from core.agent.durable_approvals import (
@@ -51,11 +51,11 @@ def _scoped(issuer: str, tenant_id: str, subject: str):
 def _setup_isolated_env(monkeypatch, tmp_path: Path) -> Path:
     db_file = tmp_path / "phase2.sqlite3"
     legacy_cfg = tmp_path / "legacy_config.json"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     encoded_key = base64.urlsafe_b64encode(b"P" * 32).decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
-    monkeypatch.delenv("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(legacy_cfg))
     monkeypatch.setattr(task_runner_mod, "IDEMPOTENCY_DB_PATH", str(db_file))
     monkeypatch.setattr(task_runner_mod, "RESULTS_DIR", str(tmp_path / "batch_results"))
@@ -339,7 +339,7 @@ def test_universal_cloud_client_executes_aliyun_rpc_and_roa(tmp_path, monkeypatc
     assert transport.sent_requests[0].headers["Authorization"].startswith("ACS3-HMAC-SHA256 ")
 
     # 2. ROA Legacy-adapted object via invoke_api()
-    class _RoaMockApi(BaseTimApi):
+    class _RoaMockApi(BaseApi):
         api_id = "cs_DescribeClusterDetail"
         service_type = "cs"
         protocol = "aliyun_acs3"

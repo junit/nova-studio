@@ -1,4 +1,4 @@
-# TC Studio PDF 中文字体
+# Nova Studio PDF 中文字体
 
 `TCStudioReportSansSC-Regular.ttf` 随应用分发，PDF 生成时嵌入实际使用的字形子集。
 运行期无需访问网络或读取宿主系统字体；macOS、Linux 和 Docker 使用同一字体。

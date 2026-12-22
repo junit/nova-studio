@@ -1,4 +1,4 @@
-"""Transitional adapters mapping legacy BaseTimApi & request_options into core.protocols contracts."""
+"""Transitional adapters mapping legacy BaseApi & request_options into core.protocols contracts."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ _BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
 
 
 def protocol_id_for_api(api_meta: Any) -> str:
-    """Resolve canonical protocol_id from an OperationSpec, BaseTimApi, or service hint."""
+    """Resolve canonical protocol_id from an OperationSpec, BaseApi, or service hint."""
     if isinstance(api_meta, OperationSpec):
         return api_meta.protocol_id
 
@@ -81,7 +81,7 @@ def _field_to_param_spec(field_obj: Any, location: str) -> ParameterSpec:
 
 
 def api_meta_to_operation_spec(api_meta: Any) -> OperationSpec:
-    """Convert a legacy BaseTimApi/DynamicTimApi instance into an OperationSpec."""
+    """Convert a legacy BaseApi/DynamicApi instance into an OperationSpec."""
     if isinstance(api_meta, OperationSpec):
         return api_meta
 

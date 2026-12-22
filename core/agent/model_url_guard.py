@@ -150,7 +150,7 @@ def resolve_safe_model_target(base_url: str) -> tuple[str, str, int, str]:
         if effective_port not in allowed:
             allowed_ports = ", ".join(str(item) for item in sorted(allowed))
             raise UnsafeModelUrlError(
-                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置"
+                f"本地模型端口不在允许列表，仅支持：{allowed_ports}；可通过 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS 配置"
             )
         normalized = base_url.rstrip("/")
         if port is None:

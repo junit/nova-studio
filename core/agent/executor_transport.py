@@ -11,7 +11,7 @@ import json
 import math
 from typing import Any
 
-_TAG = "$tc_studio_wire"
+_TAG = "$nova_studio_wire"
 
 
 def encode_message(message: dict[str, Any], max_bytes: int) -> bytes:

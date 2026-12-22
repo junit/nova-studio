@@ -19,8 +19,8 @@ def runtime(tmp_path, monkeypatch):
     from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     service = ExtensionService(ExtensionStore(str(tmp_path / "extensions.db")), BundleStore(tmp_path / "blobs"), None)

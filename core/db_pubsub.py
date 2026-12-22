@@ -15,9 +15,9 @@ from .persistence import database_path, open_database
 
 logger = logging.getLogger(__name__)
 
-CHANNEL_RUN_EVENTS = "tc_studio_run_events"
-CHANNEL_RUN_COMMANDS = "tc_studio_run_commands"
-CHANNEL_BATCH_EVENTS = "tc_studio_batch_events"
+CHANNEL_RUN_EVENTS = "nova_studio_run_events"
+CHANNEL_RUN_COMMANDS = "nova_studio_run_commands"
+CHANNEL_BATCH_EVENTS = "nova_studio_batch_events"
 _ALLOWED_CHANNELS = frozenset({
     CHANNEL_RUN_EVENTS,
     CHANNEL_RUN_COMMANDS,

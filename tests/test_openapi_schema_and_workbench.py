@@ -12,7 +12,7 @@ from core.protocols.adapters import (
 )
 from core.protocols.models import ExecutionContext
 from core.protocols.tokens import CachedToken, TokenCache, default_token_cache
-from core.registry import DynamicTimApi
+from core.registry import DynamicApi
 from core.runtime_context import AuthScope
 
 
@@ -244,8 +244,8 @@ def test_rich_schema_extraction_preserves_variants_maps_constraints_and_filters_
         cur = subs[key]
     assert cur["type"] == "string"
 
-    # DynamicTimApi.to_metadata preserves new schema fields
-    api_obj = DynamicTimApi(create_ep)
+    # DynamicApi.to_metadata preserves new schema fields
+    api_obj = DynamicApi(create_ep)
     meta = api_obj.to_metadata()
     meta_fields = {f["name"]: f for f in meta["fields"]}
     assert meta_fields["payment"]["variants"]
@@ -259,14 +259,14 @@ def test_rich_schema_extraction_preserves_variants_maps_constraints_and_filters_
     assert batch_ep["request_body_item_schema"]["type"] == "json"
     batch_item_fields = {f["name"] for f in batch_ep["request_body_item_schema"]["fields"]}
     assert batch_item_fields == {"sku", "qty"}
-    batch_meta = DynamicTimApi(batch_ep).to_metadata()
+    batch_meta = DynamicApi(batch_ep).to_metadata()
     assert batch_meta["request_body_item_schema"]["fields"]
 
 
 def test_query_array_style_and_explode_serialization():
     catalog = build_openapi_catalog(_build_rich_spec(), service_id="rich_svc")
     list_ep = next(ep for ep in catalog["endpoints"] if ep["command"] == "listOrders")
-    op = api_meta_to_operation_spec(DynamicTimApi(list_ep))
+    op = api_meta_to_operation_spec(DynamicApi(list_ep))
 
     req = request_options_to_canonical_request(
         op,

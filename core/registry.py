@@ -10,7 +10,7 @@ import pkgutil
 import threading
 from typing import Dict, Iterable, List, Optional, Type
 
-from apis.base import BaseTimApi, Field
+from apis.base import BaseApi, Field
 from core.runtime_paths import runtime_catalog_dir
 from core.service_registry import (
     SERVICE_DESCRIPTORS,
@@ -20,7 +20,7 @@ from core.service_registry import (
 )
 
 
-class DynamicTimApi(BaseTimApi):
+class DynamicApi(BaseApi):
     def __init__(self, data: dict):
         self.api_id = data.get("api_id", "")
         self.service_type = data.get("service_type", "im")
@@ -97,18 +97,18 @@ class DynamicTimApi(BaseTimApi):
 
 class ApiRegistry:
     def __init__(self):
-        self._apis: Dict[str, BaseTimApi] = {}
-        self._ordered_apis: List[BaseTimApi] = []
+        self._apis: Dict[str, BaseApi] = {}
+        self._ordered_apis: List[BaseApi] = []
         self._discovered = False
         self._lock = threading.RLock()
         self._catalog_signature: tuple[tuple[str, int, int], ...] = ()
         self._openapi_cache: dict[
             tuple[str, str, str],
-            tuple[tuple[str, str, str, int, float], dict[str, BaseTimApi], list[BaseTimApi], list[dict]],
+            tuple[tuple[str, str, str, int, float], dict[str, BaseApi], list[BaseApi], list[dict]],
         ] = {}
         self._protocol_catalog_cache: dict[
             tuple[str, str, str],
-            tuple[tuple[str, str, str, int, float], dict[str, BaseTimApi], list[BaseTimApi], list[dict]],
+            tuple[tuple[str, str, str, int, float], dict[str, BaseApi], list[BaseApi], list[dict]],
         ] = {}
 
     @staticmethod
@@ -193,9 +193,9 @@ class ApiRegistry:
     def _discover_unlocked(self):
         # 1. 发现已有的自定义 python 类
         apis_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "apis"))
-        custom_apis_by_id: Dict[str, BaseTimApi] = {}
-        custom_apis_by_name: Dict[str, BaseTimApi] = {}
-        custom_apis_by_full_cmd: Dict[str, BaseTimApi] = {}
+        custom_apis_by_id: Dict[str, BaseApi] = {}
+        custom_apis_by_name: Dict[str, BaseApi] = {}
+        custom_apis_by_full_cmd: Dict[str, BaseApi] = {}
 
         for _, module_name, is_pkg in pkgutil.iter_modules([apis_dir]):
             if module_name == "base" or is_pkg:
@@ -205,7 +205,7 @@ class ApiRegistry:
                 mod = importlib.import_module(full_module_name)
                 for attr_name in dir(mod):
                     attr = getattr(mod, attr_name)
-                    if isinstance(attr, type) and issubclass(attr, BaseTimApi) and attr is not BaseTimApi:
+                    if isinstance(attr, type) and issubclass(attr, BaseApi) and attr is not BaseApi:
                         instance = attr()
                         if instance.api_id:
                             custom_apis_by_id[instance.api_id] = instance
@@ -229,7 +229,7 @@ class ApiRegistry:
             if filename not in preferred
         )
 
-        ordered_list: List[BaseTimApi] = []
+        ordered_list: List[BaseApi] = []
         used_custom_api_ids = set()
 
         for default_service_type, catalog_path in catalog_files:
@@ -277,7 +277,7 @@ class ApiRegistry:
                     matched_custom.service_type = item.get("service_type", default_service_type)
                     api_instance = matched_custom
                 else:
-                    api_instance = DynamicTimApi(item)
+                    api_instance = DynamicApi(item)
 
                 # 全维度多键索引 (支持 Action、command、api_id、全路径及大小写不敏感检索)
                 def _bind(key: Optional[str]):
@@ -326,7 +326,7 @@ class ApiRegistry:
         self._discovered = True
         self._catalog_signature = self._read_catalog_signature()
 
-    def _openapi_overlay(self) -> tuple[dict[str, BaseTimApi], list[BaseTimApi], list[dict]]:
+    def _openapi_overlay(self) -> tuple[dict[str, BaseApi], list[BaseApi], list[dict]]:
         """Load tenant-scoped OpenAPI endpoints & service definitions without cross-tenant leakage."""
         try:
             from core.openapi_store import OpenApiServiceStore
@@ -365,11 +365,11 @@ class ApiRegistry:
                         envs_by_service.setdefault(env_sid, []).append(env)
             except Exception:
                 envs_by_service = {}
-        lookup: dict[str, BaseTimApi] = {}
-        ordered: list[BaseTimApi] = []
+        lookup: dict[str, BaseApi] = {}
+        ordered: list[BaseApi] = []
         service_defs: list[dict] = []
 
-        def _bind_local(key: Optional[str], inst: BaseTimApi) -> None:
+        def _bind_local(key: Optional[str], inst: BaseApi) -> None:
             if not key:
                 return
             s = str(key).strip()
@@ -443,7 +443,7 @@ class ApiRegistry:
                     "protocol": "openapi",
                     "endpoint": active_base_url or item.get("endpoint", ""),
                 }
-                inst = DynamicTimApi(enriched)
+                inst = DynamicApi(enriched)
                 ordered.append(inst)
                 _bind_local(inst.api_id, inst)
                 _bind_local(inst.command, inst)
@@ -457,7 +457,7 @@ class ApiRegistry:
             self._openapi_cache[cache_key] = (combined_stamp, lookup, ordered, service_defs)
         return lookup, ordered, service_defs
 
-    def _protocol_catalog_overlay(self) -> tuple[dict[str, BaseTimApi], list[BaseTimApi], list[dict]]:
+    def _protocol_catalog_overlay(self) -> tuple[dict[str, BaseApi], list[BaseApi], list[dict]]:
         """Load tenant-scoped imported protocol catalog services (e.g. Alibaba Cloud) without leakage."""
         try:
             from core.protocols.catalogs import ProtocolCatalogStore
@@ -496,11 +496,11 @@ class ApiRegistry:
                         envs_by_service.setdefault(env_sid, []).append(env)
             except Exception:
                 envs_by_service = {}
-        lookup: dict[str, BaseTimApi] = {}
-        ordered: list[BaseTimApi] = []
+        lookup: dict[str, BaseApi] = {}
+        ordered: list[BaseApi] = []
         service_defs: list[dict] = []
 
-        def _bind_local(key: Optional[str], inst: BaseTimApi) -> None:
+        def _bind_local(key: Optional[str], inst: BaseApi) -> None:
             if not key:
                 return
             s = str(key).strip()
@@ -583,7 +583,7 @@ class ApiRegistry:
                 }
                 if not enriched.get("summary_fields") and svc_summary_fields:
                     enriched["summary_fields"] = svc_summary_fields
-                inst = DynamicTimApi(enriched)
+                inst = DynamicApi(enriched)
                 ordered.append(inst)
                 _bind_local(inst.api_id, inst)
                 _bind_local(inst.command, inst)
@@ -601,7 +601,7 @@ class ApiRegistry:
         self,
         api_id: str,
         service_type: Optional[str] = None,
-    ) -> Optional[BaseTimApi]:
+    ) -> Optional[BaseApi]:
         self.discover()
         if not api_id:
             return None
@@ -619,7 +619,7 @@ class ApiRegistry:
             if not svc_norm:
                 return None
 
-            def _matches_svc(candidate: Optional[BaseTimApi]) -> bool:
+            def _matches_svc(candidate: Optional[BaseApi]) -> bool:
                 return (
                     candidate is not None
                     and str(getattr(candidate, "service_type", "") or "").strip().lower() == svc_norm
@@ -707,7 +707,7 @@ class ApiRegistry:
             or cat_lookup.get(lower_clean)
         )
 
-    def iter_apis(self, service_type: Optional[str] = None) -> List[BaseTimApi]:
+    def iter_apis(self, service_type: Optional[str] = None) -> List[BaseApi]:
         """Return ordered API instances for built-in services plus caller tenant's dynamic services."""
         self.discover()
         with self._lock:

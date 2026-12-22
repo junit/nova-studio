@@ -1,4 +1,4 @@
-"""Agent-independent MCP Server wrapping TC Studio cloud APIs and catalogs."""
+"""Agent-independent MCP Server wrapping Nova Studio cloud APIs and catalogs."""
 
 from __future__ import annotations
 
@@ -887,7 +887,7 @@ class CloudMcpGateway:
 def build_mcp_server(
     policy_provider: Callable[[], CloudMcpPolicy],
     *,
-    name: str = "TC Studio Cloud Gateway",
+    name: str = "Nova Studio Cloud Gateway",
     enforce_operator_role: bool = False,
     cloud_client_factory: Callable[[dict[str, Any] | None], UniversalCloudClient] | None = None,
 ) -> tuple[MCPServer, Callable[[], list[str]], CloudMcpGateway]:
@@ -900,23 +900,23 @@ def build_mcp_server(
     server = MCPServer(
         name=name,
         instructions=(
-            "TC Studio 腾讯云多业务云调用 MCP 网关。"
+            "Nova Studio 多协议 API 调用 MCP 网关。"
             "优先用 search_cloud_apis / get_cloud_api_doc 查询参数规范，"
             "再用 preview_cloud_api 预览或 invoke_cloud_api 调用。"
             "所有调用严格受服务端配置的只读/标准/完全模式与白黑名单策略约束。"
         ),
     )
 
-    @server.resource("tc://policy", mime_type="application/json")
+    @server.resource("nova://policy", mime_type="application/json")
     def get_mcp_policy_resource() -> str:
-        """Read current TC Cloud MCP exposure policy and coverage statistics."""
+        """Read current Nova Studio MCP exposure policy and coverage statistics."""
         return gateway.policy_resource_json()
 
     @server.tool(
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     )
     def list_cloud_services() -> dict[str, Any]:
-        """列出 TC Studio 已注册的腾讯云产品服务及当前 MCP 策略开放情况。"""
+        """列出 Nova Studio 已注册的服务及当前 MCP 策略开放情况。"""
         return gateway.list_cloud_services()
 
     @server.tool(
@@ -929,7 +929,7 @@ def build_mcp_server(
         include_blocked: bool = False,
         limit: int = 25,
     ) -> dict[str, Any]:
-        """按关键字、云服务或权限级别检索开放的腾讯云接口目录。"""
+        """按关键字、服务或权限级别检索开放的接口目录。"""
         return gateway.search_cloud_apis(
             query=query,
             service=service,
@@ -942,7 +942,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     )
     def get_cloud_api_doc(action_or_path: str) -> dict[str, Any]:
-        """获取指定腾讯云 API 的完整参数定义、示例请求、官方文档说明及当前策略判定。"""
+        """获取指定接口的完整参数定义、示例请求、文档说明及当前策略判定。"""
         return gateway.get_cloud_api_doc(action_or_path)
 
     @server.tool(

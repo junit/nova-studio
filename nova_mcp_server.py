@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone entrypoint script for TC Studio Cloud MCP Server."""
+"""Standalone entrypoint script for Nova Studio Cloud MCP Server."""
 
 from __future__ import annotations
 

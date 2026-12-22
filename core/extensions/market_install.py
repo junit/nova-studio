@@ -62,7 +62,7 @@ def install_known_skill(extensions, scope, state):
 
 
 def stdio_deployment_error():
-    if os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() != "true":
+    if os.getenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() != "true":
         return "部署尚未启用 MCP 本机容器，请管理员启用后再添加。"
     if not shutil.which("docker"):
         return "服务器缺少 Docker 客户端，请管理员完成本机运行环境配置。"

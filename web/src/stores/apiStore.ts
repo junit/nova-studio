@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { getServiceMeta } from '@/lib/defaults'
-import { readTcStorage, removeTcStorage, writeTcStorage } from '@/lib/storage'
+import { readAppStorage, removeAppStorage, writeAppStorage } from '@/lib/storage'
 import { extractApiError } from '@/lib/http'
 import {
   classifyInvokeResponse,
@@ -587,7 +587,7 @@ function extractSampleFieldValue(
 
 function getLocalApiHistory(apiId: string): InvokeHistoryItem[] {
   try {
-    const raw = readTcStorage(localStorage, `api_hist_${apiId}`)
+    const raw = readAppStorage(localStorage, `api_hist_${apiId}`)
     return raw ? JSON.parse(raw) : []
   } catch {
     return []
@@ -605,7 +605,7 @@ function saveLocalApiHistory(apiId: string, history: InvokeHistoryItem[]) {
       response: sanitizeInvokeResponseForStorage(item.response),
       requestDraftSnapshot: sanitizeDraftForStorage(item.requestDraftSnapshot),
     }))
-    writeTcStorage(localStorage, `api_hist_${apiId}`, JSON.stringify(sanitized))
+    writeAppStorage(localStorage, `api_hist_${apiId}`, JSON.stringify(sanitized))
   } catch (e) {
     console.error('Failed to save api history to localStorage', e)
   }
@@ -613,7 +613,7 @@ function saveLocalApiHistory(apiId: string, history: InvokeHistoryItem[]) {
 
 function clearLocalApiHistory(apiId: string) {
   try {
-    removeTcStorage(localStorage, `api_hist_${apiId}`)
+    removeAppStorage(localStorage, `api_hist_${apiId}`)
   } catch {}
 }
 
@@ -628,7 +628,7 @@ export const CORE_FREQUENT_API_IDS = [
 
 function getRecentApiIds(): string[] {
   try {
-    const raw = readTcStorage(localStorage, 'recent_api_ids')
+    const raw = readAppStorage(localStorage, 'recent_api_ids')
     return raw ? JSON.parse(raw) : []
   } catch {
     return []
@@ -639,7 +639,7 @@ function recordRecentApiId(apiId: string) {
   try {
     const list = getRecentApiIds().filter((id) => id !== apiId)
     const updated = [apiId, ...list].slice(0, 20)
-    writeTcStorage(localStorage, 'recent_api_ids', JSON.stringify(updated))
+    writeAppStorage(localStorage, 'recent_api_ids', JSON.stringify(updated))
   } catch {}
 }
 
@@ -666,7 +666,7 @@ interface PersistedTabsState {
 
 function getPersistedTabsState(): PersistedTabsState {
   try {
-    const raw = readTcStorage(localStorage, 'open_tabs_state')
+    const raw = readAppStorage(localStorage, 'open_tabs_state')
     if (raw) {
       const data = JSON.parse(raw)
       return {
@@ -708,13 +708,13 @@ function savePersistedTabsState(tabs: ApiTab[], activeTabId: string | null) {
       activeTabId,
       drafts,
     }
-    writeTcStorage(localStorage, 'open_tabs_state', JSON.stringify(state))
+    writeAppStorage(localStorage, 'open_tabs_state', JSON.stringify(state))
   } catch {}
 }
 
 function getApiCallCounts(): Record<string, number> {
   try {
-    const raw = readTcStorage(localStorage, 'api_call_counts')
+    const raw = readAppStorage(localStorage, 'api_call_counts')
     return raw ? JSON.parse(raw) : {}
   } catch {
     return {}
@@ -725,7 +725,7 @@ function incrementApiCallCount(apiId: string) {
   try {
     const counts = getApiCallCounts()
     counts[apiId] = (counts[apiId] || 0) + 1
-    writeTcStorage(localStorage, 'api_call_counts', JSON.stringify(counts))
+    writeAppStorage(localStorage, 'api_call_counts', JSON.stringify(counts))
   } catch {}
 }
 
@@ -774,7 +774,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   sidebarWidth: (() => {
     if (typeof localStorage === 'undefined') return 320
     try {
-      const saved = Number(readTcStorage(localStorage, 'sidebar_width'))
+      const saved = Number(readAppStorage(localStorage, 'sidebar_width'))
       if (Number.isFinite(saved) && saved >= 240 && saved <= 520) return Math.round(saved)
     } catch {}
     return 320
@@ -782,13 +782,13 @@ export const useApiStore = create<ApiState>((set, get) => ({
   workbenchOrientation: (() => {
     if (typeof localStorage === 'undefined') return 'vertical'
     try {
-      const saved = readTcStorage(localStorage, 'workbench_split_orientation')
+      const saved = readAppStorage(localStorage, 'workbench_split_orientation')
       if (saved === 'horizontal' || saved === 'vertical') return saved
     } catch {}
     return 'vertical'
   })() as 'vertical' | 'horizontal',
   isPreviewMode: false,
-  activeServiceId: (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) || 'im',
+  activeServiceId: (typeof localStorage !== 'undefined' && readAppStorage(localStorage, 'active_service')) || 'im',
   cloudServices: DEFAULT_CLOUD_SERVICES,
   protocolCapabilities: {},
   unifiedProviderProfiles: [],
@@ -1116,7 +1116,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   setActiveServiceId: (serviceId: string) => {
     if (typeof localStorage !== 'undefined') {
       try {
-        writeTcStorage(localStorage, 'active_service', serviceId)
+        writeAppStorage(localStorage, 'active_service', serviceId)
       } catch {}
     }
 
@@ -1210,7 +1210,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const savedService =
       serviceId ||
       get().activeServiceId ||
-      (typeof localStorage !== 'undefined' && readTcStorage(localStorage, 'active_service')) ||
+      (typeof localStorage !== 'undefined' && readAppStorage(localStorage, 'active_service')) ||
       'im'
     if (!serviceId) {
       // 无参刷新通常发生在 OpenAPI 导入/同步/删除之后，使非当前服务的旧切片失效以便切换时按需获取最新定义
@@ -1234,7 +1234,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const targetService = api.service_type || 'im'
     if (targetService !== '__adhoc__' && get().activeServiceId !== targetService) {
       try {
-        writeTcStorage(localStorage, 'active_service', targetService)
+        writeAppStorage(localStorage, 'active_service', targetService)
       } catch {}
     }
 
@@ -1423,7 +1423,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
       const targetService = target.api.service_type || 'im'
       if (!isAdhocTarget && get().activeServiceId !== targetService) {
         try {
-        writeTcStorage(localStorage, 'active_service', targetService)
+        writeAppStorage(localStorage, 'active_service', targetService)
         } catch {}
       }
 
@@ -1553,7 +1553,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
     const clamped = Math.round(Math.max(240, Math.min(520, width)))
     if (typeof localStorage !== 'undefined') {
       try {
-        writeTcStorage(localStorage, 'sidebar_width', String(clamped))
+        writeAppStorage(localStorage, 'sidebar_width', String(clamped))
       } catch {}
     }
     set({ sidebarWidth: clamped })
@@ -1562,7 +1562,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   setWorkbenchOrientation: (orientation: 'vertical' | 'horizontal') => {
     if (typeof localStorage !== 'undefined') {
       try {
-        writeTcStorage(localStorage, 'workbench_split_orientation', orientation)
+        writeAppStorage(localStorage, 'workbench_split_orientation', orientation)
       } catch {}
     }
     set({ workbenchOrientation: orientation })

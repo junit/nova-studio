@@ -244,9 +244,9 @@ async def test_stdio_launch_and_cleanup_share_the_deployment_docker_client(tmp_p
     store = ExtensionStore(str(tmp_path / "facts.db"))
     template = store.save_asset(scope, kind="stdio_template", visibility="shared", admin=True, name="probe", config={
         "image": "sha256:" + "b" * 64, "command": ["/bin/server"], "secret_env_names": ["API_KEY"], "network": "none"})
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setenv("DOCKER_HOST", "unix:///deployment/docker.sock")
-    monkeypatch.setenv("TC_STUDIO_UNRELATED_SECRET", "server-only")
+    monkeypatch.setenv("NOVA_STUDIO_UNRELATED_SECRET", "server-only")
     monkeypatch.setattr(stdio_module.shutil, "which", lambda _name: "/usr/bin/docker")
     calls = []
 
@@ -270,7 +270,7 @@ async def test_stdio_launch_and_cleanup_share_the_deployment_docker_client(tmp_p
     cleanup_env = next(env for command, env in calls if command[1:3] == ["rm", "-f"])
     for env in (inspect_env, launch_env, cleanup_env):
         assert env is not None and env["DOCKER_HOST"] == "unix:///deployment/docker.sock"
-        assert "TC_STUDIO_UNRELATED_SECRET" not in env
+        assert "NOVA_STUDIO_UNRELATED_SECRET" not in env
     assert launch_env["API_KEY"] == "api-key-value"
     assert "API_KEY" not in cleanup_env and "API_KEY" not in inspect_env
 

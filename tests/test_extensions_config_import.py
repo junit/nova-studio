@@ -49,7 +49,7 @@ def test_preview_mixed_configs_hides_literals_and_never_resolves_host(monkeypatc
 
 
 def test_package_import_seals_values_outside_build_then_publishes_personal_secrets(builds, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_MASTER_KEY", base64.b64encode(b"k" * 32).decode())
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_MASTER_KEY", base64.b64encode(b"k" * 32).decode())
     vault = SecretVault(builds.store)
     service = SimpleNamespace(store=builds.store, vault=vault)
     result = submit(service, ALICE, "Imported", {"command": "npx", "args": ["example@1.0.0"], "env": {"API_KEY": "literal-import-value"}})

@@ -528,7 +528,7 @@ class PackageBuilds:
             ):
                 raise BuildStateError("构建结果与固定的依赖锁不一致")
             maximum = int(
-                os.getenv("TC_STUDIO_MCP_BUILD_CACHE_BYTES", str(4 * 1024**3))
+                os.getenv("NOVA_STUDIO_MCP_BUILD_CACHE_BYTES", str(4 * 1024**3))
             )
             if not 256 * 1024**2 <= maximum <= 64 * 1024**3:
                 raise BuildStateError("构建缓存容量必须为 256 MiB–64 GiB")

@@ -101,11 +101,11 @@ class BuildRequest(BaseModel):
 
 def profile(registry: str, *, network: str | None = None) -> dict:
     image = os.getenv(
-        "TC_STUDIO_MCP_BUILD_" + registry.upper() + "_IMAGE", BASE_IMAGES[registry]
+        "NOVA_STUDIO_MCP_BUILD_" + registry.upper() + "_IMAGE", BASE_IMAGES[registry]
     )
     StdioTemplate.fixed_image(image)
     target = os.getenv(
-        "TC_STUDIO_MCP_BUILD_PLATFORM",
+        "NOVA_STUDIO_MCP_BUILD_PLATFORM",
         "linux/arm64"
         if platform.machine().lower() in {"aarch64", "arm64"}
         else "linux/amd64",
@@ -113,7 +113,7 @@ def profile(registry: str, *, network: str | None = None) -> dict:
     if target not in {"linux/amd64", "linux/arm64"}:
         raise ValueError("自动构建仅支持 linux/amd64 或 linux/arm64")
     network = (
-        os.getenv("TC_STUDIO_MCP_BUILD_RUNTIME_NETWORK", "none")
+        os.getenv("NOVA_STUDIO_MCP_BUILD_RUNTIME_NETWORK", "none")
         if network is None
         else network
     )
@@ -136,8 +136,8 @@ def fingerprint(value) -> str:
 
 def available() -> bool:
     return (
-        os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
-        and os.getenv("TC_STUDIO_MCP_BUILD_ENABLED", "true").lower() == "true"
+        os.getenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
+        and os.getenv("NOVA_STUDIO_MCP_BUILD_ENABLED", "true").lower() == "true"
     )
 
 

@@ -50,7 +50,7 @@ async def model_peer(monkeypatch):
     listener.bind(("127.0.0.1", 0))
     listener.listen(16)
     port = listener.getsockname()[1]
-    monkeypatch.setenv("TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", str(port))
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", str(port))
     server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, timeout_graceful_shutdown=1))
     task = asyncio.create_task(server.serve(sockets=[listener]))
     try:

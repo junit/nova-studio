@@ -64,7 +64,7 @@ async def peer(monkeypatch):
     sock.bind(("127.0.0.1", 0))
     sock.listen(64)
     base = f"http://127.0.0.1:{sock.getsockname()[1]}"
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS", base)
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS", base)
     http_app = server.streamable_http_app()
 
     @asynccontextmanager

@@ -4,11 +4,11 @@
 对应文档: https://cloud.tencent.com/document/product/269/1520#sns
 """
 
-from .base import BaseTimApi, Field
+from .base import BaseApi, Field
 
 
 # ---------------- 资料管理 ----------------
-class PortraitSetApi(BaseTimApi):
+class PortraitSetApi(BaseApi):
     api_id = "profile_portrait_set"
     name = "设置用户资料"
     category = "资料与关系链"
@@ -64,7 +64,7 @@ class PortraitSetApi(BaseTimApi):
         return super().build_payload(input_data)
 
 
-class PortraitGetApi(BaseTimApi):
+class PortraitGetApi(BaseApi):
     api_id = "profile_portrait_get"
     name = "拉取用户资料"
     category = "资料与关系链"
@@ -103,7 +103,7 @@ class PortraitGetApi(BaseTimApi):
 
 
 # ---------------- 好友管理 ----------------
-class FriendAddApi(BaseTimApi):
+class FriendAddApi(BaseApi):
     api_id = "sns_friend_add"
     name = "添加好友"
     category = "资料与关系链"
@@ -163,7 +163,7 @@ class FriendAddApi(BaseTimApi):
         }
 
 
-class FriendDeleteApi(BaseTimApi):
+class FriendDeleteApi(BaseApi):
     api_id = "sns_friend_delete"
     name = "删除好友"
     category = "资料与关系链"
@@ -186,7 +186,7 @@ class FriendDeleteApi(BaseTimApi):
     }
 
 
-class FriendCheckApi(BaseTimApi):
+class FriendCheckApi(BaseApi):
     api_id = "sns_friend_check"
     name = "校验好友关系"
     category = "资料与关系链"
@@ -209,7 +209,7 @@ class FriendCheckApi(BaseTimApi):
     }
 
 
-class FriendGetApi(BaseTimApi):
+class FriendGetApi(BaseApi):
     api_id = "sns_friend_get"
     name = "拉取好友列表"
     category = "资料与关系链"
@@ -233,7 +233,7 @@ class FriendGetApi(BaseTimApi):
 
 
 # ---------------- 黑名单管理 ----------------
-class BlackListAddApi(BaseTimApi):
+class BlackListAddApi(BaseApi):
     api_id = "sns_black_list_add"
     name = "添加黑名单"
     category = "资料与关系链"
@@ -254,7 +254,7 @@ class BlackListAddApi(BaseTimApi):
     }
 
 
-class BlackListDeleteApi(BaseTimApi):
+class BlackListDeleteApi(BaseApi):
     api_id = "sns_black_list_delete"
     name = "删除黑名单"
     category = "资料与关系链"
@@ -275,7 +275,7 @@ class BlackListDeleteApi(BaseTimApi):
     }
 
 
-class BlackListGetApi(BaseTimApi):
+class BlackListGetApi(BaseApi):
     api_id = "sns_black_list_get"
     name = "拉取黑名单"
     category = "资料与关系链"

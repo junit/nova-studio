@@ -32,11 +32,11 @@ def profile(**changes):
 
 @pytest.fixture
 def installed(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
     service = ExtensionService(ExtensionStore(tmp_path / "facts.db"), BundleStore(tmp_path / "blobs"))
     result = service.import_files(SCOPE, [("SKILL.md", b"---\nname: synthetic\ndescription: script fixture\n---\nRun script\n"),
-                                        ("scripts/report.sh", b"printf '{\"ok\":true}\\n'\nprintf 'synthetic' > \"$TC_STUDIO_OUTPUT_DIR/report.txt\"\n")])
+                                        ("scripts/report.sh", b"printf '{\"ok\":true}\\n'\nprintf 'synthetic' > \"$NOVA_STUDIO_OUTPUT_DIR/report.txt\"\n")])
     service.install(SCOPE, result["asset"]["id"], result["version"]["id"], expected_generation=0)
     return service, service.store.get_install(SCOPE, result["asset"]["id"])
 
@@ -137,7 +137,7 @@ async def test_inflight_cancellation_revocation_and_profile_change_stop_without_
         elif reason == "revoke":
             revoked = True
         else:
-            monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=1)]))
+            monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=1)]))
 
     with anyio.fail_after(4):
         async with anyio.create_task_group() as tasks:
@@ -166,18 +166,18 @@ def test_runtime_profiles_are_deployment_owned_and_finite(changes):
 
 
 def test_disabled_unknown_and_ambiguous_profiles_fail_closed(monkeypatch):
-    monkeypatch.delenv("TC_STUDIO_SKILL_DOCKER_ENABLED", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", raising=False)
     assert runtime_catalog()["profiles"] == []
     with pytest.raises(ValueError, match="未启用"):
         profile_for("scripts/report.sh")
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", "{}")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", "{}")
     with pytest.raises(ValueError, match="部署"):
         profiles()
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(), profile(id="other")]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(), profile(id="other")]))
     with pytest.raises(ValueError, match="部署"):
         profiles()
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
     for path in ["scripts/../report.sh", "/scripts/report.sh", "assets/report.sh", "scripts/report.unknown"]:
         with pytest.raises(ValueError):
             profile_for(path)
@@ -211,7 +211,7 @@ def test_trusted_launcher_local_protocol_and_file_checks(tmp_path, kind):
         code = b"let data=''; process.stdin.on('data', b=>data+=b); process.stdin.on('end',()=>console.log(JSON.stringify({value:JSON.parse(data).value})));"
     else:
         command = ["/bin/bash", "{script}"]
-        code = {"symlink": b"ln -s /etc/hosts \"$TC_STUDIO_OUTPUT_DIR/leak.txt\"; printf '{}\\n'",
+        code = {"symlink": b"ln -s /etc/hosts \"$NOVA_STUDIO_OUTPUT_DIR/leak.txt\"; printf '{}\\n'",
                 "stderr": b"head -c 40000 /dev/zero >&2; printf '{}\\n'", "stdout": b"head -c 140000 /dev/zero",
                 "nonjson": b"printf 'not json'", "unread-input": b"sleep 10"}[kind]
     payload = {"files": {"scripts/probe": base64.b64encode(code).decode()}, "script": "scripts/probe", "command": command,
@@ -298,19 +298,19 @@ async def test_janitor_selects_only_owned_expired_extension_containers(tmp_path,
     from core.extensions.stdio import reap_expired_containers
     store = ExtensionStore(tmp_path / "facts.db")
     instance = hashlib.sha256(os.path.realpath(store.path).encode()).hexdigest()
-    names = ["tc-studio-skill-package-" + "a" * 32, "tc-studio-skill-package-" + "b" * 32, "tc-studio-mcp-" + "c" * 32,
-             "tc-studio-skill-package-" + "d" * 32, "unrelated"]
+    names = ["nova-studio-skill-package-" + "a" * 32, "nova-studio-skill-package-" + "b" * 32, "nova-studio-mcp-" + "c" * 32,
+             "nova-studio-skill-package-" + "d" * 32, "unrelated"]
     removed = []
 
     async def docker(argv, **kwargs):
         if argv[1] == "ps":
-            assert "label=tc-studio.extension" in argv
+            assert "label=nova-studio.extension" in argv
             return subprocess.CompletedProcess(argv, 0, "\n".join(names).encode())
         if argv[1] == "inspect":
             name = argv[2]
-            labels = {"tc-studio.instance": "other" if name == names[1] else instance,
-                      "tc-studio.extension": "mcp" if name == names[2] else "skill_package",
-                      "tc-studio.expires-at": time.time() + 120 if name == names[3] else 0}
+            labels = {"nova-studio.instance": "other" if name == names[1] else instance,
+                      "nova-studio.extension": "mcp" if name == names[2] else "skill_package",
+                      "nova-studio.expires-at": time.time() + 120 if name == names[3] else 0}
             return subprocess.CompletedProcess(argv, 0, json.dumps(labels).encode())
         removed.append(argv[-1])
         return subprocess.CompletedProcess(argv, 0, b"")
@@ -375,10 +375,10 @@ def test_skill_only_lifespan_runs_and_stops_container_janitor(tmp_path, monkeypa
     from core.agent.bot_manager import BotManager
     manager = BotManager(data_dir=str(tmp_path / "data"))
     monkeypatch.setattr("core.agent.bot_manager.bot_manager", manager)
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "false")
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_GC_ENABLED", "false")
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_GC_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "false")
     monkeypatch.setattr(application, "check_model_runtime", lambda: None)
     monkeypatch.setattr(application, "check_pdf_runtime", lambda: None)
     states = []
@@ -400,19 +400,19 @@ def test_skill_only_lifespan_runs_and_stops_container_janitor(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 async def test_real_skill_container_limits_and_cleanup_opt_in(tmp_path, monkeypatch):
-    image = os.getenv("TC_STUDIO_TEST_SKILL_IMAGE")
+    image = os.getenv("NOVA_STUDIO_TEST_SKILL_IMAGE")
     if not image:
         pytest.skip("requires an explicitly provided Python3/Bash synthetic runtime image")
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(image=image, timeout=10)]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(image=image, timeout=10)]))
     service = ExtensionService(ExtensionStore(tmp_path / "facts.db"), BundleStore(tmp_path / "blobs"))
     script = b'''set -eu
 test "$(id -u)" = 65534
 test ! -e /var/run/docker.sock
 test ! -e /app/config.json
 test ! -e /app/data
-if touch /tc-studio-readonly-probe 2>/dev/null; then exit 1; fi
-printf 'synthetic report' > "$TC_STUDIO_OUTPUT_DIR/report.txt"
+if touch /nova-studio-readonly-probe 2>/dev/null; then exit 1; fi
+printf 'synthetic report' > "$NOVA_STUDIO_OUTPUT_DIR/report.txt"
 sleep 1
 printf '{"uid":65534,"readonly":true}\\n'
 '''
@@ -425,7 +425,7 @@ printf '{"uid":65534,"readonly":true}\\n'
         if seen:
             return
         instance = __import__("hashlib").sha256(os.path.realpath(service.store.path).encode()).hexdigest()
-        names = subprocess.check_output(["docker", "ps", "--filter", "label=tc-studio.instance=" + instance, "--format", "{{.Names}}"], text=True).splitlines()
+        names = subprocess.check_output(["docker", "ps", "--filter", "label=nova-studio.instance=" + instance, "--format", "{{.Names}}"], text=True).splitlines()
         if not names:
             return
         info = json.loads(subprocess.check_output(["docker", "inspect", names[0], "--format", "{{json .HostConfig}}"], text=True))

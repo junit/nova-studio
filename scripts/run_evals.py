@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run TC Studio offline (and optional live) business regression evaluations."""
+"""Run Nova Studio offline (and optional live) business regression evaluations."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from evals.runner import (  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="TC Studio 业务回归评测运行器")
+    parser = argparse.ArgumentParser(description="Nova Studio 业务回归评测运行器")
     parser.add_argument(
         "--category",
         action="append",

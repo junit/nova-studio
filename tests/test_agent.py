@@ -38,8 +38,8 @@ def test_default_bot_created(temp_bot_manager):
     assert len(bots) >= 2
     bot = temp_bot_manager.get_bot("default_assistant")
     assert bot is not None
-    assert bot.name in ("腾讯云全能架构管家", "TIM 全能助手")
-    assert "腾讯云" in bot.description
+    assert bot.name == "Nova 全能助手"
+    assert "多协议" in bot.description
 
     live_bot = temp_bot_manager.get_bot("css_live_operator")
     assert live_bot is not None
@@ -1332,7 +1332,7 @@ def test_consent_gate_and_chat_export_api(temp_bot_manager):
         assert res_html.status_code == 200
         assert "text/html" in res_html.headers["content-type"]
         assert "<!DOCTYPE html>" in res_html.text
-        assert "TC Studio 智能体排障分析报告" in res_html.text
+        assert "Nova Studio 智能体排障分析报告" in res_html.text
 
         # 2. 测试高危门禁触发审批与用户决策
         from core.agent.tools import CloudCallTool

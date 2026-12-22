@@ -4,10 +4,10 @@
 对应文档: https://cloud.tencent.com/document/product/269/1520#recent_contact
 """
 
-from .base import BaseTimApi, Field
+from .base import BaseApi, Field
 
 
-class GetRecentContactListApi(BaseTimApi):
+class GetRecentContactListApi(BaseApi):
     api_id = "recent_contact_get_list"
     name = "拉取会话列表"
     category = "最近联系人"
@@ -36,7 +36,7 @@ class GetRecentContactListApi(BaseTimApi):
     }
 
 
-class DeleteRecentContactApi(BaseTimApi):
+class DeleteRecentContactApi(BaseApi):
     api_id = "recent_contact_delete"
     name = "删除单个会话"
     category = "最近联系人"
@@ -62,7 +62,7 @@ class DeleteRecentContactApi(BaseTimApi):
     }
 
 
-class MarkContactApi(BaseTimApi):
+class MarkContactApi(BaseApi):
     api_id = "recent_contact_mark"
     name = "标记会话 (置顶/免打扰)"
     category = "最近联系人"

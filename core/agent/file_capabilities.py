@@ -8,7 +8,7 @@ import uuid
 from contextlib import suppress
 from typing import Any, Callable
 
-FILE_OPERATION = "$tc_studio_file_operation"
+FILE_OPERATION = "$nova_studio_file_operation"
 MAX_OPEN_FILES = 32
 MAX_READ_UNITS = 512 * 1024  # UTF-8 expansion still fits within the 8 MiB frame.
 MAX_FILE_OPERATIONS = 10_000

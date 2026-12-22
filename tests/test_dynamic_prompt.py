@@ -85,10 +85,10 @@ def test_dynamic_services_summary_auto_adapts():
 
 
 def test_base_api_build_payload_standard_types():
-    """验证 BaseTimApi.build_payload 兼容标准 int, integer, float, array, object 等类型反序列化"""
-    from apis.base import BaseTimApi, Field
+    """验证 BaseApi.build_payload 兼容标准 int, integer, float, array, object 等类型反序列化"""
+    from apis.base import BaseApi, Field
 
-    class MockApi(BaseTimApi):
+    class MockApi(BaseApi):
         api_id = "test_mock"
         name = "测试Mock"
         fields = [

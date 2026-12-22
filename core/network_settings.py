@@ -16,16 +16,16 @@ from core.persistence import PROJECT_ROOT, SqliteAppSettingsStore
 from core.runtime_context import AuthScope, runtime_auth_scope
 
 DEPLOYMENT_KEY = "network.deployment.v1"
-DEPLOYMENT_ISSUER = "tc-studio:deployment"
+DEPLOYMENT_ISSUER = "nova-studio:deployment"
 DEPLOYMENT_TENANT = "network"
 ENV_FIELDS = {
-    "extension_private_origins": "TC_STUDIO_EXTENSION_PRIVATE_ORIGINS",
-    "web_private_origins": "TC_STUDIO_WEB_PRIVATE_ORIGINS",
-    "allow_proxy_fake_ip": "TC_STUDIO_ALLOW_PROXY_FAKE_IP",
-    "extension_proxy_url": "TC_STUDIO_EXTENSION_PROXY_URL",
-    "extension_ca_file": "TC_STUDIO_EXTENSION_CA_FILE",
-    "extension_client_cert": "TC_STUDIO_EXTENSION_CLIENT_CERT",
-    "extension_client_key": "TC_STUDIO_EXTENSION_CLIENT_KEY",
+    "extension_private_origins": "NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS",
+    "web_private_origins": "NOVA_STUDIO_WEB_PRIVATE_ORIGINS",
+    "allow_proxy_fake_ip": "NOVA_STUDIO_ALLOW_PROXY_FAKE_IP",
+    "extension_proxy_url": "NOVA_STUDIO_EXTENSION_PROXY_URL",
+    "extension_ca_file": "NOVA_STUDIO_EXTENSION_CA_FILE",
+    "extension_client_cert": "NOVA_STUDIO_EXTENSION_CLIENT_CERT",
+    "extension_client_key": "NOVA_STUDIO_EXTENSION_CLIENT_KEY",
 }
 
 
@@ -111,8 +111,8 @@ class DeploymentFile(PrivateOrigins):
 
 
 def deployment_file() -> dict:
-    explicit = bool(os.environ.get("TC_STUDIO_NETWORK_CONFIG"))
-    path = Path(os.environ.get("TC_STUDIO_NETWORK_CONFIG") or str(PROJECT_ROOT / "network.toml")).expanduser()
+    explicit = bool(os.environ.get("NOVA_STUDIO_NETWORK_CONFIG"))
+    path = Path(os.environ.get("NOVA_STUDIO_NETWORK_CONFIG") or str(PROJECT_ROOT / "network.toml")).expanduser()
     try:
         with path.open("rb") as stream:
             raw = stream.read(65537)

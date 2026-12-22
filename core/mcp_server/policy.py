@@ -51,7 +51,7 @@ class CloudMcpPolicy(CloudAccessPolicy):
 def direct_tool_name_for_api(api_meta: Any) -> str:
     raw = str(getattr(api_meta, "api_id", "") or getattr(api_meta, "command", "") or "api")
     safe = _SAFE_IDENT_RE.sub("_", raw).strip("_")
-    return f"tc_{safe}"
+    return f"nova_{safe}"
 
 
 def resolve_direct_tool_apis(policy: CloudMcpPolicy) -> list[Any]:
@@ -203,7 +203,7 @@ def load_policy(
             load_policy_from_store(db_path, issuer=issuer, tenant_id=tenant_id).model_dump()
         )
 
-    cfg_file = config_path or os.getenv("TC_STUDIO_MCP_CONFIG", "").strip()
+    cfg_file = config_path or os.getenv("NOVA_STUDIO_MCP_CONFIG", "").strip()
     if cfg_file:
         path = Path(cfg_file)
         if not path.is_file():
@@ -214,27 +214,27 @@ def load_policy(
         merged.update(raw_cfg)
 
     env_bool_map = {
-        "TC_STUDIO_MCP_ENABLED": "enabled",
-        "TC_STUDIO_MCP_DRY_RUN": "dry_run_only",
-        "TC_STUDIO_MCP_REQUIRE_HIGH_RISK_CONFIRMATION": "require_high_risk_confirmation",
-        "TC_STUDIO_MCP_EXPOSE_DIRECT_TOOLS": "expose_direct_tools",
+        "NOVA_STUDIO_MCP_ENABLED": "enabled",
+        "NOVA_STUDIO_MCP_DRY_RUN": "dry_run_only",
+        "NOVA_STUDIO_MCP_REQUIRE_HIGH_RISK_CONFIRMATION": "require_high_risk_confirmation",
+        "NOVA_STUDIO_MCP_EXPOSE_DIRECT_TOOLS": "expose_direct_tools",
     }
     for env_key, field_name in env_bool_map.items():
         parsed = _parse_bool(os.getenv(env_key))
         if parsed is not None:
             merged[field_name] = parsed
 
-    if (mode_env := os.getenv("TC_STUDIO_MCP_MODE", "").strip().lower()):
+    if (mode_env := os.getenv("NOVA_STUDIO_MCP_MODE", "").strip().lower()):
         merged["mode"] = mode_env
-    if (services_env := os.getenv("TC_STUDIO_MCP_SERVICES")) is not None and services_env.strip():
+    if (services_env := os.getenv("NOVA_STUDIO_MCP_SERVICES")) is not None and services_env.strip():
         merged["allowed_services"] = _clean_str_list(services_env, lowercase=True)
-    if (allow_env := os.getenv("TC_STUDIO_MCP_ALLOW_APIS")) is not None and allow_env.strip():
+    if (allow_env := os.getenv("NOVA_STUDIO_MCP_ALLOW_APIS")) is not None and allow_env.strip():
         merged["allow_apis"] = _clean_str_list(allow_env, lowercase=False)
-    if (deny_env := os.getenv("TC_STUDIO_MCP_DENY_APIS")) is not None and deny_env.strip():
+    if (deny_env := os.getenv("NOVA_STUDIO_MCP_DENY_APIS")) is not None and deny_env.strip():
         merged["deny_apis"] = _clean_str_list(deny_env, lowercase=False)
-    if (env_id_env := os.getenv("TC_STUDIO_MCP_ENV_ID", "").strip()):
+    if (env_id_env := os.getenv("NOVA_STUDIO_MCP_ENV_ID", "").strip()):
         merged["env_id"] = env_id_env
-    if (allowed_envs_env := os.getenv("TC_STUDIO_MCP_ALLOWED_ENV_IDS")) is not None and allowed_envs_env.strip():
+    if (allowed_envs_env := os.getenv("NOVA_STUDIO_MCP_ALLOWED_ENV_IDS")) is not None and allowed_envs_env.strip():
         merged["allowed_env_ids"] = _clean_str_list(allowed_envs_env, lowercase=False)
 
     if cli_overrides:

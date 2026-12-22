@@ -1,11 +1,11 @@
 {
-  "name": "tc-studio-web",
+  "name": "nova-studio-web",
   "version": "1.0.0",
-  "description": "Web frontend for Tencent Cloud IM Visual Management Studio",
+  "description": "Web frontend for Nova Studio Multi-Protocol API Workbench & AI Assistant Platform",
   "private": true,
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/junit/tim-studio.git"
+    "url": "git+ssh://git@github.com/junit/tc-studio.git"
   },
   "license": "ISC",
   "scripts": {

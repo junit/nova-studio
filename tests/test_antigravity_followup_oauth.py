@@ -149,7 +149,7 @@ async def test_valid_cached_token_does_not_lock_entire_initialize(peer, extensio
 @pytest.mark.parametrize("auth", ["oauth", "client-credentials"])
 @pytest.mark.parametrize("status", [401, 403])
 async def test_explicit_scope_challenge_is_not_metadata_default(extensions, identity, monkeypatch, auth, status):
-    monkeypatch.setenv("TC_STUDIO_PUBLIC_URL", "https://studio.example")
+    monkeypatch.setenv("NOVA_STUDIO_PUBLIC_URL", "https://studio.example")
     config = McpConfig(url="https://resource.example/mcp", auth_type=auth, client_id="review-client",
                        oauth_issuer="https://auth.example", scopes=["read"], token_endpoint_auth_method="client_secret_post")
     asset = extensions.save_mcp(identity, name="challenge", config=config.model_dump())

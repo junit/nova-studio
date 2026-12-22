@@ -4,10 +4,10 @@
 对应文档: https://cloud.tencent.com/document/product/269/1520#robot
 """
 
-from .base import BaseTimApi, Field
+from .base import BaseApi, Field
 
 
-class CreateRobotApi(BaseTimApi):
+class CreateRobotApi(BaseApi):
     api_id = "robot_create"
     name = "创建机器人"
     category = "机器人管理"
@@ -30,7 +30,7 @@ class CreateRobotApi(BaseTimApi):
     }
 
 
-class DeleteRobotApi(BaseTimApi):
+class DeleteRobotApi(BaseApi):
     api_id = "robot_delete"
     name = "删除机器人"
     category = "机器人管理"
@@ -49,7 +49,7 @@ class DeleteRobotApi(BaseTimApi):
     }
 
 
-class GetAllRobotsApi(BaseTimApi):
+class GetAllRobotsApi(BaseApi):
     api_id = "robot_get_all"
     name = "拉取所有机器人"
     category = "机器人管理"

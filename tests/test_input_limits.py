@@ -47,9 +47,9 @@ def test_knowledge_query_and_top_k_are_bounded():
 
 
 def test_base_tim_api_build_payload_coercion_and_consumed_keys():
-    from apis.base import BaseTimApi, Field
+    from apis.base import BaseApi, Field
 
-    class DemoApi(BaseTimApi):
+    class DemoApi(BaseApi):
         api_id = "demo"
         name = "Demo"
         category = "Demo"

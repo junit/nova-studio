@@ -5,11 +5,11 @@
 """
 
 import random
-from .base import BaseTimApi, Field, safe_int
+from .base import BaseApi, Field, safe_int
 
 
 # ---------------- 全局禁言管理 ----------------
-class SetNoSpeakingApi(BaseTimApi):
+class SetNoSpeakingApi(BaseApi):
     api_id = "op_set_no_speaking"
     name = "设置全局禁言"
     category = "全局禁言与运营"
@@ -32,7 +32,7 @@ class SetNoSpeakingApi(BaseTimApi):
     }
 
 
-class GetNoSpeakingApi(BaseTimApi):
+class GetNoSpeakingApi(BaseApi):
     api_id = "op_get_no_speaking"
     name = "查询全局禁言"
     category = "全局禁言与运营"
@@ -52,7 +52,7 @@ class GetNoSpeakingApi(BaseTimApi):
 
 
 # ---------------- 运营与统计 ----------------
-class GetAppInfoApi(BaseTimApi):
+class GetAppInfoApi(BaseApi):
     api_id = "op_get_app_info"
     name = "拉取运营数据"
     category = "全局禁言与运营"
@@ -78,7 +78,7 @@ class GetAppInfoApi(BaseTimApi):
     }
 
 
-class GetHistoryApi(BaseTimApi):
+class GetHistoryApi(BaseApi):
     api_id = "op_get_history"
     name = "下载历史消息记录"
     category = "全局禁言与运营"
@@ -99,7 +99,7 @@ class GetHistoryApi(BaseTimApi):
     }
 
 
-class GetIPListApi(BaseTimApi):
+class GetIPListApi(BaseApi):
     api_id = "op_get_ip_list"
     name = "获取服务器 IP 地址"
     category = "全局禁言与运营"
@@ -115,7 +115,7 @@ class GetIPListApi(BaseTimApi):
 
 
 # ---------------- 全员推送 ----------------
-class ImPushApi(BaseTimApi):
+class ImPushApi(BaseApi):
     api_id = "push_all_member"
     name = "全员推送广播"
     category = "全员推送"
@@ -152,7 +152,7 @@ class ImPushApi(BaseTimApi):
         }
 
 
-class ImSetAttrApi(BaseTimApi):
+class ImSetAttrApi(BaseApi):
     api_id = "push_set_user_attr"
     name = "设置用户属性 (推送标签)"
     category = "全员推送"
@@ -190,7 +190,7 @@ class ImSetAttrApi(BaseTimApi):
         }
 
 
-class ImAddTagApi(BaseTimApi):
+class ImAddTagApi(BaseApi):
     api_id = "push_add_tag"
     name = "添加用户标签"
     category = "全员推送"

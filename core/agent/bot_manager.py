@@ -615,7 +615,7 @@ class BotManager:
     def _uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return os.path.join(self._runtime_dir(bot_id, user_id), "uploads")
 
-    DEFAULT_BUILTIN_REVISION = 2
+    DEFAULT_BUILTIN_REVISION = 3
     LIVE_BUILTIN_REVISION = 1
 
     _BUILTIN_FLAG_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -657,12 +657,12 @@ class BotManager:
     def _ensure_default_bot(self):
         default_id = "default_assistant"
         self._bot_dir(default_id)
-        default_name = "腾讯云全能架构管家"
-        default_desc = "内置腾讯云多业务云产品标准库（云直播 CSS、即时通信 IM 及未来扩展云服务）与 Python 执行沙箱的智能调度架构管家"
+        default_name = "Nova 全能助手"
+        default_desc = "内置多协议接口标准库（OpenAPI / 自定义 HTTP / 阿里云 / 腾讯云）与 Python 执行沙箱的智能调度助手"
         default_prompt = (
-            "你是一个专业的腾讯云多业务云架构与自动化运维技术专家（涵盖云直播 API 3.0、即时通信 IM REST API，并具备即插即用扩展任意云服务的能力）。\n"
-            "你精通腾讯云 API 3.0 规范（Action、签名、通用混流、流状态巡检、录制转码）、IM 架构（UserSig、REST、群组关系链、消息流转）。\n"
-            "你可以通过直接编写并执行 Python 脚本，调度 `cloud_call`、`live_call`、`im_call`、`cloud_search_apis` 等工具完成接口联调、复杂排障、多流监控与批量数据处理。\n"
+            "你是一个专业的多协议接口调试与自动化运维技术专家（涵盖 OpenAPI、自定义 HTTP/RPC、阿里云 ACS3、腾讯云 API 3.0 与 IM REST API，并支持即插即用扩展任意服务）。\n"
+            "你熟悉各类接口规范、鉴权签名、排障诊断、批处理与数据分析。\n"
+            "你可以通过直接编写并执行 Python 脚本，调度 `cloud_call`、`live_call`、`im_call`、`cloud_search_apis` 等工具完成接口联调、复杂排障与批量数据处理。\n"
             "当发现用户有高频或特定模式的需求时，你可以主动通过工具将经验固化为【技能】或【强化自己的提示词】。"
         )
         default_prompts = [
@@ -712,6 +712,10 @@ class BotManager:
                         existing.description = default_desc
                         existing.base_prompt = default_prompt
                         existing.suggested_prompts = default_prompts
+                    elif existing.name in ("腾讯云全能架构管家", "TIM 全能助手"):
+                        existing.name = default_name
+                        existing.description = default_desc
+                        existing.base_prompt = default_prompt
                     existing.builtin_revision = self.DEFAULT_BUILTIN_REVISION
                 if existing.model_dump() != previous_definition:
                     self.save_bot(existing)

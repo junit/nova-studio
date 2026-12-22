@@ -52,7 +52,7 @@ import {
 } from '@/lib/workbench-variables'
 import { DEFAULT_SDK_APP_ID, DEFAULT_TC_REGION, DEFAULT_TIM_DOMAIN } from '@/lib/defaults'
 import { copyText } from '@/lib/clipboard'
-import { readTcStorage, writeTcStorage } from '@/lib/storage'
+import { readAppStorage, writeAppStorage } from '@/lib/storage'
 import {
   buildDocExampleTabPatch,
   buildOpenApiRequestOptions,
@@ -146,7 +146,7 @@ export function sanitizePayloadTypes(
 function readSavedResponseSplit(): number {
   if (typeof localStorage === 'undefined') return 48
   try {
-    const saved = Number(readTcStorage(localStorage, 'workbench_response_split'))
+    const saved = Number(readAppStorage(localStorage, 'workbench_response_split'))
     if (Number.isFinite(saved) && saved >= 20 && saved <= 80) return Math.round(saved)
   } catch {}
   return 48
@@ -1064,7 +1064,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         prevResponseSizeRef.current = rounded
         setResponseSizePct(rounded)
         try {
-          writeTcStorage(localStorage, 'workbench_response_split', String(rounded))
+          writeAppStorage(localStorage, 'workbench_response_split', String(rounded))
         } catch {}
       }
     }

@@ -60,7 +60,7 @@ def _compete(path, root, metric, number, ready, start, results):
 @pytest.mark.parametrize("kind", ["PERSONAL", "GLOBAL"])
 def test_two_processes_cannot_spend_the_same_last_quota(service, monkeypatch, kind, metric):
     maximum = 1 if metric == "assets" else 4
-    monkeypatch.setenv(f"TC_STUDIO_EXTENSION_QUOTA_{kind}_{metric.upper()}", str(maximum))
+    monkeypatch.setenv(f"NOVA_STUDIO_EXTENSION_QUOTA_{kind}_{metric.upper()}", str(maximum))
     context = multiprocessing.get_context("spawn")
     ready, results, start = context.Queue(), context.Queue(), context.Event()
     workers = [context.Process(target=_compete, args=(service.store.path, str(service.blobs.root), metric, number, ready, start, results)) for number in (1, 2)]
@@ -219,7 +219,7 @@ def test_existing_inventory_and_counter_upgrade_are_idempotent_and_root_bound(se
     assert before["personal"]["package_bytes"] == size
     with pytest.raises(ExtensionQuotaExceeded):
         accounting.reserve((ALICE.issuer, ALICE.tenant_id, ALICE.subject), "a" * 64, 1)
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_QUOTA_PERSONAL_PACKAGE_BYTES", "1")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_QUOTA_PERSONAL_PACKAGE_BYTES", "1")
     reopened = ExtensionStore(store.path)
     PackageAccounting(reopened, blobs).ensure_accounted()
     assert reopened.storage_usage(ALICE, admin=True) == before

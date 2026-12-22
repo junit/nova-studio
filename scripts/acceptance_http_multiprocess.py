@@ -129,7 +129,7 @@ def _run_probe(work_dir: Path, timeout: float) -> dict[str, Any]:
     storage = work_dir / "storage"
     results = storage / "batch_results"
     data = work_dir / "data"
-    database = work_dir / "tc_studio.sqlite3"
+    database = work_dir / "nova_studio.sqlite3"
     config = work_dir / "config.json"
     ports = [_free_port(), _free_port()]
     while ports[1] == ports[0]:
@@ -145,14 +145,14 @@ def _run_probe(work_dir: Path, timeout: float) -> dict[str, Any]:
     )
     environment.update(
         {
-            "TC_STUDIO_APP_ENV": "development",
-            "TC_STUDIO_AUTH_ENABLED": "false",
-            "TC_STUDIO_DATABASE_URL": f"sqlite:///{database}",
-            "TC_STUDIO_SQLITE_PATH": str(database),
-            "TC_STUDIO_CONFIG_PATH": str(config),
-            "TC_STUDIO_STORAGE_DIR": str(storage),
-            "TC_STUDIO_RESULTS_DIR": str(results),
-            "TC_STUDIO_DATA_DIR": str(data),
+            "NOVA_STUDIO_APP_ENV": "development",
+            "NOVA_STUDIO_AUTH_ENABLED": "false",
+            "NOVA_STUDIO_DATABASE_URL": f"sqlite:///{database}",
+            "NOVA_STUDIO_SQLITE_PATH": str(database),
+            "NOVA_STUDIO_CONFIG_PATH": str(config),
+            "NOVA_STUDIO_STORAGE_DIR": str(storage),
+            "NOVA_STUDIO_RESULTS_DIR": str(results),
+            "NOVA_STUDIO_DATA_DIR": str(data),
         }
     )
 

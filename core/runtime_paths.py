@@ -2,7 +2,7 @@
 
 The application package is read-only in the production systemd unit. Files
 that can be refreshed at runtime therefore belong below
-``TC_STUDIO_STORAGE_DIR``. JSON files shipped in the package remain read-only
+``NOVA_STUDIO_STORAGE_DIR``. JSON files shipped in the package remain read-only
 defaults.
 """
 

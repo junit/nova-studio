@@ -2,7 +2,7 @@
 
 Format: https://agentskills.io/specification
 Validation concepts follow agentskills/agentskills skills-ref (Apache-2.0);
-the bounded archive/storage implementation below is specific to TC Studio.
+the bounded archive/storage implementation below is specific to Nova Studio.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def resolve_extension_blob_root(db_path: str | os.PathLike[str]) -> Path:
     """Resolve local bundle cache directory without ever passing a PostgreSQL DSN to Path()."""
     raw = str(db_path or "")
     if is_postgres_url(raw):
-        override = str(os.environ.get("TC_STUDIO_EXTENSION_BLOBS_DIR") or "").strip()
+        override = str(os.environ.get("NOVA_STUDIO_EXTENSION_BLOBS_DIR") or "").strip()
         if override:
             return Path(override)
         return runtime_storage_dir() / "extension-blobs"

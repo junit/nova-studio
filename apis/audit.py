@@ -4,10 +4,10 @@
 对应文档: https://cloud.tencent.com/document/product/269/1520#audit
 """
 
-from .base import BaseTimApi, Field
+from .base import BaseApi, Field
 
 
-class ContentModerationApi(BaseTimApi):
+class ContentModerationApi(BaseApi):
     api_id = "audit_content_moderation"
     name = "文本内容安全审核"
     category = "内容安全与审核"
@@ -40,7 +40,7 @@ class ContentModerationApi(BaseTimApi):
         }
 
 
-class AddLocalAuditKeywordsApi(BaseTimApi):
+class AddLocalAuditKeywordsApi(BaseApi):
     api_id = "audit_add_keywords"
     name = "添加自定义敏感词"
     category = "内容安全与审核"
@@ -59,7 +59,7 @@ class AddLocalAuditKeywordsApi(BaseTimApi):
     }
 
 
-class GetLocalAuditKeywordsApi(BaseTimApi):
+class GetLocalAuditKeywordsApi(BaseApi):
     api_id = "audit_get_keywords"
     name = "查询自定义敏感词库"
     category = "内容安全与审核"

@@ -462,8 +462,8 @@ async def build_package(store, builds, job):
     from .bundles import extension_instance_label
 
     instance = extension_instance_label(store.path)
-    name = "tc-studio-build-" + job["id"][:16] + "-" + job["lease_id"]
-    tag = "tc-studio-mcp-build-" + instance[:12] + ":" + job["lease_id"]
+    name = "nova-studio-build-" + job["id"][:16] + "-" + job["lease_id"]
+    tag = "nova-studio-mcp-build-" + instance[:12] + ":" + job["lease_id"]
     selected, registry = job["profile"], job["spec"]["registry_type"]
     committed, published = False, False
     broker = DownloadBroker(store, job)
@@ -493,17 +493,17 @@ async def build_package(store, builds, job):
                     "--name",
                     name,
                     "--label",
-                    "tc-studio.extension=build",
+                    "nova-studio.extension=build",
                     "--label",
-                    "tc-studio.instance=" + instance,
+                    "nova-studio.instance=" + instance,
                     "--label",
-                    "tc-studio.build-id=" + job["id"],
+                    "nova-studio.build-id=" + job["id"],
                     "--label",
-                    "tc-studio.build-lease=" + job["lease_id"],
+                    "nova-studio.build-lease=" + job["lease_id"],
                     "--label",
-                    "tc-studio.build-generation=" + str(job["generation"]),
+                    "nova-studio.build-generation=" + str(job["generation"]),
                     "--label",
-                    "tc-studio.expires-at=" + str(time.time() + 650),
+                    "nova-studio.expires-at=" + str(time.time() + 650),
                     "--network=none",
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
@@ -636,7 +636,7 @@ async def build_package(store, builds, job):
                             "--change",
                             "USER 65534:65534",
                             "--change",
-                            "LABEL tc-studio.extension=runtime",
+                            "LABEL nova-studio.extension=runtime",
                             name,
                             tag,
                         ],

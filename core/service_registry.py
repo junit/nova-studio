@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 @dataclass(frozen=True)
 class ServiceDescriptor:
-    """Declarative metadata for a cloud service supported by TC Studio."""
+    """Declarative metadata for a cloud service supported by Nova Studio."""
 
     id: str
     name: str

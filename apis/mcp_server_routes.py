@@ -38,7 +38,7 @@ def build_client_configs(
     base_url: str = "http://127.0.0.1:8000",
 ) -> dict[str, Any]:
     """Generate ready-to-paste client snippets for local agents."""
-    args: list[str] = [str(_PROJECT_ROOT / "tc_mcp_server.py"), "--mode", policy.mode]
+    args: list[str] = [str(_PROJECT_ROOT / "nova_mcp_server.py"), "--mode", policy.mode]
     if policy.allowed_services:
         args.extend(["--services", ",".join(policy.allowed_services)])
     for pat in policy.allow_apis:

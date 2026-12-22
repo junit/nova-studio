@@ -156,7 +156,7 @@ export function CapabilitySettings({
                       <span className="block text-sm font-medium">允许本机透明代理 Fake-IP 网段（198.18.0.0/15）</span>
                       <span className="mt-1 block text-xs leading-5 text-slate-500 dark:text-slate-400">
                         {fakeIpLocked
-                          ? `由${fakeIpSource === 'environment' ? '环境变量 TC_STUDIO_ALLOW_PROXY_FAKE_IP ' : '部署配置文件'}锁定。`
+                          ? `由${fakeIpSource === 'environment' ? '环境变量 NOVA_STUDIO_ALLOW_PROXY_FAKE_IP ' : '部署配置文件'}锁定。`
                           : '适用于本机开启 Clash / Surge / Mihomo TUN Fake-IP 模式后，按域名发起的 HTTPS 请求（OpenAPI 导入/调用、MCP HTTP 与网页读取）。默认关闭以确保生产严谨性，开启后仍严格禁止 127.0.0.1、内网私有段与云元数据地址。'}
                       </span>
                     </span>

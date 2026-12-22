@@ -1,0 +1,31 @@
+[Unit]
+Description=Nova Studio API instance on port %i
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/opt/nova-studio /var/lib/nova-studio
+
+[Service]
+Type=simple
+User=nova-studio
+Group=nova-studio
+WorkingDirectory=/opt/nova-studio
+EnvironmentFile=/etc/nova-studio/nova-studio.env
+ExecStart=/opt/nova-studio/.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port %i --log-level info
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nova-studio
+LimitNOFILE=65536
+LimitNPROC=512
+MemoryMax=2G
+TasksMax=512
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

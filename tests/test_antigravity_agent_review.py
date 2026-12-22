@@ -316,7 +316,7 @@ def test_zip_export_uses_published_files_and_original_names(manager, monkeypatch
 
 def test_implicit_local_model_port_must_still_be_allowed(monkeypatch):
     from core.agent.model_url_guard import UnsafeModelUrlError, validate_model_base_url
-    monkeypatch.setenv("TC_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "8080")
+    monkeypatch.setenv("NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS", "8080")
     with pytest.raises(UnsafeModelUrlError, match="端口"):
         validate_model_base_url("http://localhost")
     assert validate_model_base_url("http://localhost:8080") == "http://localhost:8080"

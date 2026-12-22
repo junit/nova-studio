@@ -145,8 +145,8 @@ class VaultKeyring:
         prev_list = list(previous_keys)
         if key is None:
             env_key = (
-                os.environ.get("TC_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
-                or os.environ.get("TC_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+                os.environ.get("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+                or os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "").strip()
             )
             if env_key:
                 key = _decode_master_key(env_key)
@@ -154,12 +154,12 @@ class VaultKeyring:
                 key = _read_or_create_local_key(resolved_db)
             else:
                 raise EnvVaultConfigurationError(
-                    "生产或认证模式下必须配置 TC_STUDIO_CREDENTIAL_MASTER_KEY 或 TC_STUDIO_EXTENSION_MASTER_KEY"
+                    "生产或认证模式下必须配置 NOVA_STUDIO_CREDENTIAL_MASTER_KEY 或 NOVA_STUDIO_EXTENSION_MASTER_KEY"
                 )
 
             raw_prev = (
-                os.environ.get("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", "").strip()
-                or os.environ.get("TC_STUDIO_EXTENSION_PREVIOUS_KEYS", "").strip()
+                os.environ.get("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", "").strip()
+                or os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "").strip()
                 or "[]"
             )
             try:
@@ -193,7 +193,7 @@ class VaultKeyring:
         owner_aad = "" if visibility == "tenant" else str(scope.subject or "")
         payload = json.dumps(
             [
-                "tc-studio-env-vault-v1",
+                "nova-studio-env-vault-v1",
                 str(scope.issuer or ""),
                 str(scope.tenant_id or ""),
                 owner_aad,

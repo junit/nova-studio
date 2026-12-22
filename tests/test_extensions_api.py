@@ -414,11 +414,11 @@ def test_container_validation_api_explicit_consent_private_results_and_disabled_
     from test_extensions_script_runtime import fake_docker, profile
 
     http, actor, _manager, extensions = client
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
     created = extensions.import_files(actor[0].auth_scope, [
         ("SKILL.md", b"---\nname: synthetic\ndescription: API checks\n---\nRun\n"),
-        ("scripts/run.sh", b"printf '1\\n'\nprintf 'private' > \"$TC_STUDIO_OUTPUT_DIR/private.txt\"\n"),
+        ("scripts/run.sh", b"printf '1\\n'\nprintf 'private' > \"$NOVA_STUDIO_OUTPUT_DIR/private.txt\"\n"),
         ("scripts/unknown.xyz", b"unconfigured"),
     ])
     root = f"/api/extensions/skill-packages/{created['asset']['id']}"
@@ -444,7 +444,7 @@ def test_container_validation_api_explicit_consent_private_results_and_disabled_
     assert http.post(execute, json=confirmed).status_code == 409
     assert extensions.public_asset(actor[0].auth_scope, extensions.store.get_asset(actor[0].auth_scope, created["asset"]["id"]))["install"] is None
     history = root + "/validations?version_id=" + target["version_id"] + "&script=" + target["script"]
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "false")
     result = http.get(history)
     assert result.status_code == 200 and not result.json()["records"][0]["matches_runtime"]
     assert result.json()["records"][0]["result"]["status"] == "passed"
@@ -459,8 +459,8 @@ def test_container_validation_api_operator_revocation_and_expiration_do_not_exec
     from test_extensions_script_runtime import fake_docker, profile
 
     http, actor, _manager, extensions = client
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile()]))
     created = extensions.import_files(actor[0].auth_scope, [("SKILL.md", b"---\nname: synthetic\ndescription: API checks\n---\nRun\n"), ("scripts/run.sh", b"printf '1\\n'")])
     path = f"/api/extensions/skill-packages/{created['asset']['id']}/validations"
     payload = {"version_id": created["version"]["id"], "script": "scripts/run.sh", "cases": [{"name": "synthetic", "arguments": {}, "expected": 1}]}
@@ -643,15 +643,15 @@ def test_source_revocation_at_publication_and_recovery_is_fenced_inside_transact
 def test_runtime_catalog_is_read_only_fails_closed_and_exposes_no_image_command_or_credentials(client, monkeypatch):
     import json
     http, _actor, _manager, _extensions = client
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([{"id": "node", "label": "Node", "image": "sha256:" + "a" * 64,
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([{"id": "node", "label": "Node", "image": "sha256:" + "a" * 64,
                       "command": ["/usr/local/bin/node", "{script}"], "suffixes": [".js", ".mjs"]}]))
     response = http.get("/api/extensions/runtimes")
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
     assert response.json()["profiles"][0]["suffixes"] == [".js", ".mjs"]
     assert "image" not in response.text and "command" not in response.text
     assert http.post("/api/extensions/runtimes", json={}).status_code == 405
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", "invalid synthetic-private-configuration")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", "invalid synthetic-private-configuration")
     response = http.get("/api/extensions/runtimes")
     assert response.status_code == 422 and "synthetic-private" not in response.text
 
@@ -829,8 +829,8 @@ def test_oauth_callback_requires_browser_binding_cookie(client, monkeypatch):
     monkeypatch.setattr(extensions.mcp, "discover", fake_discover)
     auth_resp = http.post(f"/api/extensions/mcp/{asset['id']}/oauth/authorize")
     assert auth_resp.status_code == 200
-    assert "tc_studio_oauth_bind" in auth_resp.cookies
-    cookie_val = auth_resp.cookies["tc_studio_oauth_bind"]
+    assert "nova_studio_oauth_bind" in auth_resp.cookies
+    cookie_val = auth_resp.cookies["nova_studio_oauth_bind"]
     parsed_state = parse_qs(urlsplit(auth_resp.json()["authorization_url"]).query)["state"][0]
 
     # Victim / cross-browser request without matching cookie must fail and must NOT consume state.
@@ -853,7 +853,7 @@ def test_oauth_callback_requires_browser_binding_cookie(client, monkeypatch):
         return asset["id"]
 
     monkeypatch.setattr(api, "complete_authorization", fake_complete)
-    http.cookies.set("tc_studio_oauth_bind", cookie_val)
+    http.cookies.set("nova_studio_oauth_bind", cookie_val)
     try:
         ok_resp = http.get(
             f"/api/extensions/oauth/callback?state={parsed_state}&code=legit-code",

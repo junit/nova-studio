@@ -529,8 +529,8 @@ def test_explicit_skill_reaches_real_agent_and_ask_user_round_trip(tmp_path, mon
             return NativeModelResponse(content="".join(d.content for d in self.generate_native_stream(messages, **kwargs)))
 
     model = ScriptedModel()
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     monkeypatch.setattr(engine, "create_model", lambda _: model)
@@ -634,8 +634,8 @@ def test_timeout_late_answer_and_markdown_retry_reach_real_question_cards(tmp_pa
         return real_request(run, request)
 
     monkeypatch.setattr(AgentRun, "request_question", short_first_wait)
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(manager)
     model = ScriptedModel()

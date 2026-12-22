@@ -646,13 +646,13 @@ def test_nsjail_lifetime_is_independent_of_step_budget(monkeypatch):
         _nsjail_lifetime_seconds,
     )
 
-    monkeypatch.delenv("TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", raising=False)
     assert _nsjail_lifetime_seconds(30) == DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS == 3600
-    monkeypatch.setenv("TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", "900")
+    monkeypatch.setenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", "900")
     assert _nsjail_lifetime_seconds(30) == 900
     for value in ("20", "abc"):
-        monkeypatch.setenv("TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", value)
-        with pytest.raises(RuntimeError, match="TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS"):
+        monkeypatch.setenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", value)
+        with pytest.raises(RuntimeError, match="NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS"):
             _nsjail_lifetime_seconds(30)
 
     command = _bare_nsjail_executor()._nsjail_command(7, "/app-src")
@@ -828,8 +828,8 @@ def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, m
         def generate_native(self, messages, **kwargs):
             return NativeModelResponse(content="".join(d.content for d in self.generate_native_stream(messages, **kwargs)))
 
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
-    monkeypatch.delenv("TC_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
     monkeypatch.setattr(module, "UniversalCloudClient", MagicMock())
     engine = module.AgentEngine(bot_manager)
     monkeypatch.setattr(engine, "create_model", lambda cfg: ScriptedModel())

@@ -71,8 +71,8 @@ def request(origin, path, payload=None, headers=None):
 
 
 def test_two_tcp_workers_confirm_claim_and_cancel_one_container_invocation(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=20)]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=20)]))
     audit = fake_docker(tmp_path, monkeypatch, "slow")
     scope = AuthScope("https://issuer.test", "tenant", "alice")
     service = ExtensionService(ExtensionStore(tmp_path / "facts.db"), BundleStore(tmp_path / "blobs"))

@@ -443,7 +443,7 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
             metadata = SecretVault.metadata(extensions.store, user.auth_scope, asset_id)
             if set(payload.values) <= metadata.keys():
                 if not extensions.vault:
-                    raise SecretConfigurationError("请配置 TC_STUDIO_EXTENSION_MASTER_KEY 后管理个人凭据")
+                    raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后管理个人凭据")
                 values = dict(payload.values)
                 asset = extensions.store.get_asset(user.auth_scope, asset_id)
                 if asset.get("kind") == "mcp" and (asset.get("config") or {}).get("auth_type") in OAUTH_TYPES:
@@ -474,7 +474,7 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
             if field == "private_key":
                 validate_private_key(value, config.jwt_algorithm)
         if not extensions.vault:
-            raise SecretConfigurationError("请配置 TC_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
+            raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
         values = dict(payload.values)
         if config.auth_type in OAUTH_TYPES:
             # Bootstrap changes cannot reuse tokens issued to old credentials.
@@ -540,7 +540,7 @@ def observation_status(asset_id: str, user: CurrentUser = Depends(require_operat
 @router.post("/mcp/{asset_id}/observation")
 def begin_observation(asset_id: str, payload: ObservationPayload, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
     with errors():
-        if os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() != "true":
+        if os.getenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() != "true":
             raise HTTPException(503, detail="此部署未启用 MCP 监听")
         extensions.mcp.asset(user.auth_scope, asset_id)
         return {"watch": McpObservations(extensions.store).begin(user.auth_scope, asset_id, payload.resource_uris)}
@@ -646,10 +646,10 @@ async def authorize_mcp(asset_id: str, request: Request, response: Response, use
             is_https = (
                 request.url.scheme == "https"
                 or forwarded_proto == "https"
-                or os.environ.get("TC_STUDIO_PUBLIC_URL", "").lower().startswith("https://")
+                or os.environ.get("NOVA_STUDIO_PUBLIC_URL", "").lower().startswith("https://")
             )
             response.set_cookie(
-                key="tc_studio_oauth_bind",
+                key="nova_studio_oauth_bind",
                 value=binding_nonce,
                 max_age=600,
                 httponly=True,
@@ -695,7 +695,7 @@ async def oauth_callback(request: Request, state: str, code: str | None = None, 
     # Bind the callback to the initiating browser session cookie in addition to single-use state.
     if not extensions.vault:
         return RedirectResponse("/?extension_oauth=unavailable", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
-    binding_nonce = request.cookies.get("tc_studio_oauth_bind")
+    binding_nonce = request.cookies.get("nova_studio_oauth_bind")
     try:
         await complete_authorization(
             extensions.store,
@@ -710,7 +710,7 @@ async def oauth_callback(request: Request, state: str, code: str | None = None, 
         redirect = RedirectResponse("/?extension_oauth=success", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
     except Exception:
         redirect = RedirectResponse("/?extension_oauth=failed", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
-    redirect.delete_cookie("tc_studio_oauth_bind", path="/api/extensions/oauth/callback")
+    redirect.delete_cookie("nova_studio_oauth_bind", path="/api/extensions/oauth/callback")
     return redirect
 
 
@@ -1270,7 +1270,7 @@ def source_credentials(source_id: str, payload: CredentialsPayload, response: Re
                 raise ValueError("来源令牌不能为空；清除请提交 null")
             token_headers(config, value)
         if not extensions.vault:
-            raise SecretConfigurationError("请配置 TC_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
+            raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
         # SecretVault checks a new credential's template under its write lock.
         # Clearing remains possible after template revocation.
         updated = extensions.vault.put(user.auth_scope, source_id, payload.values, expected_version=payload.expected_version)

@@ -205,7 +205,7 @@ def test_automation_notify(
         secrets_cfg["channel"],
         secrets_cfg["webhook_url"],
         title=f"[{record['name']}] 测试通知",
-        content="来自 TC Studio 智能体自动化引擎的连通性测试消息。",
+        content="来自 Nova Studio 智能体自动化引擎的连通性测试消息。",
         secret=secrets_cfg.get("secret", ""),
     )
     return {"success": bool(res.get("ok")), **res}

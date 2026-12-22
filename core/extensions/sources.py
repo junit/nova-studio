@@ -274,7 +274,7 @@ async def _fetch_github(source: SkillSource, *, token: str | None = None, check_
     base = f"{GITHUB_API}/repos/{source.repository}/git"
     headers = token_headers(source, token)
     async with httpx2.AsyncClient(
-        headers={**headers, "Accept": "application/vnd.github+json", "User-Agent": "TC-Studio-Skills/1"},
+        headers={**headers, "Accept": "application/vnd.github+json", "User-Agent": "Nova-Studio-Skills/1"},
         timeout=httpx2.Timeout(20, connect=5), trust_env=False, follow_redirects=False,
         transport=GuardedTransport(NetworkPolicy(), resource_url=base, secret_headers=set(headers), max_response_bytes=6 * 1024 * 1024, request_guard=check_current),
     ) as http:

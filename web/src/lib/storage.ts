@@ -1,13 +1,13 @@
-const CANONICAL_PREFIX = 'tc_studio_'
+const CANONICAL_PREFIX = 'nova_studio_'
 
 function key(prefix: string, suffix: string): string {
   return `${prefix}${suffix}`
 }
 
 /**
- * Read application-owned browser state from the TC Studio namespace.
+ * Read application-owned browser state from the Nova Studio namespace.
  */
-export function readTcStorage(storage: Storage, suffix: string): string | null {
+export function readAppStorage(storage: Storage, suffix: string): string | null {
   try {
     return storage.getItem(key(CANONICAL_PREFIX, suffix))
   } catch {
@@ -15,7 +15,7 @@ export function readTcStorage(storage: Storage, suffix: string): string | null {
   }
 }
 
-export function writeTcStorage(storage: Storage, suffix: string, value: string): void {
+export function writeAppStorage(storage: Storage, suffix: string, value: string): void {
   try {
     storage.setItem(key(CANONICAL_PREFIX, suffix), value)
   } catch {
@@ -23,7 +23,7 @@ export function writeTcStorage(storage: Storage, suffix: string, value: string):
   }
 }
 
-export function removeTcStorage(storage: Storage, suffix: string): void {
+export function removeAppStorage(storage: Storage, suffix: string): void {
   try {
     storage.removeItem(key(CANONICAL_PREFIX, suffix))
   } catch {

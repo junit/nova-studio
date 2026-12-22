@@ -26,7 +26,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
-COPY app.py tc_mcp_server.py ./
+COPY app.py nova_mcp_server.py ./
 COPY apis/ ./apis/
 COPY core/ ./core/
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
@@ -34,21 +34,21 @@ COPY LICENSES/ ./LICENSES/
 COPY scripts/sync_live_catalog.py scripts/check_sqlite_deployment.py scripts/check_deployment.py scripts/migrate_sqlite_to_postgres.py scripts/backup_sqlite.py scripts/restore_sqlite.py ./scripts/
 COPY --from=web-builder /static/ ./static/
 
-RUN groupadd --system --gid 10001 tcstudio \
+RUN groupadd --system --gid 10001 novastudio \
     && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent \
-       --shell /usr/sbin/nologin tcstudio \
-    && mkdir -p /var/lib/tc-studio/data /var/lib/tc-studio/storage \
-    && chown -R tcstudio:tcstudio /var/lib/tc-studio
+       --shell /usr/sbin/nologin novastudio \
+    && mkdir -p /var/lib/nova-studio/data /var/lib/nova-studio/storage \
+    && chown -R novastudio:novastudio /var/lib/nova-studio
 
-ENV TC_STUDIO_DATABASE_URL=sqlite:////var/lib/tc-studio/tc_studio.sqlite3 \
-    TC_STUDIO_CONFIG_PATH=/var/lib/tc-studio/config.json \
-    TC_STUDIO_DATA_DIR=/var/lib/tc-studio/data \
-    TC_STUDIO_STORAGE_DIR=/var/lib/tc-studio/storage \
-    TC_STUDIO_RESULTS_DIR=/var/lib/tc-studio/storage/batch_results
+ENV NOVA_STUDIO_DATABASE_URL=sqlite:////var/lib/nova-studio/nova_studio.sqlite3 \
+    NOVA_STUDIO_CONFIG_PATH=/var/lib/nova-studio/config.json \
+    NOVA_STUDIO_DATA_DIR=/var/lib/nova-studio/data \
+    NOVA_STUDIO_STORAGE_DIR=/var/lib/nova-studio/storage \
+    NOVA_STUDIO_RESULTS_DIR=/var/lib/nova-studio/storage/batch_results
 
-VOLUME ["/var/lib/tc-studio"]
+VOLUME ["/var/lib/nova-studio"]
 
-USER tcstudio
+USER novastudio
 
 EXPOSE 8000
 

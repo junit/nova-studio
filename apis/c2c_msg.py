@@ -5,10 +5,10 @@
 
 import random
 
-from .base import BaseTimApi, Field, get_input_value, safe_int
+from .base import BaseApi, Field, get_input_value, safe_int
 
 
-class AdminMsgWithdrawApi(BaseTimApi):
+class AdminMsgWithdrawApi(BaseApi):
     api_id = "c2c_msg_withdraw"
     name = "撤回单聊消息"
     category = "单聊消息"
@@ -31,7 +31,7 @@ class AdminMsgWithdrawApi(BaseTimApi):
     }
 
 
-class SendMsgApi(BaseTimApi):
+class SendMsgApi(BaseApi):
     api_id = "c2c_send_msg"
     name = "单发单聊消息"
     category = "单聊消息"
@@ -81,7 +81,7 @@ class SendMsgApi(BaseTimApi):
         }
 
 
-class BatchSendMsgApi(BaseTimApi):
+class BatchSendMsgApi(BaseApi):
     api_id = "c2c_batch_send_msg"
     name = "批量发单聊消息"
     category = "单聊消息"
@@ -130,7 +130,7 @@ class BatchSendMsgApi(BaseTimApi):
         }
 
 
-class ImportMsgApi(BaseTimApi):
+class ImportMsgApi(BaseApi):
     api_id = "c2c_import_msg"
     name = "导入单聊消息"
     category = "单聊消息"
@@ -172,7 +172,7 @@ class ImportMsgApi(BaseTimApi):
         return input_data
 
 
-class AdminGetRoamMsgApi(BaseTimApi):
+class AdminGetRoamMsgApi(BaseApi):
     api_id = "c2c_get_roam_msg"
     name = "查询单聊历史消息"
     category = "单聊消息"
@@ -199,7 +199,7 @@ class AdminGetRoamMsgApi(BaseTimApi):
     }
 
 
-class AdminSetMsgReadApi(BaseTimApi):
+class AdminSetMsgReadApi(BaseApi):
     api_id = "c2c_set_msg_read"
     name = "设置单聊消息已读"
     category = "单聊消息"
@@ -220,7 +220,7 @@ class AdminSetMsgReadApi(BaseTimApi):
     }
 
 
-class GetC2cUnreadMsgNumApi(BaseTimApi):
+class GetC2cUnreadMsgNumApi(BaseApi):
     api_id = "c2c_get_unread_num"
     name = "查询单聊未读消息计数"
     category = "单聊消息"
@@ -241,7 +241,7 @@ class GetC2cUnreadMsgNumApi(BaseTimApi):
     }
 
 
-class ModifyC2cMsgApi(BaseTimApi):
+class ModifyC2cMsgApi(BaseApi):
     api_id = "c2c_modify_msg"
     name = "修改单聊历史消息"
     category = "单聊消息"
@@ -283,7 +283,7 @@ class ModifyC2cMsgApi(BaseTimApi):
         }
 
 
-class GetKeyValuesApi(BaseTimApi):
+class GetKeyValuesApi(BaseApi):
     api_id = "c2c_get_key_values"
     name = "拉取单聊消息扩展"
     category = "单聊消息"
@@ -302,7 +302,7 @@ class GetKeyValuesApi(BaseTimApi):
     }
 
 
-class SetKeyValuesApi(BaseTimApi):
+class SetKeyValuesApi(BaseApi):
     api_id = "c2c_set_key_values"
     name = "设置单聊消息扩展"
     category = "单聊消息"
@@ -337,7 +337,7 @@ class SetKeyValuesApi(BaseTimApi):
         }
 
 
-class DeleteC2cMsgRambleApi(BaseTimApi):
+class DeleteC2cMsgRambleApi(BaseApi):
     api_id = "c2c_delete_ramble"
     name = "清空单聊漫游消息"
     category = "单聊消息"

@@ -1,4 +1,4 @@
-"""TC Studio runtime namespace and deployment configuration."""
+"""Nova Studio runtime namespace and deployment configuration."""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ from typing import Any
 
 
 APP_DISPLAY_NAME = "Nova Studio"
-APP_SLUG = "tc-studio"
+APP_SLUG = "nova-studio"
 
-CANONICAL_ENV_PREFIX = "TC_STUDIO_"
+CANONICAL_ENV_PREFIX = "NOVA_STUDIO_"
 
-CANONICAL_DATABASE_FILENAME = "tc_studio.sqlite3"
+CANONICAL_DATABASE_FILENAME = "nova_studio.sqlite3"
 
 def canonical_env_name(name: str) -> str:
-    """Return the canonical ``TC_STUDIO_*`` name for a setting."""
+    """Return the canonical ``NOVA_STUDIO_*`` name for a setting."""
 
     value = str(name).strip()
     if value.startswith(CANONICAL_ENV_PREFIX):

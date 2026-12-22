@@ -199,7 +199,7 @@ async def test_actual_tcp_rebinding_is_blocked_by_model_address_pinning(monkeypa
 ])
 async def test_model_pinning_preserves_exact_existing_host_exceptions(provider, monkeypatch, base_url, addresses, allowed_hosts, success):
     _sampler, state = provider
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", allowed_hosts)
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", allowed_hosts)
 
     def resolve(_host, port, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port)) for address in addresses]

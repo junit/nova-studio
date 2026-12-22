@@ -1,6 +1,6 @@
 # PostgreSQL 集群部署与 SQLite 平滑迁移运维手册
 
-本文档指导如何将 TC Studio 从单机 SQLite 模式切换为支持多副本无状态扩展的 PostgreSQL（>= 14）模式。
+本文档指导如何将 Nova Studio 从单机 SQLite 模式切换为支持多副本无状态扩展的 PostgreSQL（>= 14）模式。
 
 ---
 
@@ -10,18 +10,18 @@
 
 ```bash
 # 必须：PostgreSQL 14+ 连接串
-export TC_STUDIO_DATABASE_URL="postgresql://tim_app:<STRONG_PASSWORD>@pg-primary.internal:5432/tc_studio"
+export NOVA_STUDIO_DATABASE_URL="postgresql://nova_app:<STRONG_PASSWORD>@pg-primary.internal:5432/nova_studio"
 
 # 必须：32 字节 Base64 AES-256-GCM 主密钥（所有 Pod/副本必须一致）
 # 生成示例：python3 -c "import os,base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
-export TC_STUDIO_CREDENTIAL_MASTER_KEY="<32-BYTE-URLSAFE-BASE64-KEY>"
+export NOVA_STUDIO_CREDENTIAL_MASTER_KEY="<32-BYTE-URLSAFE-BASE64-KEY>"
 
 # 推荐：显式启用数据库共享二进制存储（PG 模式下默认自动开启）
-export TC_STUDIO_BLOB_STORE="db"
+export NOVA_STUDIO_BLOB_STORE="db"
 
 # 可选：psycopg_pool 连接池上下限
-export TC_STUDIO_PG_POOL_MIN="2"
-export TC_STUDIO_PG_POOL_MAX="15"
+export NOVA_STUDIO_PG_POOL_MIN="2"
+export NOVA_STUDIO_PG_POOL_MAX="15"
 ```
 
 安装带 PostgreSQL 驱动的运行环境：
@@ -38,7 +38,7 @@ uv pip install '.[postgres]'
 
 ```bash
 .venv/bin/python scripts/check_deployment.py \
-  --database "$TC_STUDIO_DATABASE_URL" \
+  --database "$NOVA_STUDIO_DATABASE_URL" \
   --bootstrap
 ```
 
@@ -54,17 +54,17 @@ uv pip install '.[postgres]'
 
 # 2. 预检（按外键拓扑排序统计行数，只读不写入）
 .venv/bin/python scripts/migrate_sqlite_to_postgres.py \
-  --sqlite storage/tc_studio.sqlite3 \
-  --postgres "$TC_STUDIO_DATABASE_URL" \
+  --sqlite storage/nova_studio.sqlite3 \
+  --postgres "$NOVA_STUDIO_DATABASE_URL" \
   --dry-run
 
 # 3. 执行幂等迁移并自动重置自增序列与配额触发器
 .venv/bin/python scripts/migrate_sqlite_to_postgres.py \
-  --sqlite storage/tc_studio.sqlite3 \
-  --postgres "$TC_STUDIO_DATABASE_URL"
+  --sqlite storage/nova_studio.sqlite3 \
+  --postgres "$NOVA_STUDIO_DATABASE_URL"
 
 # 4. 上线前 fail-closed 自检
-.venv/bin/python scripts/check_deployment.py --database "$TC_STUDIO_DATABASE_URL"
+.venv/bin/python scripts/check_deployment.py --database "$NOVA_STUDIO_DATABASE_URL"
 ```
 
 > 默认策略为 `ON CONFLICT DO NOTHING` 幂等跳过已存在主键；如需全量覆盖空白演练库，可显式追加 `--truncate-target`。
@@ -97,6 +97,6 @@ readinessProbe:
 
 ## 4. 常见排障与回滚
 
-1. **启动后旧服务密钥解密失败**：确认所有新旧节点均设置了完全一致的 `TC_STUDIO_CREDENTIAL_MASTER_KEY`；若密钥轮换，将旧密钥加入 `TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS='["<OLD_KEY>"]'`。
+1. **启动后旧服务密钥解密失败**：确认所有新旧节点均设置了完全一致的 `NOVA_STUDIO_CREDENTIAL_MASTER_KEY`；若密钥轮换，将旧密钥加入 `NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS='["<OLD_KEY>"]'`。
 2. **`/readyz` 返回 `503`**：查看响应中的 `database.error`（仅输出异常类名如 `OperationalTimeout` / `ConnectionRefusedError`，不含 DSN 密码），核查安全组、连接池上限与 PG `max_connections`。
-3. **紧急回滚至单机 SQLite**：将副本数降为 `1`，移除 `TC_STUDIO_DATABASE_URL` 并还原迁移前备份的 SQLite 文件重启即可（注意回滚期间 PG 增量写入需通过导出/重跑同步）。
+3. **紧急回滚至单机 SQLite**：将副本数降为 `1`，移除 `NOVA_STUDIO_DATABASE_URL` 并还原迁移前备份的 SQLite 文件重启即可（注意回滚期间 PG 增量写入需通过导出/重跑同步）。

@@ -38,9 +38,9 @@ def test_observation_api_private_view_and_old_stop_cannot_cancel_replacement(cli
 def test_observation_deployment_disabled_and_viewer_cannot_start(client, monkeypatch):
     http, actor, _extensions, scope, asset = prepared(client)
     path = f"/api/extensions/mcp/{asset['id']}/observation"
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "false")
     assert http.post(path, json={}).status_code == 503
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true")
     http.app.dependency_overrides.pop(require_operator)
     actor[0] = CurrentUser(scope.subject, frozenset({"viewer"}), {"iss": scope.issuer, "tenant_id": scope.tenant_id})
     assert http.get(path).status_code == 403

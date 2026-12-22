@@ -129,7 +129,7 @@ def is_integrity_error(exc: BaseException) -> bool:
 
 
 class DbRow:
-    """Lightweight row implementing the subset of sqlite3.Row used across TC Studio."""
+    """Lightweight row implementing the subset of sqlite3.Row used across Nova Studio."""
 
     __slots__ = ("_columns", "_values", "_index")
 
@@ -626,8 +626,8 @@ def _acquire_pg_connection(dsn: str) -> tuple[Any, Any | None]:
         with _PG_POOL_LOCK:
             pool = _PG_POOLS.get(norm)
             if pool is None:
-                min_size = max(1, int(os.environ.get("TC_STUDIO_PG_POOL_MIN", "1")))
-                max_size = max(min_size, int(os.environ.get("TC_STUDIO_PG_POOL_MAX", "10")))
+                min_size = max(1, int(os.environ.get("NOVA_STUDIO_PG_POOL_MIN", "1")))
+                max_size = max(min_size, int(os.environ.get("NOVA_STUDIO_PG_POOL_MAX", "10")))
                 pool = psycopg_pool.ConnectionPool(
                     conninfo=norm,
                     min_size=min_size,

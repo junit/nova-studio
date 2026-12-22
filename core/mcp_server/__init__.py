@@ -1,4 +1,4 @@
-"""Standalone MCP Server exposing TC Studio cloud APIs with granular policy controls."""
+"""Standalone MCP Server exposing Nova Studio cloud APIs with granular policy controls."""
 
 from __future__ import annotations
 

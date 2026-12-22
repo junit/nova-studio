@@ -1,4 +1,4 @@
-# TC Studio 前端设计规范（DESIGN.md）
+# Nova Studio 前端设计规范（DESIGN.md）
 
 本规范用于约束 `web/src/` 下所有页面、面板、对话框与组件的交互与视觉演进，防止在持续迭代中重新引入顶栏膨胀、硬编码业务、原生系统弹窗与窄屏溢出错位等问题。关键条款由自动化测试 [`web/tests/design-rules.test.ts`](web/tests/design-rules.test.ts) 持续守卫。
 

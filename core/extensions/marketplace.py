@@ -107,7 +107,7 @@ async def get_json(url, params=None, *, limit=MAX_RESPONSE):
     # No user URL, cursor URL, publisher headers, HTTP proxy environment or token.
     try:
         async with httpx2.AsyncClient(
-            headers={"Accept": "application/json", "User-Agent": "TC-Studio-Discovery/1", "Accept-Encoding": "identity"},
+            headers={"Accept": "application/json", "User-Agent": "Nova-Studio-Discovery/1", "Accept-Encoding": "identity"},
             transport=GuardedTransport(NetworkPolicy(), resource_url=url, max_response_bytes=limit),
             trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(10, connect=5),
         ) as http:

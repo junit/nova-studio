@@ -75,14 +75,14 @@ def check_postgres_deployment(
 
     # 2. Shared Vault master key check
     raw_master_key = (
-        os.environ.get("TC_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
-        or os.environ.get("TC_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+        os.environ.get("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+        or os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "").strip()
     )
     key_ok = True
     key_error = ""
     if require_master_key and not raw_master_key:
         key_ok = False
-        key_error = "多副本/PostgreSQL 部署必须显式配置 TC_STUDIO_CREDENTIAL_MASTER_KEY（32 字节 Base64 主密钥）"
+        key_error = "多副本/PostgreSQL 部署必须显式配置 NOVA_STUDIO_CREDENTIAL_MASTER_KEY（32 字节 Base64 主密钥）"
     else:
         try:
             VaultKeyring(db_path=norm_dsn)
@@ -105,7 +105,7 @@ def check_postgres_deployment(
         "mode": "db" if blob_db_enabled else "local",
     }
     if not blob_db_enabled:
-        errors.append("PostgreSQL 集群模式不能禁用共享数据库 Blob 存储 (TC_STUDIO_BLOB_STORE)")
+        errors.append("PostgreSQL 集群模式不能禁用共享数据库 Blob 存储 (NOVA_STUDIO_BLOB_STORE)")
 
     # 4 & 5. Connectivity, PG version, and schema/functions check
     connectivity_ok = False
@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         "--require-master-key",
         action="store_true",
         default=True,
-        help="PostgreSQL 模式要求显式设置 TC_STUDIO_CREDENTIAL_MASTER_KEY（默认开启）",
+        help="PostgreSQL 模式要求显式设置 NOVA_STUDIO_CREDENTIAL_MASTER_KEY（默认开启）",
     )
     parser.add_argument(
         "--allow-ephemeral-key",

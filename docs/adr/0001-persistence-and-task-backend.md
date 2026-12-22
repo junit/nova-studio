@@ -493,6 +493,6 @@ Redis 中的数据必须可以从 PostgreSQL 重建，不能把 Redis 当作唯�
 - [core/agent/rag_manager.py](../../core/agent/rag_manager.py)：RAG 文档、分块和原文件。
 - [core/config.py](../../core/config.py)：环境配置与敏感字段处理。
 - [app.py](../../app.py)：任务 API、SSE、暂停、继续、终止和导出接口。
-- [deploy/systemd/tc-studio-api@.service](../../deploy/systemd/tc-studio-api@.service)：单机多实例的
+- [deploy/systemd/nova-studio-api@.service](../../deploy/systemd/nova-studio-api@.service)（已按 [ADR-0006](0006-nova-studio-namespace-cutover.md) 重命名）：单机多实例的
   Linux 进程生命周期模板。
 - [core/namespace.py](../../core/namespace.py)：TC Studio 当前运行配置命名空间。

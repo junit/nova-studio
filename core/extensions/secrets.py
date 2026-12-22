@@ -48,11 +48,11 @@ class SecretVault:
     def __init__(self, store: ExtensionStore, *, key: bytes | None = None, previous_keys: Iterable[bytes] = ()):
         self.store = store
         if key is None:
-            value = os.environ.get("TC_STUDIO_EXTENSION_MASTER_KEY", "")
+            value = os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "")
             if not value:
-                raise SecretConfigurationError("尚未配置 TC_STUDIO_EXTENSION_MASTER_KEY")
+                raise SecretConfigurationError("尚未配置 NOVA_STUDIO_EXTENSION_MASTER_KEY")
             key = _key(value)
-            previous = os.environ.get("TC_STUDIO_EXTENSION_PREVIOUS_KEYS", "[]")
+            previous = os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "[]")
             try:
                 old = json.loads(previous)
                 if not isinstance(old, list) or len(old) > 8 or any(not isinstance(item, str) for item in old):
@@ -68,7 +68,7 @@ class SecretVault:
 
     @staticmethod
     def associated(scope: AuthScope, asset_id: str, field: str) -> bytes:
-        return encode(["tc-studio-extension-v1", *scope_values(scope), asset_id, field]).encode("utf-8")
+        return encode(["nova-studio-extension-v1", *scope_values(scope), asset_id, field]).encode("utf-8")
 
     def seal(self, scope: AuthScope, asset_id: str, field: str, plaintext: str) -> tuple[str, bytes]:
         data = plaintext.encode("utf-8")

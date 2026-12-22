@@ -24,11 +24,11 @@ from core.runtime_context import runtime_auth_scope
 
 def _setup_env(tmp_path, monkeypatch):
     db_file = tmp_path / "unified_config.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"k" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))

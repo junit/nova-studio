@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def _run_isolated(script: str, storage_dir: Path) -> str:
     environment = dict(os.environ)
-    environment["TC_STUDIO_STORAGE_DIR"] = str(storage_dir)
+    environment["NOVA_STUDIO_STORAGE_DIR"] = str(storage_dir)
     completed = subprocess.run(
         [sys.executable, "-c", script],
         cwd=str(PROJECT_ROOT),
@@ -64,7 +64,7 @@ from pathlib import Path
 
 import core.doc_syncer as doc_syncer
 
-package_docs = Path(os.environ["TC_STUDIO_STORAGE_DIR"]) / "package-docs"
+package_docs = Path(os.environ["NOVA_STUDIO_STORAGE_DIR"]) / "package-docs"
 package_docs.mkdir()
 (package_docs / "20458.json").write_text(
     json.dumps({"doc_id": 20458, "title": "fixture"}),
@@ -96,7 +96,7 @@ manager = CommonSpecsManager()
 static_specs = manager.get_specs("live")
 assert static_specs["service"] == "live"
 
-runtime_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
+runtime_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
 runtime_specs = dict(static_specs)
 runtime_specs["probe_marker"] = "runtime"
 runtime_path.write_text(json.dumps(runtime_specs), encoding="utf-8")
@@ -151,7 +151,7 @@ from pathlib import Path
 
 from core.common_specs_syncer import CommonSpecsManager
 
-runtime_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
+runtime_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
 runtime_path.write_text("{broken", encoding="utf-8")
 
 specs = CommonSpecsManager().get_specs("live")
@@ -178,7 +178,7 @@ specs = manager.sync_all("live")
 
 assert specs["service"] == "live"
 assert "invocation" in specs
-runtime_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
+runtime_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "live_common_specs.json"
 assert not runtime_path.exists()
 print("specs-preserved-ok")
 """,
@@ -195,7 +195,7 @@ from pathlib import Path
 
 from core.registry import registry
 
-runtime_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "catalogs" / "tim_full_catalog.json"
+runtime_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "catalogs" / "tim_full_catalog.json"
 runtime_path.parent.mkdir(parents=True, exist_ok=True)
 runtime_path.write_text("{broken", encoding="utf-8")
 
@@ -216,7 +216,7 @@ from pathlib import Path
 
 from core.registry import registry
 
-runtime_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "catalogs" / "tim_full_catalog.json"
+runtime_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "catalogs" / "tim_full_catalog.json"
 runtime_path.parent.mkdir(parents=True, exist_ok=True)
 runtime_path.write_text(json.dumps([]), encoding="utf-8")
 
@@ -344,7 +344,7 @@ from pathlib import Path
 from core.file_storage import atomic_write_json
 from core.registry import registry
 
-catalog_path = Path(__import__("os").environ["TC_STUDIO_STORAGE_DIR"]) / "catalogs" / "probe_full_catalog.json"
+catalog_path = Path(__import__("os").environ["NOVA_STUDIO_STORAGE_DIR"]) / "catalogs" / "probe_full_catalog.json"
 first = {
     "api_id": "probe_one",
     "name": "Probe One",

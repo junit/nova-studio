@@ -201,9 +201,9 @@ async def test_real_tls_uses_deployment_ca_client_certificate_and_original_sni(t
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        monkeypatch.setenv("TC_STUDIO_EXTENSION_CA_FILE", files["ca"])
-        monkeypatch.setenv("TC_STUDIO_EXTENSION_CLIENT_CERT", files["client_cert"])
-        monkeypatch.setenv("TC_STUDIO_EXTENSION_CLIENT_KEY", files["client_key"])
+        monkeypatch.setenv("NOVA_STUDIO_EXTENSION_CA_FILE", files["ca"])
+        monkeypatch.setenv("NOVA_STUDIO_EXTENSION_CLIENT_CERT", files["client_cert"])
+        monkeypatch.setenv("NOVA_STUDIO_EXTENSION_CLIENT_KEY", files["client_key"])
         url = f"https://localhost:{server.server_port}/mcp"
         async with httpx2.AsyncClient(transport=GuardedTransport(NetworkPolicy(approved_origins=[url]), resource_url=url), timeout=3) as client:
             assert (await client.get(url)).text == "ok"
@@ -233,7 +233,7 @@ async def test_real_explicit_proxy_receives_only_validated_pinned_destination(mo
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        monkeypatch.setenv("TC_STUDIO_EXTENSION_PROXY_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PROXY_URL", f"http://127.0.0.1:{server.server_port}")
         url = "http://localhost:18999/mcp"
         async with httpx2.AsyncClient(transport=GuardedTransport(NetworkPolicy(approved_origins=[url]), resource_url=url), timeout=3) as client:
             assert (await client.get(url)).text == "ok"

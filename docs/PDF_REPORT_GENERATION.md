@@ -76,7 +76,7 @@ rtk proxy uv pip check --python .venv/bin/python
 ```
 
 全量测试应在独立代码副本运行，避免触碰正在使用的配置、会话与上传文件。
-测试和运行器统一使用 `TC_STUDIO_*` 变量，避免不同命名空间之间产生隐式覆盖。
+测试和运行器统一使用 `NOVA_STUDIO_*` 变量，避免不同命名空间之间产生隐式覆盖。
 
 最终报告额外使用 Poppler 渲染全部页面，再逐页检查；使用 pdfplumber 检查字符是否越过纸张边界。
 Poppler/pdfplumber 是本地验收工具，生产 PDF 生成无需安装它们。

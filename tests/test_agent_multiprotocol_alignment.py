@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 from core.agent.tool_cloud import CloudGetDocTool, _build_target_summary
 from core.protocols.vault import UnifiedCredentialVault
-from core.registry import DynamicTimApi, registry
+from core.registry import DynamicApi, registry
 from core.runtime_context import runtime_auth_scope
 
 
 def test_cloud_get_doc_exposes_http_and_location_metadata(monkeypatch):
-    fake_api = DynamicTimApi(
+    fake_api = DynamicApi(
         {
             "api_id": "demo_update_order",
             "service_type": "orders",
@@ -45,7 +45,7 @@ def test_cloud_get_doc_exposes_http_and_location_metadata(monkeypatch):
 
 def test_build_target_summary_reads_vault_service_ui_metadata_summary_fields(tmp_path, monkeypatch):
     db_file = tmp_path / "vault_meta.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     scope = runtime_auth_scope.get()
     UnifiedCredentialVault(db_path=str(db_file)).upsert_service_ui_metadata(
         "orders",
@@ -66,7 +66,7 @@ def test_protocol_catalog_overlay_inherits_service_summary_fields(tmp_path, monk
     from core.protocols.catalogs import ProtocolCatalogStore
 
     db_file = tmp_path / "catalog_sum.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     scope = runtime_auth_scope.get()
     store = ProtocolCatalogStore(db_path=str(db_file))
     store.upsert_service(
@@ -168,7 +168,7 @@ def test_engine_prompt_labels_all_protocols_and_scopes_common_specs(monkeypatch)
 
 def test_dynamic_multi_protocol_preserves_lowercase_fields_and_subcategory():
     for proto in ("custom_http_rpc", "aliyun_acs3"):
-        api = DynamicTimApi(
+        api = DynamicApi(
             {
                 "api_id": f"{proto}_list",
                 "service_type": f"svc_{proto}",

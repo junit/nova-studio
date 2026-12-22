@@ -27,7 +27,7 @@ def test_binary_capability_payload_survives_spawn_rpc():
 def test_binary_nsjail_transport_roundtrip_and_literal_envelope():
     from core.agent.nsjail_worker import _recv, _send
 
-    value = {"kind": "response", "value": [b"\x00\xff", {"$tc_studio_wire": "bytes", "data": "literal"}]}
+    value = {"kind": "response", "value": [b"\x00\xff", {"$nova_studio_wire": "bytes", "data": "literal"}]}
     left, right = socket.socketpair()
     try:
         executor_runtime._nsjail_send(left, value)

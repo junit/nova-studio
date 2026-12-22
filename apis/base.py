@@ -145,7 +145,7 @@ class Field:
         return d
 
 
-class BaseTimApi:
+class BaseApi:
     api_id: str = ""
     name: str = ""
     service_type: str = "im"  # "im" 或 "live" 等 API 3.0 / openapi / aliyun_acs3 云服务标识

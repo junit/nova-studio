@@ -123,7 +123,7 @@ class _MountedMcpEntry:
                 issuer=scope_issuer,
                 tenant_id=scope_tenant,
             ),
-            name="TC Studio Cloud Gateway (Mounted)",
+            name="Nova Studio Cloud Gateway (Mounted)",
             enforce_operator_role=True,
         )
         # FastAPI CORS/Auth middleware and reverse proxies own host validation for /mcp.
@@ -358,11 +358,11 @@ async def lifespan(_app: FastAPI):
         stack.callback(close_all_notification_hubs)
         stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())
         await _mounted_mcp_pool.get_or_create("", "")
-        docker_enabled = (os.getenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
-                          or os.getenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
-        gc_enabled = os.getenv("TC_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
-        observation_enabled = os.getenv("TC_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
-        automation_scheduler_enabled = os.getenv("TC_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
+        docker_enabled = (os.getenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "").lower() == "true"
+                          or os.getenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "").lower() == "true")
+        gc_enabled = os.getenv("NOVA_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
+        observation_enabled = os.getenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
+        automation_scheduler_enabled = os.getenv("NOVA_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
 
         async def _daily_retention_worker(db_path: str) -> None:
             while True:
@@ -552,8 +552,8 @@ def readyz():
     is_pg = is_postgres_url(db_target)
     db_health = check_database_health(db_target)
     vault_master_key_configured = bool(
-        os.environ.get("TC_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
-        or os.environ.get("TC_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+        os.environ.get("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+        or os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "").strip()
     )
     registered_protocols = len(protocol_registry.list_capabilities())
     body = {

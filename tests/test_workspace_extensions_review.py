@@ -30,7 +30,7 @@ BOB = AuthScope("review-issuer", "review-tenant", "bob")
 
 
 def test_retention_detaches_removed_build_intent_without_resurrection(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     store = ExtensionStore(str(tmp_path / "facts.db"))
     builds = PackageBuilds(store)
     request = BuildRequest(

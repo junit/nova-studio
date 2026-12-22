@@ -19,7 +19,7 @@ def core_review_api(tmp_path, monkeypatch):
     import app as app_module
     from core import auth
 
-    for name in (*ENV_FIELDS.values(), "TC_STUDIO_NETWORK_CONFIG"):
+    for name in (*ENV_FIELDS.values(), "NOVA_STUDIO_NETWORK_CONFIG"):
         monkeypatch.delenv(name, raising=False)
     manager = BotManager(data_dir=str(tmp_path / "data"))
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)

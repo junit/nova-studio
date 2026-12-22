@@ -75,7 +75,7 @@ async def test_real_tcp_archive_with_deployment_origin_and_digest_only(monkeypat
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS", origin)
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS", origin)
     try:
         source = ArchiveSource(url=origin + "/synthetic.zip", sha256=hashlib.sha256(data).hexdigest(), license="MIT")
         result, provenance = await fetch_source(source)

@@ -2,7 +2,7 @@
 
 本目录仅保留现役文档、架构决策、API 契约与运维手册；历史阶段的审查、验收、调研与过程设计稿已归档至 [`archive/`](archive/)。
 
-> **命名说明**：项目对外展示名已统一为 **Nova Studio**（原 `TC Studio`）。为保持部署兼容，运行期环境变量与数据库文件名仍沿用 `TC_STUDIO_*` / `tc_studio.sqlite3`（见 [ADR-0002](adr/0002-tc-studio-namespace-compatibility.md)）。
+> **命名说明**：项目展示名、环境变量前缀、默认数据库与 MCP 入口已统一收口为 **Nova Studio** / `NOVA_STUDIO_*` / `nova_studio.sqlite3` / `nova_mcp_server.py`（见 [ADR-0006](adr/0006-nova-studio-namespace-cutover.md)）。
 
 ## 1. 架构决策记录（ADR）
 
@@ -10,10 +10,11 @@
 | --- | --- | --- |
 | 索引 | [adr/README.md](adr/README.md) | 现役 |
 | ADR-0001 | [持久化分层与任务后端演进](adr/0001-persistence-and-task-backend.md) | Accepted |
-| ADR-0002 | [TC Studio 运行命名空间收口](adr/0002-tc-studio-namespace-compatibility.md) | Completed |
+| ADR-0002 | [TC Studio 运行命名空间收口](adr/0002-tc-studio-namespace-compatibility.md) | Superseded by ADR-0006 |
 | ADR-0003 | [MCP 包自动准备与个人使用分层](adr/0003-mcp-automatic-package-builds.md) | Accepted |
 | ADR-0004 | [脚本技能、技能包与 MCP 的独立契约](adr/0004-script-skills-and-skill-packages.md) | Accepted |
 | ADR-0005 | [面向多云与多协议并存的平台统一架构重构](adr/0005-multi-protocol-platform-architecture.md) | Completed |
+| ADR-0006 | [Nova Studio 运行命名空间与外部契约彻底收口](adr/0006-nova-studio-namespace-cutover.md) | Completed |
 
 ## 2. 接口契约与接入指南
 

@@ -1,4 +1,4 @@
-"""CLI entrypoint for running TC Studio Cloud MCP Server standalone."""
+"""CLI entrypoint for running Nova Studio Cloud MCP Server standalone."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .server import build_mcp_server
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m core.mcp_server",
-        description="Run the standalone TC Studio Cloud MCP Server (no AI agent runtime required).",
+        description="Run the standalone Nova Studio Cloud MCP Server (no AI agent runtime required).",
     )
     parser.add_argument(
         "--transport",
@@ -89,7 +89,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auth-token",
         default=None,
-        help="Bearer token for streamable-http transport (or set TC_STUDIO_MCP_AUTH_TOKEN)",
+        help="Bearer token for streamable-http transport (or set NOVA_STUDIO_MCP_AUTH_TOKEN)",
     )
     return parser
 
@@ -183,14 +183,14 @@ def main(argv: list[str] | None = None) -> int:
     auth_token = (
         args.auth_token
         if args.auth_token is not None
-        else os.getenv("TC_STUDIO_MCP_AUTH_TOKEN", "")
+        else os.getenv("NOVA_STUDIO_MCP_AUTH_TOKEN", "")
     ).strip()
 
     if args.transport == "streamable-http":
         normalized_host = str(args.host or "").strip().lower()
         if normalized_host not in _LOOPBACK_HOSTS and not auth_token:
             print(
-                f"Refusing to bind standalone streamable-http MCP server on non-loopback host {args.host!r} without --auth-token or TC_STUDIO_MCP_AUTH_TOKEN.",
+                f"Refusing to bind standalone streamable-http MCP server on non-loopback host {args.host!r} without --auth-token or NOVA_STUDIO_MCP_AUTH_TOKEN.",
                 file=sys.stderr,
             )
             return 2

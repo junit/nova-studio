@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
-from apis.base import BaseTimApi, Field
+from apis.base import BaseApi, Field
 from app import app
 from core import config as config_module
 from core.agent.tool_cloud import CloudCallTool
@@ -19,7 +19,7 @@ from core.doc_syncer import doc_sync_manager
 from core.openapi_importer import build_openapi_catalog, parse_spec_text
 from core.openapi_store import OpenApiServiceStore, reset_openapi_schema_cache
 from core.protocols import UnifiedCredentialVault, reset_unified_vault_schema_cache
-from core.registry import DynamicTimApi, registry
+from core.registry import DynamicApi, registry
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_is_operator
 
 
@@ -37,11 +37,11 @@ def _scoped(issuer: str, tenant_id: str, subject: str):
 def _setup_isolated_db(monkeypatch, tmp_path: Path) -> Path:
     db_file = tmp_path / "phase3.sqlite3"
     legacy_cfg = tmp_path / "legacy_config.json"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     encoded_key = base64.urlsafe_b64encode(b"Q" * 32).decode("ascii")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
-    monkeypatch.delenv("TC_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", encoded_key)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", raising=False)
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(legacy_cfg))
     reset_unified_vault_schema_cache()
     reset_openapi_schema_cache()
@@ -147,7 +147,7 @@ def test_openapi_response_specs_extraction_and_doc_rendering(tmp_path, monkeypat
 
     with _scoped(scope.issuer, scope.tenant_id, scope.subject):
         api_inst = registry.get_api("getUser", service_type="users_oa")
-        assert isinstance(api_inst, DynamicTimApi)
+        assert isinstance(api_inst, DynamicApi)
         meta = api_inst.to_metadata()
         assert meta["protocol_id"] == "openapi_http"
         assert len(meta["response_specs"]) == 3
@@ -251,7 +251,7 @@ def test_cloud_call_tool_locks_env_via_unified_vault_for_aliyun(tmp_path, monkey
         scope=scope,
     )
 
-    class _AliyunDeleteClusterApi(BaseTimApi):
+    class _AliyunDeleteClusterApi(BaseApi):
         api_id = "cs_DeleteCluster"
         name = "删除集群"
         service_type = "cs"

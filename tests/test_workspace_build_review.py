@@ -21,7 +21,7 @@ RUNTIME = {
 
 @pytest.fixture
 def builds(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     return PackageBuilds(ExtensionStore(str(tmp_path / "facts.db")))
 
 

@@ -44,16 +44,16 @@ from scripts.migrate_sqlite_to_postgres import (
 def test_postgres_url_detection_normalization_and_masking():
     assert is_postgres_url("postgres://user:secret@pg.internal:5432/tim") is True
     assert is_postgres_url("postgresql://user:secret@pg.internal/tim") is True
-    assert is_postgres_url("sqlite:///storage/tc_studio.sqlite3") is False
-    assert is_postgres_url("/tmp/tc_studio.sqlite3") is False
+    assert is_postgres_url("sqlite:///storage/nova_studio.sqlite3") is False
+    assert is_postgres_url("/tmp/nova_studio.sqlite3") is False
 
     assert (
         normalize_postgres_url("postgres://user:secret@pg.internal:5432/tim")
         == "postgresql://user:secret@pg.internal:5432/tim"
     )
-    masked = mask_postgres_url("postgres://appuser:topsecret@db.example.com:5432/tcstudio")
+    masked = mask_postgres_url("postgres://appuser:topsecret@db.example.com:5432/novastudio")
     assert "topsecret" not in masked
-    assert "postgresql://appuser:***@db.example.com:5432/tcstudio" == masked
+    assert "postgresql://appuser:***@db.example.com:5432/novastudio" == masked
 
     assert database_path("postgresql://u:p@localhost:5432/appdb") == "postgresql://u:p@localhost:5432/appdb"
 
@@ -298,9 +298,9 @@ def test_quotas_pg_path_generates_plpgsql_triggers():
 
 def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, monkeypatch):
     sqlite_file = tmp_path / "source.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(sqlite_file))
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(sqlite_file))
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", base64.urlsafe_b64encode(b"p" * 32).decode("ascii"))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(sqlite_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(sqlite_file))
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", base64.urlsafe_b64encode(b"p" * 32).decode("ascii"))
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
 
     # Seed data across multiple tables including FK parent/children, EnvVault, and OpenAPI
@@ -445,11 +445,11 @@ def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, m
 
 
 def _prepare_live_pg_env(monkeypatch, tmp_path) -> str:
-    dsn = os.environ.get("TC_STUDIO_TEST_POSTGRES_URL", "").strip()
+    dsn = os.environ.get("NOVA_STUDIO_TEST_POSTGRES_URL", "").strip()
     if not dsn:
-        pytest.skip("TC_STUDIO_TEST_POSTGRES_URL 未配置，跳过真实 PostgreSQL 测试")
+        pytest.skip("NOVA_STUDIO_TEST_POSTGRES_URL 未配置，跳过真实 PostgreSQL 测试")
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"p" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))

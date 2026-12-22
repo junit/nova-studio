@@ -92,7 +92,7 @@ class CurrentUser:
 class AuthSettings:
     def __init__(self) -> None:
         # A missing deployment environment must fail closed.  Local callers
-        # should opt in explicitly with TC_STUDIO_APP_ENV=development (and
+        # should opt in explicitly with NOVA_STUDIO_APP_ENV=development (and
         # tests do so in tests/conftest.py); silently treating an unset value as a local
         # administrator is unsafe for container and process managers.
         raw_environment = get_env("APP_ENV")
@@ -304,11 +304,11 @@ def authenticate_request(request: Request) -> CurrentUser:
     if not settings.app_env_configured or not settings.auth_enabled_configured:
         raise HTTPException(
             status_code=503,
-            detail="必须显式配置 TC_STUDIO_APP_ENV 与 TC_STUDIO_AUTH_ENABLED；本地开发请设置 TC_STUDIO_APP_ENV=development、TC_STUDIO_AUTH_ENABLED=false",
+            detail="必须显式配置 NOVA_STUDIO_APP_ENV 与 NOVA_STUDIO_AUTH_ENABLED；本地开发请设置 NOVA_STUDIO_APP_ENV=development、NOVA_STUDIO_AUTH_ENABLED=false",
         )
     if not settings.enabled:
         if settings.environment not in LOCAL_DEVELOPMENT_ENVIRONMENTS and not settings.allow_insecure_local:
-            raise HTTPException(status_code=503, detail="非本地开发环境必须启用认证（TC_STUDIO_AUTH_ENABLED=true），或明确设置 TC_STUDIO_ALLOW_INSECURE_LOCAL_AUTH=true")
+            raise HTTPException(status_code=503, detail="非本地开发环境必须启用认证（NOVA_STUDIO_AUTH_ENABLED=true），或明确设置 NOVA_STUDIO_ALLOW_INSECURE_LOCAL_AUTH=true")
         return CurrentUser(subject="local", roles=frozenset({"admin", "operator"}), claims={"mode": "disabled"})
     if settings.provider != "oidc":
         raise HTTPException(status_code=503, detail="未支持的认证提供商")
@@ -365,7 +365,7 @@ class AuthenticationMiddleware:
         if request.method == "GET" and request.url.path == "/api/extensions/oauth/callback":
             # This one callback authenticates with a hashed, single-use OAuth
             # state. It must work after an external browser redirect without a
-            # TC Studio bearer header. Keep the query out of ASGI access logs.
+            # Nova Studio bearer header. Keep the query out of ASGI access logs.
             callback_scope = dict(scope)
             scope["query_string"] = b""
             await self.app(callback_scope, receive, send)

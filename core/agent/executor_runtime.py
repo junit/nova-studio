@@ -1252,7 +1252,7 @@ def _nsjail_lifetime_seconds(step_timeout_seconds: float | None) -> int:
         value = int(str(raw).strip())
     except ValueError:
         raise RuntimeError(
-            "TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS 必须是整数秒",
+            "NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS 必须是整数秒",
         ) from None
     minimum = (
         int(
@@ -1267,7 +1267,7 @@ def _nsjail_lifetime_seconds(step_timeout_seconds: float | None) -> int:
     )
     if value < minimum:
         raise RuntimeError(
-            "TC_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS 不能小于单步执行上限加 5 秒"
+            "NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS 不能小于单步执行上限加 5 秒"
             f"（{minimum} 秒）",
         )
     return value
@@ -1290,12 +1290,12 @@ class NsJailPythonExecutor(PythonExecutor):
         self.rootfs = get_env("NSJAIL_ROOT")
         if not self.rootfs or not os.path.isdir(self.rootfs):
             raise RuntimeError(
-                "TC_STUDIO_NSJAIL_ROOT 未配置或目录不存在，拒绝启动 nsjail worker",
+                "NOVA_STUDIO_NSJAIL_ROOT 未配置或目录不存在，拒绝启动 nsjail worker",
             )
         self.seccomp_policy = get_env("NSJAIL_SECCOMP_POLICY")
         if not self.seccomp_policy or not os.path.isfile(self.seccomp_policy):
             raise RuntimeError(
-                "TC_STUDIO_NSJAIL_SECCOMP_POLICY 未配置，拒绝启动无 seccomp 的 worker",
+                "NOVA_STUDIO_NSJAIL_SECCOMP_POLICY 未配置，拒绝启动无 seccomp 的 worker",
             )
         self.additional_authorized_imports = list(additional_authorized_imports)
         self.max_print_outputs_length = max_print_outputs_length
@@ -1677,15 +1677,15 @@ def _create_code_executor(
     linux_host = os.name == "posix" and sys.platform.startswith("linux")
     if mode not in {"fork", "spawn", "nsjail"}:
         raise RuntimeError(
-            "TC_STUDIO_CODE_EXECUTOR_MODE 必须为 fork 或 nsjail；非 Linux 可额外使用 spawn",
+            "NOVA_STUDIO_CODE_EXECUTOR_MODE 必须为 fork 或 nsjail；非 Linux 可额外使用 spawn",
         )
     allow_unconfined = (
         get_env("ALLOW_UNCONFINED_CODE_EXECUTOR", default="") or ""
     ).strip().lower() in {"1", "true", "yes", "on"}
     if production and linux_host and mode != "nsjail" and not allow_unconfined:
         raise RuntimeError(
-            "Linux 生产环境必须设置 TC_STUDIO_CODE_EXECUTOR_MODE=nsjail "
-            "，或显式设置 TC_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR=true",
+            "Linux 生产环境必须设置 NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail "
+            "，或显式设置 NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR=true",
         )
     if production and mode in {"fork", "spawn"} and (
         not linux_host or allow_unconfined

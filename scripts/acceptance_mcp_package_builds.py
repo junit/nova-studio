@@ -42,9 +42,9 @@ from core.runtime_context import AuthScope
 
 async def verify_install_script_is_disabled(store, builds, scope):
     package = {
-        "name": "tc-studio-script-canary",
+        "name": "nova-studio-script-canary",
         "version": "1.0.0",
-        "bin": {"tc-studio-script-canary": "index.js"},
+        "bin": {"nova-studio-script-canary": "index.js"},
         "scripts": {
             "postinstall": "/usr/local/bin/node -e \"require('fs').writeFileSync('/opt/tc-mcp/work/install-script-ran','bad')\""
         },
@@ -59,7 +59,7 @@ async def verify_install_script_is_disabled(store, builds, scope):
             info.size, info.mode = len(body), 0o644
             archive.addfile(info, io.BytesIO(body))
     archive_body = output.getvalue()
-    url = "https://registry.npmjs.org/tc-studio-script-canary/-/tc-studio-script-canary-1.0.0.tgz"
+    url = "https://registry.npmjs.org/nova-studio-script-canary/-/nova-studio-script-canary-1.0.0.tgz"
     metadata = {
         "versions": {
             "1.0.0": {
@@ -100,7 +100,7 @@ async def verify_install_script_is_disabled(store, builds, scope):
         ),
     )
     job = builds.claim()
-    os.environ["TC_STUDIO_BUILD_CANARY"] = "isolated-test-value"
+    os.environ["NOVA_STUDIO_BUILD_CANARY"] = "isolated-test-value"
     try:
         with patch.object(DownloadBroker, "fetch", controlled_fetch):
             await run_build(builds, job)
@@ -109,7 +109,7 @@ async def verify_install_script_is_disabled(store, builds, scope):
         assert completed["state"] == "installed", completed
         asset = store.get_asset(scope, completed["asset_id"])
         runtime = builds.runtime(scope, asset["config"]["build_artifact_id"])
-        probe = "console.log(JSON.stringify({script_ran:require('fs').existsSync('/opt/tc-mcp/work/install-script-ran'),host_secret_present:!!process.env.TC_STUDIO_BUILD_CANARY,uid:process.getuid()}))"
+        probe = "console.log(JSON.stringify({script_ran:require('fs').existsSync('/opt/tc-mcp/work/install-script-ran'),host_secret_present:!!process.env.NOVA_STUDIO_BUILD_CANARY,uid:process.getuid()}))"
         value = json.loads(
             subprocess.check_output(
                 [
@@ -146,7 +146,7 @@ async def verify_install_script_is_disabled(store, builds, scope):
         )
         return asset
     finally:
-        os.environ.pop("TC_STUDIO_BUILD_CANARY", None)
+        os.environ.pop("NOVA_STUDIO_BUILD_CANARY", None)
 
 
 async def verify_orphan_and_cache_collection(store, builds, scope, asset):
@@ -158,14 +158,14 @@ async def verify_orphan_and_cache_collection(store, builds, scope, asset):
             name="orphan-probe",
             package=PackageBuild(
                 registry_type="npm",
-                identifier="tc-studio-orphan-probe",
+                identifier="nova-studio-orphan-probe",
                 version="1.0.0",
             ),
         ),
     )
     job = builds.claim()
     names = [
-        "tc-studio-build-" + job["id"][:16] + "-" + uuid.uuid4().hex for _ in range(3)
+        "nova-studio-build-" + job["id"][:16] + "-" + uuid.uuid4().hex for _ in range(3)
     ]
     try:
         for index, name in enumerate(names):
@@ -184,19 +184,19 @@ async def verify_orphan_and_cache_collection(store, builds, scope, asset):
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
                     "--label",
-                    "tc-studio.extension=build",
+                    "nova-studio.extension=build",
                     "--label",
-                    "tc-studio.instance="
+                    "nova-studio.instance="
                     + (instance if index < 2 else "other-test-database"),
                     "--label",
-                    "tc-studio.build-id=" + job["id"],
+                    "nova-studio.build-id=" + job["id"],
                     "--label",
-                    "tc-studio.build-lease="
+                    "nova-studio.build-lease="
                     + (job["lease_id"] if index == 1 else "stale"),
                     "--label",
-                    "tc-studio.build-generation=" + str(job["generation"]),
+                    "nova-studio.build-generation=" + str(job["generation"]),
                     "--label",
-                    "tc-studio.expires-at=" + str(time.time() + 60),
+                    "nova-studio.expires-at=" + str(time.time() + 60),
                     "--entrypoint",
                     "/bin/sh",
                     runtime["image"],
@@ -259,13 +259,13 @@ async def verify_orphan_and_cache_collection(store, builds, scope, asset):
 
 
 async def main(args):
-    os.environ["TC_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
+    os.environ["NOVA_STUDIO_EXTENSION_DOCKER_ENABLED"] = "true"
     if args.approve_test_proxy_dns:
-        os.environ["TC_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = (
+        os.environ["NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS"] = (
             "https://registry.npmjs.org,https://pypi.org,https://files.pythonhosted.org"
         )
     with tempfile.TemporaryDirectory(
-        prefix="tc-studio-package-acceptance-"
+        prefix="nova-studio-package-acceptance-"
     ) as directory:
         store = ExtensionStore(str(Path(directory) / "facts.db"))
         builds = PackageBuilds(store)
@@ -426,7 +426,7 @@ async def main(args):
                                     "docker",
                                     "ps",
                                     "--filter",
-                                    "label=tc-studio.build-id=" + job["id"],
+                                    "label=nova-studio.build-id=" + job["id"],
                                     "--format",
                                     "{{.Names}}",
                                 ]
@@ -460,7 +460,7 @@ async def main(args):
                         "ps",
                         "-a",
                         "--filter",
-                        "label=tc-studio.build-id=" + job["id"],
+                        "label=nova-studio.build-id=" + job["id"],
                         "--format",
                         "{{.Names}}",
                     ]
@@ -483,7 +483,7 @@ async def main(args):
                     "ps",
                     "-a",
                     "--filter",
-                    "label=tc-studio.instance=" + instance,
+                    "label=nova-studio.instance=" + instance,
                     "--format",
                     "{{.Names}}",
                 ],
@@ -501,7 +501,7 @@ async def main(args):
                 text=True,
             ).splitlines()
             for tag in tags:
-                if tag.startswith("tc-studio-mcp-build-" + instance[:12] + ":"):
+                if tag.startswith("nova-studio-mcp-build-" + instance[:12] + ":"):
                     subprocess.run(
                         ["docker", "image", "rm", tag],
                         stdout=subprocess.DEVNULL,

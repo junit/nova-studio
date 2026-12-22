@@ -45,7 +45,7 @@ function localize(value, key = '') {
 server.listen(8123, '127.0.0.1', async () => {
   try {
     fs.mkdirSync(root, { recursive: true });
-    fs.writeFileSync(root + '/package.json', JSON.stringify({ name: 'tc-studio-mcp-runtime', version: '1.0.0', private: true, dependencies: { [config.identifier]: config.version } }));
+    fs.writeFileSync(root + '/package.json', JSON.stringify({ name: 'nova-studio-mcp-runtime', version: '1.0.0', private: true, dependencies: { [config.identifier]: config.version } }));
     send({ type: 'phase', state: 'resolving' });
     if (config.locked) fs.writeFileSync(root + '/package-lock.json', JSON.stringify(localize(config.locked)));
     else await npm(['install', '--package-lock-only', '--omit=dev']);

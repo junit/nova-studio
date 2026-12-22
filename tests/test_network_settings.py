@@ -20,7 +20,7 @@ from core.extensions.network import GuardedTransport, NetworkPolicy, NetworkPoli
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    for variable in (*ENV_FIELDS.values(), "TC_STUDIO_NETWORK_CONFIG"):
+    for variable in (*ENV_FIELDS.values(), "NOVA_STUDIO_NETWORK_CONFIG"):
         monkeypatch.delenv(variable, raising=False)
     return SqliteAppSettingsStore(str(tmp_path / "network.sqlite3"))
 
@@ -73,9 +73,9 @@ def test_config_precedence_explicit_empty_and_field_locks(store, tmp_path, monke
     assert saved["version"] == 1
     config = tmp_path / "network.toml"
     config.write_text('[network]\nextension_private_origins = ["https://file.example"]\n')
-    monkeypatch.setenv("TC_STUDIO_NETWORK_CONFIG", str(config))
+    monkeypatch.setenv("NOVA_STUDIO_NETWORK_CONFIG", str(config))
     assert deployment_view(store)["values"]["extension_private_origins"] == ["https://file.example"]
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS", "")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS", "")
     view = deployment_view(store)
     assert view["values"]["extension_private_origins"] == []
     assert view["sources"]["extension_private_origins"] == "environment"
@@ -83,7 +83,7 @@ def test_config_precedence_explicit_empty_and_field_locks(store, tmp_path, monke
         save_deployment_network(store, PrivateOrigins(extension_private_origins=["https://other.example"]),
                                 expected_version=1, updated_by="test")
     assert deployment_view(store)["version"] == 1
-    monkeypatch.delenv("TC_STUDIO_EXTENSION_PRIVATE_ORIGINS")
+    monkeypatch.delenv("NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS")
     assert deployment_view(store)["sources"]["extension_private_origins"] == "file"
     # A replacement file is read on the next operation; no process reload.
     config.write_text('[network]\nweb_private_origins = ["https://web.example"]\n')
@@ -96,14 +96,14 @@ def test_config_precedence_explicit_empty_and_field_locks(store, tmp_path, monke
 def test_invalid_config_fails_closed_without_paths_or_contents(store, tmp_path, monkeypatch, body):
     config = tmp_path / "private-config.toml"
     config.write_text(body)
-    monkeypatch.setenv("TC_STUDIO_NETWORK_CONFIG", str(config))
+    monkeypatch.setenv("NOVA_STUDIO_NETWORK_CONFIG", str(config))
     with pytest.raises(NetworkConfigurationError) as error:
         deployment_network(store)
     assert str(config) not in str(error.value) and body not in str(error.value)
 
 
 def test_proxy_credentials_do_not_appear_in_administrator_payload(store, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_PROXY_URL", "http://synthetic-user:synthetic-password@proxy.example:8080")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_PROXY_URL", "http://synthetic-user:synthetic-password@proxy.example:8080")
     view = deployment_view(store)
     assert view["proxy"] == "http://proxy.example:8080"
     assert "synthetic-password" not in str(view)
@@ -332,11 +332,11 @@ async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, mo
 
     config = tmp_path / "network.toml"
     config.write_text("[network]\nallow_proxy_fake_ip = false\n")
-    monkeypatch.setenv("TC_STUDIO_NETWORK_CONFIG", str(config))
+    monkeypatch.setenv("NOVA_STUDIO_NETWORK_CONFIG", str(config))
     assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is False
     assert deployment_view(store)["sources"]["allow_proxy_fake_ip"] == "file"
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP", "true")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PROXY_FAKE_IP", "true")
     assert deployment_view(store)["values"]["allow_proxy_fake_ip"] is True
     assert deployment_view(store)["sources"]["allow_proxy_fake_ip"] == "environment"
     with pytest.raises(NetworkSettingsConflict):
@@ -347,11 +347,11 @@ async def test_allow_proxy_fake_ip_setting_and_network_guard(store, tmp_path, mo
             updated_by="admin",
         )
 
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP", "maybe")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PROXY_FAKE_IP", "maybe")
     with pytest.raises(NetworkConfigurationError):
         deployment_network(store)
-    monkeypatch.delenv("TC_STUDIO_ALLOW_PROXY_FAKE_IP")
-    monkeypatch.delenv("TC_STUDIO_NETWORK_CONFIG")
+    monkeypatch.delenv("NOVA_STUDIO_ALLOW_PROXY_FAKE_IP")
+    monkeypatch.delenv("NOVA_STUDIO_NETWORK_CONFIG")
 
     # 2. Disabled by default rejects 198.18.3.29 with actionable Fake-IP message.
     strict_policy = NetworkPolicy(approved_origins=[], allow_proxy_fake_ip=False, database_path=store.path)

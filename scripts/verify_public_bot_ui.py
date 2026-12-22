@@ -1,6 +1,6 @@
 """Chromium regression for BOT switching, using synthetic API responses only.
 
-Requires agent-browser and a running TC Studio frontend. It never sends API
+Requires agent-browser and a running Nova Studio frontend. It never sends API
 requests to the running backend and never creates/deletes real user data.
 """
 
@@ -150,7 +150,7 @@ def main() -> None:
         assert evaluate('document.body.innerText.includes("A_DELAYED_HISTORY_SECRET")') is False
 
         boots = evaluate('Number(sessionStorage.getItem("__auditBootCount"))')
-        evaluate('sessionStorage.setItem("tc_studio_access_token", "synthetic-account-b"); true')
+        evaluate('sessionStorage.setItem("nova_studio_access_token", "synthetic-account-b"); true')
         wait_for(f'Number(sessionStorage.getItem("__auditBootCount")) > {boots}')
         print('PASS: delayed knowledge, delayed history, search reset, identity-change reload (synthetic API fixture)')
     except Exception:
@@ -161,7 +161,7 @@ def main() -> None:
               return {viewport:[innerWidth,innerHeight,devicePixelRatio], rect:rect?.toJSON(),
                       hit:rect ? document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)?.outerHTML : null};
             })()'''))
-        browser('screenshot', '/tmp/tc-studio-ui-check-failure.png')
+        browser('screenshot', '/tmp/nova-studio-ui-check-failure.png')
         print(browser('snapshot', '-i').get('snapshot', ''))
         raise
     finally:

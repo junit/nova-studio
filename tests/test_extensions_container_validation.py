@@ -24,12 +24,12 @@ CASES = [{"name": "synthetic", "arguments": {}, "expected": {"ok": True}}]
 
 @pytest.fixture
 def checks(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "true")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=20)]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=20)]))
     service = ExtensionService(ExtensionStore(tmp_path / "facts.db"), BundleStore(tmp_path / "blobs"))
     imported = service.import_files(ALICE, [
         ("SKILL.md", b"---\nname: synthetic\ndescription: container checks\n---\nInstructions\n"),
-        ("scripts/run.sh", b"read -r input\nprintf '{\"ok\":true}\\n'\nprintf 'synthetic' > \"$TC_STUDIO_OUTPUT_DIR/private.txt\"\n"),
+        ("scripts/run.sh", b"read -r input\nprintf '{\"ok\":true}\\n'\nprintf 'synthetic' > \"$NOVA_STUDIO_OUTPUT_DIR/private.txt\"\n"),
         ("scripts/next.sh", b"printf '2\\n'\n"),
         ("scripts/invalid.sh", b"printf 'not-json\\n'\n"),
         ("scripts/other.py", b"result = 1\n"),
@@ -112,9 +112,9 @@ def test_changes_before_execution_never_start_a_process_and_disabled_history_sta
     audit = fake_docker(tmp_path, monkeypatch)
     job = validations.begin(ALICE, target, CASES)
     if reason == "profile":
-        monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=21)]))
+        monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=21)]))
     elif reason == "disabled":
-        monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "false")
+        monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "false")
     else:
         (service.blobs.root / source["digest"] / target["script"]).write_bytes(b"tampered")
     with pytest.raises((ValueError, ExtensionConflict)):
@@ -135,7 +135,7 @@ def test_mixed_history_checks_each_script_runtime_and_full_identity(checks, monk
     records = validations.history(ALICE, target)["records"]
     assert len(records) == 2 and all(item["matches_runtime"] for item in records)
     assert sum(item["matches_target"] for item in records) == 1
-    monkeypatch.setenv("TC_STUDIO_SKILL_DOCKER_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_DOCKER_ENABLED", "false")
     records = validations.history(ALICE, target)["records"]
     assert records[0]["matches_runtime"] and not records[1]["matches_runtime"]
     for scope in (AuthScope("other", ALICE.tenant_id, ALICE.subject), AuthScope(ALICE.issuer, "other", ALICE.subject),
@@ -192,7 +192,7 @@ def test_inflight_cross_store_cancel_revocation_and_expiry_withhold_results(chec
         elif reason == "permission":
             allowed = False
         elif reason == "profile":
-            monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=22)]))
+            monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(timeout=22)]))
         elif reason == "lease":
             with other.connection(write=True) as connection:
                 connection.execute("UPDATE extension_jobs SET lease_until=? WHERE id=?", (time.time() - 1, job["id"]))
@@ -269,7 +269,7 @@ def test_actual_node_launcher_is_used_when_profile_provides_it(checks, tmp_path,
     node = shutil.which("node")
     if not node:
         pytest.skip("Node executable unavailable")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(id="node", label="Node", command=[node, "{script}"], suffixes=[".mjs"])]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(id="node", label="Node", command=[node, "{script}"], suffixes=[".mjs"])]))
     service, validations, _target, _source = checks
     imported = service.import_files(ALICE, [
         ("SKILL.md", b"---\nname: node\ndescription: synthetic\n---\nRun\n"),
@@ -282,10 +282,10 @@ def test_actual_node_launcher_is_used_when_profile_provides_it(checks, tmp_path,
 
 
 def test_real_container_validation_records_opt_in(checks, monkeypatch):
-    image = os.getenv("TC_STUDIO_TEST_SKILL_IMAGE")
+    image = os.getenv("NOVA_STUDIO_TEST_SKILL_IMAGE")
     if not image:
         pytest.skip("requires an explicitly provided Python3/Bash synthetic runtime image")
-    monkeypatch.setenv("TC_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(image=image, timeout=10)]))
+    monkeypatch.setenv("NOVA_STUDIO_SKILL_RUNTIME_PROFILES", json.dumps([profile(image=image, timeout=10)]))
     service, validations, target, _source = checks
     result = execute(checks)
     assert result["state"] == "succeeded" and result["result"]["status"] == "passed"

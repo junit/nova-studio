@@ -1,4 +1,4 @@
-import{a as e,i as t,n,t as r}from"./jsx-runtime-Wy9s6hX0.js";import{i,l as a,u as o}from"./index-CMt4GwyA.js";import{o as s}from"./AgentPanel-x5aSTNY5.js";import{r as c,t as l}from"./ScriptSkillEditor-BSEg_osi.js";var u=t({ScriptSkillReview:()=>g,SkillReviewPanel:()=>v,VersionDiffView:()=>_}),d=e(n(),1),f=r(),p=`w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100`,m=`[
+import{a as e,i as t,n,t as r}from"./jsx-runtime-Wy9s6hX0.js";import{i,l as a,u as o}from"./index-Cun3y3nd.js";import{o as s}from"./AgentPanel-DGkcDode.js";import{r as c,t as l}from"./ScriptSkillEditor-BA9NmLul.js";var u=t({ScriptSkillReview:()=>g,SkillReviewPanel:()=>v,VersionDiffView:()=>_}),d=e(n(),1),f=r(),p=`w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100`,m=`[
   {
     "name": "基本用例",
     "arguments": {},

@@ -274,7 +274,8 @@ def scrub_worker_environment() -> None:
     for key in list(os.environ.keys()):
         upper = key.upper()
         if (
-            upper.startswith("TC_STUDIO_")
+            upper.startswith("NOVA_STUDIO_")
+            or upper.startswith("TC_STUDIO_")
             or upper.startswith("TIM_")
             or upper.startswith("OIDC_")
             or any(token in upper for token in sensitive_tokens)

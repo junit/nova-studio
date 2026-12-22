@@ -27,7 +27,7 @@ async def collect_build_cache(store):
             tag = manifest.get("image_tag", "")
             instance = extension_instance_label(store.path)[:12]
             if not re.fullmatch(
-                r"tc-studio-mcp-build-" + instance + r":[0-9a-f]{32}", tag
+                r"nova-studio-mcp-build-" + instance + r":[0-9a-f]{32}", tag
             ):
                 # Never remove an arbitrary deployment-provided image reference.
                 continue
@@ -46,9 +46,9 @@ async def collect_build_cache(store):
             "image",
             "ls",
             "--filter",
-            "label=tc-studio.build-lease",
+            "label=nova-studio.build-lease",
             "--filter",
-            "label=tc-studio.instance=" + instance,
+            "label=nova-studio.instance=" + instance,
             "--format",
             "{{.Repository}}:{{.Tag}}",
         ],
@@ -72,7 +72,7 @@ async def collect_build_cache(store):
             )
     for tag in batch:
         if not re.fullmatch(
-            r"tc-studio-mcp-build-" + instance[:12] + r":[0-9a-f]{32}", tag
+            r"nova-studio-mcp-build-" + instance[:12] + r":[0-9a-f]{32}", tag
         ):
             continue
         detail = json.loads(
@@ -80,8 +80,8 @@ async def collect_build_cache(store):
         )[0]
         labels = detail["Config"].get("Labels") or {}
         if (
-            labels.get("tc-studio.instance") != instance
-            or float(labels.get("tc-studio.expires-at", "inf")) >= time.time()
+            labels.get("nova-studio.instance") != instance
+            or float(labels.get("nova-studio.expires-at", "inf")) >= time.time()
         ):
             continue
         with store.connection() as connection:

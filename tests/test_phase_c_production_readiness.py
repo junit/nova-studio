@@ -268,9 +268,9 @@ def test_provider_profile_live_probes_all_five_clouds():
 def test_provider_profile_test_route_and_404(tmp_path, monkeypatch):
     """Verify POST /api/protocols/provider-profiles/{profile_id}/test route, audit event, and 404."""
     db_file = tmp_path / "phasec_routes.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"c" * 32).decode("ascii"),
     )
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "missing_config.json"))
@@ -327,9 +327,9 @@ def test_readyz_healthy_and_unhealthy_503(tmp_path, monkeypatch):
     """Verify /healthz and /readyz return 200 when DB is reachable and 503 without leaking secrets when down."""
     db_file = tmp_path / "readyz.sqlite3"
     initialize_database(str(db_file))
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"r" * 32).decode("ascii"),
     )
 
@@ -346,8 +346,8 @@ def test_readyz_healthy_and_unhealthy_503(tmp_path, monkeypatch):
 
     # Simulate unreachable PostgreSQL target and verify 503 fails closed without credential leak
     bad_dsn = "postgresql://tim:super_secret_pw@127.0.0.1:59999/timdb?connect_timeout=1"
-    monkeypatch.setenv("TC_STUDIO_DATABASE_URL", bad_dsn)
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", "")
+    monkeypatch.setenv("NOVA_STUDIO_DATABASE_URL", bad_dsn)
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", "")
     try:
         rz_fail = app_module.readyz()
         assert isinstance(rz_fail, JSONResponse)
@@ -365,8 +365,8 @@ def test_readyz_healthy_and_unhealthy_503(tmp_path, monkeypatch):
 def test_check_deployment_sqlite_and_pg_fail_closed(tmp_path, monkeypatch):
     """Verify scripts/check_deployment.py covers SQLite & PG fail-closed checks (plus live PG if configured)."""
     # 1. PostgreSQL without explicit master key MUST fail closed & redact DSN password
-    monkeypatch.delenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", raising=False)
-    monkeypatch.delenv("TC_STUDIO_EXTENSION_MASTER_KEY", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_EXTENSION_MASTER_KEY", raising=False)
     fake_pg = "postgresql://mig:pg_secret_pwd@127.0.0.1:59998/tc?connect_timeout=1"
     res_pg_fail = check_deployment(fake_pg, require_master_key=True)
     assert res_pg_fail["passed"] is False
@@ -381,11 +381,11 @@ def test_check_deployment_sqlite_and_pg_fail_closed(tmp_path, monkeypatch):
     assert sqlite_res["backend"] == "sqlite"
     assert isinstance(sqlite_res["checks"], dict)
 
-    # 3. Live PostgreSQL 16 verification when TC_STUDIO_TEST_POSTGRES_URL is supplied
-    live_dsn = os.environ.get("TC_STUDIO_TEST_POSTGRES_URL", "").strip()
+    # 3. Live PostgreSQL 16 verification when NOVA_STUDIO_TEST_POSTGRES_URL is supplied
+    live_dsn = os.environ.get("NOVA_STUDIO_TEST_POSTGRES_URL", "").strip()
     if live_dsn:
         monkeypatch.setenv(
-            "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+            "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
             base64.urlsafe_b64encode(b"k" * 32).decode("ascii"),
         )
         try:
@@ -396,7 +396,7 @@ def test_check_deployment_sqlite_and_pg_fail_closed(tmp_path, monkeypatch):
             assert health["ok"] is True
             assert health["backend"] == "postgresql"
 
-            monkeypatch.setenv("TC_STUDIO_DATABASE_URL", live_dsn)
+            monkeypatch.setenv("NOVA_STUDIO_DATABASE_URL", live_dsn)
             rz_pg = app_module.readyz()
             assert isinstance(rz_pg, dict)
             assert rz_pg["status"] == "ready"

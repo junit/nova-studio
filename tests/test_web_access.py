@@ -152,7 +152,7 @@ def test_every_dns_answer_is_validated_and_no_connection_precedes_validation(mon
 
 
 def test_private_model_exceptions_do_not_apply_to_web_reads(monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "pages.example.test")
+    monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "pages.example.test")
     monkeypatch.setattr(web_access.socket, "getaddrinfo", lambda *a, **k: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
     ])
@@ -167,7 +167,7 @@ class PageHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append((self.path, dict(self.headers)))
-        body = "<html><title>测试页面</title><p>你好，TC Studio</p><script>evil()</script><style>hidden</style></html>".encode()
+        body = "<html><title>测试页面</title><p>你好，Nova Studio</p><script>evil()</script><style>hidden</style></html>".encode()
         status, mime, headers = 200, "text/html; charset=utf-8", {}
         if self.path.startswith("/redirect"):
             status, headers = 302, {"Location": "http://169.254.169.254/latest/meta-data/"}
@@ -237,13 +237,13 @@ def tls_server(tmp_path_factory):
 def _controlled_tls_worker(conn, liveness, url, policy_data):
     # Explicitly trusted fixture seam; the production policy has no bypass flag.
     from core.agent import web_access as module
-    port = int(os.environ["TC_STUDIO_TEST_TLS_PORT"])
+    port = int(os.environ["NOVA_STUDIO_TEST_TLS_PORT"])
     module._resolve_public_addresses = lambda host, port_ignored, **kwargs: [(socket.AF_INET, ("127.0.0.1", port))]
     # This fixture already substitutes the production DNS boundary. Keep that
     # substitution explicit when the live policy rechecks a selected address.
     module.public_address = lambda value: module.ipaddress.ip_address(value)
     original_context = ssl.create_default_context
-    module.ssl.create_default_context = lambda: original_context(cafile=os.environ["TC_STUDIO_TEST_TLS_CERT"])
+    module.ssl.create_default_context = lambda: original_context(cafile=os.environ["NOVA_STUDIO_TEST_TLS_CERT"])
     # Any accidental second DNS resolution must fail the TLS integration test.
     module.socket.getaddrinfo = lambda *a, **k: (_ for _ in ()).throw(AssertionError("second DNS lookup"))
     module._web_worker(conn, liveness, url, policy_data)
@@ -252,8 +252,8 @@ def _controlled_tls_worker(conn, liveness, url, policy_data):
 @pytest.fixture
 def local_reader(tls_server, monkeypatch):
     server, cert = tls_server
-    monkeypatch.setenv("TC_STUDIO_TEST_TLS_PORT", str(server.server_port))
-    monkeypatch.setenv("TC_STUDIO_TEST_TLS_CERT", str(cert))
+    monkeypatch.setenv("NOVA_STUDIO_TEST_TLS_PORT", str(server.server_port))
+    monkeypatch.setenv("NOVA_STUDIO_TEST_TLS_CERT", str(cert))
     read = web_access._read_in_worker
     def controlled(url, policy, deadline):
         return read(url, policy, deadline, _worker=_controlled_tls_worker)
@@ -264,7 +264,7 @@ def local_reader(tls_server, monkeypatch):
 def test_real_tls_pins_address_keeps_host_and_strips_active_html(local_reader, tls_server, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
     result = local_reader("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
-    assert result["title"] == "测试页面" and "你好，TC Studio" in result["text"]
+    assert result["title"] == "测试页面" and "你好，Nova Studio" in result["text"]
     assert "evil" not in result["text"] and "hidden" not in result["text"]
     assert result["untrusted"] is True
     headers = tls_server[0].requests[-1][1]
@@ -291,13 +291,13 @@ def test_bad_tls_hostname_is_not_ignored(local_reader):
 
 def _untrusted_tls_worker(conn, liveness, url, policy_data):
     from core.agent import web_access as module
-    port = int(os.environ["TC_STUDIO_TEST_TLS_PORT"])
+    port = int(os.environ["NOVA_STUDIO_TEST_TLS_PORT"])
     module._resolve_public_addresses = lambda host, port_ignored: [(socket.AF_INET, ("127.0.0.1", port))]
     module._web_worker(conn, liveness, url, policy_data)
 
 
 def test_untrusted_tls_certificate_is_rejected(tls_server, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_TEST_TLS_PORT", str(tls_server[0].server_port))
+    monkeypatch.setenv("NOVA_STUDIO_TEST_TLS_PORT", str(tls_server[0].server_port))
     with pytest.raises(WebAccessError, match="TLS"):
         web_access._read_in_worker("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]),
                                    time.monotonic() + 5, _worker=_untrusted_tls_worker)
@@ -343,7 +343,7 @@ def test_dns_resolution_is_inside_the_killable_deadline():
 
 def test_private_origin_revocation_kills_idle_worker_without_waiting_for_dns(manager, monkeypatch):
     from core.network_settings import PrivateOrigins, save_deployment_network
-    monkeypatch.delenv("TC_STUDIO_WEB_PRIVATE_ORIGINS", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_WEB_PRIVATE_ORIGINS", raising=False)
     snapshot = enable_web(manager)
     save_deployment_network(manager.settings_store,
         PrivateOrigins(web_private_origins=["https://pages.example.test"]), expected_version=0, updated_by="test")

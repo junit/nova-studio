@@ -1,4 +1,4 @@
-"""Build the official, pinned time example on an existing TC Studio image.
+"""Build the official, pinned time example on an existing Nova Studio image.
 
 Only the two hash-locked public wheels are downloaded on the build host.
 The image build and the actual stdio runtime do not need network access.
@@ -19,8 +19,8 @@ from urllib.request import urlopen
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-image", required=True, help="Existing local TC Studio image; resolved to its image ID")
-    parser.add_argument("--tag", default="tc-studio-mcp-time:2026.11.11")
+    parser.add_argument("--base-image", required=True, help="Existing local Nova Studio image; resolved to its image ID")
+    parser.add_argument("--tag", default="nova-studio-mcp-time:2026.11.11")
     args = parser.parse_args()
     image = subprocess.check_output(
         ["docker", "image", "inspect", args.base_image, "--format", "{{.Id}}"], text=True,
@@ -29,10 +29,10 @@ def main() -> None:
         parser.error("The local base image could not be resolved to an immutable image ID")
     # BuildKit parses a bare sha256:<id> in FROM as a registry image name.
     # Keep the local image under a content-addressed tag instead.
-    fixed_base = "tc-studio-mcp-example-base:sha256-" + image.removeprefix("sha256:")
+    fixed_base = "nova-studio-mcp-example-base:sha256-" + image.removeprefix("sha256:")
     subprocess.run(["docker", "image", "tag", image, fixed_base], check=True)
     source = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory(prefix="tc-studio-mcp-time-") as directory:
+    with tempfile.TemporaryDirectory(prefix="nova-studio-mcp-time-") as directory:
         context = Path(directory)
         wheels = context / "wheels"
         wheels.mkdir()

@@ -483,11 +483,11 @@ def test_file_upload_quota_is_atomic_across_processes(tmp_path):
     environment = {
         **os.environ,
         "PYTHONPATH": str(PROJECT_ROOT),
-            "TC_STUDIO_APP_ENV": "development",
-            "TC_STUDIO_AUTH_ENABLED": "false",
-            "TC_STUDIO_DATA_DIR": str(data_dir),
-            "TC_STUDIO_DATABASE_URL": f"sqlite:///{database}",
-            "TC_STUDIO_SQLITE_PATH": str(database),
+            "NOVA_STUDIO_APP_ENV": "development",
+            "NOVA_STUDIO_AUTH_ENABLED": "false",
+            "NOVA_STUDIO_DATA_DIR": str(data_dir),
+            "NOVA_STUDIO_DATABASE_URL": f"sqlite:///{database}",
+            "NOVA_STUDIO_SQLITE_PATH": str(database),
     }
     subprocess.run(
         [

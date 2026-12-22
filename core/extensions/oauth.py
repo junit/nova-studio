@@ -43,12 +43,12 @@ class AuthorizationRequired(ValueError):
 
 
 def callback_url() -> str:
-    value = os.environ.get("TC_STUDIO_PUBLIC_URL", "").rstrip("/")
+    value = os.environ.get("NOVA_STUDIO_PUBLIC_URL", "").rstrip("/")
     if not value:
-        raise ValueError("请配置 TC_STUDIO_PUBLIC_URL 后使用 OAuth")
+        raise ValueError("请配置 NOVA_STUDIO_PUBLIC_URL 后使用 OAuth")
     parsed = urlsplit(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
-        raise ValueError("TC_STUDIO_PUBLIC_URL 必须是不含路径和凭据的站点来源")
+        raise ValueError("NOVA_STUDIO_PUBLIC_URL 必须是不含路径和凭据的站点来源")
     if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("OAuth 回调仅允许 HTTPS 或本机开发回调")
     return value + "/api/extensions/oauth/callback"
@@ -160,7 +160,7 @@ class DurableProvider(ConfiguredScopeProvider, OAuthClientProvider):
         super().__init__(
             config.url,
             client_metadata=OAuthClientMetadata(
-                redirect_uris=[callback_url()], client_name="TC Studio", scope=" ".join(config.scopes) or None,
+                redirect_uris=[callback_url()], client_name="Nova Studio", scope=" ".join(config.scopes) or None,
                 token_endpoint_auth_method=config.token_endpoint_auth_method,
             ),
             storage=storage, client_metadata_url=config.client_metadata_url or None,

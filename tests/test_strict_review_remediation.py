@@ -43,8 +43,8 @@ def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env():
         os.environ,
         {
             "OPENAI_API_KEY": "sk-secret-env",
-            "TC_STUDIO_CREDENTIAL_MASTER_KEY": "0" * 64,
-            "TC_STUDIO_DATABASE_URL": "postgresql://u:p@db/app",
+            "NOVA_STUDIO_CREDENTIAL_MASTER_KEY": "0" * 64,
+            "NOVA_STUDIO_DATABASE_URL": "postgresql://u:p@db/app",
         },
         clear=False,
     ):
@@ -52,8 +52,8 @@ def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env():
             mock_proc.return_value.name = "SpawnProcess-1"
             scrub_worker_environment()
         assert "OPENAI_API_KEY" not in os.environ
-        assert "TC_STUDIO_CREDENTIAL_MASTER_KEY" not in os.environ
-        assert "TC_STUDIO_DATABASE_URL" not in os.environ
+        assert "NOVA_STUDIO_CREDENTIAL_MASTER_KEY" not in os.environ
+        assert "NOVA_STUDIO_DATABASE_URL" not in os.environ
 
 
 def test_p0_4_script_skill_allowlist_and_data_url_redaction():
@@ -146,7 +146,7 @@ def test_p0_10_extension_retention_portable_sql(tmp_path):
 
 def test_p0_11_shared_bundle_store_and_batch_results_hydration(tmp_path, monkeypatch):
     db_path = str(tmp_path / "shared.sqlite3")
-    monkeypatch.setenv("TC_STUDIO_BLOB_STORE", "db")
+    monkeypatch.setenv("NOVA_STUDIO_BLOB_STORE", "db")
 
     # 1. BundleStore publishes to SharedBlobStore, hydrates after local deletion, and deletes on GC.
     root = tmp_path / "bundles"
@@ -190,7 +190,7 @@ def test_p0_11_shared_bundle_store_and_batch_results_hydration(tmp_path, monkeyp
 
 
 def test_bot_model_key_sealed_in_app_settings(tmp_path, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", base64.b64encode(b"k" * 32).decode("ascii"))
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", base64.b64encode(b"k" * 32).decode("ascii"))
     manager = BotManager(data_dir=str(tmp_path / "data"))
     manager.create_bot(
         bot_id="sealed_key_bot",
@@ -320,7 +320,7 @@ def test_legacy_bot_model_keys_auto_migrated_on_startup(tmp_path, monkeypatch):
         json.dumps({"legacy_bot": "sk-legacy-plaintext-4321"}),
         encoding="utf-8",
     )
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", base64.b64encode(b"m" * 32).decode("ascii"))
+    monkeypatch.setenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", base64.b64encode(b"m" * 32).decode("ascii"))
 
     manager = BotManager(data_dir=str(data_dir))
     assert not legacy_path.exists()

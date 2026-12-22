@@ -22,7 +22,7 @@ def test_market_standard_package_queues_automatic_build_without_admin_template(c
     from core.extensions import market_install
     from core.extensions.builds import PackageBuilds
     http, actor, _manager, extensions = client
-    monkeypatch.setenv('TC_STUDIO_EXTENSION_DOCKER_ENABLED', 'true')
+    monkeypatch.setenv('NOVA_STUDIO_EXTENSION_DOCKER_ENABLED', 'true')
     monkeypatch.setattr(market_install.shutil, 'which', lambda _: '/usr/bin/docker')
     _raw, _item, payload = mcp_fixture(monkeypatch, package=True)
     response = http.get('/api/extensions/market/mcp?q=weather')
@@ -50,7 +50,7 @@ async def test_market_private_dns_denial_explains_deployment_boundary_without_gr
     import core.extensions.network as network
     async def private_records(*args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.23', 443))]
-    monkeypatch.setenv('TC_STUDIO_EXTENSION_PRIVATE_ORIGINS', '')
+    monkeypatch.setenv('NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS', '')
     monkeypatch.setattr(network.anyio, 'getaddrinfo', private_records)
     with pytest.raises(UpstreamError, match='管理员') as caught:
         await market.search_skills('pdf')
@@ -770,11 +770,11 @@ def test_mcp_one_click_add_revalidates_directory_and_retries_without_duplicate_o
 
 
 def test_stdio_market_matches_exact_approved_package_and_never_falls_back_to_http(client, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_MCP_BUILD_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_MCP_BUILD_ENABLED", "false")
     from core.extensions import market_install
     http, actor, _manager, extensions = client
     raw, item, payload = mcp_fixture(monkeypatch, package=True)
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setattr(market_install.shutil, "which", lambda _name: "/usr/bin/docker")
     response = http.get("/api/extensions/market/mcp?q=weather")
     option = response.json()["items"][0]["options"][0]
@@ -803,7 +803,7 @@ def test_stdio_market_matches_exact_approved_package_and_never_falls_back_to_htt
 
 
 def test_stdio_unavailable_deployment_disabled_templates_and_cross_tenant_templates_do_not_enable_add(client, monkeypatch):
-    monkeypatch.setenv("TC_STUDIO_MCP_BUILD_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_MCP_BUILD_ENABLED", "false")
     from core.extensions import market_install
     from core.runtime_context import AuthScope
     http, actor, _manager, extensions = client
@@ -812,7 +812,7 @@ def test_stdio_unavailable_deployment_disabled_templates_and_cross_tenant_templa
     scope = actor[0].auth_scope
     extensions.store.save_asset(AuthScope(scope.subject, scope.issuer, "other"), kind="stdio_template", name="Other runtime", visibility="shared", admin=True,
                                 config={"image": "sha256:" + "a" * 64, "command": ["/app/weather"], "market_package": reference})
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "true")
     monkeypatch.setattr(market_install.shutil, "which", lambda _name: "/usr/bin/docker")
     assert not http.get("/api/extensions/market/mcp?q=weather").json()["items"][0]["options"][0]["available"]
     template = extensions.store.save_asset(scope, kind="stdio_template", name="Disabled runtime", visibility="shared", admin=True, enabled=False,
@@ -820,6 +820,6 @@ def test_stdio_unavailable_deployment_disabled_templates_and_cross_tenant_templa
     assert http.post("/api/extensions/market/mcp/add", json=payload).status_code == 422
     extensions.store.save_asset(scope, asset_id=template["id"], kind="stdio_template", name=template["name"], visibility="shared", admin=True,
                                 expected_version=template["version"], config=template["config"])
-    monkeypatch.setenv("TC_STUDIO_EXTENSION_DOCKER_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_EXTENSION_DOCKER_ENABLED", "false")
     assert not http.get("/api/extensions/market/mcp?q=weather").json()["items"][0]["options"][0]["available"]
     assert http.post("/api/extensions/market/mcp/add", json=payload).status_code == 422

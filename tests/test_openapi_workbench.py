@@ -77,14 +77,14 @@ _WORKBENCH_OPENAPI_SPEC = json.dumps(
 
 def _setup_test_env(monkeypatch, tmp_path: Path) -> None:
     db_file = tmp_path / "workbench.sqlite3"
-    monkeypatch.setenv("TC_STUDIO_SQLITE_PATH", str(db_file))
-    monkeypatch.setenv("TC_STUDIO_ENV_STORE", "vault")
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", str(db_file))
+    monkeypatch.setenv("NOVA_STUDIO_ENV_STORE", "vault")
     monkeypatch.setattr(config_module, "CONFIG_PATH", str(tmp_path / "legacy_config.json"))
     monkeypatch.setenv(
-        "TC_STUDIO_CREDENTIAL_MASTER_KEY",
+        "NOVA_STUDIO_CREDENTIAL_MASTER_KEY",
         base64.urlsafe_b64encode(b"w" * 32).decode("ascii"),
     )
-    monkeypatch.setenv("TC_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
     auth.reload_auth_settings()
     reset_openapi_schema_cache()
 
@@ -147,7 +147,7 @@ def test_openapi_workbench_docs_and_invoke_contract(tmp_path, monkeypatch):
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
 
     try:
         import app as app_module
@@ -438,7 +438,7 @@ def test_openapi_env_switch_endpoint_sync_form_body_and_param_edge_cases(tmp_pat
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
 
     try:
         import app as app_module
@@ -1046,7 +1046,7 @@ def test_openapi_postman_request_options_and_multimedia_responses(tmp_path, monk
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("TC_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("NOVA_STUDIO_OPENAPI_PRIVATE_ORIGINS", f"http://127.0.0.1:{port}")
 
     try:
         import app as app_module

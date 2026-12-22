@@ -11,7 +11,7 @@ import core.task_runner as task_runner_module
 
 def test_cleanup_orphan_task_results_keeps_referenced_and_recent_files(tmp_path, monkeypatch):
     results_dir = tmp_path / "batch_results"
-    database = tmp_path / "tc_studio.sqlite3"
+    database = tmp_path / "nova_studio.sqlite3"
     results_dir.mkdir()
     task_runner_module.SqliteTaskStore(str(database)).create_batch_task(
         {
