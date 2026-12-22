@@ -49,13 +49,19 @@ async def test_market_dns_failure_has_actionable_safe_error_instead_of_storage_e
 async def test_market_private_dns_denial_explains_deployment_boundary_without_granting_it(monkeypatch):
     import core.extensions.network as network
     async def private_records(*args, **kwargs):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.0.23', 443))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.23', 443))]
     monkeypatch.setenv('TC_STUDIO_EXTENSION_PRIVATE_ORIGINS', '')
     monkeypatch.setattr(network.anyio, 'getaddrinfo', private_records)
     with pytest.raises(UpstreamError, match='管理员') as caught:
         await market.search_skills('pdf')
-    assert '198.18.' not in str(caught.value)
+    assert '10.0.' not in str(caught.value)
     with pytest.raises(ValueError, match='禁止访问'):
+        await network.NetworkPolicy().resolve(market.SKILLS_API)
+
+    async def fake_ip_records(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.0.23', 443))]
+    monkeypatch.setattr(network.anyio, 'getaddrinfo', fake_ip_records)
+    with pytest.raises(ValueError, match='代理虚拟地址'):
         await network.NetworkPolicy().resolve(market.SKILLS_API)
 
 

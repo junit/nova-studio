@@ -34,20 +34,26 @@ from core.task_runner import (
 )
 
 
-def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env(monkeypatch):
+def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env():
     assert "format" in BLOCKED_INTROSPECTION_ATTRIBUTES
     assert "format_map" in BLOCKED_INTROSPECTION_ATTRIBUTES
     assert "format" in SAFE_EXTRA_BUILTINS
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-env")
-    monkeypatch.setenv("TC_STUDIO_CREDENTIAL_MASTER_KEY", "0" * 64)
-    monkeypatch.setenv("TC_STUDIO_DATABASE_URL", "postgresql://u:p@db/app")
-    with patch("core.agent.sandbox_policy.multiprocessing.current_process") as mock_proc:
-        mock_proc.return_value.name = "SpawnProcess-1"
-        scrub_worker_environment()
-    assert "OPENAI_API_KEY" not in os.environ
-    assert "TC_STUDIO_CREDENTIAL_MASTER_KEY" not in os.environ
-    assert "TC_STUDIO_DATABASE_URL" not in os.environ
+    with patch.dict(
+        os.environ,
+        {
+            "OPENAI_API_KEY": "sk-secret-env",
+            "TC_STUDIO_CREDENTIAL_MASTER_KEY": "0" * 64,
+            "TC_STUDIO_DATABASE_URL": "postgresql://u:p@db/app",
+        },
+        clear=False,
+    ):
+        with patch("core.agent.sandbox_policy.multiprocessing.current_process") as mock_proc:
+            mock_proc.return_value.name = "SpawnProcess-1"
+            scrub_worker_environment()
+        assert "OPENAI_API_KEY" not in os.environ
+        assert "TC_STUDIO_CREDENTIAL_MASTER_KEY" not in os.environ
+        assert "TC_STUDIO_DATABASE_URL" not in os.environ
 
 
 def test_p0_4_script_skill_allowlist_and_data_url_redaction():
