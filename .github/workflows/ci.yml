@@ -16,7 +16,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --group dev
       - name: Run pytest
-        run: uv run pytest -n 4 -q
+        run: uv run --no-sync pytest -n 4 -q
 
   backend-postgres:
     runs-on: ubuntu-latest
@@ -42,10 +42,10 @@ jobs:
       - name: Set up Python
         run: uv python install 3.13
       - name: Install dependencies
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra postgres
       - name: Run PostgreSQL integration tests
         run: >-
-          uv run pytest
+          uv run --no-sync pytest
           tests/test_postgres_adapter.py
           tests/test_stateless_pg_multinode.py
           tests/test_phase_c_production_readiness.py
