@@ -219,7 +219,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 sm:gap-2">
               <span className="text-xs sm:text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                TC Studio
+                Nova Studio
               </span>
               <span className="hidden md:inline text-xs font-semibold text-slate-500 dark:text-slate-400">
                 · {activeService.shortName || activeService.name}

@@ -34,4 +34,4 @@ SQLite 保存构建任务、个人安装意图和产物索引；容器引擎保�
 
 不引入 Redis、多 Pod 或完整私有源作为首期前提。真实 npm／PyPI 包的冷构建、固定启动、取消／强杀／回收、多 worker 去重和个人隔离通过后才标为已交付。
 
-详细流程、代码落点、状态机和测试矩阵见 [一键准备方案](../MCP_AUTOMATIC_BUILD_DESIGN.md)。相关决策：[持久化与任务后端](0001-persistence-and-task-backend.md)。
+详细流程、代码落点、状态机和测试矩阵见 [一键准备方案](../archive/MCP_AUTOMATIC_BUILD_DESIGN.md)。相关决策：[持久化与任务后端](0001-persistence-and-task-backend.md)。

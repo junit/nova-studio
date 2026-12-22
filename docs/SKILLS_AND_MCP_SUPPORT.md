@@ -1,7 +1,7 @@
 # 脚本技能、技能包与 MCP：当前使用指南
 
-更新：2026-11-19。架构决定见 [ADR-0004](adr/0004-script-skills-and-skill-packages.md)，本次验证见 [实施与验收](SKILL_FORMS_IMPLEMENTATION.md)。
-本文件描述当前工作区的契约；切换前的调查和阶段记录保存在 [历史归档](SKILLS_AND_MCP_SUPPORT_HISTORY.md)。
+更新：2026-11-19。架构决定见 [ADR-0004](adr/0004-script-skills-and-skill-packages.md)，本次验证见 [实施与验收](archive/SKILL_FORMS_IMPLEMENTATION.md)。
+本文件描述当前工作区的契约；切换前的调查和阶段记录保存在 [历史归档](archive/SKILLS_AND_MCP_SUPPORT_HISTORY.md)。
 
 ## 三种独立的能力
 
@@ -100,7 +100,7 @@ Python 合成用例不注入产品能力或 `read_package_file`；涉及真实�
 
 仓库和下载来源定义由管理员管理。普通用户可从管理员批准的私有来源建立个人授权并提供自己的令牌，不能自行改写下载目标。
 安装不自动运行脚本、安装依赖或扩大网络权限。固定来源、包摘要、许可证、完整性检查及业务验证是不同证据。
-MCP 市场的添加、认证、工具选择和容器构建流程见 [MCP 使用指南](MCP_SETUP_GUIDE.md) 与 [发现操作说明](EXTENSION_DISCOVERY_INSTALL.md)。
+MCP 市场的添加、认证、工具选择和容器构建流程见 [MCP 使用指南](MCP_SETUP_GUIDE.md) 与 [发现操作说明](archive/EXTENSION_DISCOVERY_INSTALL.md)。
 
 ## 脚本生成技能包草稿
 
@@ -278,5 +278,5 @@ rtk proxy node_modules/.bin/vite build
 
 原生后台 `.venv/bin/python app.py` 继续提供 8000 服务。后端验证均在不包含用户数据库、配置和上传文件的临时源码副本中进行；没有清空或迁移用户数据，没有暂存、提交或推送。两份临时后端探针及浏览器夹具均已删除，正式回归保留。
 
-其他阶段的可复现命令及验收记录见 [验收清单](SKILL_FORMS_IMPLEMENTATION.md)。隔离后端测试、组件状态测试、真实本地浏览器及 HTTP/SQLite/Python worker 分别记录；市场浏览器使用固定供应方响应。
+其他阶段的可复现命令及验收记录见 [验收清单](archive/SKILL_FORMS_IMPLEMENTATION.md)。隔离后端测试、组件状态测试、真实本地浏览器及 HTTP/SQLite/Python worker 分别记录；市场浏览器使用固定供应方响应。
 这些结果不能替代真实云平台、外部模型决策、第三方供应方、Linux/nsjail 或新 Docker 镜像的验收。没有提交、推送或部署本轮工作。

@@ -2,7 +2,7 @@
 
 > 本文记录第一轮故障。随后会话 114 / 116 又出现字体与可读性问题，已确认是实际服务解释器缺少 ReportLab、
 > 手工 PDF 字体结构错误，以及发布校验覆盖不足。当前修复、真实文件证据和 410 项回归结果见
-> [PDF 运行环境与 BOT 状态复查](PDF_RUNTIME_AND_BOT_STATUS_FOLLOWUP.md)。下文的 349 项是第一轮历史结果。
+> [PDF 运行环境与 BOT 状态复查](archive/PDF_RUNTIME_AND_BOT_STATUS_FOLLOWUP.md)。下文的 349 项是第一轮历史结果。
 
 ## 已确认的现象
 
@@ -120,4 +120,4 @@ Poppler/pdfplumber 是本地验收工具，生产 PDF 生成无需安装它们�
 Linux/nsjail 主机级隔离及线上模型端到端重跑不由本地解析与渲染测试替代。
 
 后续文件中心登记、同名版本、临时工作区、常用格式和公共 BOT 个人资源修复见
-[文件产出与公共 BOT 资源边界](ARTIFACTS_AND_PUBLIC_BOT_RESOURCES.md)。
+[文件产出与公共 BOT 资源边界](archive/ARTIFACTS_AND_PUBLIC_BOT_RESOURCES.md)。

@@ -7,7 +7,7 @@ import os
 from typing import Any
 
 
-APP_DISPLAY_NAME = "TC Studio"
+APP_DISPLAY_NAME = "Nova Studio"
 APP_SLUG = "tc-studio"
 
 CANONICAL_ENV_PREFIX = "TC_STUDIO_"

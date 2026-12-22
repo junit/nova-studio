@@ -91,7 +91,7 @@ test('private key uses a multiline PEM field and enterprise has separate IdP cre
   assert.equal(ctx.field('MCP 客户端密钥').props.value, '', 'Auth type switches must drop credential drafts')
   assert.ok(ctx.field('企业 IdP issuer') && ctx.field('企业 IdP client_id'))
   assert.equal(ctx.field('当前用户的企业登录令牌').props.type, 'password')
-  assert.ok(ctx.panel.text().includes('TC Studio 登录不会自动授权外部服务'))
+  assert.ok(ctx.panel.text().includes('Nova Studio 登录不会自动授权外部服务'))
 })
 
 test('reading tools also confirms the connection and refreshes authorization facts', async t => {

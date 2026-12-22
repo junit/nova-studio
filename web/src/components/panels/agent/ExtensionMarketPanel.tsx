@@ -131,7 +131,7 @@ export function ExtensionMarketPanel({ provider, onChanged, onManage, onPrepareS
     {networkError === 'market_website_policy' && <p className="text-sm text-slate-500 dark:text-slate-400">请管理员在「配置 → 网络访问 → 技能来源与 MCP HTTP」检查网站规则。私网例外不能覆盖拒绝域名。</p>}
     {!!networkError && networkError !== 'market_website_policy' && <details className="space-y-3 rounded-md border border-slate-200 p-3 text-sm dark:border-slate-700" open>
       <summary className="cursor-pointer font-medium">部署网络配置在哪里？</summary>
-      <p className="text-slate-500 dark:text-slate-400">这是 TC Studio 后端发出的请求。部署管理员可在「配置 → 网络访问 → 部署级私网例外」管理；也支持独立的 network.toml 配置文件和环境变量。页面会说明哪些字段已被部署配置锁定。</p>
+      <p className="text-slate-500 dark:text-slate-400">这是 Nova Studio 后端发出的请求。部署管理员可在「配置 → 网络访问 → 部署级私网例外」管理；也支持独立的 network.toml 配置文件和环境变量。页面会说明哪些字段已被部署配置锁定。</p>
       <p className="text-slate-500 dark:text-slate-400">先检查 DNS 是否返回正常公网地址。如果使用可信代理的 Fake-IP 或内部解析，管理员可批准下面的准确来源：</p>
       <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-slate-200 p-3 text-xs dark:border-slate-700">TC_STUDIO_EXTENSION_PRIVATE_ORIGINS=https://skills.sh,https://registry.modelcontextprotocol.io,https://api.github.com</pre>
       <p className="text-slate-500 dark:text-slate-400">该设置只批准列出的来源，目录请求不跟随跳转，TLS 校验仍然生效。技能解析还会访问 GitHub API。需要 HTTP 代理时另设 TC_STUDIO_EXTENSION_PROXY_URL；通用 HTTPS_PROXY / ALL_PROXY 不会被扩展请求自动读取。</p>

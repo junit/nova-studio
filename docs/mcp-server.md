@@ -1,6 +1,8 @@
-# TC Studio Cloud MCP Server
+# Nova Studio Cloud MCP Server
 
-`core/mcp_server` 将 TC Studio 的腾讯云多业务接口能力（Catalog 文档、公共规范、请求签名预览、真实调用、云直播推拉流签名）封装为**完全脱离内置 AI 智能体（`smolagents`）**的标准 MCP Server，供 Claude Code、Cursor、Codex、Antigravity 或任意兼容 MCP 的本地智能体直接接入。
+`core/mcp_server` 将 Nova Studio 已接入的多协议服务能力（内置腾讯云 IM / 云直播，以及阿里云、OpenAPI、自定义 HTTP/RPC 服务；包括接口目录文档、公共规范、请求签名预览、真实调用与云直播推拉流签名）封装为**完全脱离内置智能助手（`smolagents`）**的标准 MCP Server，供 Claude Code、Cursor、Codex、Antigravity 或任意兼容 MCP 的本地客户端直接接入。
+
+> **兼容性说明**：底层 CLI 入口 `tc_mcp_server.py`、环境变量 `TC_STUDIO_MCP_*`、策略资源 URI `tc://policy` 以及挂载的 MCP `serverInfo.name` 均保持原名不变。
 
 ## 核心设计特点
 
@@ -20,18 +22,18 @@
    - **全量调用审计**：每次 `invoke_cloud_api` 都会向 `SqliteAuditStore` 写入只含元数据的审计记录（`mcp_server.cloud.invoke`，区分 `SUCCESS` / `DRY_RUN` / `BLOCKED` / `ERROR`，不记录请求体与密钥）。
 4. **双运行形态**：
    - **独立进程**：`stdio`（适合本地 IDE/CLI 启动子进程）或 `streamable-http`（适合独立网关服务）。
-   - **FastAPI 挂载**：随主服务挂载在 `/mcp`，受同一套 `AuthenticationMiddleware` 鉴权保护，并支持通过 Web 设置页「MCP Server 开放网关」实时修改与热同步策略。
+   - **FastAPI 挂载**：随主服务挂载在 `/mcp`，受同一套 `AuthenticationMiddleware` 鉴权保护，并支持通过 Web 设置页「系统配置 → MCP 网关」实时修改与热同步策略。
 
 ## 暴露的 MCP 能力
 
 - **Resource**：`tc://policy` —— 读取当前有效策略 JSON 与目录开放覆盖统计。
 - **Meta-Tools（8 个）**：
-  1. `list_cloud_services` —— 列出已注册云产品及当前策略开放统计
-  2. `list_cloud_environments` —— 列出可用云环境摘要（仅返回 ID/名称/标签与已配置服务标志，绝不返回密钥）
+  1. `list_cloud_services` —— 列出已注册服务（内置及已接入的多协议服务）及当前策略开放统计
+  2. `list_cloud_environments` —— 列出可用环境摘要（仅返回 ID/名称/标签与已配置服务标志，绝不返回密钥）
   3. `search_cloud_apis` —— 按关键词、服务或权限等级检索接口目录
   4. `get_cloud_api_doc` —— 查询接口请求参数、示例与策略判定详情（兼容 `service/Action` 前缀形式）
   5. `get_cloud_common_specs` —— 查询云产品公共请求头、公共结构（structs）、错误码（errors）与附录（mappings）
-  6. `preview_cloud_api` —— 组装签名参数并返回脱敏预览（不发真实网络请求，支持按白名单传 `env_id`）
+  6. `preview_cloud_api` —— 组装签名/鉴权参数并返回脱敏预览（不发真实网络请求，支持按白名单传 `env_id`）
   7. `invoke_cloud_api` —— 受策略控制的统一执行入口（支持 `dry_run`、`confirm_high_risk` 与按白名单传 `env_id`，自动记审计日志）
   8. `generate_live_stream_urls` —— 本地计算云直播 RTMP/WebRTC 推流与 FLV/HLS 播放鉴权 URL
 - **Direct Tools（可选）**：开启 `expose_direct_tools` 且白名单精确匹配 `1..20` 个接口时，动态注册 `tc_<api_id>`。

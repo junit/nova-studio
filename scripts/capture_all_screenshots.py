@@ -1,231 +1,404 @@
+"""Capture sanitized Nova Studio screenshots against an isolated temporary instance.
+
+Never reads or writes the user's real config.json or storage/tc_studio.sqlite3.
+Usage:
+    python3 scripts/capture_all_screenshots.py
+"""
+
+from __future__ import annotations
+
+import base64
+import json
 import os
 import shutil
+import socket
+import subprocess
+import sys
+import tempfile
 import time
-import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
 from playwright.sync_api import sync_playwright
-from PIL import Image
 
-OUT_DIR = "docs/images"
-os.makedirs(OUT_DIR, exist_ok=True)
-
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = REPO_ROOT / "docs" / "images"
 CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-BASE_URL = "http://127.0.0.1:8000"
+VENV_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
 
-CONFIG_PATH = "config.json"
-BAK_PATH = "config.json.bak"
-EXAMPLE_PATH = "config.example.json"
-
-MOCK_CONFIG_DATA = {
-    "status": "success",
-    "data": {
-        "active_env_id": "env_dev",
-        "environments": [
-            {
-                "id": "env_dev",
-                "name": "开发联调沙箱",
-                "tag": "DEV",
-                "remark": "开发联调与测试沙箱环境（支持 IM REST 与云直播 API 3.0 等多业务）",
-                "sdkappid": 1400000000,
-                "secret_key": "YOUR****************HERE",
-                "has_secret": True,
-                "admin_user": "administrator",
-                "domain": "console.tim.qq.com",
-                "tc_secret_id": "AKID****************************ABCD",
-                "tc_secret_key": "YOUR****************HERE",
-                "has_tc_secret": True,
-                "tc_region": "ap-guangzhou",
-                "tc_endpoint": "live.tencentcloudapi.com",
-                "live_push_domain": "push-live.example.com",
-                "live_play_domain": "play-live.example.com",
-                "live_push_key": "YOUR****************HERE",
-                "live_play_key": "YOUR****************HERE",
-                "delay_sec": 0.05
+DEMO_OPENAPI_SPEC = {
+    "openapi": "3.0.3",
+    "info": {
+        "title": "订单中心 API",
+        "version": "1.2.0",
+        "description": "用于演示 Nova Studio 多协议调试、文档中心与批量调用能力的示例 OpenAPI 服务。",
+    },
+    "servers": [{"url": "https://orders.example.com"}],
+    "paths": {
+        "/v1/orders": {
+            "get": {
+                "operationId": "listOrders",
+                "summary": "查询订单列表",
+                "tags": ["订单查询"],
+                "parameters": [
+                    {
+                        "name": "status",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "string", "enum": ["pending", "paid", "closed"], "default": "paid"},
+                        "description": "订单状态筛选",
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "integer", "default": 20},
+                        "description": "返回条数上限",
+                    },
+                ],
+                "responses": {"200": {"description": "订单列表响应"}},
             },
-            {
-                "id": "env_prod",
-                "name": "正式生产环境",
-                "tag": "PROD",
-                "remark": "腾讯云多业务主业务正式生产环境",
-                "sdkappid": 1400000001,
-                "secret_key": "YOUR****************HERE",
-                "has_secret": True,
-                "admin_user": "administrator",
-                "domain": "console.tim.qq.com",
-                "tc_secret_id": "AKID****************************EFGH",
-                "tc_secret_key": "YOUR****************HERE",
-                "has_tc_secret": True,
-                "tc_region": "ap-guangzhou",
-                "tc_endpoint": "live.tencentcloudapi.com",
-                "live_push_domain": "push.domain.com",
-                "live_play_domain": "play.domain.com",
-                "live_push_key": "YOUR****************HERE",
-                "live_play_key": "YOUR****************HERE",
-                "delay_sec": 0.05
+            "post": {
+                "operationId": "createOrder",
+                "summary": "创建订单",
+                "tags": ["订单管理"],
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["sku_id", "quantity"],
+                                "properties": {
+                                    "sku_id": {"type": "string", "example": "SKU-2026-001", "description": "商品 SKU"},
+                                    "quantity": {"type": "integer", "example": 2, "description": "购买数量"},
+                                    "remark": {"type": "string", "example": "加急发货", "description": "备注"},
+                                },
+                            }
+                        }
+                    },
+                },
+                "responses": {"201": {"description": "创建成功"}},
+            },
+        },
+        "/v1/orders/{order_id}": {
+            "delete": {
+                "operationId": "deleteOrder",
+                "summary": "删除订单",
+                "tags": ["订单管理"],
+                "parameters": [
+                    {
+                        "name": "order_id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                        "description": "订单 ID",
+                    }
+                ],
+                "responses": {"200": {"description": "删除成功"}},
             }
-        ],
-        "sdkappid": 1400000000,
-        "secret_key": "YOUR****************HERE",
-        "has_secret": True,
-        "admin_user": "administrator",
-        "domain": "console.tim.qq.com",
-        "tc_secret_id": "AKID****************************ABCD",
-        "tc_secret_key": "YOUR****************HERE",
-        "has_tc_secret": True,
-        "tc_region": "ap-guangzhou",
-        "tc_endpoint": "live.tencentcloudapi.com",
-        "live_push_domain": "push-live.example.com",
-        "live_play_domain": "play-live.example.com",
-        "live_push_key": "YOUR****************HERE",
-        "live_play_key": "YOUR****************HERE",
-        "delay_sec": 0.05
-    }
+        },
+    },
 }
 
-def optimize_image(filepath, target_size=(1440, 900)):
-    im = Image.open(filepath)
-    if im.size != target_size:
-        im = im.resize(target_size, Image.Resampling.LANCZOS)
-    im = im.convert("RGB")
-    im.save(filepath, "PNG", optimize=True)
-    print(f"Saved {filepath} ({im.size[0]}x{im.size[1]}, {os.path.getsize(filepath)//1024} KB)")
 
-def main():
-    has_backup = False
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def http_json(method: str, url: str, payload: dict | None = None, timeout: int = 15, headers: dict | None = None) -> dict:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
-        if os.path.exists(CONFIG_PATH):
-            shutil.copyfile(CONFIG_PATH, BAK_PATH)
-            has_backup = True
-        if os.path.exists(EXAMPLE_PATH):
-            shutil.copyfile(EXAMPLE_PATH, CONFIG_PATH)
-            time.sleep(1)
-            
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                executable_path=CHROME_PATH,
-                headless=True
-            )
-            
-            # 1. Desktop Context
-            desktop = browser.new_page(
-                viewport={"width": 1440, "height": 900},
-                device_scale_factor=2
-            )
-            
-            # 全链路网络拦截与脱敏：强制将环境列表响应替换为示例数据
-            def handle_environments_route(route):
-                route.fulfill(
-                    status=200,
-                    content_type="application/json",
-                    body=json.dumps(MOCK_CONFIG_DATA)
-                )
-            desktop.route("**/api/environments", handle_environments_route)
-            
-            desktop.goto(BASE_URL)
-            desktop.wait_for_timeout(2000)
-            
-            # --- 1.1 Workbench ---
-            print("Capturing workbench.png (Sanitized)...")
-            desktop.click('button:has-text("接口调试")')
-            desktop.wait_for_timeout(1500)
-            wb_path = os.path.join(OUT_DIR, "workbench.png")
-            desktop.screenshot(path=wb_path)
-            optimize_image(wb_path, (1440, 900))
-            
-            # --- 1.2 Docs Center ---
-            print("Capturing docs_center.png (Sanitized)...")
-            desktop.click('button:has-text("API 文档中心")')
-            desktop.wait_for_timeout(1500)
-            docs_path = os.path.join(OUT_DIR, "docs_center.png")
-            desktop.screenshot(path=docs_path)
-            optimize_image(docs_path, (1440, 900))
-            
-            # --- 1.3 Batch Runner ---
-            print("Capturing batch_runner.png (Sanitized)...")
-            desktop.click('button:has-text("批量调用")')
-            desktop.wait_for_timeout(1500)
-            batch_path = os.path.join(OUT_DIR, "batch_runner.png")
-            desktop.screenshot(path=batch_path)
-            optimize_image(batch_path, (1440, 900))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{method} {url} failed ({exc.code}): {detail}") from exc
 
-            # --- 1.3.1 Batch History ---
-            print("Capturing history.png (Sanitized)...")
-            hist_btn = desktop.query_selector('button:has-text("历史执行台账")')
-            if hist_btn:
-                hist_btn.click()
+
+def wait_for_health(base_url: str, timeout_sec: float = 30.0) -> None:
+    deadline = time.time() + timeout_sec
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/healthz", timeout=2) as resp:
+                if resp.status == 200:
+                    return
+        except Exception as exc:
+            last_err = exc
+            time.sleep(0.3)
+    raise RuntimeError(f"Temporary server did not become healthy within {timeout_sec}s: {last_err}")
+
+
+def wait_for_batch_done(base_url: str, task_id: str, timeout_sec: float = 15.0) -> None:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        data = http_json("GET", f"{base_url}/api/batch/{task_id}").get("data", {})
+        if data.get("status") in {"COMPLETED", "FAILED", "CANCELLED"}:
+            return
+        time.sleep(0.25)
+
+
+def seed_demo_data(base_url: str) -> None:
+    # 1. Seed sanitized IM environments
+    http_json(
+        "POST",
+        f"{base_url}/api/config/services/im/environments",
+        {
+            "env_id": "im_dev",
+            "name": "开发环境",
+            "tag": "DEV",
+            "remark": "本地开发联调（占位脱敏凭据）",
+            "endpoint": "console.tim.qq.com",
+            "auth_scheme": "tc_im_usersig",
+            "auth_config": {"sdkappid": "1400000001", "admin_user": "administrator"},
+            "auth_secrets": {"secret_key": "demo-placeholder-secret-key"},
+            "extra": {"delay_sec": 0.05},
+            "activate": True,
+        },
+    )
+    http_json(
+        "POST",
+        f"{base_url}/api/config/services/im/environments",
+        {
+            "env_id": "im_prod",
+            "name": "生产环境",
+            "tag": "PROD",
+            "remark": "线上正式环境（占位脱敏凭据）",
+            "endpoint": "console.tim.qq.com",
+            "auth_scheme": "tc_im_usersig",
+            "auth_config": {"sdkappid": "1400000002", "admin_user": "administrator"},
+            "auth_secrets": {"secret_key": "demo-placeholder-prod-key"},
+            "extra": {"delay_sec": 0.05},
+            "activate": False,
+        },
+    )
+
+    # 2. Seed a demo OpenAPI service with TEST & PROD environments
+    http_json(
+        "POST",
+        f"{base_url}/api/openapi/services",
+        {
+            "service_id": "order_api",
+            "name": "订单中心",
+            "short_name": "Orders",
+            "description": "多协议示例 OpenAPI 3.0 业务服务",
+            "base_url": "https://orders.example.com",
+            "spec_content": json.dumps(DEMO_OPENAPI_SPEC, ensure_ascii=False),
+            "auth_type": "bearer",
+            "auth_secrets": {"token": "demo-bearer-token-placeholder"},
+        },
+    )
+    http_json(
+        "POST",
+        f"{base_url}/api/config/services/order_api/environments",
+        {
+            "env_id": "test",
+            "name": "测试环境",
+            "tag": "TEST",
+            "remark": "集成测试环境",
+            "endpoint": "https://orders-test.example.com",
+            "auth_scheme": "bearer",
+            "auth_secrets": {"token": "demo-test-token-placeholder"},
+            "activate": False,
+        },
+    )
+
+    # 3. Seed 2 completed dry-run batch tasks so history.png shows realistic rows
+    r1 = http_json(
+        "POST",
+        f"{base_url}/api/batch/create",
+        {
+            "service_id": "order_api",
+            "api_id": "order_api_listOrders",
+            "environment_id": "default",
+            "items": [
+                {"status": "paid", "limit": 20},
+                {"status": "pending", "limit": 10},
+                {"status": "closed", "limit": 5},
+            ],
+            "dry_run": True,
+            "delay_sec": 0.05,
+            "concurrency": 2,
+        },
+        headers={"Idempotency-Key": "screenshot-demo-batch-1"},
+    )
+    if r1.get("task_id"):
+        wait_for_batch_done(base_url, r1["task_id"])
+
+    r2 = http_json(
+        "POST",
+        f"{base_url}/api/batch/create",
+        {
+            "service_id": "im",
+            "api_id": "c2c_send_msg",
+            "environment_id": "im_dev",
+            "items": [
+                {"From_Account": "bot_ops", "To_Account": "user_001", "MsgRandom": 1001, "MsgBody": [{"MsgType": "TIMTextElem", "MsgContent": {"Text": "巡检通知"}}]},
+                {"From_Account": "bot_ops", "To_Account": "user_002", "MsgRandom": 1002, "MsgBody": [{"MsgType": "TIMTextElem", "MsgContent": {"Text": "巡检通知"}}]},
+            ],
+            "dry_run": True,
+            "delay_sec": 0.05,
+        },
+        headers={"Idempotency-Key": "screenshot-demo-batch-2"},
+    )
+    if r2.get("task_id"):
+        wait_for_batch_done(base_url, r2["task_id"])
+
+
+def optimize_images(python_bin: str, specs: list[tuple[str, int, int]]) -> None:
+    code = (
+        "import json, os, sys\n"
+        "from PIL import Image\n"
+        "specs = json.loads(sys.argv[1])\n"
+        "for path, w, h in specs:\n"
+        "    im = Image.open(path)\n"
+        "    if im.size != (w, h):\n"
+        "        im = im.resize((w, h), Image.Resampling.LANCZOS)\n"
+        "    im = im.convert('RGB')\n"
+        "    im.save(path, 'PNG', optimize=True)\n"
+        "    print(f'Saved {os.path.basename(path)} ({w}x{h}, {os.path.getsize(path)//1024} KB)')\n"
+    )
+    subprocess.run([python_bin, "-c", code, json.dumps(specs)], check=True)
+
+
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    port = find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    python_bin = str(VENV_PYTHON if VENV_PYTHON.exists() else sys.executable)
+
+    with tempfile.TemporaryDirectory(prefix="nova-screenshots-") as tmp:
+        tmp_path = Path(tmp)
+        env = os.environ.copy()
+        env.update(
+            {
+                "TC_STUDIO_APP_ENV": "development",
+                "TC_STUDIO_AUTH_ENABLED": "false",
+                "TC_STUDIO_SQLITE_PATH": str(tmp_path / "tc_studio.sqlite3"),
+                "TC_STUDIO_DATA_DIR": str(tmp_path / "data"),
+                "TC_STUDIO_STORAGE_DIR": str(tmp_path / "storage"),
+                "TC_STUDIO_CONFIG_PATH": str(tmp_path / "config.json"),
+                "TC_STUDIO_CREDENTIAL_MASTER_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"),
+            }
+        )
+        # Copy pre-synced doc cache read-only if present so Docs Center renders rich content
+        real_docs = REPO_ROOT / "storage" / "docs"
+        if real_docs.exists():
+            dst_docs = tmp_path / "storage" / "docs"
+            dst_docs.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(real_docs, dst_docs, ignore=shutil.ignore_patterns("*.lock"))
+
+        proc = subprocess.Popen(
+            [
+                python_bin,
+                "-m",
+                "uvicorn",
+                "app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--log-level",
+                "warning",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+        )
+        try:
+            wait_for_health(base_url)
+            seed_demo_data(base_url)
+
+            launch_kwargs: dict = {"headless": True}
+            if Path(CHROME_PATH).exists():
+                launch_kwargs["executable_path"] = CHROME_PATH
+
+            captured: list[tuple[str, int, int]] = []
+            with sync_playwright() as p:
+                browser = p.chromium.launch(**launch_kwargs)
+
+                # --- Desktop (1440x900 @2x) ---
+                desktop = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
+                desktop.goto(base_url, wait_until="networkidle")
                 desktop.wait_for_timeout(1200)
-                hist_path = os.path.join(OUT_DIR, "history.png")
-                desktop.screenshot(path=hist_path)
-                optimize_image(hist_path, (1440, 900))
-                # 切回 runner
-                runner_btn = desktop.query_selector('button:has-text("批量任务执行")')
-                if runner_btn:
-                    runner_btn.click()
-                    desktop.wait_for_timeout(500)
-            
-            # --- 1.4 Environments (重点脱敏) ---
-            print("Capturing environments.png (Sanitized)...")
-            desktop.click('button:has-text("环境配置")')
-            desktop.wait_for_timeout(1500)
-            env_path = os.path.join(OUT_DIR, "environments.png")
-            desktop.screenshot(path=env_path)
-            optimize_image(env_path, (1440, 900))
-            
-            # --- 1.5 AI Agent Workbench ---
-            print("Capturing agent_workbench.png (Sanitized)...")
-            desktop.click('button:has-text("AI 智能体")')
-            desktop.wait_for_timeout(2000)
-            
-            desktop.evaluate('''() => {
-                const style = document.createElement('style');
-                style.id = 'hide-float-btn';
-                style.innerHTML = 'button[class*="animate-bounce"], button:has(svg.lucide-arrow-down) { display: none !important; }';
-                document.head.appendChild(style);
-                
-                const el = document.querySelector('div.overflow-y-auto.overflow-x-hidden');
-                if (el) {
-                    el.scrollTop = 20850;
-                }
-            }''')
-            desktop.wait_for_timeout(1000)
-            agent_path = os.path.join(OUT_DIR, "agent_workbench.png")
-            desktop.screenshot(path=agent_path)
-            optimize_image(agent_path, (1440, 900))
-            
-            # --- 1.6 Agent Topology Modal ---
-            print("Capturing agent_topology.png (Sanitized)...")
-            topo_btn = desktop.query_selector('button:has-text("协同拓扑")')
-            if topo_btn:
+
+                def snap(filename: str, w: int = 1440, h: int = 900, page=desktop) -> None:
+                    out = OUT_DIR / filename
+                    page.screenshot(path=str(out))
+                    captured.append((str(out), w, h))
+                    print(f"Captured {filename}")
+
+                # 1. workbench.png
+                desktop.click('header nav button:has-text("接口调试")')
+                desktop.wait_for_timeout(1200)
+                snap("workbench.png")
+
+                # 2. docs_center.png
+                desktop.click('header nav button:has-text("文档中心")')
+                desktop.wait_for_timeout(1500)
+                snap("docs_center.png")
+
+                # 3. batch_runner.png
+                desktop.click('header nav button:has-text("批量调用")')
+                desktop.wait_for_timeout(1200)
+                snap("batch_runner.png")
+
+                # 4. history.png
+                desktop.click('button:has-text("执行历史")')
+                desktop.wait_for_timeout(1200)
+                snap("history.png")
+
+                # 5. environments.png (System Settings -> 服务配置)
+                desktop.click('header nav button:has-text("系统配置")')
+                desktop.wait_for_timeout(1500)
+                snap("environments.png")
+
+                # 6. agent_workbench.png
+                desktop.click('header nav button:has-text("智能助手")')
+                desktop.wait_for_timeout(1800)
+                snap("agent_workbench.png")
+
+                # 7. agent_topology.png
+                more_btn = desktop.locator('button[aria-label="更多操作"]').first
+                more_btn.wait_for(state="visible", timeout=5000)
+                more_btn.click()
+                desktop.wait_for_timeout(300)
+                topo_btn = desktop.locator('button:has-text("协同拓扑")').first
+                topo_btn.wait_for(state="visible", timeout=5000)
                 topo_btn.click()
                 desktop.wait_for_timeout(1200)
-                topo_path = os.path.join(OUT_DIR, "agent_topology.png")
-                desktop.screenshot(path=topo_path)
-                optimize_image(topo_path, (1440, 900))
+                snap("agent_topology.png")
                 desktop.keyboard.press("Escape")
-                desktop.wait_for_timeout(500)
-            
-            desktop.close()
-            
-            # --- 2. Mobile View ---
-            print("Capturing mobile.png (Sanitized)...")
-            mobile = browser.new_page(
-                viewport={"width": 390, "height": 844},
-                device_scale_factor=2
-            )
-            mobile.route("**/api/environments", handle_environments_route)
-            mobile.goto(BASE_URL)
-            mobile.wait_for_timeout(2000)
-            mobile_path = os.path.join(OUT_DIR, "mobile.png")
-            mobile.screenshot(path=mobile_path)
-            optimize_image(mobile_path, (390, 844))
-            mobile.close()
-            
-            browser.close()
-            print("All sanitized screenshots captured successfully!")
-    finally:
-        if has_backup and os.path.exists(BAK_PATH):
-            shutil.copyfile(BAK_PATH, CONFIG_PATH)
-            os.remove(BAK_PATH)
-            print("Restored real config.json successfully.")
+                desktop.wait_for_timeout(300)
+                desktop.close()
+
+                # 8. mobile.png (390x844 @2x)
+                mobile = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
+                mobile.goto(base_url, wait_until="networkidle")
+                mobile.wait_for_timeout(1200)
+                snap("mobile.png", 390, 844, page=mobile)
+                mobile.close()
+
+                browser.close()
+
+            optimize_images(python_bin, captured)
+            print("All 8 Nova Studio screenshots updated successfully.")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     main()

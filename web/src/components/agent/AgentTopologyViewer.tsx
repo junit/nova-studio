@@ -348,7 +348,7 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
               </Badge>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              全息展现 TC Studio 智能体团队的拓扑协同架构与任务调度流向
+              全息展现 Nova Studio 智能助手团队的拓扑协同架构与任务调度流向
             </p>
           </div>
         </div>

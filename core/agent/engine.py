@@ -278,7 +278,7 @@ class AgentEngine:
 
         if not api_key:
             raise ValueError(
-                f"大模型 API Key 尚未配置。请在 TC Studio 的 AI 智能体设置中配置 [{llm_cfg.provider}] 的 API Key 或接入 Ollama 本地模型。"
+                f"大模型 API Key 尚未配置。请在 Nova Studio 的「系统配置 → 模型配置」中配置 [{llm_cfg.provider}] 的 API Key 或接入 Ollama 本地模型。"
             )
 
         from core.agent.model_url_guard import create_guarded_httpx_client

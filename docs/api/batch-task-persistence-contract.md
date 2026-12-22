@@ -1,7 +1,8 @@
-# 批处理持久化 API 契约
+# 批量调用与文档同步持久化 API 契约
 
-本文档描述单机 SQLite 阶段批处理接口的可观察行为。它和
+本文档描述批处理与文档同步接口的可观察行为与多协议扩展字段。它和
 [ADR-0001：持久化分层与任务后端演进](../adr/0001-persistence-and-task-backend.md)
+及 [ADR-0005：面向多云与多协议并存的平台统一架构重构](../adr/0005-multi-protocol-platform-architecture.md)
 一起维护；实现切换到 PostgreSQL + Redis 后，接口语义应保持不变。
 
 ## 任务状态
@@ -29,6 +30,20 @@
 `RUNNING` 的任务则先设置持久化取消标志，等待当前 HTTP 请求结束后进入
 `CANCELLED`。
 
+批量文档同步按服务隔离任务作用域（`docs_batch:{service}`），终止状态 `result` 中会保留
+结构化失败诊断信息（`failed_api_ids`、错误分类与失败原因详情），并支持通过
+`POST /api/docs/sync/retry-failed` 对失败项发起定向重试。
+
+## 多协议模板与预检
+
+```http
+GET  /api/batch/template/{service_id}/{api_id}
+POST /api/batch/preflight
+```
+
+- `GET /api/batch/template/{service_id}/{api_id}`：按目标接口的 `OperationSpec` 返回字段清单、默认值与可导入的 CSV 模板。
+- `POST /api/batch/preflight`：对前 `200` 行数据执行字段映射校验（支持 `service_id`、`environment_id`、`base_request_options`、`field_mapping`），并返回脱敏后的首行编译预览 `first_preview`。
+
 ## 创建任务
 
 ```http
@@ -37,7 +52,14 @@ Idempotency-Key: batch-20261106-001
 Content-Type: application/json
 ```
 
-请求体包含 `api_id`、`items`、`delay_sec`、`dry_run` 以及高危接口确认字段。
+请求体核心字段：
+
+- 必填：`api_id`、`items`（行数组，受 `MAX_SPREADSHEET_ROWS` 与 `32 MiB` 上限保护）。
+- 多协议与执行控制（可选）：`service_id`、`environment_id`、`base_request_options`、`field_mapping`、`concurrency`（`1..5`，默认 `1`）、`extract_fields`（最多 `10` 项，用于从响应中提取结果列）、`delay_sec`、`dry_run`。
+- 高危确认：`confirm_high_risk`、`approved_high_risk_paths`。
+
+服务端在创建任务时会冻结当前租户作用域与 `environment_id` 对应的 `ExecutionContext` 快照，保证后台线程跨请求执行时不会丢失租户隔离或切换环境。
+
 服务端会把规范化后的请求计算为 fingerprint，并按以下范围保存幂等键：
 
 ```text

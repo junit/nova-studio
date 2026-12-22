@@ -418,7 +418,7 @@ async def lifespan(_app: FastAPI):
                     tasks.cancel_scope.cancel()
 
 
-app = FastAPI(title="TC Studio (Nova) - Tencent Cloud Multi-Service Architecture Studio", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Nova Studio - Multi-Protocol API Workbench & AI Assistant Platform", version="2.0.0", lifespan=lifespan)
 app.add_middleware(AuthenticationMiddleware)
 
 app.add_middleware(
@@ -893,17 +893,9 @@ def _execute_single_api_invoke(
             metadata={"dry_run": True, "protocol_id": proto_id, "env_id": req_env_id},
         )
         dry_run_msg = (
-            (
-                "【预览模式】未向腾讯云发起真实网络请求。请求入参校验通过，报文结构与签名凭据已成功生成。"
-                if not credentials_redacted
-                else "【预览模式】未向腾讯云发起真实网络请求。入参校验通过；签名凭证已脱敏，完整签名预览需管理员权限。"
-            )
-            if proto_id in {"tc_im_v4", "tc_api3"}
-            else (
-                "【预览模式】未向目标服务端发起真实网络请求。请求入参校验通过，报文结构与鉴权配置已成功生成。"
-                if not credentials_redacted
-                else "【预览模式】未向目标服务端发起真实网络请求。入参校验通过；鉴权凭证已脱敏，完整凭证预览需管理员权限。"
-            )
+            "【预览模式】未向目标服务端发起真实网络请求。请求入参校验通过，报文结构与鉴权配置已成功生成。"
+            if not credentials_redacted
+            else "【预览模式】未向目标服务端发起真实网络请求。入参校验通过；鉴权凭证已脱敏，完整凭证预览需管理员权限。"
         )
         return {
             "status": "success",
@@ -2619,7 +2611,7 @@ if __name__ == "__main__":
     port = int(get_env("PORT", default="8000") or "8000")
 
     print("\n" + "=" * 60)
-    print("🚀 TC Studio (Nova) - 腾讯云多业务云架构控制台启动中...")
+    print("🚀 Nova Studio - 多协议接口调试与智能助手平台启动中...")
     print(f"👉 请在浏览器打开: http://{host}:{port}")
     print("=" * 60 + "\n")
     uvicorn.run("app:app", host=host, port=port, reload=True)
