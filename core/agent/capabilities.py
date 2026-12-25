@@ -803,7 +803,14 @@ def _skill_tools(c):
 
 
 def _delegation_tools(c):
-    from .tools import CallAgentTool, DelegateBatchTool, FollowupDelegationTool, ListAgentsTool
+    from .tools import (
+        CallAgentTool,
+        CheckSubagentTool,
+        DelegateBatchTool,
+        FollowupDelegationTool,
+        ListAgentsTool,
+        SpawnSubagentTool,
+    )
     return [
         ListAgentsTool(c.manager),
         CallAgentTool(c.bot_id, c.manager, c.engine, c.call_chain,
@@ -812,6 +819,9 @@ def _delegation_tools(c):
                           c.approval_requester, c.orchestration_recorder),
         FollowupDelegationTool(c.bot_id, c.manager, c.engine, c.call_chain,
                                c.approval_requester, c.orchestration_recorder),
+        SpawnSubagentTool(c.bot_id, c.manager, c.engine, c.call_chain,
+                          c.approval_requester, c.orchestration_recorder),
+        CheckSubagentTool(c.bot_id, c.manager),
     ]
 
 
@@ -1050,8 +1060,8 @@ def _builtin_catalog():
                              contexts=("agent", "delegate"), requires=("skill_packages",)),
         CapabilityDefinition("mcp", "MCP 连接", "使用已配置的外部 MCP 工具、资源和提示；凭据只由宿主进程持有。",
                              ("list_mcp_connections", "use_mcp_connection"), contexts=("agent", "delegate"), tools=_mcp_tools),
-        CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务（支持隔离并发扇出与追问续聊）；子任务继承能力策略。",
-                             ("list_agents", "call_agent", "delegate_batch", "followup_delegation"), tools=_delegation_tools),
+        CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务（支持隔离并发扇出、追问续聊、后台异步与免注册临时子角色）；子任务继承能力策略。",
+                             ("list_agents", "call_agent", "delegate_batch", "followup_delegation", "spawn_subagent", "check_subagent"), tools=_delegation_tools),
         CapabilityDefinition("files", "文件读写与发布", "受限工作区、行号读取、全文检索、看图解析、表格 SQL 分析与用户级产物发布。", ("read_file", "list_files", "query_table", "grep_files", "read_file_lines", "inspect_image"),
                              ("open", "save_file", "publish_file", "OUTPUT_DIR", "WORKSPACE_DIR"), all_contexts,
                              tools=_read_tools, scope=_file_scope),

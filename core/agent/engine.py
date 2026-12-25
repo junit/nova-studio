@@ -1021,6 +1021,8 @@ class AgentEngine:
         prior_messages: list[dict[str, Any]] | None = None,
         output_schema: dict[str, Any] | None = None,
         prefix_gate: Any | None = None,
+        token_budget: int = 0,
+        ephemeral_spec: dict[str, Any] | None = None,
         return_meta: bool = False,
     ) -> Any:
         with ExitStack() as resources:
@@ -1038,6 +1040,8 @@ class AgentEngine:
                 prior_messages=prior_messages,
                 output_schema=output_schema,
                 prefix_gate=prefix_gate,
+                token_budget=token_budget,
+                ephemeral_spec=ephemeral_spec,
                 return_meta=return_meta,
             )
 
@@ -1113,6 +1117,8 @@ class AgentEngine:
         prior_messages: list[dict[str, Any]] | None = None,
         output_schema: dict[str, Any] | None = None,
         prefix_gate: Any | None = None,
+        token_budget: int = 0,
+        ephemeral_spec: dict[str, Any] | None = None,
         return_meta: bool = False,
     ) -> Any:
         """为协同调度执行子任务 (委托给 delegation_runner.execute_subtask)。"""
@@ -1133,6 +1139,8 @@ class AgentEngine:
             prior_messages=prior_messages,
             output_schema=output_schema,
             prefix_gate=prefix_gate,
+            token_budget=token_budget,
+            ephemeral_spec=ephemeral_spec,
             return_meta=return_meta,
         )
 

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import nullcontext, suppress
 from typing import Any
 
 from ..runtime_context import (
+    is_read_only_mode,
+    read_only_mode_scope,
     runtime_agent_invocation,
     runtime_auth_scope,
     runtime_capability_cancelled,
@@ -149,6 +152,56 @@ def followup_delegation(
     )
 
 
+def _narrow_ephemeral_service_scope(caller_scope: str, requested_scope: str | None) -> str:
+    """Ensure an ephemeral subagent can never escalate service scope beyond its caller."""
+    caller = str(caller_scope or "none").strip().lower() or "none"
+    req = str(requested_scope or "").strip().lower()
+    if caller == "none":
+        return "none"
+    if not req:
+        return caller
+    if req == "none":
+        return "none"
+    if caller == "all":
+        return req
+    return caller if req == caller else "none"
+
+
+def _build_ephemeral_bot(caller_bot: Any, spec: Mapping[str, Any]) -> tuple[Any, bool, int]:
+    """Construct an in-memory ephemeral BotConfig strictly bounded by caller permissions."""
+    from .models import BotConfig
+
+    role_name = str(spec.get("role_name") or spec.get("name") or "临时子助手").strip()[:80] or "临时子助手"
+    instructions = str(spec.get("instructions") or spec.get("system_prompt") or "").strip()[:8000]
+    read_only = bool(spec.get("read_only", True))
+    raw_max_steps = spec.get("max_steps")
+    try:
+        parsed_steps = int(raw_max_steps) if raw_max_steps is not None else DEFAULT_SUBTASK_MAX_STEPS
+    except (TypeError, ValueError):
+        parsed_steps = DEFAULT_SUBTASK_MAX_STEPS
+    max_steps = max(1, min(DEFAULT_SUBTASK_MAX_STEPS, parsed_steps))
+    scope = _narrow_ephemeral_service_scope(
+        getattr(caller_bot, "service_scope", "none"),
+        spec.get("service_scope"),
+    )
+    bot_cfg = BotConfig(
+        id=f"ephemeral_{uuid.uuid4().hex[:10]}",
+        name=role_name,
+        description=f"临时派生子角色：{role_name}",
+        base_prompt=instructions or f"你是临时派生的专业子助手「{role_name}」，请专注、严谨地完成当前委派任务。",
+        owner_id=str(getattr(caller_bot, "owner_id", "local") or "local"),
+        issuer=str(getattr(caller_bot, "issuer", "") or ""),
+        tenant_id=str(getattr(caller_bot, "tenant_id", "") or ""),
+        visibility=str(getattr(caller_bot, "visibility", "private") or "private"),
+        service_scope=scope,
+        llm_provider=getattr(caller_bot, "llm_provider", None),
+        llm_model=getattr(caller_bot, "llm_model", None),
+        can_create_bots=False,
+        readonly_definition=True,
+    )
+    return bot_cfg, read_only, max_steps
+
+
 def execute_subtask(
     engine: Any,
     caller_bot_id: str,
@@ -166,6 +219,7 @@ def execute_subtask(
     output_schema: dict[str, Any] | None = None,
     prefix_gate: Any | None = None,
     token_budget: int = 0,
+    ephemeral_spec: Mapping[str, Any] | None = None,
     return_meta: bool = False,
 ) -> Any:
     """为协同调度执行子任务 (同步返回目标智能体的最终输出或结构化元信息)。"""
@@ -209,17 +263,7 @@ def execute_subtask(
         sanitized_task = sanitized_task[:16000] + "\n…[已截断超长委派文本]"
     task = sanitized_task or "请协助处理当前协同子任务。"
 
-    target_bot = engine.manager.get_bot(target_bot_id)
-    if not target_bot:
-        raise ValueError(f"目标智能体 '{target_bot_id}' 不存在")
-
     caller_bot = engine.manager.get_bot(caller_bot_id)
-    if not engine.manager.bot_scope_matches(
-        target_bot,
-        issuer=active_scope.issuer,
-        tenant_id=active_scope.tenant_id,
-    ):
-        raise PermissionError("目标智能体不属于当前认证范围")
     if (
         not caller_bot
         or not engine.manager.bot_scope_matches(
@@ -234,12 +278,35 @@ def execute_subtask(
         )
     ):
         raise PermissionError("当前智能体不属于当前认证范围或无权发起协同")
-    if not (
-        runtime_is_admin.get()
-        or target_bot.visibility == "public"
-        or target_bot.owner_id == current_user_id
-    ):
-        raise PermissionError("无权委派到目标智能体")
+
+    is_ephemeral = ephemeral_spec is not None
+    ephemeral_read_only = False
+    ephemeral_max_steps = DEFAULT_SUBTASK_MAX_STEPS
+    if is_ephemeral:
+        target_bot, ephemeral_read_only, ephemeral_max_steps = _build_ephemeral_bot(
+            caller_bot, ephemeral_spec  # type: ignore[arg-type]
+        )
+        target_bot_id = target_bot.id
+        capability_bot_id = caller_bot_id
+        if resources is not None and (ephemeral_read_only or is_read_only_mode()):
+            resources.enter_context(read_only_mode_scope(True))
+    else:
+        target_bot = engine.manager.get_bot(target_bot_id)
+        if not target_bot:
+            raise ValueError(f"目标智能体 '{target_bot_id}' 不存在")
+        if not engine.manager.bot_scope_matches(
+            target_bot,
+            issuer=active_scope.issuer,
+            tenant_id=active_scope.tenant_id,
+        ):
+            raise PermissionError("目标智能体不属于当前认证范围")
+        if not (
+            runtime_is_admin.get()
+            or target_bot.visibility == "public"
+            or target_bot.owner_id == current_user_id
+        ):
+            raise PermissionError("无权委派到目标智能体")
+        capability_bot_id = target_bot_id
     caller_name = caller_bot.name if caller_bot else caller_bot_id
 
     admission = (
@@ -271,7 +338,7 @@ def execute_subtask(
         else None
     )
     commit_guard = _engine_mod._active_commit_guard_var.get() or (lambda: nullcontext(True))
-    use_isolated = bool(isolated_session or delegation_session_id)
+    use_isolated = bool(isolated_session or delegation_session_id or is_ephemeral)
     session_id = str(
         delegation_session_id
         or (admission.delegation_id if admission is not None else f"ds_{uuid.uuid4().hex[:12]}")
@@ -459,7 +526,7 @@ def execute_subtask(
 
         capabilities = CapabilitySession(
             CapabilityContext(
-                target_bot_id,
+                capability_bot_id,
                 engine.manager,
                 engine.tim_client,
                 cloud_client=engine.cloud_client,
@@ -489,13 +556,15 @@ def execute_subtask(
             f"请充分发挥你的专业定位与专属工具，高效完成该需求并给出结构化结论与关键数据。"
         )
 
+        allocated_steps = admission.allocated_steps if admission is not None else DEFAULT_SUBTASK_MAX_STEPS
+        effective_max_steps = min(allocated_steps, ephemeral_max_steps) if is_ephemeral else allocated_steps
         agent_ctor_kwargs: dict[str, Any] = {
             "tools": tools,
             "model": model,
             "instructions": system_prompt,
             "additional_authorized_imports": AUTHORIZED_IMPORTS if use_sandbox else [],
             "max_print_outputs_length": DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
-            "max_steps": admission.allocated_steps if admission is not None else DEFAULT_SUBTASK_MAX_STEPS,
+            "max_steps": effective_max_steps,
             "executor": executor,
             "spill_dir": getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
         }
@@ -636,6 +705,7 @@ def execute_subtask(
                     "total_tokens": usage_in + usage_out,
                 },
                 "artifacts": artifacts,
+                **({"ephemeral": True, "role_name": target_bot.name} if is_ephemeral else {}),
                 **({"schema_errors": list(schema_errors)} if schema_errors else {}),
             }
         return result_text
@@ -673,6 +743,7 @@ def execute_subtask(
 
 
 __all__ = [
+    "_narrow_ephemeral_service_scope",
     "execute_subtask",
     "execute_subtask_batch",
     "followup_delegation",

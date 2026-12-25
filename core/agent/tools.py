@@ -919,6 +919,252 @@ class DelegateBatchTool(Tool):
         return json.dumps({"ok": True, "results": [*results, *errors]}, ensure_ascii=False, indent=2)
 
 
+class SpawnSubagentTool(Tool):
+    name = "spawn_subagent"
+    concurrent_safe = True
+    description = (
+        "派发一个隔离的子智能体任务：既可指定已注册智能体（agent_name），"
+        "也可免注册按角色与指令临时派生子助手（role_name + instructions，默认只读且权限绝不超过主助手）。"
+        "支持 background=true 后台异步运行并在完成后通知父会话，之后可用 check_subagent 查询/等待/取消。"
+    )
+    inputs = {
+        "task": {"type": "string", "description": "要派发给子智能体的具体任务描述。"},
+        "agent_name": {"type": "string", "description": "可选：已注册的目标智能体名称或 ID。", "nullable": True},
+        "role_name": {"type": "string", "description": "可选：免注册临时子角色名称。", "nullable": True},
+        "instructions": {"type": "string", "description": "可选：临时子角色的系统提示词/行为约束。", "nullable": True},
+        "background": {"type": "boolean", "description": "是否后台异步执行（默认 false）。", "nullable": True},
+        "read_only": {"type": "boolean", "description": "临时子角色是否强制只读（默认 true）。", "nullable": True},
+        "service_scope": {"type": "string", "description": "可选：收窄临时子角色的服务作用域（不可越权放大）。", "nullable": True},
+        "max_steps": {"type": "integer", "description": "可选：临时子角色最大执行步数。", "nullable": True},
+        "token_budget": {"type": "integer", "description": "可选：子任务 token 预算上限。", "nullable": True},
+        "output_schema": {"type": "object", "description": "可选：结构化 JSON 输出校验 Schema。", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(
+        self,
+        bot_id: str,
+        bot_manager: BotManager,
+        engine: Any | None = None,
+        call_chain: list[str] | None = None,
+        approval_requester: Any | None = None,
+        orchestration_recorder: Any | None = None,
+    ):
+        super().__init__()
+        _register_tool_deps(
+            self,
+            bot_id=bot_id,
+            bot_manager=bot_manager,
+            engine=engine,
+            call_chain=tuple(call_chain or (bot_id,)),
+            approval_requester=approval_requester,
+            orchestration_recorder=orchestration_recorder,
+        )
+
+    def forward(
+        self,
+        task: str,
+        agent_name: str | None = None,
+        role_name: str | None = None,
+        instructions: str | None = None,
+        background: bool | None = False,
+        read_only: bool | None = True,
+        service_scope: str | None = None,
+        max_steps: int | None = None,
+        token_budget: int | None = None,
+        output_schema: dict[str, Any] | None = None,
+    ) -> str:
+        from ..runtime_context import (
+            runtime_agent_invocation,
+            runtime_auth_scope,
+            runtime_user_id,
+        )
+
+        bot_id = _get_tool_dep(self, "bot_id")
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        engine = _get_tool_dep(self, "engine")
+        call_chain = list(_get_tool_dep(self, "call_chain", ()))
+        approval_requester = _get_tool_dep(self, "approval_requester")
+        orchestration_recorder = _get_tool_dep(self, "orchestration_recorder")
+        snapshot = _get_tool_dep(self, "capability_snapshot")
+
+        if not engine or not hasattr(engine, "execute_subtask"):
+            return json.dumps({"ok": False, "error": "系统执行引擎不支持子智能体派生。"}, ensure_ascii=False)
+
+        clean_agent = str(agent_name or "").strip()
+        clean_role = str(role_name or "").strip()
+        clean_instr = str(instructions or "").strip()
+        ephemeral_spec: dict[str, Any] | None = None
+        target_bot_id = ""
+        if clean_agent:
+            target_bot, _ = _resolve_delegate_target_bot(bot_manager, bot_id, clean_agent)
+            if not target_bot:
+                return json.dumps({"ok": False, "error": f"未找到智能体「{clean_agent}」。"}, ensure_ascii=False)
+            if target_bot.id == bot_id:
+                return json.dumps({"ok": False, "error": "不支持委派给自己。"}, ensure_ascii=False)
+            target_bot_id = target_bot.id
+        elif clean_role or clean_instr:
+            ephemeral_spec = {
+                "role_name": clean_role or "临时子助手",
+                "instructions": clean_instr,
+                "read_only": True if read_only is None else bool(read_only),
+                **({"service_scope": str(service_scope).strip()} if service_scope else {}),
+                **({"max_steps": int(max_steps)} if max_steps is not None else {}),
+            }
+        else:
+            return json.dumps(
+                {"ok": False, "error": "请提供 agent_name（已注册助手）或 role_name/instructions（临时子角色）。"},
+                ensure_ascii=False,
+            )
+
+        schema = output_schema if isinstance(output_schema, dict) else None
+        budget = max(0, int(token_budget or 0))
+        if bool(background):
+            from .collab import background_subagent_manager
+
+            db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+            if not db_path:
+                return json.dumps({"ok": False, "error": "当前环境未启用持久化存储，无法启动后台子任务。"}, ensure_ascii=False)
+            scope = runtime_auth_scope.get()
+            user_id = runtime_user_id.get()
+            inv = runtime_agent_invocation.get()
+            parent_run_id = inv[0] if inv else ""
+            job = background_subagent_manager.spawn(
+                db_path=db_path,
+                engine=engine,
+                caller_bot_id=bot_id,
+                target_bot_id=target_bot_id,
+                ephemeral_spec=ephemeral_spec,
+                task=str(task or "").strip(),
+                call_chain=call_chain,
+                capability_snapshot=snapshot,
+                output_schema=schema,
+                token_budget=budget,
+                notify_on_complete=True,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+                parent_run_id=parent_run_id,
+            )
+            return json.dumps({"ok": True, "mode": "background", "job": job}, ensure_ascii=False, indent=2)
+
+        try:
+            meta = engine.execute_subtask(
+                caller_bot_id=bot_id,
+                target_bot_id=target_bot_id or "ephemeral",
+                task=str(task or "").strip(),
+                call_chain=call_chain,
+                approval_requester=approval_requester,
+                orchestration_recorder=orchestration_recorder,
+                capability_snapshot=snapshot,
+                isolated_session=True,
+                output_schema=schema,
+                token_budget=budget,
+                ephemeral_spec=ephemeral_spec,
+                return_meta=True,
+            )
+            if isinstance(meta, dict):
+                return json.dumps({"ok": True, "mode": "sync", **meta}, ensure_ascii=False, indent=2)
+            return json.dumps({"ok": True, "mode": "sync", "result": str(meta)}, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+class CheckSubagentTool(Tool):
+    name = "check_subagent"
+    concurrent_safe = True
+    description = "查询、列举、等待或取消由 spawn_subagent(background=true) 启动的后台子智能体任务。"
+    inputs = {
+        "action": {
+            "type": "string",
+            "description": "操作类型：status（查单个）| list（列举全部）| wait（短暂等待完成）| cancel（取消）。",
+            "nullable": True,
+        },
+        "job_id": {"type": "string", "description": "后台子任务 job_id（action 非 list 时必填）。", "nullable": True},
+        "timeout_seconds": {"type": "integer", "description": "wait 超时秒数（1~60，默认 20）。", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(
+        self,
+        action: str | None = "status",
+        job_id: str | None = None,
+        timeout_seconds: int | None = 20,
+    ) -> str:
+        from ..runtime_context import runtime_auth_scope, runtime_user_id
+        from .collab import background_subagent_manager
+
+        bot_id = _get_tool_dep(self, "bot_id")
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+        if not db_path:
+            return json.dumps({"ok": False, "error": "当前环境未启用持久化存储。"}, ensure_ascii=False)
+
+        scope = runtime_auth_scope.get()
+        user_id = runtime_user_id.get()
+        act = str(action or "status").strip().lower()
+        jid = str(job_id or "").strip()
+
+        if act == "list":
+            jobs = background_subagent_manager.list_jobs(
+                db_path,
+                parent_bot_id=bot_id,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+            return json.dumps({"ok": True, "jobs": jobs}, ensure_ascii=False, indent=2)
+
+        if not jid:
+            return json.dumps({"ok": False, "error": f"action={act} 需要提供 job_id。"}, ensure_ascii=False)
+
+        if act == "cancel":
+            existing = background_subagent_manager.get_job(
+                db_path,
+                jid,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+            if existing is None or existing.get("parent_bot_id") != bot_id:
+                return json.dumps({"ok": False, "error": f"未找到后台子任务: {jid}"}, ensure_ascii=False)
+            ok = background_subagent_manager.cancel_job(
+                db_path,
+                jid,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+            return json.dumps({"ok": ok, "job_id": jid, "cancelled": ok}, ensure_ascii=False)
+
+        if act == "wait":
+            secs = max(1, min(60, int(timeout_seconds or 20)))
+            job = background_subagent_manager.wait_for_job(
+                db_path,
+                jid,
+                timeout_seconds=secs,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+        else:
+            job = background_subagent_manager.get_job(
+                db_path,
+                jid,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+
+        if job is None or job.get("parent_bot_id") != bot_id:
+            return json.dumps({"ok": False, "error": f"未找到后台子任务: {jid}"}, ensure_ascii=False)
+        return json.dumps({"ok": True, "job": job}, ensure_ascii=False, indent=2)
+
+
 class FollowupDelegationTool(Tool):
     name = "followup_delegation"
     concurrent_safe = False

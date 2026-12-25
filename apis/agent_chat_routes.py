@@ -676,6 +676,97 @@ def revert_bot_snapshot(
 
 
 @router.get(
+    "/bots/{bot_id}/subagents",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_subagents(
+    bot_id: str,
+    status: str | None = Query(default=None, max_length=32),
+    limit: int = Query(default=30, ge=1, le=100),
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前智能体派生的后台异步子智能体任务。"""
+    from core.agent.collab import background_subagent_manager
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        return {"success": True, "jobs": []}
+    jobs = background_subagent_manager.list_jobs(
+        db_path,
+        parent_bot_id=bot_id,
+        status=status,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+        limit=limit,
+    )
+    return {"success": True, "jobs": jobs}
+
+
+@router.get(
+    "/bots/{bot_id}/subagents/{job_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_subagent(
+    bot_id: str,
+    job_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """查询单个后台异步子智能体任务详情与结果。"""
+    from core.agent.collab import background_subagent_manager
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    job = background_subagent_manager.get_job(
+        db_path,
+        job_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if job is None or job.get("parent_bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    return {"success": True, "job": job}
+
+
+@router.post(
+    "/bots/{bot_id}/subagents/{job_id}/cancel",
+    dependencies=[Depends(require_bot_access)],
+)
+def cancel_bot_subagent(
+    bot_id: str,
+    job_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """取消仍在排队或执行中的后台异步子智能体任务。"""
+    from core.agent.collab import background_subagent_manager
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    job = background_subagent_manager.get_job(
+        db_path,
+        job_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if job is None or job.get("parent_bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    ok = background_subagent_manager.cancel_job(
+        db_path,
+        job_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not ok:
+        raise HTTPException(status_code=409, detail="该后台子任务已结束，无法取消")
+    return {"success": True, "job_id": job_id, "cancelled": True}
+
+
+@router.get(
     "/bots/{bot_id}/branches",
     dependencies=[Depends(require_bot_access)],
 )
@@ -1306,16 +1397,19 @@ __all__ = [
     "_resolve_chat_command",
     "_stream_run_sse",
     "available_chat_commands",
+    "cancel_bot_subagent",
     "chat_with_bot_stream",
     "create_bot_snapshot",
     "delete_bot_branch",
     "diff_bot_snapshot",
     "fork_bot_branch",
     "get_bot_active_run",
+    "get_bot_subagent",
     "get_latest_bot_checkpoint",
     "list_all_active_runs",
     "list_bot_branches",
     "list_bot_snapshots",
+    "list_bot_subagents",
     "regenerate_bot_stream",
     "resolve_bot_approval",
     "resolve_bot_question",
