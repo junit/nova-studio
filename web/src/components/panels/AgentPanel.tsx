@@ -1011,6 +1011,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     return latestStreaming?.queuedSteers || []
   }, [messages])
 
+  const activeQueuedFollowUps = useMemo(() => {
+    const latestStreaming = [...messages].reverse().find((msg) => msg.isStreaming)
+    return latestStreaming?.queuedFollowUps || []
+  }, [messages])
+
   const activeSessionModel = activeBotId ? sessionModelOverrides[activeBotId] : undefined
   const activeSessionReasoning = activeBotId ? (sessionReasoningOverrides[activeBotId] || '') : ''
   const matchedSessionModel = activeSessionModel?.model_id
@@ -1695,28 +1700,40 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     showToast,
   })
 
-  const handleSteerRun = useCallback(async (text: string): Promise<boolean> => {
+  const handleSteerRun = useCallback(async (text: string, mode: 'steer' | 'follow_up' = 'steer'): Promise<boolean> => {
     const trimmed = text.trim()
     if (!trimmed || !activeBotId || isStopping) return false
     const botId = activeBotId
     const epoch = botRequestEpochRef.current
+    const isFollowUp = mode === 'follow_up'
     try {
       const res = await fetch(`/api/agent/bots/${botId}/steer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({ message: trimmed, mode }),
       })
       const payload = await res.json().catch(() => ({}))
       if (!isCurrentBotRequest(botId, epoch)) return false
       if (!res.ok || payload?.success === false) {
-        showToast({ type: 'error', message: payload?.detail || '补充指令注入失败，当前任务可能已结束' })
+        showToast({
+          type: 'error',
+          message: payload?.detail || (isFollowUp ? '排队后续指令失败，当前任务可能已结束' : '补充指令注入失败，当前任务可能已结束'),
+        })
         return false
       }
-      showToast({ type: 'info', message: '已注入补充指令，将在当前步骤完成后生效' })
+      showToast({
+        type: 'info',
+        message: isFollowUp
+          ? '已加入后续队列，将在本轮自然完成后自动接续执行'
+          : '已注入补充指令，将在当前步骤完成后生效',
+      })
       return true
     } catch (err: any) {
       if (isCurrentBotRequest(botId, epoch)) {
-        showToast({ type: 'error', message: err?.message || '补充指令发送失败' })
+        showToast({
+          type: 'error',
+          message: err?.message || (isFollowUp ? '排队后续指令发送失败' : '补充指令发送失败'),
+        })
       }
       return false
     }
@@ -3524,6 +3541,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
             setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))
           }}
           activeQueuedSteers={activeQueuedSteers}
+          activeQueuedFollowUps={activeQueuedFollowUps}
           isDraggingOver={isDraggingOver}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
@@ -3573,7 +3591,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
             const text = inputMessage
             const botId = activeBotId
             const epoch = botRequestEpochRef.current
-            void handleSteerRun(text).then((ok) => {
+            void handleSteerRun(text, 'steer').then((ok) => {
+              if (ok && isCurrentBotRequest(botId, epoch)) {
+                setInputMessage((current) => (current === text ? '' : current))
+              }
+            })
+          }}
+          onFollowUpSubmit={() => {
+            const text = inputMessage
+            const botId = activeBotId
+            const epoch = botRequestEpochRef.current
+            void handleSteerRun(text, 'follow_up').then((ok) => {
               if (ok && isCurrentBotRequest(botId, epoch)) {
                 setInputMessage((current) => (current === text ? '' : current))
               }

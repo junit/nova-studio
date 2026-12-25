@@ -369,6 +369,7 @@ export function useAgentRun({
                   updated.isStreaming = false
                   updated.streamStatus = run.status === 'error' ? 'error' : 'done'
                   updated.queuedSteers = []
+                  updated.queuedFollowUps = []
                   updated.questionCards = closePendingQuestions(updated.questionCards, run.status === 'stopped' ? 'cancelled' : 'closed')
                 }
               } else if (currentEvent === 'thought') {
@@ -391,6 +392,23 @@ export function useAgentRun({
                     ? prevQueued.filter((_, i) => i !== matchIdx)
                     : prevQueued.slice(1)
                   const line = `#### 💬 步骤 ${stepNum} 已注入补充指令\n\n${msgText}`
+                  updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + line
+                }
+              } else if (currentEvent === 'follow_up_queued') {
+                const msgText = String(payload.message || '').trim()
+                if (msgText) {
+                  updated.queuedFollowUps = [...(updated.queuedFollowUps || []), msgText]
+                }
+              } else if (currentEvent === 'follow_up_applied') {
+                const msgText = String(payload.message || '').trim()
+                const stepNum = payload.step || updated.currentStep || 1
+                if (msgText) {
+                  const prevQueued = updated.queuedFollowUps || []
+                  const matchIdx = prevQueued.indexOf(msgText)
+                  updated.queuedFollowUps = matchIdx >= 0
+                    ? prevQueued.filter((_, i) => i !== matchIdx)
+                    : prevQueued.slice(1)
+                  const line = `#### ⏭️ 步骤 ${stepNum} 已执行排队后续指令\n\n${msgText}`
                   updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + line
                 }
               } else if (currentEvent === 'code_start') {
@@ -535,6 +553,7 @@ export function useAgentRun({
               } else if (currentEvent === 'done' || currentEvent === 'stopped') {
                 updated.isStreaming = false
                 updated.queuedSteers = []
+                updated.queuedFollowUps = []
                 const nextRunId = streamRunId || (typeof updated.metadata?.run_id === 'string' ? updated.metadata.run_id : undefined)
                 if (typeof payload.message_id === 'string' || nextRunId || (payload.metrics && typeof payload.metrics === 'object')) {
                   updated.metadata = {
@@ -580,6 +599,7 @@ export function useAgentRun({
               } else if (currentEvent === 'error') {
                 updated.isStreaming = false
                 updated.queuedSteers = []
+                updated.queuedFollowUps = []
                 updated.streamStatus = 'error'
                 if (streamRunId) {
                   updated.metadata = { ...updated.metadata, run_id: streamRunId }

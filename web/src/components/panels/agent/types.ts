@@ -133,6 +133,7 @@ export interface ChatMessage {
   citations?: CitationItem[]
   plan?: PlanTodoItem[]
   queuedSteers?: string[]
+  queuedFollowUps?: string[]
   metadata?: ChatMetadata
   isStreaming?: boolean
   streamStatus?:

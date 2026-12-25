@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
-import { Loader2, Plus, RotateCcw, ShieldAlert, Timer, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Loader2, Plus, RotateCcw, Scale, ShieldAlert, Timer, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { settingsRequest } from '@/lib/agent-settings'
 
@@ -16,6 +16,53 @@ type ApprovalPolicyResponse = {
 type HighRiskKeywordsResponse = {
   keywords?: string[]
   default_keywords?: string[]
+}
+
+type PermissionEffect = 'allow' | 'ask' | 'deny'
+
+type PermissionRuleItem = {
+  action: string
+  resource: string
+  effect: PermissionEffect
+  reason: string
+}
+
+type PermissionPolicyResponse = {
+  policy?: {
+    default_effect?: PermissionEffect
+    rules?: PermissionRuleItem[]
+    explicit_actions?: string[]
+  }
+}
+
+const PERMISSION_ACTION_SUGGESTIONS = [
+  'cloud_call',
+  'sandbox_shell',
+  'sandbox_shell:publish',
+  'run_python',
+  'read_file',
+  'browser_open',
+  'browser_click',
+  'browser_type',
+  'browser_download',
+  'save_memory',
+  'save_script_skill',
+  'delete_script_skill',
+  'create_bot',
+  'mcp_*',
+  '*',
+]
+
+const EFFECT_BADGE_CLASS: Record<PermissionEffect, string> = {
+  deny: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
+  ask: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800',
+  allow: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800',
+}
+
+const EFFECT_LABEL: Record<PermissionEffect, string> = {
+  deny: '拒绝',
+  ask: '审批',
+  allow: '放行',
 }
 
 export interface PlatformSecuritySettingsHandle {
@@ -54,17 +101,33 @@ export const PlatformSecuritySettings = forwardRef<
   const [savingKeywords, setSavingKeywords] = useState(false)
   const [keywordsNotice, setKeywordsNotice] = useState<{ ok: boolean; text: string } | null>(null)
 
+  const [savedPermDefault, setSavedPermDefault] = useState<PermissionEffect>('allow')
+  const [permDefault, setPermDefault] = useState<PermissionEffect>('allow')
+  const [savedPermRules, setSavedPermRules] = useState<PermissionRuleItem[]>([])
+  const [permRules, setPermRules] = useState<PermissionRuleItem[]>([])
+  const [explicitActions, setExplicitActions] = useState<string[]>([])
+  const [newRuleAction, setNewRuleAction] = useState('')
+  const [newRuleResource, setNewRuleResource] = useState('*')
+  const [newRuleEffect, setNewRuleEffect] = useState<PermissionEffect>('ask')
+  const [newRuleReason, setNewRuleReason] = useState('')
+  const [savingPerm, setSavingPerm] = useState(false)
+  const [permNotice, setPermNotice] = useState<{ ok: boolean; text: string } | null>(null)
+
   useEffect(() => {
     const controller = new AbortController()
     setLoading(true)
     setLoadError('')
     setPolicyNotice(null)
     setKeywordsNotice(null)
+    setPermNotice(null)
     Promise.all([
       settingsRequest<ApprovalPolicyResponse>('/api/agent/security/approval-policy', { signal: controller.signal }),
       settingsRequest<HighRiskKeywordsResponse>('/api/agent/security/high-risk-keywords', { signal: controller.signal }),
+      settingsRequest<PermissionPolicyResponse>('/api/agent/security/permission-policy', { signal: controller.signal }).catch(
+        () => ({ policy: { default_effect: 'allow' as PermissionEffect, rules: [], explicit_actions: [] } }),
+      ),
     ])
-      .then(([approvalRes, keywordsRes]) => {
+      .then(([approvalRes, keywordsRes, permRes]) => {
         if (controller.signal.aborted) return
         const nextWait =
           typeof approvalRes?.policy?.inline_wait_seconds === 'number'
@@ -84,6 +147,24 @@ export const PlatformSecuritySettings = forwardRef<
         setSavedKeywords(nextKeywords)
         setKeywords(nextKeywords)
         setDefaultKeywords(nextDefaults)
+
+        const rawDefault = permRes?.policy?.default_effect
+        const nextPermDefault: PermissionEffect =
+          rawDefault === 'allow' || rawDefault === 'ask' || rawDefault === 'deny' ? rawDefault : 'allow'
+        const nextPermRules: PermissionRuleItem[] = Array.isArray(permRes?.policy?.rules)
+          ? permRes.policy.rules.map((r) => ({
+              action: String(r.action || '').trim(),
+              resource: String(r.resource || '*').trim() || '*',
+              effect: r.effect === 'allow' || r.effect === 'ask' || r.effect === 'deny' ? r.effect : 'ask',
+              reason: String(r.reason || '').trim(),
+            })).filter((r) => r.action.length > 0)
+          : []
+        const nextExplicit = Array.isArray(permRes?.policy?.explicit_actions) ? permRes.policy.explicit_actions : []
+        setSavedPermDefault(nextPermDefault)
+        setPermDefault(nextPermDefault)
+        setSavedPermRules(nextPermRules)
+        setPermRules(nextPermRules)
+        setExplicitActions(nextExplicit)
       })
       .catch((cause) => {
         if (!controller.signal.aborted) {
@@ -98,7 +179,9 @@ export const PlatformSecuritySettings = forwardRef<
 
   const policyDirty = inlineSec !== savedInlineSec || ttlHours !== savedTtlHours
   const keywordsDirty = JSON.stringify(keywords) !== JSON.stringify(savedKeywords)
-  const anyDirty = policyDirty || keywordsDirty
+  const permDirty =
+    permDefault !== savedPermDefault || JSON.stringify(permRules) !== JSON.stringify(savedPermRules)
+  const anyDirty = policyDirty || keywordsDirty || permDirty
 
   useEffect(() => {
     onDirtyChange?.(anyDirty)
@@ -125,6 +208,66 @@ export const PlatformSecuritySettings = forwardRef<
   function restoreDefaultKeywords() {
     setKeywordsNotice(null)
     setKeywords([...defaultKeywords])
+  }
+
+  function addPermissionRule() {
+    const action = newRuleAction.trim()
+    if (!action) return
+    setPermNotice(null)
+    const resource = newRuleResource.trim() || '*'
+    setPermRules((prev) => [
+      ...prev,
+      { action, resource, effect: newRuleEffect, reason: newRuleReason.trim() },
+    ])
+    setNewRuleAction('')
+    setNewRuleResource('*')
+    setNewRuleEffect('ask')
+    setNewRuleReason('')
+  }
+
+  function removePermissionRule(idx: number) {
+    setPermNotice(null)
+    setPermRules((prev) => prev.filter((_, i) => i !== idx))
+  }
+
+  function movePermissionRule(idx: number, delta: -1 | 1) {
+    setPermNotice(null)
+    setPermRules((prev) => {
+      const target = idx + delta
+      if (target < 0 || target >= prev.length) return prev
+      const next = [...prev]
+      const [item] = next.splice(idx, 1)
+      next.splice(target, 0, item)
+      return next
+    })
+  }
+
+  async function savePermissionPolicy(): Promise<boolean> {
+    if (savingPerm) return false
+    setSavingPerm(true)
+    setPermNotice(null)
+    try {
+      const saved = await settingsRequest<PermissionPolicyResponse>('/api/agent/security/permission-policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ default_effect: permDefault, rules: permRules }),
+      })
+      const rawDef = saved?.policy?.default_effect
+      const nextDef: PermissionEffect =
+        rawDef === 'allow' || rawDef === 'ask' || rawDef === 'deny' ? rawDef : permDefault
+      const nextRules = Array.isArray(saved?.policy?.rules) ? saved.policy.rules : permRules
+      setSavedPermDefault(nextDef)
+      setPermDefault(nextDef)
+      setSavedPermRules(nextRules)
+      setPermRules(nextRules)
+      setPermNotice({ ok: true, text: `已保存跨工具权限策略（${nextRules.length} 条规则）` })
+      return true
+    } catch (err) {
+      setPermNotice({ ok: false, text: `保存失败：${err instanceof Error ? err.message : '未知错误'}` })
+      return false
+    } finally {
+      setSavingPerm(false)
+    }
   }
 
   async function saveApprovalPolicy(): Promise<boolean> {
@@ -190,6 +333,9 @@ export const PlatformSecuritySettings = forwardRef<
       if (keywordsDirty) {
         ok = (await saveKeywords()) && ok
       }
+      if (permDirty) {
+        ok = (await savePermissionPolicy()) && ok
+      }
       return ok
     },
     reload() {
@@ -222,7 +368,7 @@ export const PlatformSecuritySettings = forwardRef<
     )
   }
 
-  const controlsDisabled = disabled || savingPolicy || savingKeywords
+  const controlsDisabled = disabled || savingPolicy || savingKeywords || savingPerm
 
   return (
     <div className="space-y-4">
@@ -407,6 +553,212 @@ export const PlatformSecuritySettings = forwardRef<
                 className={`text-xs ${keywordsNotice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
               >
                 {keywordsNotice.text}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 卡片 3: 跨工具声明式权限规则格 */}
+      <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-start gap-2">
+            <Scale className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+            <div>
+              <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">跨工具权限规则格</h4>
+              <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                统一管控 cloud_call、sandbox_shell、browser_*、mcp_*、记忆与技能等工具；按顺序后匹配优先，多资源聚合遵循 deny &gt; ask &gt; allow。
+              </p>
+            </div>
+          </div>
+          {permDirty && (
+            <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+              未保存修改
+            </span>
+          )}
+        </div>
+
+        <fieldset disabled={controlsDisabled} className="space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label htmlFor="permission-default-effect" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              未命中规则时默认策略
+            </label>
+            <select
+              id="permission-default-effect"
+              value={permDefault}
+              onChange={(e) => {
+                setPermNotice(null)
+                setPermDefault(e.target.value as PermissionEffect)
+              }}
+              className={`${inputClass} w-auto min-w-[140px]`}
+            >
+              <option value="allow">默认放行 (allow)</option>
+              <option value="ask">默认审批 (ask)</option>
+              <option value="deny">默认拒绝 (deny)</option>
+            </select>
+          </div>
+
+          {explicitActions.length > 0 && (
+            <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-700/70 dark:bg-slate-800/40 dark:text-slate-300">
+              <span className="font-medium">显式授权保护：</span>
+              <span>以下高敏动作无法被裸 </span>
+              <code className="rounded bg-slate-200/70 px-1 font-mono text-[10px] dark:bg-slate-700">action="*"</code>
+              <span> 放行，必须显式配置：</span>
+              <span className="font-mono text-[10px] text-slate-700 dark:text-slate-200">
+                {explicitActions.join(', ')}
+              </span>
+            </div>
+          )}
+
+          {permRules.length === 0 ? (
+            <p className="text-xs text-slate-400 dark:text-slate-500">
+              当前未配置自定义规则（仅使用默认策略与内建安全守卫）。
+            </p>
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-slate-200/90 dark:border-slate-700/80">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-[11px] text-slate-500 dark:bg-slate-800/70 dark:text-slate-400">
+                  <tr>
+                    <th className="px-2.5 py-2 font-medium">#</th>
+                    <th className="px-2.5 py-2 font-medium">动作 (action)</th>
+                    <th className="px-2.5 py-2 font-medium">资源通配 (resource)</th>
+                    <th className="px-2.5 py-2 font-medium">策略</th>
+                    <th className="px-2.5 py-2 font-medium">说明</th>
+                    <th className="px-2.5 py-2 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {permRules.map((rule, idx) => (
+                    <tr key={`${rule.action}-${rule.resource}-${idx}`} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                      <td className="px-2.5 py-2 font-mono text-[11px] text-slate-400">{idx + 1}</td>
+                      <td className="px-2.5 py-2 font-mono text-[11px] text-slate-800 dark:text-slate-200">{rule.action}</td>
+                      <td className="px-2.5 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">{rule.resource}</td>
+                      <td className="px-2.5 py-2">
+                        <span className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${EFFECT_BADGE_CLASS[rule.effect]}`}>
+                          {EFFECT_LABEL[rule.effect]} ({rule.effect})
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 text-[11px] text-slate-500 dark:text-slate-400 max-w-[200px] truncate" title={rule.reason}>
+                        {rule.reason || '—'}
+                      </td>
+                      <td className="px-2.5 py-2">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            aria-label={`上移规则 ${idx + 1}`}
+                            disabled={idx === 0}
+                            onClick={() => movePermissionRule(idx, -1)}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`下移规则 ${idx + 1}`}
+                            disabled={idx === permRules.length - 1}
+                            onClick={() => movePermissionRule(idx, 1)}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`移除规则 ${idx + 1}`}
+                            onClick={() => removePermissionRule(idx)}
+                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12 items-center pt-1">
+            <datalist id="permission-action-options">
+              {PERMISSION_ACTION_SUGGESTIONS.map((act) => (
+                <option key={act} value={act} />
+              ))}
+            </datalist>
+            <input
+              type="text"
+              list="permission-action-options"
+              aria-label="新增规则动作"
+              value={newRuleAction}
+              placeholder="action（如 sandbox_shell）"
+              onChange={(e) => setNewRuleAction(e.target.value)}
+              className={`${inputClass} sm:col-span-3 font-mono`}
+            />
+            <input
+              type="text"
+              aria-label="新增规则资源通配符"
+              value={newRuleResource}
+              placeholder="resource（如 rm * 或 *）"
+              onChange={(e) => setNewRuleResource(e.target.value)}
+              className={`${inputClass} sm:col-span-3 font-mono`}
+            />
+            <select
+              aria-label="新增规则策略"
+              value={newRuleEffect}
+              onChange={(e) => setNewRuleEffect(e.target.value as PermissionEffect)}
+              className={`${inputClass} sm:col-span-2`}
+            >
+              <option value="deny">拒绝 (deny)</option>
+              <option value="ask">审批 (ask)</option>
+              <option value="allow">放行 (allow)</option>
+            </select>
+            <input
+              type="text"
+              aria-label="新增规则说明"
+              value={newRuleReason}
+              placeholder="原因说明（可选）"
+              onChange={(e) => setNewRuleReason(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  addPermissionRule()
+                }
+              }}
+              className={`${inputClass} sm:col-span-2`}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={addPermissionRule}
+              disabled={!newRuleAction.trim()}
+              className="h-9 rounded-xl px-3 text-xs sm:col-span-2 cursor-pointer"
+            >
+              <Plus className="mr-1 h-3.5 w-3.5" />
+              添加规则
+            </Button>
+          </div>
+        </fieldset>
+
+        {(!managedByParent || permNotice) && (
+          <div className="flex flex-wrap items-center gap-3">
+            {!managedByParent && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={controlsDisabled || !permDirty}
+                onClick={() => void savePermissionPolicy()}
+              >
+                {savingPerm && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+                保存权限规则
+              </Button>
+            )}
+            {permNotice && (
+              <span
+                role="status"
+                className={`text-xs ${permNotice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
+              >
+                {permNotice.text}
               </span>
             )}
           </div>

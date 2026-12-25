@@ -97,6 +97,7 @@ export interface AgentChatComposerProps {
   onPreviewImage: (img: { url: string; name: string }) => void
   onRemoveAttachment: (index: number) => void
   activeQueuedSteers: string[]
+  activeQueuedFollowUps?: string[]
   isDraggingOver: boolean
   onDragOver: (e: React.DragEvent) => void
   onDragLeave: (e: React.DragEvent) => void
@@ -143,6 +144,7 @@ export interface AgentChatComposerProps {
   submittingQuestionId: string | null
   onSubmit: () => void | Promise<void>
   onSteerSubmit: () => void
+  onFollowUpSubmit?: () => void
   onStopGeneration: () => void
 }
 
@@ -192,6 +194,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
   onPreviewImage,
   onRemoveAttachment,
   activeQueuedSteers,
+  activeQueuedFollowUps = [],
   isDraggingOver,
   onDragOver,
   onDragLeave,
@@ -238,6 +241,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
   submittingQuestionId,
   onSubmit,
   onSteerSubmit,
+  onFollowUpSubmit,
   onStopGeneration,
 }) => {
   return (
@@ -493,15 +497,24 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
           </div>
         )}
 
-        {activeQueuedSteers.length > 0 && (
+        {(activeQueuedSteers.length > 0 || activeQueuedFollowUps.length > 0) && (
           <div className="mb-2 flex flex-wrap gap-1.5 px-1">
             {activeQueuedSteers.map((text, idx) => (
               <div
-                key={`${idx}-${text.slice(0, 12)}`}
+                key={`steer-${idx}-${text.slice(0, 12)}`}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-[11px] text-blue-700 dark:text-blue-300 shadow-2xs"
               >
                 <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                 <span className="font-medium shrink-0">待注入补充:</span>
+                <span className="truncate max-w-[260px]" title={text}>{text}</span>
+              </div>
+            ))}
+            {activeQueuedFollowUps.map((text, idx) => (
+              <div
+                key={`followup-${idx}-${text.slice(0, 12)}`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-800 text-[11px] text-indigo-700 dark:text-indigo-300 shadow-2xs"
+              >
+                <span className="font-medium shrink-0">排队随后执行:</span>
                 <span className="truncate max-w-[260px]" title={text}>{text}</span>
               </div>
             ))}
@@ -805,16 +818,29 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
               {isBotBusy ? (
                 <div className="flex items-center gap-1.5 shrink-0">
                   {!pendingQuestion && inputMessage.trim().length > 0 && !isStopping && (
-                    <button
-                      type="button"
-                      onClick={onSteerSubmit}
-                      disabled={isClearingHistory}
-                      title="注入补充或纠偏指令到当前运行任务"
-                      className="h-7.5 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
-                    >
-                      <Send className="h-3 w-3" />
-                      <span>补充</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={onSteerSubmit}
+                        disabled={isClearingHistory}
+                        title="注入补充或纠偏指令到当前运行任务"
+                        className="h-7.5 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
+                      >
+                        <Send className="h-3 w-3" />
+                        <span>补充</span>
+                      </button>
+                      {onFollowUpSubmit && (
+                        <button
+                          type="button"
+                          onClick={onFollowUpSubmit}
+                          disabled={isClearingHistory}
+                          title="排队等待当前轮完成后自动接续执行，不打断进行中的工具调用"
+                          className="h-7.5 px-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/60 dark:text-indigo-300 flex items-center gap-1 text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
+                        >
+                          <span>排队</span>
+                        </button>
+                      )}
+                    </>
                   )}
                   <button
                     type="button"
