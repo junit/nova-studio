@@ -7,6 +7,7 @@ reason routing and CAS-guarded claiming.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -22,6 +23,10 @@ from core.persistence import database_path, open_database
 
 from .loop_hooks import AgentLoopHook, LoopHookContext
 from .secret_redaction import redact_structured
+from .tool_plan import normalize_plan_todos
+
+MAX_AUTO_RESUME_ATTEMPTS = 2
+_DEFAULT_REPAIR_OLDER_TOOL_CHARS = 600
 
 SAFE_BOUNDARY_KINDS = frozenset(
     {
@@ -510,6 +515,64 @@ class StepCheckpointStore:
         finally:
             conn.close()
 
+    def list_due_auto_resume_checkpoints(
+        self,
+        *,
+        now: float | None = None,
+        include_boot: bool = False,
+        boot_max_age_seconds: float = 3600.0,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List active safe checkpoints eligible for automatic recovery."""
+        now_ts = float(now if now is not None else time.time())
+        capped_limit = max(1, min(int(limit or 20), 100))
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            if include_boot:
+                min_boot_updated = now_ts - max(60.0, float(boot_max_age_seconds))
+                rows = conn.execute(
+                    """
+                    SELECT * FROM agent_step_checkpoints
+                    WHERE status = 'active'
+                      AND side_effect_safe = 1
+                      AND (
+                        (resume_action IN (?, ?) AND (updated_at + retry_after) <= ?)
+                        OR (resume_action = ? AND updated_at >= ?)
+                      )
+                    ORDER BY updated_at ASC
+                    LIMIT ?
+                    """,
+                    (
+                        ResumeAction.AUTO_AT,
+                        ResumeAction.REPAIR_THEN_CONTINUE,
+                        now_ts,
+                        ResumeAction.AUTO_ON_BOOT,
+                        min_boot_updated,
+                        capped_limit,
+                    ),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM agent_step_checkpoints
+                    WHERE status = 'active'
+                      AND side_effect_safe = 1
+                      AND resume_action IN (?, ?)
+                      AND (updated_at + retry_after) <= ?
+                    ORDER BY updated_at ASC
+                    LIMIT ?
+                    """,
+                    (
+                        ResumeAction.AUTO_AT,
+                        ResumeAction.REPAIR_THEN_CONTINUE,
+                        now_ts,
+                        capped_limit,
+                    ),
+                ).fetchall()
+            return [_decode_row(row) for row in rows]
+        finally:
+            conn.close()
+
     def claim_for_resume(
         self,
         checkpoint_id: str,
@@ -576,6 +639,77 @@ class StepCheckpointStore:
             conn.close()
 
 
+def repair_checkpoint_state_for_resume(
+    state: Mapping[str, Any],
+    *,
+    max_older_tool_chars: int = _DEFAULT_REPAIR_OLDER_TOOL_CHARS,
+) -> dict[str, Any]:
+    """Sanitize and trim a checkpoint state for ``REPAIR_THEN_CONTINUE`` recovery."""
+    repaired: dict[str, Any] = copy.deepcopy(dict(state or {}))
+    repaired["auto_resume_attempts"] = int(repaired.get("auto_resume_attempts") or 0) + 1
+    repaired["force_context_compaction"] = True
+
+    raw_steps = repaired.get("memory_steps")
+    if isinstance(raw_steps, list):
+        cleaned_steps: list[dict[str, Any]] = []
+        for step in raw_steps:
+            if not isinstance(step, dict):
+                continue
+            asst_msg = step.get("assistant_message")
+            if not isinstance(asst_msg, dict):
+                continue
+            step_copy = dict(step)
+            tool_calls = asst_msg.get("tool_calls")
+            expected_ids: list[str] = []
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        cid = str(tc.get("id") or "").strip()
+                        if cid:
+                            expected_ids.append(cid)
+            expected_set = set(expected_ids)
+
+            raw_tool_msgs = step.get("tool_messages")
+            kept_tool_msgs: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            if isinstance(raw_tool_msgs, list):
+                for tm in raw_tool_msgs:
+                    if not isinstance(tm, dict):
+                        continue
+                    cid = str(tm.get("tool_call_id") or "").strip()
+                    if expected_set:
+                        if not cid or cid not in expected_set or cid in seen_ids:
+                            continue
+                        seen_ids.add(cid)
+                        kept_tool_msgs.append(dict(tm))
+                    else:
+                        # No tool calls on assistant_message -> drop orphan tool messages.
+                        continue
+
+            for cid in expected_ids:
+                if cid not in seen_ids:
+                    kept_tool_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": "[系统修复] 上次中断导致该工具结果缺失，请按需重新查询。",
+                        }
+                    )
+            step_copy["tool_messages"] = kept_tool_msgs
+            cleaned_steps.append(step_copy)
+
+        if len(cleaned_steps) > 4 and max_older_tool_chars > 0:
+            for older_step in cleaned_steps[:-2]:
+                for tm in older_step.get("tool_messages") or []:
+                    content = tm.get("content")
+                    if isinstance(content, str) and len(content) > max_older_tool_chars:
+                        tm["content"] = content[:max_older_tool_chars] + "... [断点修复截断]"
+
+        repaired["memory_steps"] = cleaned_steps
+
+    return repaired
+
+
 class StepCheckpointHook(AgentLoopHook):
     """Loop hook that persists replayable safe step checkpoints after each completed step."""
 
@@ -586,6 +720,7 @@ class StepCheckpointHook(AgentLoopHook):
         run_id: str,
         bot_id: str,
         agent_getter: Callable[[], Any],
+        plan_getter: Callable[[], list[dict[str, str]]] | None = None,
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "local",
@@ -594,6 +729,7 @@ class StepCheckpointHook(AgentLoopHook):
         self._run_id = run_id
         self._bot_id = bot_id
         self._agent_getter = agent_getter
+        self._plan_getter = plan_getter
         self._issuer = issuer
         self._tenant_id = tenant_id
         self._owner_subject = owner_subject
@@ -631,6 +767,13 @@ class StepCheckpointHook(AgentLoopHook):
             if isinstance(step, dict) and "assistant_message" in step:
                 serializable_steps.append(step)
         file_ops_ledger = getattr(agent, "_file_ops_ledger", None)
+        plan_items: list[dict[str, str]] = []
+        if callable(self._plan_getter):
+            try:
+                plan_items = normalize_plan_todos(self._plan_getter())
+            except Exception:
+                plan_items = []
+        auto_resume_attempts = int(getattr(agent, "_auto_resume_attempts", 0) or 0)
         state = {
             "task": ctx.task,
             "step_number": int(ctx.step_number),
@@ -639,6 +782,8 @@ class StepCheckpointHook(AgentLoopHook):
             "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
             "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
             "prefix_diverged_at": ctx.prefix_diverged_at,
+            "plan": plan_items,
+            "auto_resume_attempts": auto_resume_attempts,
         }
         self._store.save_checkpoint(
             run_id=self._run_id,
@@ -656,6 +801,7 @@ def checkpoint_public_summary(row: Mapping[str, Any]) -> dict[str, Any]:
     """Return safe, lightweight checkpoint metadata suitable for API responses."""
     state = row.get("state") if isinstance(row.get("state"), Mapping) else {}
     task_text = str(state.get("task") or "").strip()
+    plan_list = state.get("plan")
     resume_action = str(row.get("resume_action") or ResumeAction.HANDOFF)
     retry_after = float(row.get("retry_after") or 0.0)
     updated_at = float(row.get("updated_at") or 0.0)
@@ -677,12 +823,14 @@ def checkpoint_public_summary(row: Mapping[str, Any]) -> dict[str, Any]:
         "retry_after": retry_after,
         "resume_at": resume_at,
         "task_preview": task_text[:160],
+        "plan_count": len(plan_list) if isinstance(plan_list, list) else 0,
         "updated_at": updated_at,
     }
 
 
 __all__ = [
     "CHECKPOINT_SCHEMA_SQL",
+    "MAX_AUTO_RESUME_ATTEMPTS",
     "ResumeAction",
     "ResumeDecision",
     "SAFE_BOUNDARY_KINDS",
@@ -692,5 +840,6 @@ __all__ = [
     "UncertainExecutionError",
     "checkpoint_public_summary",
     "classify_resume_action",
+    "repair_checkpoint_state_for_resume",
     "reset_checkpoint_schema_cache",
 ]

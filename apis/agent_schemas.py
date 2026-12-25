@@ -629,7 +629,7 @@ class SearchKnowledgePayload(BaseModel):
 
 
 class ApprovalDecisionPayload(BaseModel):
-    decision: Literal["approve", "reject"] = Field(..., description="决策：'approve' 或 'reject'")
+    decision: Literal["approve", "always", "reject"] = Field(..., description="决策：'approve'、'always' 或 'reject'")
 
 
 class QuestionResponsePayload(BaseModel):

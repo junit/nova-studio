@@ -8,11 +8,17 @@ intercepting ``PermissionRulesetHook`` for ``NativeToolCallingAgent``.
 
 from __future__ import annotations
 
+import os
 import re
+import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
+from core.persistence import database_path, open_database
 
 from .loop_hooks import AgentLoopHook, LoopHookContext, ToolHookDecision
 
@@ -201,12 +207,28 @@ class PermissionRulesetHook(AgentLoopHook):
     approval_requester: Callable[[dict[str, Any]], Any] | None = None
     default_effect: PermissionEffect = "allow"
     session_allow_rules: list[PermissionRule] = field(default_factory=list)
+    on_always_allow: Callable[[PermissionRule], None] | None = None
     fail_closed: bool = True
 
     def _effective_fallback(self) -> PermissionRuleset | None:
         base = list(self.fallback_ruleset.rules) if self.fallback_ruleset is not None else []
         combined = (*base, *self.session_allow_rules)
         return PermissionRuleset(combined) if combined else None
+
+    def _record_always_allow(self, action: str, resources: Sequence[str]) -> None:
+        for res in resources:
+            rule = PermissionRule(
+                action=action,
+                resource=res,
+                effect="allow",
+                reason="持久始终允许",
+            )
+            self.session_allow_rules.append(rule)
+            if callable(self.on_always_allow):
+                try:
+                    self.on_always_allow(rule)
+                except Exception:
+                    pass
 
     def on_guard_tool(
         self,
@@ -256,6 +278,7 @@ class PermissionRulesetHook(AgentLoopHook):
                     decision.reason
                     or f"权限策略要求确认工具调用 '{action}'（目标：{', '.join(resources)}）"
                 ),
+                "allow_always": True,
                 "timeout_seconds": 180,
             }
         )
@@ -264,10 +287,7 @@ class PermissionRulesetHook(AgentLoopHook):
             if norm in {"approve", "approved", "once"}:
                 return ToolHookDecision(action="allow")
             if norm == "always":
-                for res in resources:
-                    self.session_allow_rules.append(
-                        PermissionRule(action=action, resource=res, effect="allow", reason="会话内始终允许")
-                    )
+                self._record_always_allow(action, resources)
                 return ToolHookDecision(action="allow")
             return ToolHookDecision(
                 action="deny",
@@ -277,15 +297,7 @@ class PermissionRulesetHook(AgentLoopHook):
         if isinstance(reply, Mapping):
             if reply.get("approved"):
                 if reply.get("always"):
-                    for res in resources:
-                        self.session_allow_rules.append(
-                            PermissionRule(
-                                action=action,
-                                resource=res,
-                                effect="allow",
-                                reason="会话内始终允许",
-                            )
-                        )
+                    self._record_always_allow(action, resources)
                 return ToolHookDecision(action="allow")
             user_msg = str(reply.get("message") or reply.get("reason") or "").strip()
             if user_msg:
@@ -405,10 +417,291 @@ def save_permission_policy(
     return persisted
 
 
+PERMISSION_ALWAYS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS agent_permission_always_allows (
+    rule_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    bot_id TEXT NOT NULL DEFAULT '*',
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '*',
+    reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_perm_always_scope
+    ON agent_permission_always_allows(issuer, tenant_id, owner_subject, bot_id, action, resource);
+
+CREATE INDEX IF NOT EXISTS idx_agent_perm_always_lookup
+    ON agent_permission_always_allows(issuer, tenant_id, owner_subject, bot_id, updated_at DESC);
+"""
+
+_perm_always_schema_lock = threading.RLock()
+_PERM_ALWAYS_INITIALIZED_SCHEMAS: set[tuple[str, int, int]] = set()
+
+
+def reset_permission_always_schema_cache() -> None:
+    with _perm_always_schema_lock:
+        _PERM_ALWAYS_INITIALIZED_SCHEMAS.clear()
+
+
+def _ensure_permission_always_schema(db_path: str) -> Any:
+    connection = open_database(db_path)
+    try:
+        if is_postgres_url(db_path):
+            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
+        else:
+            resolved = os.path.abspath(db_path)
+            st = os.stat(resolved)
+            stamp = (resolved, st.st_dev, st.st_ino)
+        with _perm_always_schema_lock:
+            if stamp not in _PERM_ALWAYS_INITIALIZED_SCHEMAS:
+                connection.executescript(PERMISSION_ALWAYS_SCHEMA_SQL)
+                commit_if_needed(connection)
+                _PERM_ALWAYS_INITIALIZED_SCHEMAS.add(stamp)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _decode_always_allow_row(row: Any) -> dict[str, Any]:
+    return {
+        "rule_id": str(row["rule_id"]),
+        "issuer": str(row["issuer"] or ""),
+        "tenant_id": str(row["tenant_id"] or ""),
+        "owner_subject": str(row["owner_subject"] or "local"),
+        "bot_id": str(row["bot_id"] or "*"),
+        "action": str(row["action"] or ""),
+        "resource": str(row["resource"] or "*"),
+        "reason": str(row["reason"] or ""),
+        "created_by": str(row["created_by"] or ""),
+        "created_at": float(row["created_at"] or 0.0),
+        "updated_at": float(row["updated_at"] or 0.0),
+    }
+
+
+class PermissionAlwaysAllowStore:
+    """Durable store for user-granted ``always`` permission allow rules.
+
+    Persisted grants are evaluated strictly as fallback rules for ``ask``
+    decisions, so they can never override explicit ``deny`` rules, and bare
+    ``action="*"`` wildcard grants are refused to preserve ``EXPLICIT_ACTIONS``
+    protection.
+    """
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = database_path(db_path)
+
+    def grant(
+        self,
+        action: str,
+        resource: str = "*",
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+        bot_id: str = "*",
+        reason: str = "持久始终允许",
+        created_by: str = "",
+    ) -> dict[str, Any] | None:
+        clean_action = str(action or "").strip()[:120]
+        if not clean_action or clean_action == "*":
+            return None
+        clean_resource = str(resource or "*").strip()[:240] or "*"
+        clean_reason = str(reason or "持久始终允许").strip()[:300]
+        clean_issuer = str(issuer or "")
+        clean_tenant = str(tenant_id or "")
+        clean_owner = str(owner_subject or "local")
+        clean_bot = str(bot_id or "*").strip() or "*"
+        clean_actor = str(created_by or clean_owner)
+        now = time.time()
+
+        conn = _ensure_permission_always_schema(self.db_path)
+        try:
+            existing = conn.execute(
+                """
+                SELECT * FROM agent_permission_always_allows
+                WHERE issuer = ? AND tenant_id = ? AND owner_subject = ?
+                  AND bot_id = ? AND action = ? AND resource = ?
+                LIMIT 1
+                """,
+                (clean_issuer, clean_tenant, clean_owner, clean_bot, clean_action, clean_resource),
+            ).fetchone()
+            if existing is not None:
+                rule_id = str(existing["rule_id"])
+                conn.execute(
+                    """
+                    UPDATE agent_permission_always_allows
+                    SET reason = ?, created_by = ?, updated_at = ?
+                    WHERE rule_id = ?
+                    """,
+                    (clean_reason, clean_actor, now, rule_id),
+                )
+            else:
+                rule_id = f"palw_{uuid.uuid4().hex[:16]}"
+                conn.execute(
+                    """
+                    INSERT INTO agent_permission_always_allows (
+                        rule_id, issuer, tenant_id, owner_subject, bot_id,
+                        action, resource, reason, created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rule_id,
+                        clean_issuer,
+                        clean_tenant,
+                        clean_owner,
+                        clean_bot,
+                        clean_action,
+                        clean_resource,
+                        clean_reason,
+                        clean_actor,
+                        now,
+                        now,
+                    ),
+                )
+            commit_if_needed(conn)
+            saved = conn.execute(
+                "SELECT * FROM agent_permission_always_allows WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            return _decode_always_allow_row(saved) if saved is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def list_grants(
+        self,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+        bot_id: str | None = None,
+        include_global: bool = True,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        conn = _ensure_permission_always_schema(self.db_path)
+        try:
+            clauses = ["issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            if bot_id is not None:
+                clean_bot = str(bot_id or "*").strip() or "*"
+                if include_global and clean_bot != "*":
+                    clauses.append("bot_id IN (?, '*')")
+                    params.append(clean_bot)
+                else:
+                    clauses.append("bot_id = ?")
+                    params.append(clean_bot)
+            params.append(max(1, min(int(limit or 200), 500)))
+            rows = conn.execute(
+                f"SELECT * FROM agent_permission_always_allows WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [_decode_always_allow_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def load_fallback_ruleset(
+        self,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+        bot_id: str = "*",
+    ) -> PermissionRuleset:
+        grants = self.list_grants(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            bot_id=bot_id,
+            include_global=True,
+        )
+        rules = [
+            PermissionRule(
+                action=g["action"],
+                resource=g["resource"],
+                effect="allow",
+                reason=g["reason"] or "持久始终允许",
+            )
+            for g in grants
+            if g.get("action") and g.get("action") != "*"
+        ]
+        return PermissionRuleset(rules)
+
+    def revoke(
+        self,
+        rule_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> bool:
+        conn = _ensure_permission_always_schema(self.db_path)
+        try:
+            clauses = ["rule_id = ?", "issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [str(rule_id or ""), str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            cursor = conn.execute(
+                f"DELETE FROM agent_permission_always_allows WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cursor, "rowcount", 0) or 0) > 0
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def clear_all(
+        self,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+        bot_id: str | None = None,
+    ) -> int:
+        conn = _ensure_permission_always_schema(self.db_path)
+        try:
+            clauses = ["issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            if bot_id is not None:
+                clauses.append("bot_id = ?")
+                params.append(str(bot_id or "*").strip() or "*")
+            cursor = conn.execute(
+                f"DELETE FROM agent_permission_always_allows WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cursor, "rowcount", 0) or 0)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+
 __all__ = [
     "EXPLICIT_ACTIONS",
     "MAX_PERMISSION_RULES",
+    "PERMISSION_ALWAYS_SCHEMA_SQL",
     "PERMISSION_POLICY_SETTINGS_KEY",
+    "PermissionAlwaysAllowStore",
     "PermissionDecision",
     "PermissionEffect",
     "PermissionRule",
@@ -417,6 +710,7 @@ __all__ = [
     "extract_tool_action_and_resources",
     "load_permission_policy",
     "parse_permission_policy",
+    "reset_permission_always_schema_cache",
     "save_permission_policy",
     "serialize_permission_policy",
 ]

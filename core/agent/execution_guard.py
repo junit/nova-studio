@@ -66,7 +66,7 @@ class ApprovalDenialBreaker:
                 breaker.mark_hard_stopped()
                 return "circuit_broken"
             decision = approval_requester(request)
-            if decision == "approve":
+            if decision in {"approve", "always"}:
                 breaker.record_approval()
             elif decision in breaker._DENIAL_DECISIONS:
                 target = str((request or {}).get("api_path") or (request or {}).get("canonical_action") or "")

@@ -646,6 +646,8 @@ class NativeToolCallingAgent:
         self._context_rewrites = 0
         self._overflow_compaction_level = 0
         self._current_step_number = 0
+        self._auto_resume_attempts = 0
+        self._restored_plan: list[dict[str, str]] = []
         self._initial_state_vars: list[str] = []
 
         self.state: dict[str, Any] = {}
@@ -930,6 +932,13 @@ class NativeToolCallingAgent:
         messages.extend(folded_rounds)
 
         trailing_notices: list[str] = []
+        if self._restored_plan:
+            total = len(self._restored_plan)
+            completed = sum(1 for item in self._restored_plan if item.get("status") == "completed")
+            plan_lines = [f"【断点恢复任务清单（已完成 {completed}/{total}）】"]
+            for item in self._restored_plan:
+                plan_lines.append(f"- [{item.get('status', 'pending')}] {item.get('content', '')}")
+            trailing_notices.append("\n".join(plan_lines))
         if self.vision_fallback_notice:
             trailing_notices.append(self.vision_fallback_notice)
         if self._overflow_compaction_level >= 1:
@@ -1618,6 +1627,8 @@ class NativeToolCallingAgent:
                                 output_text, is_error, exc_obj = worker_results[idx]
                                 if exc_obj is not None:
                                     step_error = exc_obj
+                            if tc.name == "update_plan" and not is_error:
+                                self._restored_plan = []
                             yield ToolCallResult(
                                 step=step_number,
                                 tool_name=tc.name,
@@ -1802,6 +1813,8 @@ class NativeToolCallingAgent:
                                 step_error = exc
                                 output_text = f"工具执行异常 ({type(exc).__name__}): {exc}"
 
+                        if tc.name == "update_plan" and not is_error:
+                            self._restored_plan = []
                         yield ToolCallResult(
                             step=step_number,
                             tool_name=tc.name,
@@ -2151,6 +2164,8 @@ class NativeToolCallingAgent:
             self._mid_run_checkpoint_saved = False
             self._semantic_compacted_summary = None
             self._current_step_number = 0
+            self._auto_resume_attempts = 0
+            self._restored_plan = []
         if stream:
             return self._run_stream(task)
         final_text = ""
@@ -2184,6 +2199,18 @@ class NativeToolCallingAgent:
         step_num = state.get("step_number")
         if isinstance(step_num, int) and step_num >= 0:
             self._current_step_number = step_num
+        if "auto_resume_attempts" in state:
+            self._auto_resume_attempts = max(0, int(state.get("auto_resume_attempts") or 0))
+        if state.get("force_context_compaction"):
+            self._overflow_compaction_level = max(
+                int(getattr(self, "_overflow_compaction_level", 0) or 0),
+                1,
+            )
+        plan_items = state.get("plan")
+        if isinstance(plan_items, list):
+            from .tool_plan import normalize_plan_todos
+
+            self._restored_plan = normalize_plan_todos(plan_items)
 
 
 def NativeToolCallDeltaProxy(index: int, tc: NativeToolCall):

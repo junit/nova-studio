@@ -890,7 +890,7 @@ def resolve_bot_approval(
         owner_subject=user.subject,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
-        decision=payload.decision,
+        decision="approve" if payload.decision == "always" else payload.decision,
     )
     if outcome == "not_found":
         raise HTTPException(status_code=404, detail="未找到对应的待审批高危操作或已超时关闭")

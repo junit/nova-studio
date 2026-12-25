@@ -525,10 +525,10 @@ class AgentRun:
                             decision = "approve"
                         elif latest_status == "REJECTED" or latest_dec == "reject":
                             decision = "reject"
-            elif decision in {"approve", "reject"}:
+            elif decision in {"approve", "always", "reject"}:
                 store.mark_inline_resolved(
                     approval_id,
-                    decision=decision,
+                    decision="approve" if decision == "always" else decision,
                     decided_by=self.user_id,
                     run_id=self.run_id,
                 )
@@ -559,7 +559,7 @@ class AgentRun:
             ):
                 return False
             normalized_decision = decision.lower().strip()
-            if normalized_decision not in {"approve", "reject"}:
+            if normalized_decision not in {"approve", "always", "reject"}:
                 return False
             pending_durable = bool(
                 self.pending_approval.get("durable")
@@ -568,7 +568,7 @@ class AgentRun:
             if pending_durable:
                 SqliteDurableApprovalStore(self.db_path).mark_inline_resolved(
                     approval_id,
-                    decision=normalized_decision,
+                    decision="approve" if normalized_decision == "always" else normalized_decision,
                     decided_by=self.user_id,
                     run_id=self.run_id,
                 )
@@ -1391,14 +1391,14 @@ class AgentRunManager:
         if not isinstance(pending, dict) or pending.get("approval_id") != approval_id:
             return False
         normalized = str(decision or "").strip().lower()
-        if normalized not in {"approve", "reject"}:
+        if normalized not in {"approve", "always", "reject"}:
             return False
         if pending.get("durable") or pending.get("durable_supported"):
             from .durable_approvals import SqliteDurableApprovalStore
 
             resolved_inline = SqliteDurableApprovalStore(store.db_path).mark_inline_resolved(
                 approval_id,
-                decision=normalized,
+                decision="approve" if normalized == "always" else normalized,
                 decided_by=str(row["user_id"] or ""),
                 run_id=row["run_id"],
             )
@@ -1486,6 +1486,21 @@ class AgentRunManager:
         run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
         if run:
             run.request_stop()
+            with suppress(Exception):
+                from .auto_resume_scheduler import auto_resume_scheduler
+
+                auto_resume_scheduler.cancel_for_bot(bot_id)
+            if getattr(run, "db_path", None) and getattr(run, "run_id", None):
+                with suppress(Exception):
+                    from .checkpoint_store import ResumeAction, StepCheckpointStore
+
+                    StepCheckpointStore(run.db_path).annotate_failure_route(
+                        str(run.run_id),
+                        resume_action=ResumeAction.ON_FIX,
+                        issuer=str(getattr(run, "issuer", "") or ""),
+                        tenant_id=str(getattr(run, "tenant_id", "") or ""),
+                        owner_subject=str(getattr(run, "user_id", "") or "local"),
+                    )
             with self._lock:
                 run_key = self._run_key(bot_id, user_id, issuer, tenant_id)
                 if self.active_bot_runs.get(run_key) == run.run_id:

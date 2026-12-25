@@ -1421,6 +1421,10 @@ class AgentEngine:
                 latest_plan[:] = snapshot_todos
                 plan_queue.append(snapshot_todos)
 
+        def _get_latest_plan() -> list[dict[str, str]]:
+            with plan_lock:
+                return [dict(item) for item in latest_plan]
+
         tool_question_requester = None
         if question_requester:
             def tool_question_requester(request: dict[str, Any]) -> dict[str, Any]:
@@ -1554,8 +1558,13 @@ class AgentEngine:
         agent_holder: list[Any] = []
         ckpt_db_path = getattr(getattr(self.manager, "metadata_store", None), "path", None)
         ckpt_scope = runtime_auth_scope.get()
+        ckpt_user = runtime_user_id.get()
         if ckpt_db_path:
-            from .permission_policy import PermissionRulesetHook, load_permission_policy
+            from .permission_policy import (
+                PermissionAlwaysAllowStore,
+                PermissionRulesetHook,
+                load_permission_policy,
+            )
 
             perm_ruleset, perm_default_effect = load_permission_policy(
                 ckpt_db_path,
@@ -1563,24 +1572,46 @@ class AgentEngine:
                 tenant_id=ckpt_scope.tenant_id,
             )
             if perm_ruleset.rules or perm_default_effect != "allow":
+                always_store = PermissionAlwaysAllowStore(ckpt_db_path)
+                fallback_ruleset = always_store.load_fallback_ruleset(
+                    issuer=ckpt_scope.issuer,
+                    tenant_id=ckpt_scope.tenant_id,
+                    owner_subject=ckpt_user,
+                    bot_id=bot_id,
+                )
+
+                def _persist_always_allow(rule: Any) -> None:
+                    always_store.grant(
+                        rule.action,
+                        rule.resource,
+                        issuer=ckpt_scope.issuer,
+                        tenant_id=ckpt_scope.tenant_id,
+                        owner_subject=ckpt_user,
+                        bot_id=bot_id,
+                        reason=rule.reason or "持久始终允许",
+                        created_by=ckpt_user,
+                    )
+
                 agent_hooks.insert(
                     0,
                     PermissionRulesetHook(
                         ruleset=perm_ruleset,
+                        fallback_ruleset=fallback_ruleset,
                         default_effect=perm_default_effect,
                         approval_requester=tool_approval_requester,
+                        on_always_allow=_persist_always_allow,
                     ),
                 )
         if ckpt_db_path and run_id:
             from .checkpoint_store import StepCheckpointHook, StepCheckpointStore
 
-            ckpt_user = runtime_user_id.get()
             agent_hooks.append(
                 StepCheckpointHook(
                     StepCheckpointStore(ckpt_db_path),
                     run_id=str(run_id),
                     bot_id=bot_id,
                     agent_getter=lambda: agent_holder[0] if agent_holder else None,
+                    plan_getter=_get_latest_plan,
                     issuer=ckpt_scope.issuer,
                     tenant_id=ckpt_scope.tenant_id,
                     owner_subject=ckpt_user,
@@ -1868,6 +1899,15 @@ class AgentEngine:
             )
             if hasattr(agent, "hydrate_from_checkpoint"):
                 agent.hydrate_from_checkpoint(resume_state)
+            resumed_plan_raw = resume_state.get("plan")
+            if isinstance(resumed_plan_raw, list) and resumed_plan_raw:
+                from .tool_plan import normalize_plan_todos
+
+                resumed_plan = normalize_plan_todos(resumed_plan_raw)
+                if resumed_plan:
+                    with plan_lock:
+                        latest_plan[:] = [dict(item) for item in resumed_plan]
+                        plan_queue.append([dict(item) for item in resumed_plan])
             resumed_from_checkpoint = True
             resumed_start_step = max(1, int(resume_state.get("step_number") or 0) + 1)
 
@@ -1929,6 +1969,18 @@ class AgentEngine:
                 resources.callback(_close_agent_stream, agent_stream)
             for step in cast(Iterable[Any], agent_stream):
                 if stop_checker and stop_checker():
+                    if ckpt_db_path and run_id:
+                        with suppress(Exception):
+                            from .checkpoint_store import ResumeAction, StepCheckpointStore
+
+                            stop_scope = runtime_auth_scope.get()
+                            StepCheckpointStore(ckpt_db_path).annotate_failure_route(
+                                str(run_id),
+                                resume_action=ResumeAction.ON_FIX,
+                                issuer=stop_scope.issuer,
+                                tenant_id=stop_scope.tenant_id,
+                                owner_subject=runtime_user_id.get(),
+                            )
                     logger.info("Agent run %s was stopped by user request.", bot_id)
                     return
 
@@ -2403,6 +2455,18 @@ class AgentEngine:
             with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                 # 检查若已被用户中止，跳过历史持久化与指标记录
                 if not can_commit or (stop_checker and stop_checker()):
+                    if stop_checker and stop_checker() and ckpt_db_path and run_id:
+                        with suppress(Exception):
+                            from .checkpoint_store import ResumeAction, StepCheckpointStore
+
+                            stop_scope = runtime_auth_scope.get()
+                            StepCheckpointStore(ckpt_db_path).annotate_failure_route(
+                                str(run_id),
+                                resume_action=ResumeAction.ON_FIX,
+                                issuer=stop_scope.issuer,
+                                tenant_id=stop_scope.tenant_id,
+                                owner_subject=runtime_user_id.get(),
+                            )
                     logger.info("Agent run %s was stopped, skipping history save.", bot_id)
                     return
 
@@ -2610,6 +2674,22 @@ class AgentEngine:
                     from .checkpoint_store import StepCheckpointStore
 
                     StepCheckpointStore(ckpt_db_path).mark_run_completed(str(run_id))
+            elif run_status in {"guard_stopped", "max_steps_reached"} and ckpt_db_path and run_id:
+                with suppress(Exception):
+                    from .checkpoint_store import ResumeAction, StepCheckpointStore
+
+                    end_scope = runtime_auth_scope.get()
+                    StepCheckpointStore(ckpt_db_path).annotate_failure_route(
+                        str(run_id),
+                        resume_action=(
+                            ResumeAction.HANDOFF
+                            if run_status == "guard_stopped"
+                            else ResumeAction.ON_FIX
+                        ),
+                        issuer=end_scope.issuer,
+                        tenant_id=end_scope.tenant_id,
+                        owner_subject=runtime_user_id.get(),
+                    )
             try:
                 from .tracing import RunTracePayload, emit_run_trace
 
@@ -2688,6 +2768,7 @@ class AgentEngine:
                 with suppress(Exception):
                     from .auto_resume_scheduler import auto_resume_scheduler
                     from .checkpoint_store import (
+                        MAX_AUTO_RESUME_ATTEMPTS,
                         ResumeAction,
                         StepCheckpointStore,
                         classify_resume_action,
@@ -2707,9 +2788,18 @@ class AgentEngine:
                             e,
                             boundary_kind=str(latest_ckpt.get("boundary_kind") or ""),
                         )
+                        prior_attempts = int((latest_ckpt.get("state") or {}).get("auto_resume_attempts") or 0)
+                        effective_action = (
+                            ResumeAction.HANDOFF
+                            if (
+                                decision.action in {ResumeAction.AUTO_AT, ResumeAction.REPAIR_THEN_CONTINUE}
+                                and prior_attempts >= MAX_AUTO_RESUME_ATTEMPTS
+                            )
+                            else decision.action
+                        )
                         annotated = ckpt_store.annotate_failure_route(
                             str(run_id),
-                            resume_action=decision.action,
+                            resume_action=effective_action,
                             retry_after=decision.retry_after_seconds,
                             issuer=err_scope.issuer,
                             tenant_id=err_scope.tenant_id,
@@ -2718,7 +2808,7 @@ class AgentEngine:
                         if (
                             annotated is not None
                             and decision.safe_to_auto_resume
-                            and decision.action == ResumeAction.AUTO_AT
+                            and effective_action in {ResumeAction.AUTO_AT, ResumeAction.REPAIR_THEN_CONTINUE}
                         ):
                             from .run_manager import agent_run_manager as _arm
 
@@ -2732,6 +2822,18 @@ class AgentEngine:
             if not skip_history_persist:
                 with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                     if not can_commit or (stop_checker and stop_checker()):
+                        if stop_checker and stop_checker() and ckpt_db_path and run_id:
+                            with suppress(Exception):
+                                from .checkpoint_store import ResumeAction, StepCheckpointStore
+
+                                stop_scope = runtime_auth_scope.get()
+                                StepCheckpointStore(ckpt_db_path).annotate_failure_route(
+                                    str(run_id),
+                                    resume_action=ResumeAction.ON_FIX,
+                                    issuer=stop_scope.issuer,
+                                    tenant_id=stop_scope.tenant_id,
+                                    owner_subject=runtime_user_id.get(),
+                                )
                         return
                     self.manager.append_history(
                         bot_id,

@@ -7,7 +7,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 import httpx2
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 
 from core.agent import model_url_guard
@@ -312,6 +312,54 @@ def update_permission_policy(
         },
     )
     return {"success": True, "policy": saved}
+
+
+@router.get("/security/permission-always-allows")
+def list_permission_always_allows(
+    bot_id: str | None = Query(default=None, max_length=128),
+    all_users: bool = False,
+    user: CurrentUser = Depends(current_user),
+):
+    """查询已持久化的「始终允许」权限授权记录。"""
+    from core.agent.permission_policy import PermissionAlwaysAllowStore
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    owner_filter = None if (all_users and user.is_admin) else user.subject
+    grants = PermissionAlwaysAllowStore(db_path).list_grants(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+        bot_id=bot_id,
+        include_global=True,
+    )
+    return {"success": True, "grants": grants}
+
+
+@router.delete("/security/permission-always-allows/{rule_id}")
+def revoke_permission_always_allow(
+    rule_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """撤销一条已持久化的「始终允许」权限授权记录。"""
+    from core.agent.permission_policy import PermissionAlwaysAllowStore
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    owner_filter = None if user.is_admin else user.subject
+    revoked = PermissionAlwaysAllowStore(db_path).revoke(
+        rule_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    if not revoked:
+        raise HTTPException(status_code=404, detail="未找到对应的「始终允许」授权记录")
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.permission_always_allow.revoke",
+        bot_id="permission_policy",
+        metadata={"rule_id": rule_id},
+    )
+    return {"success": True, "rule_id": rule_id}
 
 
 @router.post("/config")
