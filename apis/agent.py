@@ -18,6 +18,7 @@ from .agent_eval_routes import router as eval_router
 from .agent_dependencies import require_bot_access
 from .agent_files import MAX_AGENT_EXPORT_BYTES
 from .agent_files import router as files_router
+from .agent_im_routes import router as im_gateway_router
 from .agent_knowledge import router as knowledge_router
 from .agent_lifecycle import router as lifecycle_router
 from .agent_runtime_routes import router as runtime_router
@@ -507,5 +508,6 @@ router.include_router(eval_router)
 router.include_router(lifecycle_router)
 router.include_router(knowledge_router)
 router.include_router(files_router)
+router.include_router(im_gateway_router)
 router.include_router(automation_router)
 router.include_router(browser_live_router)

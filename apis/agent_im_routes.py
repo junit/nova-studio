@@ -1,0 +1,298 @@
+"""HTTP routes for bidirectional IM gateway bindings and inbound callbacks."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from core.agent.im_gateway import (
+    MAX_IM_WEBHOOK_BODY_BYTES,
+    ImGatewayStore,
+    dispatch_im_inbound_event,
+    parse_im_inbound_event,
+    verify_im_request,
+)
+from core.auth import CurrentUser, current_user
+
+from . import agent_dependencies
+from .agent_dependencies import require_bot_access
+
+router = APIRouter()
+
+
+class CreateImBindingPayload(BaseModel):
+    channel: str = Field(..., min_length=1, max_length=32)
+    name: str = Field(default="", max_length=120)
+    signing_secret: str = Field(default="", max_length=256)
+    reply_webhook_url: str = Field(default="", max_length=2048)
+    reply_secret: str = Field(default="", max_length=256)
+    allowed_senders: list[str] = Field(default_factory=list, max_length=100)
+    allow_approvals: bool = True
+    read_only_mode: bool = False
+
+
+class UpdateImBindingPayload(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    enabled: bool | None = None
+    reply_webhook_url: str | None = Field(default=None, max_length=2048)
+    reply_secret: str | None = Field(default=None, max_length=256)
+    allowed_senders: list[str] | None = Field(default=None, max_length=100)
+    allow_approvals: bool | None = None
+    read_only_mode: bool | None = None
+
+
+def _im_store() -> ImGatewayStore:
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    return ImGatewayStore(db_path)
+
+
+@router.get(
+    "/bots/{bot_id}/im-bindings",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_im_bindings(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    owner_filter = None if user.is_admin else user.subject
+    bindings = _im_store().list_bindings(
+        bot_id=bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    return {"success": True, "bindings": bindings}
+
+
+@router.post(
+    "/bots/{bot_id}/im-bindings",
+    dependencies=[Depends(require_bot_access)],
+)
+def create_bot_im_binding(
+    bot_id: str,
+    payload: CreateImBindingPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    try:
+        binding, signing_secret = _im_store().create_binding(
+            bot_id=bot_id,
+            channel=payload.channel,
+            name=payload.name,
+            signing_secret=payload.signing_secret,
+            reply_webhook_url=payload.reply_webhook_url,
+            reply_secret=payload.reply_secret,
+            allowed_senders=payload.allowed_senders,
+            allow_approvals=payload.allow_approvals,
+            read_only_mode=payload.read_only_mode,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=user.subject,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.im_binding.create",
+        bot_id=bot_id,
+        metadata={"binding_id": binding["binding_id"], "channel": binding["channel"]},
+    )
+    return {"success": True, "binding": binding, "signing_secret": signing_secret}
+
+
+@router.patch(
+    "/bots/{bot_id}/im-bindings/{binding_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def update_bot_im_binding(
+    bot_id: str,
+    binding_id: str,
+    payload: UpdateImBindingPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    store = _im_store()
+    owner_filter = None if user.is_admin else user.subject
+    existing = store.get_binding(
+        binding_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    if existing is None or existing.get("bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的 IM 通道绑定")
+    try:
+        updated = store.update_binding(
+            binding_id,
+            enabled=payload.enabled,
+            name=payload.name,
+            reply_webhook_url=payload.reply_webhook_url,
+            reply_secret=payload.reply_secret,
+            allowed_senders=payload.allowed_senders,
+            allow_approvals=payload.allow_approvals,
+            read_only_mode=payload.read_only_mode,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=owner_filter,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"success": True, "binding": updated}
+
+
+@router.delete(
+    "/bots/{bot_id}/im-bindings/{binding_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_bot_im_binding(
+    bot_id: str,
+    binding_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    store = _im_store()
+    owner_filter = None if user.is_admin else user.subject
+    existing = store.get_binding(
+        binding_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    if existing is None or existing.get("bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的 IM 通道绑定")
+    ok = store.delete_binding(
+        binding_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到指定的 IM 通道绑定")
+    return {"success": True, "binding_id": binding_id}
+
+
+@router.get(
+    "/bots/{bot_id}/im-bindings/{binding_id}/events",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_im_events(
+    bot_id: str,
+    binding_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(current_user),
+):
+    store = _im_store()
+    owner_filter = None if user.is_admin else user.subject
+    existing = store.get_binding(
+        binding_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+    )
+    if existing is None or existing.get("bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的 IM 通道绑定")
+    events = store.list_events(
+        binding_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=owner_filter,
+        limit=limit,
+    )
+    return {"success": True, "events": events}
+
+
+@router.get("/hooks/im/{binding_id}")
+async def verify_im_gateway_webhook(binding_id: str, request: Request):
+    """Public GET verification handshake (used by WeCom echostr)."""
+    store = _im_store()
+    binding = await run_in_threadpool(store.get_binding, binding_id)
+    if binding is None:
+        raise HTTPException(status_code=404, detail="IM 通道绑定不存在")
+    secrets_cfg = await run_in_threadpool(store.get_binding_secrets, binding_id)
+    ok, reason = verify_im_request(
+        channel=binding["channel"],
+        signing_secret=secrets_cfg.get("signing_secret", ""),
+        headers=dict(request.headers),
+        query_params=dict(request.query_params),
+        raw_body=b"",
+        parsed_body=None,
+    )
+    if not ok:
+        raise HTTPException(status_code=401, detail=f"IM 回调签名校验失败: {reason}")
+    event = parse_im_inbound_event(
+        binding["channel"],
+        {},
+        query_params=dict(request.query_params),
+    )
+    return PlainTextResponse(event.challenge or "ok")
+
+
+@router.post("/hooks/im/{binding_id}")
+async def receive_im_gateway_event(binding_id: str, request: Request):
+    """Public POST inbound IM event receiver authenticated by channel signature/token."""
+    store = _im_store()
+    binding = await run_in_threadpool(store.get_binding, binding_id)
+    if binding is None:
+        raise HTTPException(status_code=404, detail="IM 通道绑定不存在")
+    if not binding.get("enabled"):
+        raise HTTPException(status_code=403, detail="IM 通道绑定已停用")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_IM_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="IM 回调请求体超过 128 KiB 限制")
+        body.extend(chunk)
+    raw_body = bytes(body)
+
+    parsed_body: Any = {}
+    if raw_body:
+        text_body = raw_body.decode("utf-8", errors="replace").strip()
+        if text_body:
+            try:
+                parsed_body = json.loads(text_body)
+            except ValueError:
+                parsed_body = {"content": text_body}
+
+    secrets_cfg = await run_in_threadpool(store.get_binding_secrets, binding_id)
+    ok, reason = verify_im_request(
+        channel=binding["channel"],
+        signing_secret=secrets_cfg.get("signing_secret", ""),
+        headers=dict(request.headers),
+        query_params=dict(request.query_params),
+        raw_body=raw_body,
+        parsed_body=parsed_body,
+    )
+    if not ok:
+        raise HTTPException(status_code=401, detail=f"IM 回调签名校验失败: {reason}")
+
+    event = parse_im_inbound_event(
+        binding["channel"],
+        parsed_body,
+        query_params=dict(request.query_params),
+    )
+    if event.kind == "challenge":
+        return {"challenge": event.challenge}
+
+    try:
+        outcome = await run_in_threadpool(
+            dispatch_im_inbound_event,
+            binding=binding,
+            secrets_cfg=secrets_cfg,
+            event=event,
+            store=store,
+            bot_manager=agent_dependencies.bot_manager,
+            engine=agent_dependencies.agent_engine,
+            run_manager=agent_dependencies.agent_run_manager,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    return outcome
+
+
+__all__ = [
+    "CreateImBindingPayload",
+    "UpdateImBindingPayload",
+    "router",
+]

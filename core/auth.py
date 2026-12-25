@@ -371,6 +371,12 @@ class AuthenticationMiddleware:
             scope["query_string"] = b""
             await self.app(callback_scope, receive, send)
             return
+        if request.method in {"POST", "GET"} and request.url.path.startswith("/api/agent/hooks/im/"):
+            # Bidirectional IM callbacks authenticate in-route via channel HMAC/token signatures.
+            im_scope = dict(scope)
+            scope["query_string"] = b""
+            await self.app(im_scope, receive, send)
+            return
         if request.method == "POST" and request.url.path.startswith("/api/agent/hooks/"):
             # Webhook triggers authenticate in-route via constant-time bearer/header secret comparison.
             hook_scope = dict(scope)

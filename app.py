@@ -378,6 +378,7 @@ async def lifespan(_app: FastAPI):
             from core.agent.checkpoint_store import StepCheckpointStore
             from core.agent.collab.background import BackgroundSubagentStore
             from core.agent.evolution.memory_sleep import MemoryConsolidationHistoryStore
+            from core.agent.im_gateway import ImGatewayStore
             from core.agent.mutation_receipts import MutationReceiptStore
             from core.agent.proactive_patrol import ProactivePatrolStore
             from core.agent.workspace_snapshot import WorkspaceSnapshotStore
@@ -389,6 +390,7 @@ async def lifespan(_app: FastAPI):
                 ("memory_consolidation_history", MemoryConsolidationHistoryStore(target_db_path)),
                 ("workspace_snapshots", WorkspaceSnapshotStore(target_db_path)),
                 ("background_subagents", BackgroundSubagentStore(target_db_path)),
+                ("im_gateway_events", ImGatewayStore(target_db_path)),
             ):
                 try:
                     store.prune_old()
