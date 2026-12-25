@@ -16,10 +16,9 @@ import {
   Zap,
   Cpu,
   Database,
-  Globe,
-  History,
   Box,
   Terminal,
+  Radar,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -31,37 +30,72 @@ import { useApiStore } from '@/stores/apiStore'
 import { getServiceProtocolMeta } from '@/lib/protocol-ui-adapters'
 import { copyText } from '@/lib/clipboard'
 import { LLMConfigData } from './types'
+import { AgentCapabilitiesSection, type BotCapabilitiesData } from './AgentCapabilitiesSection'
+import { AgentExecutionSection } from './AgentExecutionSection'
+import type { AvailableModelCatalog } from '../AgentChatComposer'
+import type { PatrolConfig } from '../types'
 
 interface AgentPromptTabProps {
   activeBot: any
   llmConfig: LLMConfigData
+  availableModelCatalog?: AvailableModelCatalog
+  isAdminUser?: boolean
   botFilesCount: number
   onSaveBasePrompt: (newPrompt: string) => Promise<void>
+  onSaveBotConfig?: (patch: Record<string, any>) => Promise<boolean>
   isSavingBasePrompt: boolean
   onOpenEditProfileModal: () => void
   onOpenModelModal: () => void
+  onOpenSecuritySettings?: () => void
+  onOpenAutomations?: () => void
+  onOpenHistorySearch?: () => void
+  onOpenTopology?: () => void
+  onOpenApprovalHistory?: () => void
   onDeleteActiveBot: () => void
   onDeleteGuideline: (id: string) => void
   onDeleteMemory: (key: string) => void
   onInspectSkill: (skill: any) => void
+  patrolConfig?: PatrolConfig | null
+  isRunningPatrol?: boolean
+  onSavePatrolConfig?: (patch: { enabled: boolean; interval_minutes: number; focus: string }) => Promise<boolean>
+  onRunPatrolNow?: () => Promise<void>
   showToast: (toast: { type: 'success' | 'error' | 'info'; message: string }, duration?: number) => void
 }
 
 export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   activeBot,
   llmConfig,
+  availableModelCatalog,
+  isAdminUser = false,
   botFilesCount,
   onSaveBasePrompt,
+  onSaveBotConfig,
   isSavingBasePrompt,
   onOpenEditProfileModal,
   onOpenModelModal,
+  onOpenSecuritySettings,
   onDeleteActiveBot,
   onDeleteGuideline,
   onDeleteMemory,
   onInspectSkill,
+  patrolConfig = null,
+  isRunningPatrol = false,
+  onSavePatrolConfig,
+  onRunPatrolNow,
   showToast,
 }) => {
-  const [promptViewMode, setPromptViewMode] = useState<'assembled' | 'base'>('assembled')
+  const [promptViewMode, setPromptViewMode] = useState<'config' | 'base' | 'assembled'>('config')
+  const [savingCapabilities, setSavingCapabilities] = useState(false)
+  const [patrolEnabled, setPatrolEnabled] = useState<boolean>(Boolean(patrolConfig?.enabled))
+  const [patrolInterval, setPatrolInterval] = useState<number>(patrolConfig?.interval_minutes || 240)
+  const [patrolFocus, setPatrolFocus] = useState<string>(patrolConfig?.focus || '')
+  const [savingPatrol, setSavingPatrol] = useState(false)
+
+  React.useEffect(() => {
+    setPatrolEnabled(Boolean(patrolConfig?.enabled))
+    setPatrolInterval(patrolConfig?.interval_minutes || 240)
+    setPatrolFocus(patrolConfig?.focus || '')
+  }, [patrolConfig?.enabled, patrolConfig?.interval_minutes, patrolConfig?.focus])
   const [blueprintViewMode, setBlueprintViewMode] = useState<'cards' | 'raw'>('cards')
   const [rawSubMode, setRawSubMode] = useState<'task' | 'system'>('task')
   const apis = useApiStore((state) => state.apis)
@@ -204,16 +238,6 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                 <span>编辑资料</span>
               </button>
             )}
-            <button
-              type="button"
-              disabled={!canEditDefinition}
-              onClick={onOpenModelModal}
-              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-300 flex items-center gap-1 cursor-pointer transition-colors"
-              title="配置专属推理模型"
-            >
-              <Settings className="h-3 w-3 text-slate-400" />
-              <span>模型配置</span>
-            </button>
           </div>
         </div>
 
@@ -279,35 +303,171 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
         </div>
       </div>
 
-      {/* 提示词查看与编辑控制台 (Dify 风格的分段布局) */}
+      {/* 配置中心 / 基础人设 / Prompt 透视调试 三段切换 */}
       <div className="space-y-2.5">
         {/* 分段控制器 */}
         <div className="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-xs font-medium gap-1">
           <button
             type="button"
+            onClick={() => setPromptViewMode('config')}
+            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1 ${
+              promptViewMode === 'config'
+                ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+            }`}
+          >
+            <Settings className="h-3.5 w-3.5 text-blue-500" />
+            <span>配置中心</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPromptViewMode('base')}
+            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1 ${
+              promptViewMode === 'base'
+                ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5 text-indigo-500" />
+            <span>基础人设</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setPromptViewMode('assembled')}
-            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1 ${
               promptViewMode === 'assembled'
                 ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                 : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
             }`}
           >
             <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-            <span>实时装配全量透视</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setPromptViewMode('base')}
-            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-              promptViewMode === 'base'
-                ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
-            }`}
-          >
-            <FileText className="h-3.5 w-3.5 text-blue-500" />
-            <span>基础设定 (Base)</span>
+            <span>Prompt 透视</span>
           </button>
         </div>
+
+        {/* 视图 0: 一站式配置中心（模型与执行参数 + 能力开关 + 运维快捷入口） */}
+        {promptViewMode === 'config' && (
+          <div className="space-y-3">
+            {onSaveBotConfig && (
+              <>
+                <AgentExecutionSection
+                  activeBot={activeBot}
+                  llmConfig={llmConfig}
+                  availableModelCatalog={availableModelCatalog}
+                  canEdit={canEditDefinition}
+                  onSaveBotConfig={onSaveBotConfig}
+                  onOpenSystemModelSettings={isAdminUser ? onOpenModelModal : undefined}
+                />
+                {onSavePatrolConfig && (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        <Radar className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>定时只读巡检（主动发现）</span>
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={patrolEnabled}
+                          onChange={(e) => setPatrolEnabled(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        <span>{patrolEnabled ? '已启用' : '未启用'}</span>
+                      </label>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      后台严格以只读模式运行、不污染会话历史；发现异常或待办会推送到聊天框上方的「巡检建议」卡片。
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300 shrink-0">巡检周期</span>
+                      <select
+                        value={patrolInterval}
+                        onChange={(e) => setPatrolInterval(Number(e.target.value) || 240)}
+                        className="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-[11px] text-slate-700 dark:text-slate-200"
+                      >
+                        <option value={60}>每 1 小时</option>
+                        <option value={240}>每 4 小时</option>
+                        <option value={720}>每 12 小时</option>
+                        <option value={1440}>每 24 小时</option>
+                      </select>
+                    </div>
+                    <textarea
+                      value={patrolFocus}
+                      onChange={(e) => setPatrolFocus(e.target.value)}
+                      rows={2}
+                      placeholder="可选：描述巡检重点（如：重点关注昨日错误日志与未处理告警）"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {patrolConfig?.last_run_at
+                          ? `上次：${patrolConfig.last_status === 'ok' ? '正常' : patrolConfig.last_status === 'error' ? `失败 (${patrolConfig.last_error || '未知'})` : patrolConfig.last_status}`
+                          : '尚未执行过巡检'}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {onRunPatrolNow && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isRunningPatrol || savingPatrol}
+                            onClick={() => void onRunPatrolNow()}
+                            className="h-6 px-2 text-[10px] cursor-pointer"
+                          >
+                            {isRunningPatrol ? '巡检中...' : '立即巡检'}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          disabled={savingPatrol}
+                          onClick={async () => {
+                            setSavingPatrol(true)
+                            try {
+                              await onSavePatrolConfig({
+                                enabled: patrolEnabled,
+                                interval_minutes: patrolInterval,
+                                focus: patrolFocus,
+                              })
+                            } finally {
+                              setSavingPatrol(false)
+                            }
+                          }}
+                          className="h-6 px-2.5 text-[10px] bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+                        >
+                          {savingPatrol ? '保存中...' : '保存配置'}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <AgentCapabilitiesSection
+                  serviceScope={activeBot?.service_scope || 'all'}
+                  readonlyDefinition={Boolean(activeBot?.readonly_definition)}
+                  canEdit={canEditDefinition}
+                  capabilities={(activeBot?.capabilities || {}) as BotCapabilitiesData}
+                  globalCapabilities={activeBot?.global_capabilities}
+                  isSaving={savingCapabilities}
+                  onChangeServiceScope={async (scope) => {
+                    setSavingCapabilities(true)
+                    try {
+                      await onSaveBotConfig({ service_scope: scope })
+                    } finally {
+                      setSavingCapabilities(false)
+                    }
+                  }}
+                  onChangeCapabilities={async (nextCaps) => {
+                    setSavingCapabilities(true)
+                    try {
+                      await onSaveBotConfig({ capabilities: nextCaps })
+                    } finally {
+                      setSavingCapabilities(false)
+                    }
+                  }}
+                  onOpenSystemSettings={isAdminUser ? (onOpenSecuritySettings || onOpenModelModal) : undefined}
+                />
+              </>
+            )}
+          </div>
+        )}
 
         {/* 视图 1: 实时全量装配 Prompt (含 模块透视 vs 完整原文 切换) */}
         {promptViewMode === 'assembled' && (
@@ -554,7 +714,21 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                           <div className="flex items-start gap-2">
                             <span className="text-emerald-500 font-bold shrink-0">2.</span>
                             <div>
-                              <strong>业务 API 与 Python 沙箱休眠</strong>：不会注入云/OpenAPI 说明书与运维脚本规则，节省 Token 且避免输出风格受干扰；原有沙箱变量和业务记忆仍完整保留，随时可切回业务模式恢复使用。
+                              <strong>业务 API 与 Python / 浏览器沙箱休眠</strong>：不会注入云/OpenAPI 说明书与运维脚本规则，节省 Token 且避免输出风格受干扰；原有沙箱变量和业务记忆仍完整保留，随时可切回业务模式恢复使用。
+                              {(activeBot?.runtime_profile?.web_fetch_enabled || activeBot?.runtime_profile?.web_search_enabled) && (
+                                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                  {activeBot.runtime_profile.web_fetch_enabled && (
+                                    <span className="px-2 py-0.5 rounded-md text-[10px] border bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800">
+                                      网页抓取 · 已启用（{activeBot.runtime_profile.web_fetch_mode === 'all_public' ? '全公网' : '白名单'}）
+                                    </span>
+                                  )}
+                                  {activeBot.runtime_profile.web_search_enabled && (
+                                    <span className="px-2 py-0.5 rounded-md text-[10px] border bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800">
+                                      联网搜索 · 已启用
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -597,6 +771,61 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                           </div>
                           <div className="flex items-start gap-2">
                             <span className="text-emerald-500 font-bold shrink-0">3.</span>
+                            <div>
+                              <strong>网络与隔离浏览器沙箱</strong>：受控访问公网与工作区，所有外部网页内容均带防注入隔离围栏，写操作走高亮截图审批与下载隔离区。
+                              {(() => {
+                                const rp = activeBot?.runtime_profile
+                                if (!rp) return null
+                                const browserLabel = rp.browser_enabled
+                                  ? `隔离浏览器 · ${rp.browser_mode === 'all_public' ? '全公网' : '白名单'}${rp.browser_allow_interactions ? ' · 可交互' : ''}${rp.browser_allow_downloads ? ' · 可下载' : ''}${rp.browser_live_desktop ? ' · 可视桌面' : ''}`
+                                  : '隔离浏览器 · 未启用'
+                                return (
+                                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md text-[10px] border ${
+                                        rp.browser_enabled
+                                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      {browserLabel}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md text-[10px] border ${
+                                        rp.web_fetch_enabled
+                                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      {rp.web_fetch_enabled
+                                        ? `网页抓取 · ${rp.web_fetch_mode === 'all_public' ? '全公网' : '白名单'}`
+                                        : '网页抓取 · 未启用'}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md text-[10px] border ${
+                                        rp.web_search_enabled
+                                          ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      {rp.web_search_enabled ? '联网搜索 · 已启用' : '联网搜索 · 未启用'}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md text-[10px] border ${
+                                        rp.sandbox_shell_enabled
+                                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      {rp.sandbox_shell_enabled ? '工作区 Shell · 已启用' : '工作区 Shell · 未启用'}
+                                    </span>
+                                  </div>
+                                )
+                              })()}
+                            </div>
+                          </div>
+                          <div className="flex items-start gap-2">
+                            <span className="text-emerald-500 font-bold shrink-0">4.</span>
                             <div>
                               <strong>严谨客观与高危审批防线</strong>：涉及批量变更、删改或高危破坏性接口时遵守审批门禁并汇总受影响对象。
                             </div>

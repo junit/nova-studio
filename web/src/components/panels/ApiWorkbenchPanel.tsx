@@ -365,10 +365,13 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
     return () => window.removeEventListener('keydown', handleEsc)
   }, [isDocsModalOpen, isImportCurlOpen])
 
-  // ⌘+Enter / Ctrl+Enter always invokes latest handleSend via ref
+  // ⌘+Enter / Ctrl+Enter always invokes latest handleSend via ref (skip when any modal/dialog is open)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+          return
+        }
         e.preventDefault()
         void handleSendRef.current()
       }
@@ -595,8 +598,8 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
   const curlCommand = useMemo(() => (adapterCtx ? adapter.buildCurl(adapterCtx) : ''), [adapter, adapterCtx])
 
   const effectiveCurlCommand = useMemo(
-    () => invokeResponse?.curl_command || curlCommand,
-    [invokeResponse?.curl_command, curlCommand]
+    () => (currentTab?.isModified ? curlCommand : invokeResponse?.curl_command || curlCommand),
+    [currentTab?.isModified, invokeResponse?.curl_command, curlCommand]
   )
   const hasRealCredentials = useMemo(
     () => hasRealCurlCredentials(effectiveCurlCommand),
@@ -667,7 +670,17 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
 
   const handleRequestDraftChange = (nextDraft: OpenApiRequestDraft) => {
     setRequestDraft(nextDraft)
-    if (currentTab) updateTab(currentTab.id, { requestDraft: nextDraft, isModified: true })
+    if (currentTab) {
+      if (isAdhocTab && adhocUrlParts.inlineQueryRows.length > 0) {
+        updateTab(currentTab.id, {
+          requestDraft: nextDraft,
+          adhocUrl: adhocUrl.replace(/\?[^#]*/, ''),
+          isModified: true,
+        })
+      } else {
+        updateTab(currentTab.id, { requestDraft: nextDraft, isModified: true })
+      }
+    }
   }
 
   const handleTreeFormChange = (nextVal: any) => {
@@ -906,6 +919,9 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         detail: typeof res.detail === 'string' ? res.detail : undefined,
       })
       return
+    }
+    if (currentTab) {
+      updateTab(currentTab.id, { isModified: false })
     }
   }
 
@@ -1277,6 +1293,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         >
           <Panel id="request-panel" defaultSize={100 - responseSizePct} minSize={20}>
             <WorkbenchRequestPane
+              key={currentTab.id}
               activeApi={activeApi}
               activeService={activeService}
               requestTab={effectiveRequestTab}
@@ -1289,7 +1306,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
               isAdhocTab={isAdhocTab}
               protocolCaps={protocolCaps}
               adapter={adapter}
-              effectiveRequestDraft={effectiveRequestDraft}
+              effectiveRequestDraft={draftForUrlAndCurl || effectiveRequestDraft}
               activeEnvAuthType={activeOpenApiEnv?.auth_type}
               paramsCount={openApiParamsCount}
               headersCount={openApiHeadersCount}

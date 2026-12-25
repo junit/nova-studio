@@ -4,9 +4,12 @@ import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import * as defaults from '../src/lib/defaults.ts'
 import * as questions from '../src/lib/agent-questions.ts'
+import * as threadLedger from '../src/lib/threadLedger.ts'
 import * as diagnostics from '../src/lib/agent-diagnostics.ts'
 import * as commands from '../src/lib/slash-commands.ts'
 import * as sse from '../src/lib/sse.ts'
+import * as sessionKnowledge from '../src/lib/session-knowledge.ts'
+import { providerProfileChanged } from '../src/lib/agent-settings.ts'
 import { compileComponent } from './test-mcp-observation.mjs'
 
 const compiled = await compileComponent('../AgentPanel')
@@ -66,7 +69,8 @@ async function mount(t, history = [original], network = {}) {
     ['framer-motion', { motion: viewModule, AnimatePresence: 'AnimatePresence' }],
     ['@/stores/apiStore', { CLOUD_SERVICES: [], DEFAULT_CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
-    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse],
+    ['@/lib/model-registry', { MODELS_UPDATED_EVENT: 'nova:models-updated', formatContextWindow: () => '' }],
+    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/threadLedger', threadLedger], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse], ['@/lib/session-knowledge', sessionKnowledge],
     ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
     ['@/lib/clipboard', { copyText: async () => true }],
     ['@/components/common/LazyBoundary', { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'LazyComponent' }],
@@ -74,6 +78,21 @@ async function mount(t, history = [original], network = {}) {
       buildAgentRunFromMessage: message => ({ ...message, steps: message.codeBlocks || [] }) }],
     ['./agent/AgentPanelModals', { AgentPanelModals: 'AgentPanelModals' }],
     ['./agent/AgentBotDialogs', { AgentBotDialogs: 'AgentBotDialogs' }],
+    ['./agent/useAgentLiveBrowser', {
+      useAgentLiveBrowser: () => ({
+        activeLiveBrowser: null,
+        setActiveLiveBrowser: () => {},
+        liveBrowserSessionId: null,
+        setLiveBrowserSessionId: () => {},
+        browserViewMode: 'minimized',
+        setBrowserViewMode: () => {},
+        hasActiveLiveBrowser: false,
+        startingLiveBrowser: false,
+        startLiveBrowser: async () => ({ ok: true }),
+        syncLiveBrowserStatus: () => {},
+        handleCloseLiveBrowserBar: async () => {},
+      }),
+    }],
   ])
   const exports = {}
   function timer(callback, repeat = false) {
@@ -249,7 +268,7 @@ test('the asset drawer opens the current bot tabs and reloads files and knowledg
     assert.ok(!panel.elements().some(element => element.type === 'AgentPromptTab'))
   }
   select('查看与管理该智能体处理过的所有文件与产出物', 'AgentFilesTab', '/api/agent/bots/default_assistant/files')
-  select('挂载业务规范文档与排障手册 (Lightweight RAG)', 'AgentKnowledgeTab', '/api/agent/bots/default_assistant/knowledge/docs')
+  select('挂载业务规范文档与排障手册 (混合 RAG)', 'AgentKnowledgeTab', '/api/agent/bots/default_assistant/knowledge/docs')
   panel.button('关闭设置').props.onClick()
   await panel.flush()
   assert.ok(!panel.elements().some(element => element.type === 'AgentKnowledgeTab'))
@@ -323,7 +342,7 @@ test('mention suggestions match bot name, ID and description and insert the sele
   })
   const mentionOptions = () => {
     const dropdown = panel.elements().find(element => element.props.ref
-      && panel.elements(element).some(child => child.props.children === '协同指挥智能体'))
+      && panel.elements(element).some(child => child.props.children === '指定协同智能体 / 知识库 / 扩展'))
     assert.ok(dropdown)
     return panel.elements(dropdown).filter(element => element.type === 'button')
   }
@@ -580,9 +599,11 @@ test('an older poll cannot override a newer poll, and genuinely new runs remain 
   first.respond({ active_runs: {} }); await panel.flush()
   assert.equal(panel.elements().find(element => element.type === 'McpInputInbox').props.runId, 'brand-new-run')
   assert.equal(panel.button('重新生成回答').props.disabled, true)
-  const posts = panel.calls.filter(call => call.method === 'POST').length
+  const chatPosts = panel.calls.filter(call => call.method === 'POST' && call.url.endsWith('/chat')).length
   panel.send('Do not interrupt it')
-  assert.equal(panel.calls.filter(call => call.method === 'POST').length, posts)
+  assert.equal(panel.calls.filter(call => call.method === 'POST' && call.url.endsWith('/chat')).length, chatPosts)
+  const steerCall = panel.calls.findLast(call => call.method === 'POST' && call.url.endsWith('/steer'))
+  assert.ok(steerCall, 'expected Enter on detached running bot to send /steer instead of /chat')
 })
 
 test('a live reconnect restores previous answers and the current pending question together', async t => {
@@ -1631,7 +1652,339 @@ test('lightweight mode adapts welcome/composer copy, hides @mention button, and 
   moreBtn.props.onClick()
   panel.render()
 
-  assert.ok(allText().includes('我的扩展'))
+  assert.ok(allText().includes('扩展与技能挂载'))
   assert.ok(allText().includes('下载 HTML 报告'))
   assert.equal(allText().includes('协同拓扑'), false)
+})
+
+test('plan_updated updates live checklist and reconnect snapshot hydrates plan and orchestrations', async t => {
+  const panel = await mount(t, [], {
+    defer: url => url.endsWith('/chat/stream'),
+    response: (url, body) => url.endsWith('/active-run')
+      ? {
+        has_active_run: true,
+        run: {
+          run_id: 'plan-orch-run',
+          assistant_msg_id: 'plan-orch-msg',
+          status: 'running',
+          user_message: 'Parallel audit',
+          orchestrations: [{
+            orchestration_id: 'tc_a',
+            caller_bot_id: 'default_assistant',
+            target_bot_id: 'bot_a',
+            target_bot_name: '专家A',
+            task: '查直播',
+            status: 'running',
+          }],
+          plan: [
+            { id: 'step-1', content: '收集直播指标', status: 'completed' },
+            { id: 'step-2', content: '汇总分析结论', status: 'in_progress' },
+          ],
+        },
+      }
+      : body,
+  })
+  const initialPlanCard = panel.elements().find(el => el.type === 'AgentPlanCard')
+  assert.ok(initialPlanCard)
+  assert.equal(initialPlanCard.props.todos.length, 2)
+  assert.equal(initialPlanCard.props.todos[0].status, 'completed')
+  assert.equal(panel.runs().at(-1).orchestrations.length, 1)
+  assert.equal(panel.runs().at(-1).orchestrations[0].status, 'running')
+
+  const stream = panel.calls.findLast(call => call.url.endsWith('/chat/stream'))
+  stream.stream([
+    ['plan_updated', {
+      todos: [
+        { id: 'step-1', content: '收集直播指标', status: 'completed' },
+        { id: 'step-2', content: '汇总分析结论', status: 'completed' },
+      ],
+    }],
+    ['orchestration', {
+      orchestration_id: 'tc_a',
+      caller_bot_id: 'default_assistant',
+      target_bot_id: 'bot_a',
+      target_bot_name: '专家A',
+      task: '查直播',
+      status: 'success',
+      result_preview: '正常',
+    }],
+    ['orchestration', {
+      orchestration_id: 'tc_b',
+      caller_bot_id: 'default_assistant',
+      target_bot_id: 'bot_b',
+      target_bot_name: '专家B',
+      task: '查音频',
+      status: 'success',
+      result_preview: '无异常',
+    }],
+    ['done', {
+      plan: [
+        { id: 'step-1', content: '收集直播指标', status: 'completed' },
+        { id: 'step-2', content: '汇总分析结论', status: 'completed' },
+      ],
+    }],
+  ])
+  await panel.flush()
+
+  const finalPlanCard = panel.elements().find(el => el.type === 'AgentPlanCard')
+  assert.ok(finalPlanCard)
+  assert.equal(finalPlanCard.props.todos.length, 2)
+  assert.equal(finalPlanCard.props.todos[1].status, 'completed')
+  const finalMsg = panel.runs().at(-1)
+  assert.equal(finalMsg.orchestrations.length, 2)
+  assert.equal(finalMsg.orchestrations[0].orchestration_id, 'tc_a')
+  assert.equal(finalMsg.orchestrations[0].status, 'success')
+  assert.equal(finalMsg.orchestrations[1].orchestration_id, 'tc_b')
+})
+
+test('live orchestration events upsert by orchestration_id without duplicating entries', async t => {
+  const panel = await mount(t)
+  const stream = panel.send('同时调用两个专家')
+  stream.stream([
+    ['orchestration', {
+      orchestration_id: 'call_1',
+      caller_bot_id: 'default_assistant',
+      target_bot_name: '专家一',
+      task: '任务1',
+      status: 'running',
+    }],
+    ['orchestration', {
+      orchestration_id: 'call_2',
+      caller_bot_id: 'default_assistant',
+      target_bot_name: '专家二',
+      task: '任务2',
+      status: 'running',
+    }],
+    ['orchestration', {
+      orchestration_id: 'call_1',
+      caller_bot_id: 'default_assistant',
+      target_bot_id: 'bot_1',
+      target_bot_name: '专家一',
+      task: '任务1',
+      status: 'success',
+      result_preview: '完成1',
+    }],
+    ['done', {}],
+  ])
+  await panel.flush()
+
+  const orchs = panel.runs().at(-1).orchestrations
+  assert.equal(orchs.length, 2)
+  assert.equal(orchs[0].orchestration_id, 'call_1')
+  assert.equal(orchs[0].status, 'success')
+  assert.equal(orchs[0].result_preview, '完成1')
+  assert.equal(orchs[1].orchestration_id, 'call_2')
+  assert.equal(orchs[1].status, 'running')
+})
+
+test('composer bottom toolbar model and reasoning switchers apply session-level overrides without PUT', async t => {
+  const panel = await mount(t, [], {
+    response: (url, body) => {
+      if (url === '/api/agent/models/available') {
+        return {
+          active_model_id: 'mdl_chat_ds',
+          active_provider: 'deepseek',
+          active_model: 'deepseek-chat',
+          active_reasoning_effort: 'default',
+          models: [
+            {
+              id: 'mdl_chat_ds',
+              channel_id: 'deepseek',
+              channel_name: 'DeepSeek',
+              provider: 'deepseek',
+              provider_type: 'deepseek',
+              model_name: 'deepseek-chat',
+              display_name: '',
+              context_window: 64000,
+              supports_vision: false,
+              supports_reasoning: false,
+              is_default: true,
+            },
+            {
+              id: 'mdl_chat_gpt41',
+              channel_id: 'openai',
+              channel_name: 'OpenAI',
+              provider: 'openai',
+              provider_type: 'openai',
+              model_name: 'gpt-4.1',
+              display_name: '',
+              context_window: 1000000,
+              supports_vision: true,
+              supports_reasoning: false,
+              is_default: false,
+            },
+          ],
+          profiles: [
+            {
+              provider: 'deepseek',
+              provider_name: 'DeepSeek',
+              model_name: 'deepseek-chat',
+              models: ['deepseek-chat'],
+              reasoning_effort: 'default',
+              has_api_key: true,
+              is_default: true,
+            },
+            {
+              provider: 'openai',
+              provider_name: 'OpenAI',
+              model_name: 'gpt-4.1',
+              models: ['gpt-4.1'],
+              reasoning_effort: 'medium',
+              has_api_key: true,
+              is_default: false,
+            },
+          ],
+        }
+      }
+      return body
+    },
+  })
+
+  // Slash button is removed from the bottom toolbar; typing / opens the menu
+  const slashBtn = panel.elements().find(el => el.type === 'button' && el.props?.title === '插入快捷指令或技能 (/)')
+  assert.equal(slashBtn, undefined)
+
+  // Switch model from bottom toolbar ModelSelector (session-level only, no PUT to bot config)
+  const modelSelector = panel.elements().find(el => el.type === 'ModelSelector' && el.props?.triggerTestId === 'composer-model')
+  assert.ok(modelSelector)
+  assert.equal(modelSelector.props.options.length, 2)
+  assert.deepEqual(
+    modelSelector.props.options.map(opt => opt.model_name).sort(),
+    ['deepseek-chat', 'gpt-4.1'],
+  )
+  modelSelector.props.onChange('mdl_chat_gpt41')
+  panel.render()
+
+  // Switch reasoning effort from bottom toolbar popover
+  const reasoningTrigger = panel.elements().find(el => el.props?.['data-composer-reasoning-trigger'] === 'true')
+  assert.ok(reasoningTrigger)
+  reasoningTrigger.props.onClick()
+  panel.render()
+
+  const highBtn = panel.elements().find(el => el.type === 'button'
+    && panel.elements(el).some(child => child.props?.children === '深度思考'))
+  assert.ok(highBtn)
+  highBtn.props.onClick()
+  panel.render()
+
+  // Neither switch should mutate the persisted bot configuration
+  const botPuts = panel.calls.filter(call => call.method === 'PUT' && call.url === '/api/agent/bots/default_assistant')
+  assert.equal(botPuts.length, 0)
+
+  // Sending a chat message carries session_model_id and session_reasoning_effort
+  const stream = panel.send('使用临时模型测试')
+  const chatPayload = JSON.parse(stream.options.body)
+  assert.equal(chatPayload.session_model_id, 'mdl_chat_gpt41')
+  assert.equal(chatPayload.session_reasoning_effort, 'high')
+  stream.stream([['done', { status: 'done' }]])
+  await panel.flush()
+})
+
+test('steer_queued displays queued pill and steer_applied clears it', async t => {
+  const panel = await mount(t)
+  const stream = panel.send('开始排查直播卡顿')
+  stream.stream([
+    ['steer_queued', { message: '重点关注华东区' }],
+  ], true)
+  await panel.flush()
+
+  const allText = () => panel.elements()
+    .flatMap(el => [el.props?.children].flat(Infinity))
+    .filter(v => typeof v === 'string' || typeof v === 'number')
+    .map(String)
+    .join(' ')
+  assert.ok(allText().includes('待注入补充:'))
+  assert.ok(allText().includes('重点关注华东区'))
+
+  stream.emit('steer_applied', { message: '重点关注华东区' })
+  await panel.flush()
+  assert.equal(allText().includes('待注入补充:'), false)
+  assert.ok(panel.runs().at(-1).thought.includes('重点关注华东区'))
+
+  stream.emit('done', {})
+  stream.finish()
+  await panel.flush()
+})
+
+test('chat width toggle switches composer and message container between standard and wide modes', async t => {
+  const panel = await mount(t)
+  const findComposer = () => panel.elements().find(el => el.props && Object.prototype.hasOwnProperty.call(el.props, 'data-slash-composer'))
+  const findChatMessage = () => panel.elements().find(el => el.props && Object.prototype.hasOwnProperty.call(el.props, 'data-chat-message'))
+  const toggleBtn = () => panel.elements().find(el => el.props?.['data-chat-width-toggle'] === 'true')
+
+  assert.ok(toggleBtn())
+  assert.ok(findComposer())
+  assert.ok(findChatMessage())
+  assert.match(findComposer().props.className, /max-w-4xl 2xl:max-w-5xl/)
+  assert.match(findChatMessage().props.className, /max-w-4xl 2xl:max-w-5xl/)
+
+  toggleBtn().props.onClick()
+  panel.render()
+  assert.match(findComposer().props.className, /max-w-6xl/)
+  assert.match(findChatMessage().props.className, /max-w-6xl/)
+
+  toggleBtn().props.onClick()
+  panel.render()
+  assert.match(findComposer().props.className, /max-w-4xl 2xl:max-w-5xl/)
+  assert.match(findChatMessage().props.className, /max-w-4xl 2xl:max-w-5xl/)
+})
+
+test('providerProfileChanged detects global embedding/rerank edits on a non-default provider', () => {
+  const saved = {
+    provider: 'deepseek',
+    model_name: 'deepseek-chat',
+    base_url: 'https://api.deepseek.com',
+    temperature: 0.2,
+    max_steps: 30,
+    context_budget: 32000,
+    max_context_turns: 25,
+    topic_idle_timeout_minutes: 240,
+    provider_profiles: {
+      openai: {
+        model_name: 'gpt-4.1',
+        base_url: 'https://api.openai.com/v1',
+        summary_model_name: '',
+        fallback_models: [],
+        reasoning_effort: 'default',
+        api_protocol: 'auto',
+      },
+    },
+    embedding: { enabled: false, model_name: '', base_url: '' },
+    rerank: { enabled: false, model_name: '', base_url: '', top_n: 4 },
+  }
+  const viewingOpenAI = {
+    ...saved,
+    provider: 'openai',
+    model_name: 'gpt-4.1',
+    base_url: 'https://api.openai.com/v1',
+    summary_model_name: '',
+    fallback_models: [],
+    reasoning_effort: 'default',
+    api_protocol: 'auto',
+  }
+  assert.equal(providerProfileChanged(viewingOpenAI, saved, ''), false)
+  assert.equal(
+    providerProfileChanged(
+      { ...viewingOpenAI, embedding: { enabled: true, model_name: 'BAAI/bge-m3', base_url: '' } },
+      saved,
+      '',
+    ),
+    true,
+  )
+  assert.equal(
+    providerProfileChanged(
+      { ...viewingOpenAI, rerank: { enabled: true, model_name: 'BAAI/bge-reranker-v2-m3', base_url: '', top_n: 4 } },
+      saved,
+      '',
+    ),
+    true,
+  )
+  assert.equal(
+    providerProfileChanged(viewingOpenAI, saved, '', undefined, { embeddingApiKey: 'sk-new-emb' }),
+    true,
+  )
+  assert.equal(
+    providerProfileChanged(viewingOpenAI, saved, '', undefined, { rerankApiKey: 'sk-new-rerank' }),
+    true,
+  )
 })

@@ -1,39 +1,124 @@
+import type React from 'react'
 import { useState } from 'react'
+import { ChevronDown, Globe, Plug, Shield, ShieldCheck } from 'lucide-react'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Switch } from '@/components/ui/switch'
+import { WebSearchSettingsCard, type WebSearchSettingsCardHandle } from './WebSearchSettingsCard'
 import type { CapabilityCatalog, CapabilityDraft, SettingsPage, WebsiteMode } from '@/lib/agent-settings'
 import { effectiveCapability, selectedCapability, toggleCapability, webLimits } from '@/lib/agent-settings'
 
-const contextLabels: Record<string, string> = { agent: '主会话', delegate: '协同任务', script_skill: '脚本技能', skill_package_script: '技能包脚本' }
-const inputClass = 'w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100'
-const groups = [
-  { title: '数据与内容', ids: ['files', 'pdf', 'charts', 'knowledge', 'memory', 'prompt'] },
-  { title: '执行与协作', ids: ['cloud', 'live_urls', 'script_skills', 'skill_packages', 'skill_package_scripts', 'mcp', 'delegation', 'bot_creation'] },
+const contextLabels: Record<string, string> = {
+  agent: '主会话',
+  delegate: '协同任务',
+  script_skill: '脚本技能',
+  skill_package_script: '技能包脚本',
+}
+
+const inputClass =
+  'h-9 w-full rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-900 transition-colors placeholder:text-slate-400 focus-visible:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500'
+
+const textareaClass =
+  'w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 transition-colors placeholder:text-slate-400 focus-visible:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500'
+
+const WEBSITE_MODE_OPTIONS: ReadonlyArray<{ value: WebsiteMode; label: string }> = [
+  { value: 'disabled', label: '关闭' },
+  { value: 'allowlist', label: '仅指定域名' },
+  { value: 'all_public', label: '允许全部公网 HTTPS' },
 ]
 
-function WebsiteFields({ prefix, mode, allowed, denied, onMode, onAllowed, onDenied, errorField }: {
-  prefix: 'web' | 'extension'; mode: WebsiteMode; allowed: string; denied: string; errorField: string
-  onMode: (mode: WebsiteMode) => void; onAllowed: (text: string) => void; onDenied: (text: string) => void
+const groups = [
+  { title: '数据与内容', hint: '文档解析、知识检索、长期记忆与提示词编排', ids: ['files', 'pdf', 'charts', 'knowledge', 'memory', 'prompt'] },
+  { title: '执行与协作', hint: '外部服务调用、脚本技能、工作区 Shell、MCP 工具、联网搜索、隔离浏览器与多智能体委派', ids: ['cloud', 'live_urls', 'script_skills', 'sandbox_shell', 'skill_packages', 'skill_package_scripts', 'mcp', 'web_search', 'browser', 'delegation', 'bot_creation'] },
+]
+
+function WebsiteFields({
+  prefix,
+  mode,
+  allowed,
+  denied,
+  onMode,
+  onAllowed,
+  onDenied,
+  errorField,
+  disabled,
+}: {
+  prefix: 'web' | 'extension' | 'browser'
+  mode: WebsiteMode
+  allowed: string
+  denied: string
+  errorField: string
+  disabled: boolean
+  onMode: (mode: WebsiteMode) => void
+  onAllowed: (text: string) => void
+  onDenied: (text: string) => void
 }) {
-  return <div className="space-y-4">
-    <div>
-      <label htmlFor={`${prefix}-mode`} className="mb-2 block text-sm font-medium">访问范围</label>
-      <select id={`${prefix}-mode`} value={mode} onChange={(event) => onMode(event.target.value as WebsiteMode)} className={inputClass}>
-        <option value="disabled">关闭</option><option value="allowlist">仅允许指定网站</option><option value="all_public">允许所有公网 HTTPS 网站</option>
-      </select>
+  const scopeLabel = prefix === 'web' ? '网页读取访问范围' : prefix === 'browser' ? '浏览器沙箱访问范围' : '扩展网络访问范围'
+  const allowedLabel = prefix === 'web' ? '允许域名' : prefix === 'browser' ? '浏览器允许域名' : '扩展允许域名'
+  const deniedLabel = prefix === 'web' ? '网页拒绝域名' : prefix === 'browser' ? '浏览器拒绝域名' : '扩展拒绝域名'
+  return (
+    <div className="space-y-4">
+      <div className="space-y-1.5">
+        <label htmlFor={`${prefix}-mode`} className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          访问范围
+        </label>
+        <SegmentedControl
+          ariaLabel={scopeLabel}
+          options={WEBSITE_MODE_OPTIONS}
+          value={mode}
+          disabled={disabled}
+          onChange={onMode}
+          size="sm"
+        />
+      </div>
+
+      {mode !== 'disabled' && (
+        <div className={`grid grid-cols-1 gap-4 ${mode === 'allowlist' ? 'md:grid-cols-2' : ''}`}>
+          {mode === 'allowlist' && (
+            <div className="space-y-1.5">
+              <label htmlFor={`${prefix}-domains`} className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                允许域名
+              </label>
+              <textarea
+                id={`${prefix}-domains`}
+                aria-label={allowedLabel}
+                value={allowed}
+                rows={3}
+                maxLength={16384}
+                aria-invalid={errorField === `${prefix}-domains`}
+                spellCheck={false}
+                onChange={(event) => onAllowed(event.target.value)}
+                placeholder={prefix === 'browser' ? 'console.example.com' : 'docs.python.org'}
+                className={`${textareaClass} font-mono`}
+              />
+            </div>
+          )}
+          <div className="space-y-1.5">
+            <label htmlFor={`${prefix}-denied`} className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              拒绝域名（优先于允许规则）
+            </label>
+            <textarea
+              id={`${prefix}-denied`}
+              aria-label={deniedLabel}
+              value={denied}
+              rows={3}
+              maxLength={16384}
+              aria-invalid={errorField === `${prefix}-denied`}
+              spellCheck={false}
+              onChange={(event) => onDenied(event.target.value)}
+              placeholder="填写不允许访问的域名，可留空"
+              className={`${textareaClass} font-mono`}
+            />
+          </div>
+        </div>
+      )}
+
+      {mode !== 'disabled' && (
+        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+          每行一个域名，可用 <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] dark:bg-slate-800">*.example.com</code> 匹配子域名；根域需单独填写。单独的 <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] dark:bg-slate-800">*</code> 表示所有公网，不会放开内网。
+        </p>
+      )}
     </div>
-    {mode === 'allowlist' && <div>
-      <label htmlFor={`${prefix}-domains`} className="mb-2 block text-sm font-medium">允许域名</label>
-      <textarea id={`${prefix}-domains`} aria-label={prefix === 'web' ? '允许域名' : '扩展允许域名'} value={allowed} rows={3} maxLength={16384}
-        aria-invalid={errorField === `${prefix}-domains`} spellCheck={false} onChange={(event) => onAllowed(event.target.value)}
-        placeholder="docs.python.org" className={`${inputClass} font-mono`} />
-    </div>}
-    {mode !== 'disabled' && <div>
-      <label htmlFor={`${prefix}-denied`} className="mb-2 block text-sm font-medium">拒绝域名</label>
-      <textarea id={`${prefix}-denied`} aria-label={prefix === 'web' ? '网页拒绝域名' : '扩展拒绝域名'} value={denied} rows={3} maxLength={16384}
-        aria-invalid={errorField === `${prefix}-denied`} spellCheck={false} onChange={(event) => onDenied(event.target.value)}
-        placeholder="填写不允许访问的网站，可留空" className={`${inputClass} font-mono`} />
-    </div>}
-    {mode !== 'disabled' && <p className="text-sm leading-6 text-slate-500 dark:text-slate-400">每行一个域名，可用 *.example.com 匹配子域名；根域需单独填写。拒绝规则优先。单独的 * 表示所有公网，不会放开内网。</p>}
-  </div>
+  )
 }
 
 type Props = {
@@ -46,10 +131,10 @@ type Props = {
   errorField: string
   defaultOpenDeployment?: boolean
   hideCapabilityWebLink?: boolean
+  webSearchRef?: React.Ref<WebSearchSettingsCardHandle>
+  onWebSearchDirtyChange?: (dirty: boolean) => void
 }
 
-// All draft state and persistence belong to the settings dialog. Switching sections
-// never saves, reloads, or discards edits.
 export function CapabilitySettings({
   catalog,
   draft,
@@ -60,167 +145,724 @@ export function CapabilitySettings({
   errorField,
   defaultOpenDeployment = false,
   hideCapabilityWebLink = false,
+  webSearchRef,
+  onWebSearchDirtyChange,
 }: Props) {
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [deploymentOpen, setDeploymentOpen] = useState(Boolean(defaultOpenDeployment))
   const selected = (id: string) => selectedCapability(catalog, draft, id)
-  const webAvailable = catalog.capabilities.some((item) => item.id === 'web_read')
+  const webAvailable = catalog.capabilities.some((item) => item.id === 'web_fetch')
   const known = groups.flatMap((group) => group.ids)
-  const sections = [...groups, { title: '其他能力', ids: catalog.capabilities.filter((item) => !known.includes(item.id) && item.id !== 'web_read').map((item) => item.id) }]
+  const extraIds = catalog.capabilities
+    .filter((item) => !known.includes(item.id) && item.id !== 'web_fetch')
+    .map((item) => item.id)
+  const sections = [
+    ...groups,
+    ...(extraIds.length > 0 ? [{ title: '其他能力', hint: '平台扩展或新增能力开关', ids: extraIds }] : []),
+  ]
+
   return (
     <>
-      <section id="settings-panel-capabilities" role="tabpanel" aria-labelledby="settings-tab-capabilities" hidden={page !== 'capabilities'}>
-        <h3 className="text-base font-semibold">能力权限</h3>
-        <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">作用于当前认证范围内的所有智能体。停用依赖项会使相关能力不可用，已有用户权限和审批规则仍然有效。</p>
-        <fieldset disabled={disabled} aria-label="智能体能力管理" className="mt-5 space-y-6">
+      {/* 能力权限：按组拆为独立卡片 + 2 列 Switch 卡片网格 */}
+      <section
+        id="settings-panel-capabilities"
+        role="tabpanel"
+        aria-labelledby="settings-tab-capabilities"
+        hidden={page !== 'capabilities'}
+        className="space-y-4"
+      >
+        <div className="rounded-xl border border-slate-200/90 bg-white px-5 py-4 shadow-xs dark:border-slate-800 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/50 dark:text-blue-400">
+              <ShieldCheck className="h-4 w-4" />
+            </span>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">全局能力开关</h3>
+              <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                作用于当前认证范围内的所有智能体。停用依赖项会使相关能力不可用，已有用户权限和审批规则仍然有效。
+              </p>
+            </div>
+          </div>
+          <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            共 {catalog.capabilities.filter((c) => c.id !== 'web_fetch').length} 项能力
+          </span>
+        </div>
+
+        <fieldset disabled={disabled} aria-label="智能体能力管理" className="space-y-4">
           {sections.map((group) => {
             const items = catalog.capabilities.filter((item) => group.ids.includes(item.id))
             if (!items.length) return null
-            return <div key={group.title}>
-              <h4 className="border-b border-slate-200 pb-2 text-sm font-medium dark:border-slate-800">{group.title}</h4>
-              <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {items.map((item) => {
-                  const missing = item.requires.filter((id) => !effectiveCapability(catalog, draft, id))
-                  return <label key={item.id} className="flex cursor-pointer items-start gap-3 py-4">
-                    <input type="checkbox" aria-label={item.title} checked={selected(item.id)}
-                      onChange={(event) => onChange(toggleCapability(catalog, draft, item.id, event.target.checked))}
-                      className="mt-1 h-4 w-4 shrink-0 accent-blue-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500" />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                        <span className="text-sm font-medium">{item.title}</span>
-                        <span className="text-xs text-slate-500 dark:text-slate-400">{item.contexts.map((ctx) => contextLabels[ctx] || ctx).join(' / ')}</span>
-                      </span>
-                      <span className="mt-1 block text-sm leading-6 text-slate-500 dark:text-slate-400">{item.description}</span>
-                      {selected(item.id) && missing.length > 0 && <span className="mt-1 block text-sm text-amber-700 dark:text-amber-400">依赖未启用：{missing.map((id) => catalog.capabilities.find((entry) => entry.id === id)?.title || id).join('、')}。此能力当前不可用。</span>}
-                    </span>
-                  </label>
-                })}
+            return (
+              <div
+                key={group.title}
+                className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4"
+              >
+                <div className="border-b border-slate-100 pb-3 dark:border-slate-800">
+                  <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">{group.title}</h4>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">{group.hint}</p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {items.map((item) => {
+                    const isChecked = selected(item.id)
+                    const missing = item.requires.filter((id) => !effectiveCapability(catalog, draft, id))
+                    const hasMissingDep = isChecked && missing.length > 0
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 transition-colors ${
+                          hasMissingDep
+                            ? 'border-amber-300 bg-amber-50/40 dark:border-amber-800/80 dark:bg-amber-950/20'
+                            : isChecked
+                            ? 'border-slate-200 bg-slate-50/40 dark:border-slate-700/80 dark:bg-slate-950/40'
+                            : 'border-slate-200/70 bg-white opacity-80 dark:border-slate-800 dark:bg-slate-900/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {item.title}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {item.contexts.map((ctx) => (
+                                <span
+                                  key={ctx}
+                                  className="rounded bg-slate-100 px-1.5 py-0.2 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                                >
+                                  {contextLabels[ctx] || ctx}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <Switch
+                            size="sm"
+                            aria-label={item.title}
+                            checked={isChecked}
+                            disabled={disabled}
+                            onCheckedChange={(checked) => {
+                              const toggled = toggleCapability(catalog, draft, item.id, checked)
+                              if (item.id === 'browser' && checked && toggled.browserPolicy.mode === 'disabled') {
+                                onChange({
+                                  ...toggled,
+                                  browserPolicy: { ...toggled.browserPolicy, mode: 'allowlist' },
+                                })
+                              } else {
+                                onChange(toggled)
+                              }
+                            }}
+                          />
+                        </div>
+
+                        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                          {item.description}
+                        </p>
+
+                        {hasMissingDep && (
+                          <p className="rounded-lg bg-amber-100/70 px-2 py-1 text-[11px] text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                            依赖未启用：{missing.map((id) => catalog.capabilities.find((entry) => entry.id === id)?.title || id).join('、')}，此能力当前不可用。
+                          </p>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
-            </div>
+            )
           })}
         </fieldset>
-        {webAvailable && !hideCapabilityWebLink && <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
-          <button type="button" onClick={() => onPageChange('web')} className="rounded text-sm font-medium text-blue-600 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-blue-400">配置网络访问 →</button>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">网页读取默认关闭；启用时选择访问范围，可按需限制或拒绝网站。</p>
-        </div>}
+
+        {webAvailable && !hideCapabilityWebLink && (
+          <div className="rounded-xl border border-slate-200/90 bg-white px-5 py-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              网页读取默认关闭；启用时选择访问范围，可按需限制或拒绝网站。
+            </p>
+            <button
+              type="button"
+              onClick={() => onPageChange('web')}
+              className="rounded text-xs font-medium text-blue-600 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-blue-400 cursor-pointer"
+            >
+              配置网络访问 →
+            </button>
+          </div>
+        )}
       </section>
-      {webAvailable && <section id="settings-panel-web" role="tabpanel" aria-labelledby="settings-tab-web" hidden={page !== 'web'}>
-        <h3 className="text-base font-semibold">网络访问</h3>
-        <p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">网站规则作用于当前认证范围。保存后，后续网络请求按最新规则检查。</p>
-        <fieldset disabled={disabled} aria-label="网页访问策略" className="mt-5 space-y-5">
-          <div><h4 className="text-sm font-semibold">网页读取</h4><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">读取网页文本，仅 HTTPS / 443，不跟随跳转，不携带账号凭据。关闭会保留已填规则。</p></div>
-          <WebsiteFields prefix="web" mode={selected('web_read') ? draft.webPolicy.mode || 'allowlist' : 'disabled'} allowed={draft.domainText}
-            denied={draft.deniedDomainText} errorField={errorField}
-            onMode={(mode) => onChange({ ...toggleCapability(catalog, draft, 'web_read', mode !== 'disabled'),
-              webPolicy: { ...draft.webPolicy, mode: mode === 'disabled' ? draft.webPolicy.mode : mode } })}
-            onAllowed={(text) => onChange({ ...draft, domainText: text })} onDenied={(text) => onChange({ ...draft, deniedDomainText: text })} />
-          <details className="group border-t border-slate-200 pt-4 dark:border-slate-800">
-            <summary className="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-blue-500">高级限制</summary>
-            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {webLimits.map(([key, label, min, max]) => <div key={key}>
-                <label htmlFor={`web-${key}`} className="mb-2 block text-sm">{label}</label>
-                <input id={`web-${key}`} type="number" aria-label={label} min={min} max={max} step={1}
-                  aria-invalid={errorField === `web-${key}`} value={Number.isFinite(draft.webPolicy[key]) ? draft.webPolicy[key] : ''}
-                  onChange={(event) => onChange({ ...draft, webPolicy: { ...draft.webPolicy, [key]: event.target.valueAsNumber } })}
-                  className={inputClass} />
-              </div>)}
+
+      {/* 网络访问：拆为 3 张职责清晰的独立卡片 */}
+      {webAvailable && (
+        <section
+          id="settings-panel-web"
+          role="tabpanel"
+          aria-labelledby="settings-tab-web"
+          hidden={page !== 'web'}
+          className="space-y-4"
+        >
+          {/* 卡片 1: 网页读取策略 */}
+          <fieldset
+            disabled={disabled}
+            aria-label="网页访问策略"
+            className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4"
+          >
+            <div className="flex items-start gap-2.5 border-b border-slate-100 pb-3 dark:border-slate-800">
+              <Globe className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">网页读取策略</h4>
+                <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                  按域名白名单或公开网页范围读取页面正文与 PDF，默认允许重定向并自动阻断私网地址，不携带账号凭据；关闭时保留已填规则。
+                </p>
+              </div>
             </div>
-            <p className="mt-4 text-sm leading-6 text-slate-500 dark:text-slate-400">配额跨服务进程共享，认证范围和用户同时计数。自然分钟窗口；同一数据库硬上限为 8 个并发、240 次/分钟。</p>
-          </details>
-        </fieldset>
-        <fieldset disabled={disabled} aria-label="扩展网络访问策略" className="mt-6 space-y-4 border-t border-slate-200 pt-5 dark:border-slate-800">
-          <div><h4 className="text-sm font-semibold">OpenAPI、技能来源与 MCP HTTP</h4><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">适用于内部服务 OpenAPI 导入与调用、技能发现/下载、MCP HTTP 连接及其授权服务。授权服务的域名也需符合规则；stdio 容器网络由启动模板控制。</p></div>
-          <WebsiteFields prefix="extension" mode={draft.extensionPolicy.mode} allowed={draft.extensionAllowedText} denied={draft.extensionDeniedText}
-            errorField={errorField} onMode={(mode) => onChange({ ...draft, extensionPolicy: { ...draft.extensionPolicy, mode } })}
-            onAllowed={(text) => onChange({ ...draft, extensionAllowedText: text })} onDenied={(text) => onChange({ ...draft, extensionDeniedText: text })} />
-        </fieldset>
-        {draft.deploymentPolicy && <details open={deploymentOpen} onToggle={(event) => setDeploymentOpen(event.currentTarget.open)} className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
-          <summary className="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-blue-500">部署级私网例外与代理兼容</summary>
-          <p className="mt-3 text-sm leading-6 text-slate-500 dark:text-slate-400">影响当前部署中的所有认证范围。仅为可信内网服务或代理映射批准准确来源；网站允许规则仍然有效，云元数据地址仍被拒绝。</p>
-          <fieldset disabled={disabled} className="mt-4 space-y-4">
-            {(() => {
-              const fakeIpSource = draft.deploymentPolicy!.sources.allow_proxy_fake_ip || 'default'
-              const fakeIpLocked = fakeIpSource === 'environment' || fakeIpSource === 'file'
-              return (
-                <div className="rounded-md border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/40">
-                  <label htmlFor="deployment-fake-ip" className="flex cursor-pointer items-start gap-2.5">
-                    <input
-                      id="deployment-fake-ip"
-                      type="checkbox"
-                      checked={draft.allowProxyFakeIp}
-                      disabled={fakeIpLocked}
-                      aria-invalid={errorField === 'deployment-fake-ip'}
-                      onChange={(event) => onChange({ ...draft, allowProxyFakeIp: event.target.checked })}
-                      className="mt-1 h-4 w-4 shrink-0 accent-blue-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-medium">允许本机透明代理 Fake-IP 网段（198.18.0.0/15）</span>
-                      <span className="mt-1 block text-xs leading-5 text-slate-500 dark:text-slate-400">
-                        {fakeIpLocked
-                          ? `由${fakeIpSource === 'environment' ? '环境变量 NOVA_STUDIO_ALLOW_PROXY_FAKE_IP ' : '部署配置文件'}锁定。`
-                          : '适用于本机开启 Clash / Surge / Mihomo TUN Fake-IP 模式后，按域名发起的 HTTPS 请求（OpenAPI 导入/调用、MCP HTTP 与网页读取）。默认关闭以确保生产严谨性，开启后仍严格禁止 127.0.0.1、内网私有段与云元数据地址。'}
-                      </span>
-                    </span>
-                  </label>
-                </div>
-              )
-            })()}
-            {(() => {
-              const portsSource = draft.deploymentPolicy!.sources.local_model_allowed_ports || 'default'
-              const portsLocked = portsSource === 'environment' || portsSource === 'file'
-              return (
-                <div>
-                  <div className="mb-2 flex flex-wrap items-center gap-2">
-                    <label htmlFor="local-model-ports" className="text-sm font-medium">
-                      本地模型端口白名单
-                    </label>
-                    {portsLocked && (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
-                        {portsSource === 'environment' ? '环境变量锁定' : '配置文件锁定'}
-                      </span>
-                    )}
+
+            <WebsiteFields
+              prefix="web"
+              mode={selected('web_fetch') ? draft.webPolicy.mode || 'allowlist' : 'disabled'}
+              allowed={draft.domainText}
+              denied={draft.deniedDomainText}
+              errorField={errorField}
+              disabled={disabled}
+              onMode={(mode) =>
+                onChange({
+                  ...toggleCapability(catalog, draft, 'web_fetch', mode !== 'disabled'),
+                  webPolicy: {
+                    ...draft.webPolicy,
+                    mode: mode === 'disabled' ? draft.webPolicy.mode : mode,
+                  },
+                })
+              }
+              onAllowed={(text) => onChange({ ...draft, domainText: text })}
+              onDenied={(text) => onChange({ ...draft, deniedDomainText: text })}
+            />
+
+            <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800/60 transition-colors"
+              >
+                <span>高级限制（超时、响应大小与并发配额）</span>
+                <ChevronDown
+                  className={`h-4 w-4 text-slate-400 transition-transform duration-150 ${
+                    advancedOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {advancedOpen && (
+                <div className="mt-3 space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-950/40">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {webLimits.map(([key, label, min, max]) => (
+                      <div key={key}>
+                        <label htmlFor={`web-${key}`} className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          {label}
+                        </label>
+                        <input
+                          id={`web-${key}`}
+                          type="number"
+                          aria-label={label}
+                          min={min}
+                          max={max}
+                          step={1}
+                          aria-invalid={errorField === `web-${key}`}
+                          value={Number.isFinite(draft.webPolicy[key]) ? draft.webPolicy[key] : ''}
+                          onChange={(event) =>
+                            onChange({
+                              ...draft,
+                              webPolicy: { ...draft.webPolicy, [key]: event.target.valueAsNumber },
+                            })
+                          }
+                          className={`${inputClass} font-mono`}
+                        />
+                      </div>
+                    ))}
+                    <div>
+                      <label htmlFor="web-max_redirects" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        最大重定向跳数（0–3）
+                      </label>
+                      <input
+                        id="web-max_redirects"
+                        type="number"
+                        aria-label="最大重定向跳数"
+                        min={0}
+                        max={3}
+                        step={1}
+                        aria-invalid={errorField === 'web-max_redirects'}
+                        value={Number.isFinite(draft.webPolicy.max_redirects) ? draft.webPolicy.max_redirects : 0}
+                        onChange={(event) =>
+                          onChange({
+                            ...draft,
+                            webPolicy: { ...draft.webPolicy, max_redirects: Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 0 },
+                          })
+                        }
+                        className={`${inputClass} font-mono`}
+                      />
+                    </div>
                   </div>
-                  <input
-                    id="local-model-ports"
-                    type="text"
-                    value={draft.localModelAllowedPorts}
-                    readOnly={portsLocked}
-                    disabled={portsLocked || disabled}
-                    aria-invalid={errorField === 'local-model-ports'}
-                    spellCheck={false}
-                    onChange={(event) => onChange({ ...draft, localModelAllowedPorts: event.target.value })}
-                    placeholder="例如 3245, 8317, 11434 或填 * 放行全部非特权端口（留空使用环境默认策略）"
-                    className={`${inputClass} font-mono ${portsLocked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
-                  />
-                  <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-                    {portsLocked
-                      ? `由${portsSource === 'environment' ? '环境变量 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS ' : '部署配置文件'}锁定，在对应来源修改。`
-                      : '本地开发免鉴权模式默认放行所有非特权端口（自动拦截 22/3306/5432/6379 等高危基础设施端口）；生产或开启鉴权后默认仅放行常用模型与网关端口（11434, 8080, 1234, 3000, 4000, 8000, 8317, 30000），可在此随时追加端口且无需重启。'}
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+                    <div>
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">允许 gzip / deflate 压缩响应</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">开启后流式解压并强制校验解压后大小不超过响应字节上限（防压缩炸弹）。</div>
+                    </div>
+                    <Switch
+                      id="web-allow_compression"
+                      aria-label="允许 gzip/deflate 压缩响应"
+                      checked={Boolean(draft.webPolicy.allow_compression)}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({
+                          ...draft,
+                          webPolicy: { ...draft.webPolicy, allow_compression: checked },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+                    <div>
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">允许 HTTP 80 明文网页</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">默认仅走 HTTPS 443；开启后仍强制执行 DNS 固定与禁私网/元数据校验。</div>
+                    </div>
+                    <Switch
+                      id="web-allow_http"
+                      aria-label="允许 HTTP 80 明文网页"
+                      checked={Boolean(draft.webPolicy.allow_http)}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({
+                          ...draft,
+                          webPolicy: { ...draft.webPolicy, allow_http: checked },
+                        })
+                      }
+                    />
+                  </div>
+                  <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                    配额跨服务进程共享，认证范围和用户同时计数。自然分钟窗口；同一数据库硬上限为 8 个并发、240 次/分钟。
                   </p>
                 </div>
-              )
-            })()}
-            {([
-              ['extension_private_origins', 'extension-origins', 'OpenAPI、技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
-              ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText'],
-            ] as const).map(([key, id, label, value, draftKey]) => {
-              const source = draft.deploymentPolicy!.sources[key]
-              const locked = source === 'environment' || source === 'file'
-              return <div key={id}>
-                <label htmlFor={id} className="mb-2 block text-sm font-medium">{label}</label>
-                <textarea id={id} value={value} readOnly={locked} aria-invalid={errorField === id} rows={3} maxLength={16384} spellCheck={false}
-                  onChange={(event) => onChange({ ...draft, [draftKey]: event.target.value })} placeholder="https://service.example.com"
-                  className={`${inputClass} font-mono ${locked ? 'bg-slate-50 dark:bg-slate-900' : ''}`} />
-                <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">{locked ? `由${source === 'environment' ? '环境变量' : '部署配置文件'}锁定，在对应来源修改。` : '每行一个 scheme://主机[:端口]，不填写路径或通配符；保存后持续生效。'}</p>
-              </div>
-            })}
-            {draft.deploymentPolicy.proxy && <p className="text-sm break-all text-slate-500 dark:text-slate-400">扩展代理：{draft.deploymentPolicy.proxy}（部署配置）</p>}
+              )}
+            </div>
           </fieldset>
-        </details>}
-      </section>}
-      {!webAvailable && <section id="settings-panel-web" role="tabpanel" aria-labelledby="settings-tab-web" hidden={page !== 'web'}>
-        <h3 className="text-base font-semibold">网络访问</h3>
-        <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">当前服务尚未部署网页读取能力。请先完成服务版本升级，再配置访问权限。</p>
-      </section>}
+
+          {/* 联网搜索策略 */}
+          {catalog.capabilities.some((item) => item.id === 'web_search') && (
+            <WebSearchSettingsCard
+              ref={webSearchRef}
+              enabled={selected('web_search')}
+              disabled={disabled}
+              onDirtyChange={onWebSearchDirtyChange}
+              onToggleEnabled={(checked) => onChange(toggleCapability(catalog, draft, 'web_search', checked))}
+            />
+          )}
+
+          {/* 卡片 2: OpenAPI、技能来源与 MCP HTTP 出站 */}
+          <fieldset
+            disabled={disabled}
+            aria-label="扩展网络访问策略"
+            className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4"
+          >
+            <div className="flex items-start gap-2.5 border-b border-slate-100 pb-3 dark:border-slate-800">
+              <Plug className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  外部接口与扩展出站
+                </h4>
+                <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                  适用于内部服务 OpenAPI 导入与调用、技能发现/下载、MCP HTTP 连接及其授权服务；stdio 容器网络由启动模板控制。
+                </p>
+              </div>
+            </div>
+
+            <WebsiteFields
+              prefix="extension"
+              mode={draft.extensionPolicy.mode}
+              allowed={draft.extensionAllowedText}
+              denied={draft.extensionDeniedText}
+              errorField={errorField}
+              disabled={disabled}
+              onMode={(mode) =>
+                onChange({ ...draft, extensionPolicy: { ...draft.extensionPolicy, mode } })
+              }
+              onAllowed={(text) => onChange({ ...draft, extensionAllowedText: text })}
+              onDenied={(text) => onChange({ ...draft, extensionDeniedText: text })}
+            />
+          </fieldset>
+
+          {/* 卡片 3: 部署级私网例外与代理兼容 */}
+          {draft.deploymentPolicy && (
+            <div className="rounded-xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={deploymentOpen}
+                onClick={() => setDeploymentOpen((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Shield className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0">
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      内网例外与代理兼容
+                    </h4>
+                    <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                      影响当前部署中的所有认证范围。仅为可信内网服务或代理映射批准准确来源；云元数据地址始终拒绝。
+                    </p>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                    deploymentOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {deploymentOpen && (
+                <fieldset
+                  disabled={disabled}
+                  className="space-y-4 border-t border-slate-100 p-5 dark:border-slate-800"
+                >
+                  {(() => {
+                    const fakeIpSource = draft.deploymentPolicy!.sources.allow_proxy_fake_ip || 'default'
+                    const fakeIpLocked = fakeIpSource === 'environment' || fakeIpSource === 'file'
+                    return (
+                      <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+                        <div className="min-w-0 flex-1">
+                          <label htmlFor="deployment-fake-ip" className="block text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            允许本机透明代理 Fake-IP 网段（198.18.0.0/15）
+                          </label>
+                          <p className="mt-1 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                            {fakeIpLocked
+                              ? `由${fakeIpSource === 'environment' ? '环境变量 NOVA_STUDIO_ALLOW_PROXY_FAKE_IP ' : '部署配置文件'}锁定。`
+                              : '适用于本机开启 Clash / Surge / Mihomo TUN Fake-IP 模式后按域名发起的 HTTPS 请求。开启后仍严格禁止 127.0.0.1、内网私有段与云元数据地址。'}
+                          </p>
+                        </div>
+                        <Switch
+                          id="deployment-fake-ip"
+                          checked={draft.allowProxyFakeIp}
+                          disabled={disabled || fakeIpLocked}
+                          aria-invalid={errorField === 'deployment-fake-ip'}
+                          onCheckedChange={(checked) => onChange({ ...draft, allowProxyFakeIp: checked })}
+                        />
+                      </div>
+                    )
+                  })()}
+
+                  {(() => {
+                    const portsSource = draft.deploymentPolicy!.sources.local_model_allowed_ports || 'default'
+                    const portsLocked = portsSource === 'environment' || portsSource === 'file'
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label htmlFor="local-model-ports" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            本地模型端口白名单
+                          </label>
+                          {portsLocked && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                              {portsSource === 'environment' ? '环境变量锁定' : '配置文件锁定'}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          id="local-model-ports"
+                          type="text"
+                          value={draft.localModelAllowedPorts}
+                          readOnly={portsLocked}
+                          disabled={portsLocked || disabled}
+                          aria-invalid={errorField === 'local-model-ports'}
+                          spellCheck={false}
+                          onChange={(event) => onChange({ ...draft, localModelAllowedPorts: event.target.value })}
+                          placeholder="例如 3245, 8317, 11434 或填 * 放行全部非特权端口（留空使用环境默认策略）"
+                          className={`${inputClass} font-mono ${portsLocked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
+                        />
+                        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                          {portsLocked
+                            ? `由${portsSource === 'environment' ? '环境变量 NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS ' : '部署配置文件'}锁定，在对应来源修改。`
+                            : '本地开发免鉴权模式默认放行所有非特权端口（自动拦截 22/3306/5432/6379 等高危基础设施端口）；生产或开启鉴权后默认仅放行常用模型端口，可在此随时追加且无需重启。'}
+                        </p>
+                      </div>
+                    )
+                  })()}
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    {([
+                      ['extension_private_origins', 'extension-origins', 'OpenAPI、技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
+                      ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText'],
+                    ] as const).map(([key, id, label, value, draftKey]) => {
+                      const source = draft.deploymentPolicy!.sources[key]
+                      const locked = source === 'environment' || source === 'file'
+                      return (
+                        <div key={id} className="space-y-1.5">
+                          <label htmlFor={id} className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                            {label}
+                          </label>
+                          <textarea
+                            id={id}
+                            value={value}
+                            readOnly={locked}
+                            aria-invalid={errorField === id}
+                            rows={3}
+                            maxLength={16384}
+                            spellCheck={false}
+                            onChange={(event) => onChange({ ...draft, [draftKey]: event.target.value })}
+                            placeholder="https://service.example.com"
+                            className={`${textareaClass} font-mono ${locked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
+                          />
+                          <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                            {locked
+                              ? `由${source === 'environment' ? '环境变量' : '部署配置文件'}锁定，在对应来源修改。`
+                              : '每行一个 scheme://主机[:端口]，不填写路径或通配符；保存后持续生效。'}
+                          </p>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {draft.deploymentPolicy.proxy && (
+                    <p className="text-[11px] break-all text-slate-500 dark:text-slate-400">
+                      扩展代理：<span className="font-mono">{draft.deploymentPolicy.proxy}</span>（部署配置）
+                    </p>
+                  )}
+                </fieldset>
+              )}
+            </div>
+          )}
+
+          {/* Browser Sandbox Egress Policy Card */}
+          {catalog.capabilities.some((item) => item.id === 'browser') && (
+            <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
+                <div className="flex items-start gap-2.5">
+                  <Globe className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                  <div>
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      隔离浏览器访问策略
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      独立 Chromium 容器仅经宿主 Egress 代理出网（DNS 固定 + 禁私网/元数据），与无网 Python 沙箱完全隔离。
+                    </p>
+                  </div>
+                </div>
+                <div className="inline-flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <span>启用</span>
+                  <Switch
+                    id="browser-cap-enabled"
+                    aria-label="启用隔离浏览器沙箱"
+                    checked={selectedCapability(catalog, draft, 'browser')}
+                    disabled={disabled}
+                    onCheckedChange={(checked) => {
+                      const toggled = toggleCapability(catalog, draft, 'browser', checked)
+                      onChange({
+                        ...toggled,
+                        browserPolicy: {
+                          ...toggled.browserPolicy,
+                          mode: checked && toggled.browserPolicy.mode === 'disabled' ? 'allowlist' : toggled.browserPolicy.mode,
+                        },
+                      })
+                    }}
+                  />
+                </div>
+              </div>
+
+              <fieldset disabled={disabled} className="space-y-4">
+                <WebsiteFields
+                  prefix="browser"
+                  mode={draft.browserPolicy.mode || 'disabled'}
+                  allowed={draft.browserAllowedText}
+                  denied={draft.browserDeniedText}
+                  errorField={errorField}
+                  disabled={disabled}
+                  onMode={(mode) =>
+                    onChange({
+                      ...draft,
+                      browserPolicy: { ...draft.browserPolicy, mode },
+                    })
+                  }
+                  onAllowed={(text) => onChange({ ...draft, browserAllowedText: text })}
+                  onDenied={(text) => onChange({ ...draft, browserDeniedText: text })}
+                />
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40 cursor-pointer">
+                    <span className="text-slate-700 dark:text-slate-200">允许 HTTP 80 明文网站</span>
+                    <Switch
+                      id="browser-allow_http"
+                      size="sm"
+                      checked={draft.browserPolicy.allow_http !== false}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, browserPolicy: { ...draft.browserPolicy, allow_http: checked } })
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40 cursor-pointer">
+                    <span className="text-slate-700 dark:text-slate-200">允许点击与输入交互</span>
+                    <Switch
+                      size="sm"
+                      checked={Boolean(draft.browserPolicy.allow_interactions)}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, browserPolicy: { ...draft.browserPolicy, allow_interactions: checked } })
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40 cursor-pointer">
+                    <span className="text-slate-700 dark:text-slate-200">写操作前截图审批</span>
+                    <Switch
+                      size="sm"
+                      checked={Boolean(draft.browserPolicy.require_approval_for_writes)}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, browserPolicy: { ...draft.browserPolicy, require_approval_for_writes: checked } })
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40 cursor-pointer">
+                    <span className="text-slate-700 dark:text-slate-200">允许下载至隔离区</span>
+                    <Switch
+                      size="sm"
+                      checked={Boolean(draft.browserPolicy.allow_downloads)}
+                      disabled={disabled}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, browserPolicy: { ...draft.browserPolicy, allow_downloads: checked } })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div>
+                    <label htmlFor="browser-max-sec" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      单会话超时（秒）
+                    </label>
+                    <input
+                      id="browser-max-sec"
+                      type="number"
+                      min={30}
+                      max={600}
+                      value={draft.browserPolicy.max_session_seconds}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          browserPolicy: { ...draft.browserPolicy, max_session_seconds: Number(e.target.value) || 120 },
+                        })
+                      }
+                      className={inputClass}
+                    />
+                    <span className="mt-1 block text-[10px] text-slate-400">
+                      仅用于非保活/单次子任务；跨轮对话空闲保活在「系统配置 → 沙箱环境」调整。
+                    </span>
+                  </div>
+                  <div>
+                    <label htmlFor="browser-max-pages" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      单会话最大页面数
+                    </label>
+                    <input
+                      id="browser-max-pages"
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={draft.browserPolicy.max_pages_per_session}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          browserPolicy: { ...draft.browserPolicy, max_pages_per_session: Number(e.target.value) || 10 },
+                        })
+                      }
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="browser-max-conns" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      最大并发连接数
+                    </label>
+                    <input
+                      id="browser-max-conns"
+                      type="number"
+                      min={8}
+                      max={256}
+                      value={draft.browserPolicy.max_concurrent_connections}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          browserPolicy: {
+                            ...draft.browserPolicy,
+                            max_concurrent_connections: e.target.value === '' ? 64 : Number(e.target.value),
+                          },
+                        })
+                      }
+                      className={inputClass}
+                    />
+                    <span className="mt-1 block text-[10px] text-slate-400">
+                      保护宿主机代理，连接关闭即释放，不限浏览页数
+                    </span>
+                  </div>
+                  <div>
+                    <label htmlFor="browser-per-host-rpm" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      单域名防洪上限（次/分）
+                    </label>
+                    <input
+                      id="browser-per-host-rpm"
+                      type="number"
+                      min={0}
+                      max={2000}
+                      value={draft.browserPolicy.per_host_requests_per_minute}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          browserPolicy: {
+                            ...draft.browserPolicy,
+                            per_host_requests_per_minute: e.target.value === '' ? 0 : Number(e.target.value),
+                          },
+                        })
+                      }
+                      className={inputClass}
+                    />
+                    <span className="mt-1 block text-[10px] text-slate-400">
+                      仅防高频轰炸同一域名，0 表示不限
+                    </span>
+                  </div>
+                  <div>
+                    <label htmlFor="browser-max-egress-mb" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      单会话流量上限（MB）
+                    </label>
+                    <input
+                      id="browser-max-egress-mb"
+                      type="number"
+                      min={0}
+                      max={2048}
+                      value={draft.browserPolicy.max_egress_mb}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          browserPolicy: {
+                            ...draft.browserPolicy,
+                            max_egress_mb: e.target.value === '' ? 0 : Number(e.target.value),
+                          },
+                        })
+                      }
+                      className={inputClass}
+                    />
+                    <span className="mt-1 block text-[10px] text-slate-400">
+                      防止异常大流量外泄，0 表示不限
+                    </span>
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+          )}
+        </section>
+      )}
+
+      {!webAvailable && (
+        <section
+          id="settings-panel-web"
+          role="tabpanel"
+          aria-labelledby="settings-tab-web"
+          hidden={page !== 'web'}
+          className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+        >
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">网络访问</h3>
+          <p className="mt-1.5 text-xs leading-5 text-slate-500 dark:text-slate-400">
+            当前服务尚未部署网页读取能力。请先完成服务版本升级，再配置访问权限。
+          </p>
+        </section>
+      )}
     </>
   )
 }

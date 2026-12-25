@@ -13,6 +13,9 @@ type Props = {
   onFetch: () => void
   placeholder?: string
   fetchLabel?: string
+  inputId?: string
+  listboxId?: string
+  describedBy?: string
 }
 
 // Unlike datalist, opening this control shows every fetched model, even when
@@ -28,6 +31,9 @@ export function ModelCombobox({
   onFetch,
   placeholder = '输入或选择模型标识',
   fetchLabel = '获取模型列表',
+  inputId = 'model-name',
+  listboxId = 'settings-models',
+  describedBy = 'model-choice-hint',
 }: Props) {
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -55,8 +61,8 @@ export function ModelCombobox({
   }, [expanded])
 
   useEffect(() => {
-    if (expanded && active >= 0) document.getElementById(`model-option-${active}`)?.scrollIntoView({ block: 'nearest' })
-  }, [expanded, active, query])
+    if (expanded && active >= 0) document.getElementById(`${listboxId}-option-${active}`)?.scrollIntoView({ block: 'nearest' })
+  }, [expanded, active, query, listboxId])
 
   function showAll() {
     setQuery('')
@@ -94,13 +100,13 @@ export function ModelCombobox({
         />
         <input
           ref={inputRef}
-          id="model-name"
+          id={inputId}
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={expanded}
-          aria-controls="settings-models"
-          aria-activedescendant={expanded && active >= 0 && options[active] ? `model-option-${active}` : undefined}
-          aria-describedby="model-choice-hint"
+          aria-controls={listboxId}
+          aria-activedescendant={expanded && active >= 0 && options[active] ? `${listboxId}-option-${active}` : undefined}
+          aria-describedby={describedBy}
           aria-invalid={invalid}
           disabled={disabled}
           value={value}
@@ -146,7 +152,7 @@ export function ModelCombobox({
         <button
           type="button"
           aria-label="展开模型列表"
-          aria-controls="settings-models"
+          aria-controls={listboxId}
           aria-expanded={expanded}
           disabled={disabled || models.length === 0}
           onMouseDown={(event) => event.preventDefault()}
@@ -166,14 +172,14 @@ export function ModelCombobox({
               <span>{query ? `匹配 ${options.length} / ${models.length} 个模型` : `共 ${models.length} 个可选模型`}</span>
               <span>↑↓ 选择 · Enter 确认</span>
             </div>
-            <ul id="settings-models" role="listbox" aria-label="可用模型" className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
+            <ul id={listboxId} role="listbox" aria-label="可用模型" className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
               {options.map((name, index) => {
                 const isSelected = name === value
                 const isActive = active === index
                 return (
                   <li
                     key={name}
-                    id={`model-option-${index}`}
+                    id={`${listboxId}-option-${index}`}
                     role="option"
                     aria-selected={isSelected}
                     onMouseDown={(event) => event.preventDefault()}

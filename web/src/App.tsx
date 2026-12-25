@@ -1,23 +1,30 @@
-import React, { lazy, Suspense, useState, useEffect } from 'react'
+import React, { lazy, useState, useEffect, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
+  Info,
   X,
   Terminal,
   BookOpen,
   Layers,
   Settings,
   Bot,
+  Database,
   Loader2,
 } from 'lucide-react'
 import { Header } from '@/components/common/Header'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import { GlobalCommandPalette } from '@/components/common/GlobalCommandPalette'
+import { LazyBoundary, PanelErrorBoundary } from '@/components/common/LazyBoundary'
 import { useApiStore } from '@/stores/apiStore'
+import { useThemeStore } from '@/stores/themeStore'
 import { readAppStorage, writeAppStorage } from '@/lib/storage'
 
-export type MainNavTab = 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
+export type MainNavTab = 'sandbox' | 'docs' | 'batch' | 'agent' | 'knowledge' | 'settings'
 
-const VALID_TABS: MainNavTab[] = ['sandbox', 'docs', 'batch', 'agent', 'settings']
+const VALID_TABS: MainNavTab[] = ['sandbox', 'docs', 'batch', 'agent', 'knowledge', 'settings']
 const NAV_STORAGE_KEY = 'active_main_nav_tab'
 
 function createLazyLoader<P = {}>(
@@ -59,12 +66,16 @@ const agentPanelLoader = createLazyLoader(() =>
 const settingsPanelLoader = createLazyLoader(() =>
   import('@/components/panels/SettingsPanel').then(({ SettingsPanel }) => ({ default: SettingsPanel }))
 )
+const knowledgeCenterLoader = createLazyLoader(() =>
+  import('@/components/panels/KnowledgeCenterPanel').then(({ KnowledgeCenterPanel }) => ({ default: KnowledgeCenterPanel }))
+)
 
 const ApiTreePanel = apiTreeLoader.Component
 const ApiWorkbenchPanel = apiWorkbenchLoader.Component
 const DocsCenterPanel = docsCenterLoader.Component
 const BatchCenter = batchCenterLoader.Component
 const AgentPanel = agentPanelLoader.Component
+const KnowledgeCenterPanel = knowledgeCenterLoader.Component
 const SettingsPanel = settingsPanelLoader.Component
 
 const preloadTab = (tab: MainNavTab) => {
@@ -77,6 +88,8 @@ const preloadTab = (tab: MainNavTab) => {
     batchCenterLoader.preload()
   } else if (tab === 'agent') {
     agentPanelLoader.preload()
+  } else if (tab === 'knowledge') {
+    knowledgeCenterLoader.preload()
   } else if (tab === 'settings') {
     settingsPanelLoader.preload()
   }
@@ -132,6 +145,10 @@ function getInitialNavTab(): MainNavTab {
 
   // 1. 优先读取 URL hash (如 #docs, #batch, #agent, #settings, #sandbox)
   const hash = window.location.hash.replace(/^#/, '').toLowerCase()
+  if (hash === 'extensions') {
+    useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+    return 'settings'
+  }
   if (VALID_TABS.includes(hash as MainNavTab)) {
     return hash as MainNavTab
   }
@@ -139,6 +156,10 @@ function getInitialNavTab(): MainNavTab {
   // 2. 读取持久化缓存
   try {
     const saved = readAppStorage(localStorage, NAV_STORAGE_KEY)
+    if (saved === 'extensions') {
+      useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+      return 'settings'
+    }
     if (saved && VALID_TABS.includes(saved as MainNavTab)) {
       return saved as MainNavTab
     }
@@ -151,6 +172,7 @@ function getInitialNavTab(): MainNavTab {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<MainNavTab>(getInitialNavTab)
+  const [pendingNavTab, setPendingNavTab] = useState<MainNavTab | null>(null)
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   )
@@ -162,10 +184,25 @@ export function App() {
     toggleSidebar,
     sidebarWidth,
     setSidebarWidth,
+    settingsDirty,
+    setSettingsDirty,
     toast,
     showToast,
     dismissToast,
   } = useApiStore()
+  const { isDark, toggleTheme } = useThemeStore()
+
+  const requestSelectTab = useCallback(
+    (next: MainNavTab) => {
+      if (next === activeTab) return
+      if (activeTab === 'settings' && next !== 'settings' && settingsDirty) {
+        setPendingNavTab(next)
+        return
+      }
+      setActiveTab(next)
+    },
+    [activeTab, settingsDirty],
+  )
 
   // 监听窗口尺寸变化，自适应移动端与桌面端
   useEffect(() => {
@@ -177,17 +214,29 @@ export function App() {
     return () => window.removeEventListener('resize', handleResize)
   }, [])
 
-  // 快捷键 Cmd+B / Ctrl+B 切换侧边栏收缩与展开
+  // 快捷键 Cmd+B / Ctrl+B 切换侧边栏收缩与展开（仅在接口调试页且不在输入框/编辑器中生效，避免拦截 Markdown 加粗）
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        if (activeTab !== 'sandbox') return
+        const el = e.target as HTMLElement | null
+        if (
+          el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable ||
+            Boolean(el.closest('.cm-editor')))
+        ) {
+          return
+        }
         e.preventDefault()
         toggleSidebar()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [toggleSidebar])
+  }, [activeTab, toggleSidebar])
 
   // 持久化当前激活的顶部主导航 Tab 并静默同步 URL hash
   useEffect(() => {
@@ -205,6 +254,11 @@ export function App() {
   useEffect(() => {
     const handleHashChange = () => {
       const hash = window.location.hash.replace(/^#/, '').toLowerCase()
+      if (hash === 'extensions') {
+        useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+        setActiveTab('settings')
+        return
+      }
       if (VALID_TABS.includes(hash as MainNavTab)) {
         setActiveTab(hash as MainNavTab)
       }
@@ -243,13 +297,12 @@ export function App() {
     const params = new URLSearchParams(window.location.search)
     const status = params.get('extension_oauth')
     if (!status) return
-    setActiveTab('agent')
+    useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+    setActiveTab('settings')
     if (status === 'success') {
       showToast({
         type: 'success',
-        message: 'MCP OAuth 授权已完成，请在智能助手「我的扩展」中点击“已完成授权，读取工具”。',
-        actionLabel: '前往智能助手',
-        onAction: () => setActiveTab('agent'),
+        message: 'MCP OAuth 授权已完成，请在「系统配置 → 扩展技能」中点击对应服务同步工具目录。',
       }, 8000)
     } else if (status === 'unavailable') {
       showToast({
@@ -259,12 +312,12 @@ export function App() {
     } else {
       showToast({
         type: 'error',
-        message: 'MCP OAuth 授权未完成或已过期，请在智能助手「我的扩展」中重试。',
+        message: 'MCP OAuth 授权未完成或已过期，请在「系统配置 → 扩展技能」中重试。',
       }, 8000)
     }
     params.delete('extension_oauth')
     const query = params.toString()
-    const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash || '#agent'}`
+    const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash || '#settings'}`
     window.history.replaceState(null, '', cleanUrl)
   }, [showToast])
 
@@ -303,7 +356,7 @@ export function App() {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 font-sans text-slate-900 dark:text-slate-100">
       {/* 顶部 Header（纯净无多余收缩按钮） */}
-      <Header activeTab={activeTab} setActiveTab={setActiveTab} onPrefetchTab={preloadTab} />
+      <Header activeTab={activeTab} setActiveTab={requestSelectTab} onPrefetchTab={preloadTab} />
 
       {/* 主界面容器 */}
       <main className="flex-1 overflow-hidden relative pb-14 lg:pb-0">
@@ -344,18 +397,20 @@ export function App() {
                 }}
                 className="h-full"
               >
-                <Suspense fallback={<PanelFallback label="API 导航加载中…" />}>
-                  <ApiTreePanel
-                    isMobile={isMobile}
-                    onNavigateToBatch={() => {
-                      setActiveTab('batch')
-                      if (isMobile && isSidebarOpen) toggleSidebar()
-                    }}
-                    onCloseSidebar={() => {
-                      if (isSidebarOpen) toggleSidebar()
-                    }}
-                  />
-                </Suspense>
+                <PanelErrorBoundary>
+                  <LazyBoundary fallback={<PanelFallback label="API 导航加载中…" />}>
+                    <ApiTreePanel
+                      isMobile={isMobile}
+                      onNavigateToBatch={() => {
+                        setActiveTab('batch')
+                        if (isMobile && isSidebarOpen) toggleSidebar()
+                      }}
+                      onCloseSidebar={() => {
+                        if (isSidebarOpen) toggleSidebar()
+                      }}
+                    />
+                  </LazyBoundary>
+                </PanelErrorBoundary>
               </div>
             </aside>
 
@@ -382,38 +437,70 @@ export function App() {
 
             {/* 右侧互动调试沙箱工作台 */}
             <section className="flex-1 h-full min-w-0 overflow-hidden relative">
-              <Suspense fallback={<PanelFallback label="接口工作台加载中…" />}>
-                <ApiWorkbenchPanel onSwitchToBatch={() => setActiveTab('batch')} />
-              </Suspense>
+              <PanelErrorBoundary>
+                <LazyBoundary fallback={<PanelFallback label="接口工作台加载中…" />}>
+                  <ApiWorkbenchPanel onSwitchToBatch={() => setActiveTab('batch')} />
+                </LazyBoundary>
+              </PanelErrorBoundary>
             </section>
           </div>
         )}
 
         {activeTab === 'docs' && (
-          <Suspense fallback={<PanelFallback label="文档中心加载中…" />}>
-            <DocsCenterPanel
-              onNavigateToSandbox={() => setActiveTab('sandbox')}
-              onNavigateToSettings={() => setActiveTab('settings')}
-            />
-          </Suspense>
+          <PanelErrorBoundary>
+            <LazyBoundary fallback={<PanelFallback label="文档中心加载中…" />}>
+              <DocsCenterPanel
+                onNavigateToSandbox={() => requestSelectTab('sandbox')}
+                onNavigateToSettings={() => {
+                  useApiStore.getState().setSettingsTarget({ section: 'services' })
+                  requestSelectTab('settings')
+                }}
+              />
+            </LazyBoundary>
+          </PanelErrorBoundary>
         )}
 
         {activeTab === 'batch' && (
-          <Suspense fallback={<PanelFallback label="批量调用加载中…" />}>
-            <BatchCenter />
-          </Suspense>
+          <PanelErrorBoundary>
+            <LazyBoundary fallback={<PanelFallback label="批量调用加载中…" />}>
+              <BatchCenter />
+            </LazyBoundary>
+          </PanelErrorBoundary>
         )}
 
         {activeTab === 'agent' && (
-          <Suspense fallback={<AgentPanelFallback />}>
-            <AgentPanel />
-          </Suspense>
+          <PanelErrorBoundary>
+            <LazyBoundary fallback={<AgentPanelFallback />}>
+              <AgentPanel
+                onNavigateToSettings={() => setActiveTab('settings')}
+                onNavigateToExtensions={() => {
+                  useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+                  setActiveTab('settings')
+                }}
+              />
+            </LazyBoundary>
+          </PanelErrorBoundary>
+        )}
+
+        {activeTab === 'knowledge' && (
+          <PanelErrorBoundary>
+            <LazyBoundary fallback={<PanelFallback label="知识库加载中…" />}>
+              <KnowledgeCenterPanel
+                onOpenModelSettings={() => {
+                  useApiStore.getState().setSettingsTarget({ section: 'model' })
+                  requestSelectTab('settings')
+                }}
+              />
+            </LazyBoundary>
+          </PanelErrorBoundary>
         )}
 
         {activeTab === 'settings' && (
-          <Suspense fallback={<PanelFallback label="系统配置加载中…" />}>
-            <SettingsPanel />
-          </Suspense>
+          <PanelErrorBoundary>
+            <LazyBoundary fallback={<PanelFallback label="系统配置加载中…" />}>
+              <SettingsPanel />
+            </LazyBoundary>
+          </PanelErrorBoundary>
         )}
       </main>
 
@@ -421,7 +508,7 @@ export function App() {
       <nav className="flex lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 items-center justify-around py-1.5 px-2 shadow-lg">
         <button
           type="button"
-          onClick={() => setActiveTab('sandbox')}
+          onClick={() => requestSelectTab('sandbox')}
           onMouseEnter={() => preloadTab('sandbox')}
           onFocus={() => preloadTab('sandbox')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
@@ -435,7 +522,7 @@ export function App() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('docs')}
+          onClick={() => requestSelectTab('docs')}
           onMouseEnter={() => preloadTab('docs')}
           onFocus={() => preloadTab('docs')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
@@ -449,7 +536,7 @@ export function App() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('batch')}
+          onClick={() => requestSelectTab('batch')}
           onMouseEnter={() => preloadTab('batch')}
           onFocus={() => preloadTab('batch')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
@@ -463,7 +550,7 @@ export function App() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('agent')}
+          onClick={() => requestSelectTab('agent')}
           onMouseEnter={() => preloadTab('agent')}
           onFocus={() => preloadTab('agent')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
@@ -477,7 +564,21 @@ export function App() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('settings')}
+          onClick={() => requestSelectTab('knowledge')}
+          onMouseEnter={() => preloadTab('knowledge')}
+          onFocus={() => preloadTab('knowledge')}
+          className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
+            activeTab === 'knowledge'
+              ? 'text-blue-600 dark:text-blue-400 font-bold'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <Database className="h-4 w-4" />
+          <span>知识库</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => requestSelectTab('settings')}
           onMouseEnter={() => preloadTab('settings')}
           onFocus={() => preloadTab('settings')}
           className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
@@ -503,6 +604,10 @@ export function App() {
           >
             {toast.type === 'error' ? (
               <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
+            ) : toast.type === 'warning' ? (
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+            ) : toast.type === 'info' ? (
+              <Info className="h-4 w-4 text-sky-400 shrink-0" />
             ) : (
               <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
             )}
@@ -529,6 +634,29 @@ export function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <GlobalCommandPalette
+        activeTab={activeTab}
+        onSelectTab={requestSelectTab}
+        isDark={isDark}
+        onToggleTheme={toggleTheme}
+      />
+
+      {pendingNavTab && (
+        <ConfirmationDialog
+          title="放弃系统配置中的未保存更改？"
+          description="切换工作区将卸载当前配置页面，未保存的修改将会丢失。"
+          confirmLabel="放弃并切换"
+          destructive
+          onCancel={() => setPendingNavTab(null)}
+          onConfirm={() => {
+            const next = pendingNavTab
+            setPendingNavTab(null)
+            setSettingsDirty(false)
+            setActiveTab(next)
+          }}
+        />
+      )}
     </div>
   )
 }

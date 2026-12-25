@@ -1,18 +1,27 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   BookOpen,
+  Database,
+  Download,
+  ExternalLink,
+  Eye,
+  FolderInput,
   Loader2,
   Plus,
-  Download,
   RotateCw,
-  Trash2,
   Search,
+  Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { downloadWithAuth } from '@/lib/auth'
 import { useApiStore } from '@/stores/apiStore'
+import { KbAddSourceModal } from '../../knowledge/KbAddSourceModal'
+import { KbDocDetailDrawer } from '../../knowledge/KbDocDetailDrawer'
+import { KbFolderTree } from '../../knowledge/KbFolderTree'
+import type { KbFolderNode, KbFolderTree as KbFolderTreeData, SharedKbItem } from '../../knowledge/types'
 import { KnowledgeDoc } from './types'
 
 interface AgentKnowledgeTabProps {
@@ -33,6 +42,23 @@ interface AgentKnowledgeTabProps {
   onRetryKnowledgeDoc?: (docId: string) => void
   onBatchDeleteKnowledgeDocs?: (docIds: string[]) => Promise<boolean> | void
   onTestSearchKnowledge: () => void
+  isReindexingKnowledge?: boolean
+  onReindexKnowledge?: () => void
+  onRefreshKnowledge?: () => Promise<void> | void
+  onSharedKbsChanged?: () => void
+}
+
+function formatRetrievalModeLabel(mode?: string): string {
+  switch (mode) {
+    case 'hybrid+rerank':
+      return '混合检索 + 重排'
+    case 'hybrid':
+      return 'BM25 + 向量混合'
+    case 'bm25':
+      return 'BM25 词法'
+    default:
+      return '自动（BM25 / 混合 RAG）'
+  }
 }
 
 export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
@@ -53,17 +79,200 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   onRetryKnowledgeDoc,
   onBatchDeleteKnowledgeDocs,
   onTestSearchKnowledge,
+  isReindexingKnowledge = false,
+  onReindexKnowledge,
+  onRefreshKnowledge,
+  onSharedKbsChanged,
 }) => {
   const showToast = useApiStore((state) => state.showToast)
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+  const [isBatchUpdating, setIsBatchUpdating] = useState(false)
+  const [sharedKbs, setSharedKbs] = useState<Array<{ kb_id: string; name: string; description: string; docs_count: number; linked: boolean }>>([])
+  const [togglingKbId, setTogglingKbId] = useState('')
+  const [folderTree, setFolderTree] = useState<KbFolderTreeData>({ total_count: 0, root_count: 0, folders: [] })
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
+  const [addModalOpen, setAddModalOpen] = useState(false)
+  const [detailDocId, setDetailDocId] = useState<string | null>(null)
+  const [folderDialog, setFolderDialog] = useState<{ mode: 'rename' | 'move'; oldPath?: string; value: string } | null>(null)
+
+  const privateApiBase = `/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge`
+  const syntheticKb = useMemo<SharedKbItem>(
+    () => ({
+      kb_id: activeBotId,
+      name: isPublicBot ? '我的私有知识库' : '当前助手私有知识库',
+      description: '支持批量文件与文件夹层级上传、在线编辑 Markdown、网页抓取及 FAQ 录入',
+      tags: [],
+      kb_type: 'document',
+      chunk_size: 650,
+      chunk_overlap_lines: 2,
+      docs_count: knowledgeDocs.length,
+      chunks_count: knowledgeDocs.reduce((sum, d) => sum + (d.chunks_count || 0), 0),
+      linked_bots_count: 1,
+      updated_at: '',
+    }),
+    [activeBotId, isPublicBot, knowledgeDocs],
+  )
+
+  const fetchFolderTree = useCallback(async () => {
+    if (!activeBotId) {
+      setFolderTree({ total_count: 0, root_count: 0, folders: [] })
+      return
+    }
+    try {
+      const res = await fetch(`${privateApiBase}/folders`, { cache: 'no-store' })
+      if (res.ok) {
+        const data = await res.json()
+        if (data && Array.isArray(data.folders)) {
+          setFolderTree(data as KbFolderTreeData)
+        }
+      }
+    } catch {
+      // ignore folder tree fetch failure
+    }
+  }, [activeBotId, privateApiBase])
+
+  useEffect(() => {
+    void fetchFolderTree()
+  }, [fetchFolderTree, knowledgeDocs.length])
+
+  const handleRefreshAll = useCallback(async () => {
+    await onRefreshKnowledge?.()
+    await fetchFolderTree()
+  }, [onRefreshKnowledge, fetchFolderTree])
+
+  const visibleDocs = useMemo(() => {
+    if (selectedFolder === null) return knowledgeDocs
+    if (selectedFolder === '') return knowledgeDocs.filter((d) => !(d.folder_path || '').trim())
+    return knowledgeDocs.filter((d) => {
+      const fp = (d.folder_path || '').trim()
+      return fp === selectedFolder || fp.startsWith(`${selectedFolder}/`)
+    })
+  }, [knowledgeDocs, selectedFolder])
+
+  const handleRenameFolder = (node: KbFolderNode) => {
+    setFolderDialog({ mode: 'rename', oldPath: node.path, value: node.path })
+  }
+
+  const handleMoveSelectedToFolder = () => {
+    if (selectedDocIds.length === 0 || isBatchUpdating) return
+    setFolderDialog({ mode: 'move', value: selectedFolder || '' })
+  }
+
+  const handleSubmitFolderDialog = async () => {
+    if (!folderDialog || isBatchUpdating) return
+    const trimmed = folderDialog.value.trim()
+    if (folderDialog.mode === 'rename') {
+      const oldPath = folderDialog.oldPath || ''
+      if (!trimmed || trimmed === oldPath) {
+        setFolderDialog(null)
+        return
+      }
+      setIsBatchUpdating(true)
+      try {
+        const res = await fetch(`${privateApiBase}/folders/rename`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ old_path: oldPath, new_path: trimmed }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '重命名失败')
+        showToast({ type: 'success', message: `已更新 ${data?.updated_count ?? 0} 份文档路径` })
+        setSelectedFolder(trimmed)
+        setFolderDialog(null)
+        await handleRefreshAll()
+      } catch (err: any) {
+        showToast({ type: 'error', message: String(err?.message || err) })
+      } finally {
+        setIsBatchUpdating(false)
+      }
+    } else {
+      if (selectedDocIds.length === 0) {
+        setFolderDialog(null)
+        return
+      }
+      setIsBatchUpdating(true)
+      try {
+        const res = await fetch(`${privateApiBase}/docs/move-folder`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ doc_ids: selectedDocIds, folder_path: trimmed }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '移动失败')
+        showToast({ type: 'success', message: `已移动 ${data?.updated_count ?? 0} 份文档` })
+        setSelectedDocIds([])
+        setFolderDialog(null)
+        await handleRefreshAll()
+      } catch (err: any) {
+        showToast({ type: 'error', message: String(err?.message || err) })
+      } finally {
+        setIsBatchUpdating(false)
+      }
+    }
+  }
+
+  const handleBatchToggle = async (enabled: boolean) => {
+    if (selectedDocIds.length === 0 || isBatchUpdating) return
+    setIsBatchUpdating(true)
+    try {
+      const res = await fetch(`${privateApiBase}/docs/batch-toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ doc_ids: selectedDocIds, enabled }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '批量更新失败')
+      showToast({ type: 'success', message: `已${enabled ? '启用' : '停用'} ${data?.updated_count ?? 0} 份文档` })
+      setSelectedDocIds([])
+      await handleRefreshAll()
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setIsBatchUpdating(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!activeBotId) {
+      setSharedKbs([])
+      return
+    }
+    const controller = new AbortController()
+    void fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge/shared`, { cache: 'no-store', signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.knowledge_bases)) setSharedKbs(data.knowledge_bases)
+      })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [activeBotId])
+
+  const handleToggleSharedKb = async (kbId: string, linked: boolean) => {
+    if (togglingKbId) return
+    setTogglingKbId(kbId)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge/shared/${encodeURIComponent(kbId)}`,
+        { method: linked ? 'DELETE' : 'PUT' },
+      )
+      if (!res.ok) throw new Error('更新挂载失败')
+      setSharedKbs((prev) => prev.map((k) => (k.kb_id === kbId ? { ...k, linked: !linked } : k)))
+      onSharedKbsChanged?.()
+      showToast({ type: 'success', message: linked ? '已解除共享知识库挂载' : '已挂载共享知识库' })
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setTogglingKbId('')
+    }
+  }
 
   useEffect(() => {
     const existingIds = new Set(knowledgeDocs.map((d) => d.id))
     setSelectedDocIds((prev) => prev.filter((id) => existingIds.has(id)))
   }, [knowledgeDocs])
 
-  const allSelected = knowledgeDocs.length > 0 && selectedDocIds.length === knowledgeDocs.length
+  const allSelected = visibleDocs.length > 0 && visibleDocs.every((d) => selectedDocIds.includes(d.id))
 
   const toggleSelectDoc = (docId: string) => {
     setSelectedDocIds((prev) =>
@@ -72,7 +281,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   }
 
   const handleToggleSelectAll = () => {
-    setSelectedDocIds(allSelected ? [] : knowledgeDocs.map((d) => d.id))
+    setSelectedDocIds(allSelected ? [] : visibleDocs.map((d) => d.id))
   }
 
   const handleRunBatchDelete = async () => {
@@ -89,11 +298,53 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   }
   return (
     <div className="space-y-4">
+      {/* 共享知识库池挂载区 */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+            <Database className="h-3.5 w-3.5 text-sky-500" />
+            <span>挂载共享知识库</span>
+          </div>
+          <a
+            href="#knowledge"
+            className="inline-flex items-center gap-1 text-[10px] text-sky-600 hover:underline dark:text-sky-400"
+          >
+            管理共享库 <ExternalLink className="h-2.5 w-2.5" />
+          </a>
+        </div>
+        {sharedKbs.length === 0 ? (
+          <p className="text-[11px] text-slate-400">暂无共享知识库，可前往顶部「知识库」新建。</p>
+        ) : (
+          <div className="space-y-1.5">
+            {sharedKbs.map((kb) => (
+              <div key={kb.kb_id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-2.5 py-1.5 text-[11px]">
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-slate-700 dark:text-slate-200">{kb.name}</div>
+                  <div className="truncate text-[10px] text-slate-400">{kb.docs_count} 篇文档{kb.description ? ` · ${kb.description}` : ''}</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={togglingKbId === kb.kb_id}
+                  onClick={() => void handleToggleSharedKb(kb.kb_id, kb.linked)}
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                    kb.linked
+                      ? 'bg-sky-600 text-white hover:bg-sky-500'
+                      : 'bg-slate-200 text-slate-600 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {kb.linked ? '已挂载' : '挂载'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* 说明 Banner */}
       <div className="p-3 rounded-xl bg-gradient-to-r from-sky-50 to-indigo-50/70 dark:from-sky-950/40 dark:to-indigo-950/30 border border-sky-200/80 dark:border-sky-800/80 text-[11px] text-sky-900 dark:text-sky-200 leading-relaxed shadow-2xs">
         <div className="flex items-center gap-1.5 font-semibold text-xs text-sky-800 dark:text-sky-200 mb-1">
           <BookOpen className="h-3.5 w-3.5 text-sky-500" />
-          <span>{isPublicBot ? '我的知识库' : '企业知识库与私有运维手册'} (Lightweight RAG)</span>
+          <span>{isPublicBot ? '我的知识库' : '企业知识库与私有运维手册'} · 混合 RAG (BM25 + 向量 + 重排)</span>
         </div>
         为当前智能体挂载团队特有的故障排障手册、业务规范、敏感词规则或私有文档（支持 Markdown、Word、PDF、TXT、JSON、CSV）。智能体在执行需求时会自动结合语义检索召回规范依据，并在需要时调用{' '}
         <code className="px-1 py-0.2 rounded bg-sky-100 dark:bg-sky-900 font-mono text-[10px]">
@@ -135,7 +386,40 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           {isLoadingKnowledge && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {selectedDocIds.length > 0 && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isBatchUpdating}
+                onClick={() => void handleMoveSelectedToFolder()}
+                className="h-7 px-2 text-xs text-slate-600 dark:text-slate-300 gap-1 cursor-pointer"
+                title="将选中文档移动到指定文件夹"
+              >
+                <FolderInput className="h-3 w-3" />
+                <span>移至目录</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isBatchUpdating}
+                onClick={() => void handleBatchToggle(true)}
+                className="h-7 px-2 text-xs text-emerald-700 border-emerald-200 hover:bg-emerald-50 dark:text-emerald-300 dark:border-emerald-800 cursor-pointer"
+              >
+                批量启用
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isBatchUpdating}
+                onClick={() => void handleBatchToggle(false)}
+                className="h-7 px-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                批量停用
+              </Button>
+            </>
+          )}
           {selectedDocIds.length > 0 && onBatchDeleteKnowledgeDocs && (
             <Button
               size="sm"
@@ -149,9 +433,23 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             </Button>
           )}
 
+          {knowledgeDocs.length > 0 && onReindexKnowledge && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isReindexingKnowledge}
+              onClick={onReindexKnowledge}
+              className="h-7 px-2 text-xs text-sky-700 border-sky-200 hover:bg-sky-50 dark:text-sky-300 dark:border-sky-800 dark:hover:bg-sky-950/40 gap-1 cursor-pointer"
+              title="为当前知识库中尚未向量化的文档补建向量索引"
+            >
+              {isReindexingKnowledge ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+              <span>{isReindexingKnowledge ? '补建中...' : '补建向量索引'}</span>
+            </Button>
+          )}
+
           <Button
             size="sm"
-            onClick={() => knowledgeFileInputRef.current?.click()}
+            onClick={() => setAddModalOpen(true)}
             disabled={isUploadingKnowledge}
             className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white gap-1 cursor-pointer"
           >
@@ -163,25 +461,50 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             ) : (
               <>
                 <Plus className="h-3 w-3" />
-                <span>上传规范手册</span>
+                <span>添加资料</span>
               </>
             )}
           </Button>
         </div>
       </div>
 
-      {/* 文档列表卡片 */}
-      {knowledgeDocs.length === 0 ? (
-        <div className="text-center py-8 text-slate-400 text-xs space-y-2 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl p-6">
-          <BookOpen className="h-9 w-9 mx-auto text-slate-300 dark:text-slate-600 stroke-[1.5]" />
-          <div className="font-semibold text-slate-600 dark:text-slate-300 text-sm">暂未挂载任何知识库文档</div>
-          <div className="text-[11px] text-slate-400 max-w-sm mx-auto leading-relaxed">
-            点击上方“上传规范手册”，上传团队业务文档、错误排查 SOP 或合规准则。系统将自动执行文本切片、Token 索引并构建本地 BM25 检索知识库。
-          </div>
+      {/* 虚拟文件夹树（存在目录层级时展示） */}
+      {folderTree.folders.length > 0 && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2">
+          <KbFolderTree
+            tree={folderTree}
+            selectedPath={selectedFolder}
+            onSelect={setSelectedFolder}
+            onRenameFolder={(node) => void handleRenameFolder(node)}
+          />
         </div>
+      )}
+
+      {/* 文档列表卡片 */}
+      {visibleDocs.length === 0 ? (
+        (() => {
+          const linkedSharedCount = sharedKbs.filter((kb) => kb.linked).length
+          return (
+            <div className="text-center py-8 text-slate-400 text-xs space-y-2 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+              <BookOpen className="h-9 w-9 mx-auto text-slate-300 dark:text-slate-600 stroke-[1.5]" />
+              <div className="font-semibold text-slate-600 dark:text-slate-300 text-sm">
+                {knowledgeDocs.length > 0 && selectedFolder !== null
+                  ? '当前文件夹下暂无文档'
+                  : linkedSharedCount > 0
+                  ? '当前助手暂无私有文档'
+                  : '暂未挂载任何知识库文档'}
+              </div>
+              <div className="text-[11px] text-slate-400 max-w-sm mx-auto leading-relaxed">
+                {linkedSharedCount > 0
+                  ? `上方已挂载 ${linkedSharedCount} 个共享知识库；如需补充仅当前助手可见的私有规范，可点击上方「添加资料」（支持批量上传、文件夹结构、在线文档、网页与 FAQ）。`
+                  : '点击上方「添加资料」，支持多文件批量上传、保留文件夹层级、在线新建 Markdown、网页抓取与 FAQ 录入。系统将自动执行切片与混合 RAG 检索。'}
+              </div>
+            </div>
+          )
+        })()
       ) : (
         <div className="space-y-2.5">
-          {knowledgeDocs.map((doc) => {
+          {visibleDocs.map((doc) => {
             const indexStatus = doc.index_status || 'ready'
             const isIndexing = indexStatus === 'indexing'
             const isFailed = indexStatus === 'failed'
@@ -220,8 +543,17 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5" title={doc.name}>
+                    <div
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5 cursor-pointer hover:text-sky-600 dark:hover:text-sky-400"
+                      onClick={() => !isIndexing && setDetailDocId(doc.id)}
+                      title={`点击预览或编辑：${doc.name}`}
+                    >
                       <span className="truncate">{doc.name}</span>
+                      {doc.folder_path && (
+                        <Badge variant="outline" className="text-[9px] px-1 py-0 font-mono text-slate-500 border-slate-200 dark:border-slate-700 shrink-0">
+                          {doc.folder_path}
+                        </Badge>
+                      )}
                       <Badge variant="outline" className="text-[9px] px-1 py-0 font-mono uppercase shrink-0">
                         {doc.file_type}
                       </Badge>
@@ -233,6 +565,14 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                       {isFailed && (
                         <Badge className="bg-rose-100 text-rose-700 border-rose-300 dark:bg-rose-950 dark:text-rose-300 text-[9px] px-1.5 py-0">
                           索引失败
+                        </Badge>
+                      )}
+                      {!isIndexing && !isFailed && doc.vector_indexed && (
+                        <Badge
+                          title={doc.embedding_model ? `向量模型: ${doc.embedding_model}` : '已构建向量语义索引'}
+                          className="bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800 text-[9px] px-1.5 py-0 shrink-0"
+                        >
+                          已向量化
                         </Badge>
                       )}
                     </div>
@@ -290,6 +630,16 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
 
                   <button
                     type="button"
+                    disabled={isIndexing}
+                    onClick={() => setDetailDocId(doc.id)}
+                    className="p-1 rounded-lg hover:bg-sky-50 dark:hover:bg-sky-950/60 text-slate-400 hover:text-sky-600 transition-colors cursor-pointer disabled:opacity-40"
+                    title="预览与编辑原文/切片"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() =>
                       downloadWithAuth(
                         `/api/agent/bots/${activeBotId}/knowledge/docs/${doc.id}/download`,
@@ -327,7 +677,9 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             <Search className="h-3.5 w-3.5 text-sky-500" />
             <span>知识检索与召回实时调试 (Search Playground)</span>
           </div>
-          <span className="text-[10px] text-slate-400 font-mono">BM25 算法</span>
+          <span className="text-[10px] text-slate-400 font-mono">
+            {formatRetrievalModeLabel(hasSearchedKnowledge ? knowledgeSearchResults[0]?.retrieval_mode : undefined)}
+          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -371,13 +723,47 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                   key={idx}
                   className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs space-y-1"
                 >
-                  <div className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300">
-                    <span className="truncate max-w-[240px]">
-                      《{res.doc_name}》- {res.title}
-                    </span>
-                    <Badge className="bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 border-sky-300 font-mono text-[10px] h-4 px-1.5">
-                      Score: {res.score}
-                    </Badge>
+                  <div className="flex items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-300">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`shrink-0 rounded px-1 py-0 text-[9px] font-medium ${
+                          res.kb_scope === 'shared'
+                            ? 'bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300 border border-purple-200/80 dark:border-purple-800'
+                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                        }`}
+                      >
+                        {res.kb_scope === 'shared' ? `共享库:${res.kb_name || ''}` : '私有库'}
+                      </span>
+                      <span className="truncate max-w-[180px]">
+                        《{res.doc_name}》- {res.title}
+                      </span>
+                      {res.citation && (
+                        <span
+                          className="shrink-0 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800/70 px-1 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-300"
+                          title={`引用标记: ${res.citation}`}
+                        >
+                          {res.citation}
+                        </span>
+                      )}
+                    </div>
+                    <InfoTooltip
+                      title="召回相关度打分"
+                      align="right"
+                      rows={[
+                        ...(typeof res?.score === 'number' ? [{ label: '综合得分', value: String(res.score) }] : []),
+                        ...(typeof res?.bm25_score === 'number' ? [{ label: 'BM25 词法', value: String(res.bm25_score) }] : []),
+                        ...(typeof res?.vector_score === 'number' ? [{ label: '向量语义', value: String(res.vector_score) }] : []),
+                        ...(typeof res?.rerank_score === 'number' ? [{ label: '重排精筛', value: String(res.rerank_score) }] : []),
+                        ...(res?.retrieval_mode ? [{ label: '检索模式', value: formatRetrievalModeLabel(res.retrieval_mode) }] : []),
+                      ]}
+                      note="分数越高表示该切片与查询越相关"
+                    >
+                      <Badge
+                        className="bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 border-sky-300 font-mono text-[10px] h-4 px-1.5 shrink-0 hover:bg-sky-200/80 dark:hover:bg-sky-900/80 transition-colors"
+                      >
+                        Score: {res.score}
+                      </Badge>
+                    </InfoTooltip>
                   </div>
                   <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 text-[11px] font-mono text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed max-h-36 overflow-y-auto">
                     {res.content}
@@ -388,6 +774,81 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           </div>
         )}
       </div>
+
+      <KbAddSourceModal
+        open={addModalOpen}
+        kb={syntheticKb}
+        apiBase={privateApiBase}
+        onClose={() => setAddModalOpen(false)}
+        onAdded={handleRefreshAll}
+        showToast={showToast}
+      />
+
+      <KbDocDetailDrawer
+        open={Boolean(detailDocId)}
+        kbId={activeBotId}
+        docId={detailDocId}
+        apiBase={privateApiBase}
+        onClose={() => setDetailDocId(null)}
+        onChanged={handleRefreshAll}
+        showToast={showToast}
+      />
+
+      {folderDialog && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={folderDialog.mode === 'rename' ? '重命名文件夹' : '移动文档到文件夹'}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !isBatchUpdating) setFolderDialog(null)
+          }}
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-4 shadow-xl dark:border-slate-800 dark:bg-slate-900 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {folderDialog.mode === 'rename' ? '重命名文件夹' : `移动 ${selectedDocIds.length} 份文档到目录`}
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {folderDialog.mode === 'rename'
+                ? '支持用 / 分隔多级目录，子目录路径会一并更新。'
+                : '输入目标文件夹路径（用 / 分隔），留空则移回根目录。'}
+            </p>
+            <input
+              type="text"
+              autoFocus
+              value={folderDialog.value}
+              onChange={(e) => setFolderDialog((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleSubmitFolderDialog()
+                if (e.key === 'Escape' && !isBatchUpdating) setFolderDialog(null)
+              }}
+              placeholder="例如：ops/runbooks"
+              className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-sky-500"
+            />
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={isBatchUpdating}
+                onClick={() => setFolderDialog(null)}
+                className="h-8 text-xs cursor-pointer"
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={isBatchUpdating || (folderDialog.mode === 'rename' && !folderDialog.value.trim())}
+                onClick={() => void handleSubmitFolderDialog()}
+                className="h-8 text-xs bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
+              >
+                {isBatchUpdating ? <Loader2 className="h-3 w-3 animate-spin" /> : '确定'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

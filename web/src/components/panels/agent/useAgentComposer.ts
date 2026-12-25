@@ -1,7 +1,15 @@
 import { useEffect, type ChangeEvent, type Dispatch, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { AgentQuestionData } from '@/lib/agent-questions'
 import { commandQuery, insertCommand, type SlashCommand } from '@/lib/slash-commands'
+import type { SessionSharedKbItem } from '@/lib/session-knowledge'
 import type { BotSummary } from './drawer/types'
+
+export interface MentionExtensionItem {
+  id: string
+  name: string
+  kind: 'mcp' | 'skill_package'
+  description?: string
+}
 
 interface UseAgentComposerOptions {
   activeBotId: string
@@ -19,6 +27,10 @@ interface UseAgentComposerOptions {
   isMentionDropdownOpen: boolean
   selectedMentionIndex: number
   filteredMentionBots: BotSummary[]
+  filteredMentionKbs?: SessionSharedKbItem[]
+  filteredMentionExtensions?: MentionExtensionItem[]
+  onSelectMentionKb?: (kb: SessionSharedKbItem) => void
+  onPinExtension?: (item: MentionExtensionItem) => void
   setInputMessage: Dispatch<SetStateAction<string>>
   setIsSlashMenuOpen: Dispatch<SetStateAction<boolean>>
   setSelectedSlashIndex: Dispatch<SetStateAction<number>>
@@ -30,6 +42,8 @@ interface UseAgentComposerOptions {
   handleSendMessage: () => Promise<boolean>
   submitQuestionReply: (question: AgentQuestionData, text: string) => Promise<boolean>
   onReplyWithAttachments: () => void
+  isBotBusy?: boolean
+  onSteerRun?: (text: string) => Promise<boolean>
 }
 
 export function useAgentComposer({
@@ -48,6 +62,10 @@ export function useAgentComposer({
   isMentionDropdownOpen,
   selectedMentionIndex,
   filteredMentionBots,
+  filteredMentionKbs = [],
+  filteredMentionExtensions = [],
+  onSelectMentionKb: onSelectMentionKbCallback,
+  onPinExtension,
   setInputMessage,
   setIsSlashMenuOpen,
   setSelectedSlashIndex,
@@ -59,6 +77,8 @@ export function useAgentComposer({
   handleSendMessage,
   submitQuestionReply,
   onReplyWithAttachments,
+  isBotBusy = false,
+  onSteerRun,
 }: UseAgentComposerOptions) {
   const handleSelectSlashCommand = (command: SlashCommand) => {
     setInputMessage(insertCommand(inputMessage, command))
@@ -127,20 +147,30 @@ export function useAgentComposer({
         }
       }
     }
-    if (isMentionDropdownOpen && filteredMentionBots.length > 0) {
+    const totalMentions = filteredMentionBots.length + filteredMentionKbs.length + filteredMentionExtensions.length
+    if (isMentionDropdownOpen && totalMentions > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setSelectedMentionIndex((prev) => (prev + 1) % filteredMentionBots.length)
+        setSelectedMentionIndex((prev) => (prev + 1) % totalMentions)
         return
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setSelectedMentionIndex((prev) => (prev - 1 + filteredMentionBots.length) % filteredMentionBots.length)
+        setSelectedMentionIndex((prev) => (prev - 1 + totalMentions) % totalMentions)
         return
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault()
-        handleSelectMentionBot(filteredMentionBots[selectedMentionIndex] || filteredMentionBots[0])
+        const idx = selectedMentionIndex >= 0 && selectedMentionIndex < totalMentions ? selectedMentionIndex : 0
+        if (idx < filteredMentionBots.length) {
+          handleSelectMentionBot(filteredMentionBots[idx])
+        } else if (idx < filteredMentionBots.length + filteredMentionKbs.length) {
+          handleSelectMentionKb(filteredMentionKbs[idx - filteredMentionBots.length])
+        } else {
+          handleSelectMentionExtension(
+            filteredMentionExtensions[idx - filteredMentionBots.length - filteredMentionKbs.length],
+          )
+        }
         return
       }
       if (e.key === 'Escape') {
@@ -159,22 +189,34 @@ export function useAgentComposer({
   // While the agent waits on a question, the composer answers it instead of
   // starting a new turn (which would stop the waiting run).
   const handleComposerSubmit = async () => {
+    if (pendingQuestion) {
+      if (!canSubmit()) return
+      const text = inputMessage.trim()
+      const botId = activeBotId
+      const requestEpoch = requestEpochRef.current
+      if (!text || submittingQuestionId) return
+      if (hasAttachments) {
+        onReplyWithAttachments()
+        return
+      }
+      if (await submitQuestionReply(pendingQuestion, text) && isCurrentBotRequest(botId, requestEpoch)) {
+        setInputMessage(current => current === inputMessage ? '' : current)
+      }
+      return
+    }
+    if (isBotBusy && onSteerRun) {
+      if (!canSubmit()) return
+      const text = inputMessage.trim()
+      if (!text) return
+      const botId = activeBotId
+      const requestEpoch = requestEpochRef.current
+      if (await onSteerRun(text) && isCurrentBotRequest(botId, requestEpoch)) {
+        setInputMessage(current => current === inputMessage ? '' : current)
+      }
+      return
+    }
     if (!canSubmit()) return
-    if (!pendingQuestion) {
-      handleSendMessage()
-      return
-    }
-    const text = inputMessage.trim()
-    const botId = activeBotId
-    const requestEpoch = requestEpochRef.current
-    if (!text || submittingQuestionId) return
-    if (hasAttachments) {
-      onReplyWithAttachments()
-      return
-    }
-    if (await submitQuestionReply(pendingQuestion, text) && isCurrentBotRequest(botId, requestEpoch)) {
-      setInputMessage(current => current === inputMessage ? '' : current)
-    }
+    handleSendMessage()
   }
 
   const handleSelectMentionBot = (bot: BotSummary) => {
@@ -185,6 +227,42 @@ export function useAgentComposer({
     const replacedBefore = textBeforeCursor.replace(/@([^\s@]*)$/, `@${bot.name} `)
     const nextVal = replacedBefore + textAfterCursor
     setInputMessage(nextVal)
+    setIsMentionDropdownOpen(false)
+    setTimeout(() => {
+      if (textarea) {
+        textarea.focus()
+        const newPos = replacedBefore.length
+        textarea.setSelectionRange(newPos, newPos)
+      }
+    }, 10)
+  }
+
+  const handleSelectMentionKb = (kb: SessionSharedKbItem) => {
+    const textarea = textareaRef.current
+    const cursorPos = textarea?.selectionStart ?? inputMessage.length
+    const textBeforeCursor = inputMessage.slice(0, cursorPos)
+    const textAfterCursor = inputMessage.slice(cursorPos)
+    const replacedBefore = textBeforeCursor.replace(/@([^\s@]*)$/, '')
+    setInputMessage(replacedBefore + textAfterCursor)
+    onSelectMentionKbCallback?.(kb)
+    setIsMentionDropdownOpen(false)
+    setTimeout(() => {
+      if (textarea) {
+        textarea.focus()
+        const newPos = replacedBefore.length
+        textarea.setSelectionRange(newPos, newPos)
+      }
+    }, 10)
+  }
+
+  const handleSelectMentionExtension = (ext: MentionExtensionItem) => {
+    const textarea = textareaRef.current
+    const cursorPos = textarea?.selectionStart ?? inputMessage.length
+    const textBeforeCursor = inputMessage.slice(0, cursorPos)
+    const textAfterCursor = inputMessage.slice(cursorPos)
+    const replacedBefore = textBeforeCursor.replace(/@([^\s@]*)$/, '')
+    setInputMessage(replacedBefore + textAfterCursor)
+    onPinExtension?.(ext)
     setIsMentionDropdownOpen(false)
     setTimeout(() => {
       if (textarea) {
@@ -210,6 +288,8 @@ export function useAgentComposer({
     handleComposerSubmit,
     handleSelectSlashCommand,
     handleSelectMentionBot,
+    handleSelectMentionKb,
+    handleSelectMentionExtension,
     handleStartMention,
   }
 }

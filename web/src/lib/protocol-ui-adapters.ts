@@ -468,15 +468,6 @@ const ADAPTER_REGISTRY: ProtocolUiAdapter[] = [
   openapiHttpAdapter,
 ]
 
-export function registerProtocolUiAdapter(adapter: ProtocolUiAdapter): void {
-  const existingIdx = ADAPTER_REGISTRY.findIndex((item) => item.id === adapter.id)
-  if (existingIdx >= 0) {
-    ADAPTER_REGISTRY[existingIdx] = adapter
-  } else {
-    ADAPTER_REGISTRY.unshift(adapter)
-  }
-}
-
 export function resolveProtocolUiAdapter(
   protocol: ApiProtocol,
   caps?: ProtocolCapabilities

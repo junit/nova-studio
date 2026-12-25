@@ -7,7 +7,7 @@ import {
   type SetStateAction,
   type WheelEvent,
 } from 'react'
-import { executionStatus } from './runUtils'
+import { mapHistoryEntryToChatMessage } from './runUtils'
 import type { ChatMessage } from './types'
 
 interface UseAgentHistoryScrollOptions {
@@ -110,27 +110,9 @@ export function useAgentHistoryScroll({
         return
       }
 
-      const olderMessages: ChatMessage[] = data.history.map((history: any) => ({
-        id: history.id || `msg-${Math.random()}`,
-        role: history.role,
-        content: history.content,
-        attachments: history.metadata?.attachments || [],
-        thought: history.metadata?.thought || '',
-        codeBlocks: (history.metadata?.code_blocks || []).map((code: any) => ({
-          ...code,
-          status: executionStatus(code.status),
-        })),
-        executionLogs: (history.metadata?.execution_logs || []).map((log: any) => ({
-          ...log,
-          status: executionStatus(log.status),
-        })),
-        toolCalls: history.metadata?.tool_calls || [],
-        orchestrations: history.metadata?.orchestrations || [],
-        metadata: history.metadata || {},
-        timestamp: history.timestamp,
-        isStreaming: false,
-        streamStatus: 'done',
-      }))
+      const olderMessages: ChatMessage[] = data.history.map((history: any) =>
+        mapHistoryEntryToChatMessage(history)
+      )
 
       const container = messagesContainerRef.current
       if (container && userScrolledUpRef.current) {

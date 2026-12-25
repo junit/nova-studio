@@ -20,6 +20,7 @@ import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
 import * as questionHelpers from '../src/lib/agent-questions.ts'
+import * as threadLedgerHelpers from '../src/lib/threadLedger.ts'
 
 const compiled = Object.fromEntries(await Promise.all([
   'McpInputInbox', 'McpActivityInbox', 'McpObservationPanel', 'ExtensionManagerDialog',
@@ -101,6 +102,7 @@ function mount(t, name, initialProps, { clipboard = { writeText: async () => {} 
     './SkillSecurityReportView': { SkillSecurityReportView: 'SkillSecurityReportView' },
     '@/components/common/MarkdownEditor': { MarkdownEditor: 'MarkdownEditor' },
     '@/components/common/ConfirmationDialog': { ConfirmationDialog: 'ConfirmationDialog' },
+    '@/components/common/AuthenticatedImage': { AuthenticatedImage: 'AuthenticatedImage' },
     '@/components/common/dialogStyles': { dialogStyles: {} },
     '@/components/agent/EChartsViewer': { EChartsViewer: 'EChartsViewer' },
     marked: { Marked, marked },
@@ -182,11 +184,25 @@ for (const [name, props, response] of [
     const stalled = panel.sent[0]
     await panel.advance(10000)
     assert.ok(stalled.options.signal.aborted)
-    assert.ok(/超时|无法同步/.test(panel.text()))
-    await panel.advance(1500)
-    assert.equal(panel.sent.length, 2)
-    panel.sent[1].respond(response); await panel.flush()
-    assert.ok(!/超时|无法同步/.test(panel.text()))
+    if (name === 'McpObservationPanel') {
+      assert.ok(/超时|无法同步/.test(panel.text()))
+      await panel.advance(1500)
+      assert.equal(panel.sent.length, 2)
+      panel.sent[1].respond(response); await panel.flush()
+      assert.ok(!/超时|无法同步/.test(panel.text()))
+    } else {
+      // Empty inbox suppresses single transient timeout noise; 2nd consecutive timeout surfaces error.
+      await panel.advance(1500)
+      assert.equal(panel.sent.length, 2)
+      const stalled2 = panel.sent[1]
+      await panel.advance(10000)
+      assert.ok(stalled2.options.signal.aborted)
+      assert.ok(/超时|无法同步/.test(panel.text()))
+      await panel.advance(3000)
+      assert.equal(panel.sent.length, 3)
+      panel.sent[2].respond(response); await panel.flush()
+      assert.ok(!/超时|无法同步/.test(panel.text()))
+    }
   })
 }
 
@@ -500,6 +516,7 @@ async function exerciseSSEConsumer(script, { events = [], failure = false }) {
   const modules = new Map([
     ['@/lib/auth', { getAccessToken: () => 'synthetic-identity' }],
     ['@/lib/agent-questions', questionHelpers],
+    ['@/lib/threadLedger', threadLedgerHelpers],
     ['@/lib/sse', { async *readSSEEvents() {
       yield* events
       if (failure) throw new Error('simulated reader failure')

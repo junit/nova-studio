@@ -321,7 +321,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
   setHighRiskConfirmed: (confirmed: boolean) =>
     set({ highRiskConfirmed: confirmed, idempotencyKey: null }),
   toggleDryRun: () =>
-    set((state) => ({ isDryRun: !state.isDryRun, idempotencyKey: null })),
+    set((state) => ({ isDryRun: !state.isDryRun, highRiskConfirmed: false, idempotencyKey: null })),
   setItems: (items: any[], fileName: string) =>
     set({
       items,
@@ -637,7 +637,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
         .then(async (response) => {
           if (!response.ok || !response.body) {
             if (SSE_NON_RETRYABLE_STATUS.has(response.status)) {
-              set({ isRunning: false, errorMessage: `SSE 连接失败 (${response.status})，已停止自动重试` })
+              set({ isRunning: false, isPaused: false, highRiskConfirmed: false, errorMessage: `SSE 连接失败 (${response.status})，已停止自动重试` })
               get().addLog('FAILED', `SSE 连接失败 (${response.status})，已停止自动重试`)
               stopStream()
               return
@@ -708,7 +708,7 @@ export const useBatchStore = create<BatchState>((set, get) => ({
                 }
               } else if (type === 'complete' || type === 'error') {
                 terminal = true
-                set({ isRunning: false })
+                set({ isRunning: false, isPaused: false, highRiskConfirmed: false })
                 get().addLog(
                   type === 'complete' ? 'INFO' : 'FAILED',
                   type === 'complete'
@@ -777,7 +777,12 @@ export const useBatchStore = create<BatchState>((set, get) => ({
       if (!['CANCELLED', 'COMPLETED', 'FAILED'].includes(result.task_status)) {
         throw new Error(result.detail || '后端未确认任务终止')
       }
-      set({ isRunning: result.task_status === 'RUNNING' })
+      const stillRunning = result.task_status === 'RUNNING'
+      set(
+        stillRunning
+          ? { isRunning: true }
+          : { isRunning: false, isPaused: false, highRiskConfirmed: false }
+      )
       if (eventSource) {
         eventSource.close()
         eventSource = null

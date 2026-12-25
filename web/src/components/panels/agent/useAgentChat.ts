@@ -13,6 +13,12 @@ import {
   selectedCommand,
 } from '@/lib/slash-commands'
 import type { SlashCommand } from '@/lib/slash-commands'
+import {
+  bumpEntryFence,
+  recordLiveWrite,
+  recordTombstone,
+  type ThreadLedgerState,
+} from '@/lib/threadLedger'
 import type {
   ActiveRunSummary,
   AttachmentData,
@@ -33,11 +39,21 @@ interface UseAgentChatOptions {
   isStopping: boolean
   isClearingHistory: boolean
   isStartingNewTopic: boolean
+  readOnlyMode?: boolean
+  pinnedMcpIds?: string[]
+  pinnedSkillIds?: string[]
+  onClearPinnedExtensions?: () => void
+  selectedSharedKbIds?: string[]
+  includePrivateKb?: boolean
+  sessionModelId?: string
+  sessionReasoningEffort?: string
+  onResetSessionKnowledge?: () => void
   lastAssistantMessageId?: string
   requestEpochRef: MutableRefObject<number>
   abortControllerRef: MutableRefObject<AbortController | null>
   historyDeleteControllerRef: MutableRefObject<AbortController | null>
   lastTerminalRunRef: MutableRefObject<Record<string, string>>
+  threadLedgerRef?: MutableRefObject<ThreadLedgerState>
   userScrolledUpRef: MutableRefObject<boolean>
   isCurrentPanel: () => boolean
   isCurrentBotRequest: (botId: string, epoch: number) => boolean
@@ -92,11 +108,21 @@ export function useAgentChat({
   isStopping,
   isClearingHistory,
   isStartingNewTopic,
+  readOnlyMode = false,
+  pinnedMcpIds,
+  pinnedSkillIds,
+  onClearPinnedExtensions,
+  selectedSharedKbIds,
+  includePrivateKb = true,
+  sessionModelId,
+  sessionReasoningEffort,
+  onResetSessionKnowledge,
   lastAssistantMessageId,
   requestEpochRef,
   abortControllerRef,
   historyDeleteControllerRef,
   lastTerminalRunRef,
+  threadLedgerRef,
   userScrolledUpRef,
   isCurrentPanel,
   isCurrentBotRequest,
@@ -168,6 +194,10 @@ export function useAgentChat({
         await response.body?.cancel().catch(() => undefined)
         return
       }
+      if (threadLedgerRef?.current) {
+        recordTombstone(threadLedgerRef.current, botId, messageId)
+        recordLiveWrite(threadLedgerRef.current, botId, assistantMsgId)
+      }
       setMessages((previous) =>
         previous.map((message) => message.id === messageId ? placeholderMessage : message)
       )
@@ -238,6 +268,9 @@ export function useAgentChat({
     setShowScrollBottom(false)
     const userMsgId = `usr-${Date.now()}`
     const assistantMsgId = `ast-${Date.now()}`
+    if (threadLedgerRef?.current) {
+      recordLiveWrite(threadLedgerRef.current, botId, [userMsgId, assistantMsgId])
+    }
 
     setMessages((previous) => {
       const inheritedCommand = questionFollowup
@@ -312,6 +345,13 @@ export function useAgentChat({
           attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
           command,
           question_followup: questionFollowup,
+          ...(readOnlyMode ? { read_only_mode: true } : {}),
+          ...(pinnedMcpIds && pinnedMcpIds.length > 0 ? { pinned_mcp_ids: pinnedMcpIds } : {}),
+          ...(pinnedSkillIds && pinnedSkillIds.length > 0 ? { pinned_skill_ids: pinnedSkillIds } : {}),
+          ...(selectedSharedKbIds !== undefined ? { selected_shared_kb_ids: selectedSharedKbIds } : {}),
+          ...(includePrivateKb === false ? { include_private_kb: false } : {}),
+          ...(sessionModelId ? { session_model_id: sessionModelId } : {}),
+          ...(sessionReasoningEffort ? { session_reasoning_effort: sessionReasoningEffort } : {}),
         }),
         signal: controller.signal,
       })
@@ -332,6 +372,7 @@ export function useAgentChat({
         await response.body?.cancel().catch(() => undefined)
         return true
       }
+      onClearPinnedExtensions?.()
       if (questionFollowup) {
         setMessages((previous) => {
           const inheritedCommand = previous.find((message) =>
@@ -456,6 +497,11 @@ export function useAgentChat({
                 ...message,
                 isStreaming: false,
                 streamStatus: 'done',
+                metadata: {
+                  ...message.metadata,
+                  interrupted: true,
+                  ...(knownRunId && !message.metadata?.run_id ? { run_id: knownRunId } : {}),
+                },
                 pendingApproval: message.pendingApproval?.decision
                   ? message.pendingApproval
                   : undefined,
@@ -534,9 +580,13 @@ export function useAgentChat({
         return next
       })
       revokeDetachedPreviewUrls([])
+      if (threadLedgerRef?.current) {
+        bumpEntryFence(threadLedgerRef.current, botId)
+      }
       setMessages([])
       setHasMoreHistory(false)
       setTotalHistoryCount(0)
+      onResetSessionKnowledge?.()
       void loadBotDetails(botId, requestEpoch)
       showToast({ type: 'success', message: '会话已清空' }, 2000)
     } catch (error: any) {
@@ -594,10 +644,14 @@ export function useAgentChat({
       })
       if (data?.marker) {
         const marker = data.marker
+        const markerId = marker.id || `topic-${Date.now()}`
+        if (threadLedgerRef?.current) {
+          recordLiveWrite(threadLedgerRef.current, botId, markerId)
+        }
         setMessages((prev) => [
           ...prev,
           {
-            id: marker.id || `topic-${Date.now()}`,
+            id: markerId,
             role: 'system',
             content: marker.content || '已开启新话题',
             metadata: marker.metadata || { kind: 'topic_boundary', reason: 'manual' },
@@ -609,6 +663,7 @@ export function useAgentChat({
         setTotalHistoryCount((count) => count + 1)
       }
       void loadBotDetails(botId, requestEpoch)
+      onResetSessionKnowledge?.()
       showToast({ type: 'success', message: '已开启新话题，上文与沙箱变量已隔离' }, 2500)
     } catch (error: any) {
       if (isCurrentBotRequest(botId, requestEpoch)) {

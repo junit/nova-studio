@@ -28,8 +28,9 @@ export type Capability = {
   enabled: Record<string, boolean>
   default_enabled?: boolean
 }
-export type WebReadPolicy = {
+export type WebFetchPolicy = {
   mode?: WebsiteMode
+  allow_http?: boolean
   allowed_domains: string[]
   denied_domains?: string[]
   allowed_ports: number[]
@@ -39,26 +40,47 @@ export type WebReadPolicy = {
   max_text_chars: number
   max_concurrent_requests: number
   requests_per_minute: number
+  max_redirects?: number
+  allow_compression?: boolean
+}
+export type BrowserPolicy = {
+  mode?: WebsiteMode
+  allow_http: boolean
+  allowed_domains: string[]
+  denied_domains?: string[]
+  allow_interactions: boolean
+  require_approval_for_writes: boolean
+  allow_downloads: boolean
+  max_session_seconds: number
+  max_pages_per_session: number
+  max_download_bytes: number
+  max_concurrent_connections: number
+  per_host_requests_per_minute: number
+  max_egress_mb: number
 }
 export type CapabilityCatalog = {
   version: number
   catalog_version: string
   disabled_ids: string[]
   enabled_ids?: string[]
-  web_read?: WebReadPolicy
+  web_fetch?: WebFetchPolicy
   extension_network?: WebsiteRules
+  browser?: BrowserPolicy
   deployment_network?: DeploymentNetwork | null
   capabilities: Capability[]
 }
 export type CapabilityDraft = {
   disabledIds: string[]
   enabledIds: string[]
-  webPolicy: WebReadPolicy
+  webPolicy: WebFetchPolicy
   domainText: string
   deniedDomainText: string
   extensionPolicy: WebsiteRules
   extensionAllowedText: string
   extensionDeniedText: string
+  browserPolicy: BrowserPolicy
+  browserAllowedText: string
+  browserDeniedText: string
   deploymentPolicy: DeploymentNetwork | null
   extensionOriginText: string
   webOriginText: string
@@ -66,10 +88,27 @@ export type CapabilityDraft = {
   localModelAllowedPorts: string
 }
 
-export const defaultWebPolicy: WebReadPolicy = {
-  mode: 'allowlist', denied_domains: [],
+export const defaultBrowserPolicy: BrowserPolicy = {
+  mode: 'disabled',
+  allow_http: true,
+  allowed_domains: [],
+  denied_domains: [],
+  allow_interactions: false,
+  require_approval_for_writes: true,
+  allow_downloads: false,
+  max_session_seconds: 120,
+  max_pages_per_session: 10,
+  max_download_bytes: 10 * 1024 * 1024,
+  max_concurrent_connections: 64,
+  per_host_requests_per_minute: 180,
+  max_egress_mb: 200,
+}
+
+export const defaultWebPolicy: WebFetchPolicy = {
+  mode: 'allowlist', allow_http: false, denied_domains: [],
   allowed_domains: [], allowed_ports: [443], connect_timeout_seconds: 3, total_timeout_seconds: 10,
-  max_response_bytes: 524288, max_text_chars: 40000, max_concurrent_requests: 2, requests_per_minute: 20,
+  max_response_bytes: 1048576, max_text_chars: 40000, max_concurrent_requests: 2, requests_per_minute: 20,
+  max_redirects: 3, allow_compression: true,
 }
 export const webLimits = [
   ['connect_timeout_seconds', '连接超时（秒）', 1, 10],
@@ -80,16 +119,35 @@ export const webLimits = [
   ['requests_per_minute', '每分钟请求上限', 1, 120],
 ] as const
 
+function stripLegacyBrowserFields<T extends Record<string, unknown>>(raw: T | undefined): Partial<BrowserPolicy> {
+  if (!raw || typeof raw !== 'object') return {}
+  const cleaned = { ...raw }
+  delete cleaned.requests_per_minute
+  delete cleaned.allowed_resource_domains
+  return cleaned as Partial<BrowserPolicy>
+}
+
 export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
-  const policy = { ...defaultWebPolicy, ...catalog.web_read }
+  const policy = { ...defaultWebPolicy, ...catalog.web_fetch }
   const extension = catalog.extension_network || { mode: 'all_public' as const, allowed_domains: [], denied_domains: [] }
+  const rawBrowser = stripLegacyBrowserFields(catalog.browser as unknown as Record<string, unknown> | undefined)
+  const browser: BrowserPolicy = {
+    ...defaultBrowserPolicy,
+    ...rawBrowser,
+    allowed_domains: [...(catalog.browser?.allowed_domains || [])],
+    denied_domains: [...(catalog.browser?.denied_domains || [])],
+  }
   return {
     disabledIds: [...catalog.disabled_ids], enabledIds: [...(catalog.enabled_ids || [])],
     webPolicy: { ...policy, allowed_domains: [...policy.allowed_domains], allowed_ports: [...policy.allowed_ports] },
     domainText: policy.allowed_domains.join('\n'),
     deniedDomainText: (policy.denied_domains || []).join('\n'),
     extensionPolicy: { ...extension }, extensionAllowedText: extension.allowed_domains.join('\n'),
-    extensionDeniedText: extension.denied_domains.join('\n'), deploymentPolicy: catalog.deployment_network || null,
+    extensionDeniedText: extension.denied_domains.join('\n'),
+    browserPolicy: browser,
+    browserAllowedText: browser.allowed_domains.join('\n'),
+    browserDeniedText: (browser.denied_domains || []).join('\n'),
+    deploymentPolicy: catalog.deployment_network || null,
     extensionOriginText: catalog.deployment_network?.values.extension_private_origins.join('\n') || '',
     webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
     allowProxyFakeIp: Boolean(catalog.deployment_network?.values.allow_proxy_fake_ip),
@@ -117,19 +175,30 @@ export function toggleCapability(catalog: CapabilityCatalog, draft: CapabilityDr
   }
 }
 
-export function draftWebPolicy(draft: CapabilityDraft): WebReadPolicy {
+export function draftWebPolicy(draft: CapabilityDraft): WebFetchPolicy {
   const allowed = lines(draft.domainText)
   return { ...draft.webPolicy, mode: allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.webPolicy.mode || 'allowlist',
     allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed, denied_domains: lines(draft.deniedDomainText) }
 }
 
 export function lines(text: string): string[] { return [...new Set(text.split('\n').map((value) => value.trim()).filter(Boolean))] }
-export function draftExtensionPolicy(draft: CapabilityDraft): WebsiteRules {
+function draftExtensionPolicy(draft: CapabilityDraft): WebsiteRules {
   const allowed = lines(draft.extensionAllowedText)
   return { ...draft.extensionPolicy, mode: draft.extensionPolicy.mode !== 'disabled' && allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.extensionPolicy.mode,
     allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed, denied_domains: lines(draft.extensionDeniedText) }
 }
-export function parseLocalModelAllowedPorts(text: string): string {
+function draftBrowserPolicy(draft: CapabilityDraft): BrowserPolicy {
+  const allowed = lines(draft.browserAllowedText)
+  const cleaned = stripLegacyBrowserFields(draft.browserPolicy as unknown as Record<string, unknown>) as BrowserPolicy
+  return {
+    ...defaultBrowserPolicy,
+    ...cleaned,
+    mode: allowed.length === 1 && allowed[0] === '*' ? 'all_public' : draft.browserPolicy.mode || 'disabled',
+    allowed_domains: allowed.length === 1 && allowed[0] === '*' ? [] : allowed,
+    denied_domains: lines(draft.browserDeniedText),
+  }
+}
+function parseLocalModelAllowedPorts(text: string): string {
   const errMsg = '本地模型端口白名单仅支持 1~65535 的逗号分隔端口，或填 * 放行全部非特权端口'
   const raw = text.trim()
   if (!raw) return ''
@@ -171,7 +240,7 @@ export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityD
   )
 }
 
-export function normalizeFallbackModels(values?: string[]): string[] {
+function normalizeFallbackModels(values?: string[]): string[] {
   if (!Array.isArray(values)) return []
   const seen = new Set<string>()
   const out: string[] = []
@@ -186,20 +255,65 @@ export function normalizeFallbackModels(values?: string[]): string[] {
   return out
 }
 
+function normalizeEmbeddingConfig(cfg?: LLMConfigData['embedding']) {
+  return {
+    enabled: Boolean(cfg?.enabled),
+    provider: (cfg?.provider ?? '').trim(),
+    model_name: (cfg?.model_name ?? '').trim(),
+    base_url: (cfg?.base_url ?? '').trim(),
+  }
+}
+
+function normalizeRerankConfig(cfg?: LLMConfigData['rerank']) {
+  return {
+    enabled: Boolean(cfg?.enabled),
+    provider: (cfg?.provider ?? '').trim(),
+    model_name: (cfg?.model_name ?? '').trim(),
+    base_url: (cfg?.base_url ?? '').trim(),
+    top_n: cfg?.top_n ?? 4,
+  }
+}
+
+function normalizeVisionConfig(cfg?: LLMConfigData['vision']) {
+  return {
+    enabled: Boolean(cfg?.enabled),
+    provider: (cfg?.provider ?? '').trim(),
+    model_name: (cfg?.model_name ?? '').trim(),
+    base_url: (cfg?.base_url ?? '').trim(),
+    api_protocol: cfg?.api_protocol ?? 'auto',
+  }
+}
+
 // Compare editable fields only: masked credentials and API response metadata are not drafts.
-export function modelValues(config: LLMConfigData) {
+function modelValues(config: LLMConfigData) {
   return {
     provider: config.provider, model_name: config.model_name.trim(), base_url: config.base_url.trim(),
     temperature: config.temperature, max_steps: config.max_steps ?? 30,
+    reasoning_effort: config.reasoning_effort ?? 'default',
+    api_protocol: config.api_protocol ?? 'auto',
     context_budget: config.context_budget ?? 32000, max_context_turns: config.max_context_turns ?? 25,
     summary_model_name: (config.summary_model_name ?? '').trim(),
     fallback_models: normalizeFallbackModels(config.fallback_models),
     topic_idle_timeout_minutes: config.topic_idle_timeout_minutes ?? 240,
+    embedding: normalizeEmbeddingConfig(config.embedding),
+    rerank: normalizeRerankConfig(config.rerank),
+    vision: normalizeVisionConfig(config.vision),
   }
 }
 
-export function modelChanged(config: LLMConfigData, saved: LLMConfigData, key: string): boolean {
-  return !!key.trim() || JSON.stringify(modelValues(config)) !== JSON.stringify(modelValues(saved))
+export function modelChanged(
+  config: LLMConfigData,
+  saved: LLMConfigData,
+  key: string,
+  extraKeys?: { embeddingApiKey?: string; rerankApiKey?: string; visionApiKey?: string },
+): boolean {
+  return (
+    !!key.trim() ||
+    !!extraKeys?.embeddingApiKey?.trim() ||
+    !!extraKeys?.rerankApiKey?.trim() ||
+    !!extraKeys?.visionApiKey?.trim() ||
+    JSON.stringify(modelValues(config)) !== JSON.stringify(modelValues(saved))
+  )
 }
 
 export function providerProfileChanged(
@@ -207,14 +321,18 @@ export function providerProfileChanged(
   saved: LLMConfigData,
   key: string,
   fallbackDefaults?: { model_name: string; base_url: string },
+  extraKeys?: { embeddingApiKey?: string; rerankApiKey?: string; visionApiKey?: string },
 ): boolean {
-  if (key.trim()) return true
+  if (key.trim() || extraKeys?.embeddingApiKey?.trim() || extraKeys?.rerankApiKey?.trim() || extraKeys?.visionApiKey?.trim()) return true
   const runtimeChanged =
     config.temperature !== saved.temperature ||
     (config.max_steps ?? 30) !== (saved.max_steps ?? 30) ||
     (config.context_budget ?? 32000) !== (saved.context_budget ?? 32000) ||
     (config.max_context_turns ?? 25) !== (saved.max_context_turns ?? 25) ||
-    (config.topic_idle_timeout_minutes ?? 240) !== (saved.topic_idle_timeout_minutes ?? 240)
+    (config.topic_idle_timeout_minutes ?? 240) !== (saved.topic_idle_timeout_minutes ?? 240) ||
+    JSON.stringify(normalizeEmbeddingConfig(config.embedding)) !== JSON.stringify(normalizeEmbeddingConfig(saved.embedding)) ||
+    JSON.stringify(normalizeRerankConfig(config.rerank)) !== JSON.stringify(normalizeRerankConfig(saved.rerank)) ||
+    JSON.stringify(normalizeVisionConfig(config.vision)) !== JSON.stringify(normalizeVisionConfig(saved.vision))
   if (runtimeChanged) return true
 
   const savedProfile =
@@ -225,12 +343,16 @@ export function providerProfileChanged(
           base_url: saved.base_url,
           summary_model_name: saved.summary_model_name ?? '',
           fallback_models: saved.fallback_models ?? [],
+          reasoning_effort: saved.reasoning_effort ?? 'default',
+          api_protocol: saved.api_protocol ?? 'auto',
         }
       : {
           model_name: fallbackDefaults?.model_name ?? '',
           base_url: fallbackDefaults?.base_url ?? '',
           summary_model_name: '',
           fallback_models: [],
+          reasoning_effort: 'default' as const,
+          api_protocol: 'auto' as const,
         })
 
   const currentFields = {
@@ -238,22 +360,31 @@ export function providerProfileChanged(
     base_url: config.base_url.trim(),
     summary_model_name: (config.summary_model_name ?? '').trim(),
     fallback_models: normalizeFallbackModels(config.fallback_models),
+    reasoning_effort: config.reasoning_effort ?? 'default',
+    api_protocol: config.api_protocol ?? 'auto',
   }
   const savedFields = {
     model_name: (savedProfile.model_name ?? '').trim(),
     base_url: (savedProfile.base_url ?? '').trim(),
     summary_model_name: (savedProfile.summary_model_name ?? '').trim(),
     fallback_models: normalizeFallbackModels(savedProfile.fallback_models),
+    reasoning_effort: savedProfile.reasoning_effort ?? 'default',
+    api_protocol: savedProfile.api_protocol ?? 'auto',
   }
   return JSON.stringify(currentFields) !== JSON.stringify(savedFields)
 }
 
 export function policyChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
   const ids = (values: string[]) => JSON.stringify([...values].sort())
+  const baselineBrowser: BrowserPolicy = {
+    ...defaultBrowserPolicy,
+    ...stripLegacyBrowserFields(catalog.browser as unknown as Record<string, unknown> | undefined),
+  }
   return ids(draft.disabledIds) !== ids(catalog.disabled_ids) ||
     ids(draft.enabledIds) !== ids(catalog.enabled_ids || []) ||
-    JSON.stringify(draftWebPolicy(draft)) !== JSON.stringify({ ...defaultWebPolicy, ...catalog.web_read }) ||
-    JSON.stringify(draftExtensionPolicy(draft)) !== JSON.stringify(catalog.extension_network || { mode: 'all_public', allowed_domains: [], denied_domains: [] })
+    JSON.stringify(draftWebPolicy(draft)) !== JSON.stringify({ ...defaultWebPolicy, ...catalog.web_fetch }) ||
+    JSON.stringify(draftExtensionPolicy(draft)) !== JSON.stringify(catalog.extension_network || { mode: 'all_public', allowed_domains: [], denied_domains: [] }) ||
+    JSON.stringify(draftBrowserPolicy(draft)) !== JSON.stringify(baselineBrowser)
 }
 
 export class SettingsValidationError extends Error {
@@ -285,16 +416,52 @@ export const modelLimits = [
   ['context_budget', '上下文字符预算', 1024, 2000000, 1], ['max_context_turns', '保留对话轮数', 1, 200, 1],
 ] as const
 
-export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalog, draft: CapabilityDraft, apiKey = '') {
+function validateSettings(
+  model: LLMConfigData,
+  catalog: CapabilityCatalog,
+  draft: CapabilityDraft,
+  apiKey = '',
+  extraKeys?: { embeddingApiKey?: string; rerankApiKey?: string; visionApiKey?: string },
+) {
   if (!model.model_name.trim()) throw new SettingsValidationError('请输入模型标识', 'model', 'model-name')
   for (const [value, limit, field, label] of [
     [model.provider, 64, 'model-provider', '模型提供商'], [model.model_name, 256, 'model-name', '模型标识'],
     [model.summary_model_name ?? '', 256, 'model-summary-name', '压缩模型标识'],
     [model.base_url, 2048, 'model-url', 'Base URL'], [apiKey, 4096, 'model-key', 'API Key'],
+    [model.embedding?.model_name ?? '', 256, 'embedding-model-name', 'Embedding 模型标识'],
+    [model.embedding?.base_url ?? '', 2048, 'embedding-base-url', 'Embedding Base URL'],
+    [extraKeys?.embeddingApiKey ?? '', 4096, 'embedding-api-key', 'Embedding API Key'],
+    [model.rerank?.model_name ?? '', 256, 'rerank-model-name', 'Rerank 模型标识'],
+    [model.rerank?.base_url ?? '', 2048, 'rerank-base-url', 'Rerank Base URL'],
+    [extraKeys?.rerankApiKey ?? '', 4096, 'rerank-api-key', 'Rerank API Key'],
+    [model.vision?.model_name ?? '', 256, 'vision-model-name', 'VLM 视觉模型标识'],
+    [model.vision?.base_url ?? '', 2048, 'vision-base-url', 'VLM Base URL'],
+    [extraKeys?.visionApiKey ?? '', 4096, 'vision-api-key', 'VLM API Key'],
   ] as const) {
     if (value.length > limit) throw new SettingsValidationError(`${label}不能超过 ${limit} 个字符`, 'model', field)
   }
   const values = modelValues(model)
+  if (values.embedding.enabled && !values.embedding.model_name) {
+    throw new SettingsValidationError('启用向量模型时请填写 Embedding 模型标识', 'model', 'embedding-model-name')
+  }
+  if (values.embedding.enabled && values.embedding.provider === 'custom' && !values.embedding.base_url) {
+    throw new SettingsValidationError('使用自定义向量服务时请填写 Base URL', 'model', 'embedding-base-url')
+  }
+  if (values.rerank.enabled && !values.rerank.model_name) {
+    throw new SettingsValidationError('启用重排模型时请填写 Rerank 模型标识', 'model', 'rerank-model-name')
+  }
+  if (values.rerank.enabled && values.rerank.provider === 'custom' && !values.rerank.base_url) {
+    throw new SettingsValidationError('使用自定义重排服务时请填写 Base URL', 'model', 'rerank-base-url')
+  }
+  if (!Number.isInteger(values.rerank.top_n) || values.rerank.top_n < 1 || values.rerank.top_n > 20) {
+    throw new SettingsValidationError('Rerank 精排返回数必须为 1 至 20 的整数', 'model', 'rerank-top-n')
+  }
+  if (values.vision.enabled && !values.vision.model_name) {
+    throw new SettingsValidationError('启用视觉旁路模型时请填写 VLM 模型标识', 'model', 'vision-model-name')
+  }
+  if (values.vision.enabled && values.vision.provider === 'custom' && !values.vision.base_url) {
+    throw new SettingsValidationError('使用自定义视觉服务时请填写 Base URL', 'model', 'vision-base-url')
+  }
   if (values.fallback_models.length > 5) {
     throw new SettingsValidationError('备选降级模型最多配置 5 个', 'model', 'model-fallback-models')
   }
@@ -340,8 +507,46 @@ export function validateSettings(model: LLMConfigData, catalog: CapabilityCatalo
   if (policy.connect_timeout_seconds > policy.total_timeout_seconds) {
     throw new SettingsValidationError('连接超时不能大于整体超时', 'web', 'web-connect_timeout_seconds')
   }
-  if (selectedCapability(catalog, draft, 'web_read') && policy.mode === 'allowlist' && !policy.allowed_domains.length) {
+  const maxRedirects = policy.max_redirects ?? 0
+  if (!Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 3) {
+    throw new SettingsValidationError('最大重定向跳数必须为 0 至 3 的整数', 'web', 'web-max_redirects')
+  }
+  if (selectedCapability(catalog, draft, 'web_fetch') && policy.mode === 'allowlist' && !policy.allowed_domains.length) {
     throw new SettingsValidationError('启用网页读取前必须批准至少一个完整域名', 'web', 'web-domains')
+  }
+  const browser = draftBrowserPolicy(draft)
+  if (!['disabled', 'allowlist', 'all_public'].includes(browser.mode || '')) {
+    throw new SettingsValidationError('请选择有效的浏览器沙箱访问范围', 'web', 'browser-mode')
+  }
+  for (const [bValues, bField] of [
+    [browser.allowed_domains, 'browser-domains'],
+    [browser.denied_domains || [], 'browser-denied'],
+  ] as const) {
+    if (bValues.length > 64) throw new SettingsValidationError('每份浏览器域名列表最多 64 项', 'web', bField)
+    for (const value of bValues) {
+      if (!settingsDomain(value, true)) {
+        throw new SettingsValidationError('请输入完整域名或 *.example.com，不支持 IP、单标签主机及 .local/.internal/.localhost 域名', 'web', bField)
+      }
+    }
+  }
+  if (selectedCapability(catalog, draft, 'browser')) {
+    if (browser.mode === 'disabled') {
+      throw new SettingsValidationError('启用隔离浏览器沙箱前请选择访问范围', 'web', 'browser-mode')
+    }
+    if (browser.mode === 'allowlist' && !browser.allowed_domains.length) {
+      throw new SettingsValidationError('启用隔离浏览器沙箱前请至少填写一个允许域名', 'web', 'browser-domains')
+    }
+  }
+  for (const [bVal, bLabel, bMin, bMax, bField] of [
+    [browser.max_session_seconds, '浏览器单会话超时', 30, 600, 'browser-max-sec'],
+    [browser.max_pages_per_session, '浏览器单会话最大页面数', 1, 50, 'browser-max-pages'],
+    [browser.max_concurrent_connections, '浏览器最大并发连接数', 8, 256, 'browser-max-conns'],
+    [browser.per_host_requests_per_minute, '浏览器单域名防洪上限', 0, 2000, 'browser-per-host-rpm'],
+    [browser.max_egress_mb, '浏览器单会话流量上限', 0, 2048, 'browser-max-egress-mb'],
+  ] as const) {
+    if (!Number.isInteger(bVal) || bVal < bMin || bVal > bMax) {
+      throw new SettingsValidationError(`${bLabel}必须为 ${bMin} 至 ${bMax} 的整数`, 'web', bField)
+    }
   }
   if (draft.deploymentPolicy) {
     if (
@@ -436,6 +641,9 @@ export type SaveSettingsOptions = {
   model: LLMConfigData
   savedModel: LLMConfigData
   apiKey: string
+  embeddingApiKey?: string
+  rerankApiKey?: string
+  visionApiKey?: string
   catalog: CapabilityCatalog
   draft: CapabilityDraft
   signal: AbortSignal
@@ -445,6 +653,7 @@ export type SaveSettingsOptions = {
   fetcher?: typeof fetch
   activate?: boolean
   forceModelWrite?: boolean
+  skipModelWrite?: boolean
 }
 
 export class SettingsSaveError extends Error {
@@ -464,8 +673,13 @@ export class SettingsSaveError extends Error {
 // Validate everything first, check policy CAS first, and acknowledge each confirmed write.
 // A later model failure must never erase the remaining draft or pretend to roll back SQLite.
 export async function saveSettings(options: SaveSettingsOptions) {
-  const { model, savedModel, apiKey, catalog, draft, signal, onPolicySaved, onModelSaved, onDeploymentSaved, fetcher } = options
-  validateSettings(model, catalog, draft, apiKey)
+  const { model, savedModel, apiKey, embeddingApiKey, rerankApiKey, visionApiKey, catalog, draft, signal, onPolicySaved, onModelSaved, onDeploymentSaved, fetcher } = options
+  const extraKeys = { embeddingApiKey, rerankApiKey, visionApiKey }
+  if (options.skipModelWrite) {
+    validateSettings(savedModel, catalog, draft, '', undefined)
+  } else {
+    validateSettings(model, catalog, draft, apiKey, extraKeys)
+  }
   let policySaved = false
   const completed: string[] = []
   let page: SettingsPage = 'capabilities'
@@ -474,7 +688,8 @@ export async function saveSettings(options: SaveSettingsOptions) {
       const next = await settingsRequest<CapabilityCatalog>('/api/agent/capabilities', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({ expected_version: catalog.version, catalog_version: catalog.catalog_version,
-          disabled_ids: draft.disabledIds, enabled_ids: draft.enabledIds, web_read: draftWebPolicy(draft), extension_network: draftExtensionPolicy(draft) }),
+          disabled_ids: draft.disabledIds, enabled_ids: draft.enabledIds, web_fetch: draftWebPolicy(draft),
+          extension_network: draftExtensionPolicy(draft), browser: draftBrowserPolicy(draft) }),
       }, fetcher)
       if (signal.aborted) return
       onPolicySaved(next)
@@ -497,11 +712,24 @@ export async function saveSettings(options: SaveSettingsOptions) {
       completed.push('部署网络例外')
     }
     page = 'model'
-    if (options.forceModelWrite || modelChanged(model, savedModel, apiKey)) {
+    if (!options.skipModelWrite && (options.forceModelWrite || modelChanged(model, savedModel, apiKey, extraKeys))) {
+      const mv = modelValues(model)
       const next = await settingsRequest<{ success: boolean; config: LLMConfigData }>('/api/agent/config', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({
-          ...modelValues(model),
+          ...mv,
+          embedding: {
+            ...mv.embedding,
+            api_key: embeddingApiKey?.trim() || undefined,
+          },
+          rerank: {
+            ...mv.rerank,
+            api_key: rerankApiKey?.trim() || undefined,
+          },
+          vision: {
+            ...mv.vision,
+            api_key: visionApiKey?.trim() || undefined,
+          },
           api_key: apiKey.trim() || undefined,
           ...(options.activate === false ? { activate: false } : {}),
         }),

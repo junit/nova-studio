@@ -127,7 +127,7 @@ export const ServiceBasicsTab: React.FC<ServiceBasicsTabProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <Button type="button" size="sm" variant="outline" onClick={onOpenNetworkSettings} className="h-8 text-xs gap-1.5 cursor-pointer">
-              <Wifi className="h-3.5 w-3.5" />网络代理设置
+              <Wifi className="h-3.5 w-3.5" />网络访问设置
             </Button>
             <Button type="button" size="sm" disabled={isSaving} onClick={() => void handleSave()} className="h-8 gap-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white cursor-pointer">
               <Save className="h-3.5 w-3.5" />

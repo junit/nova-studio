@@ -108,7 +108,7 @@ export function inferFieldKind(
   return 'string'
 }
 
-export function getValueAtPath(root: any, path: PathSegment[]): any {
+function getValueAtPath(root: any, path: PathSegment[]): any {
   let cur = root
   for (const seg of path) {
     if (cur === null || cur === undefined) return undefined

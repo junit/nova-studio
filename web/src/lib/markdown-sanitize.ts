@@ -25,20 +25,20 @@ export const sanitizeImageSrc = (value: unknown): string => {
   return sanitizeHref(src)
 }
 
-export const ALLOWED_MARKDOWN_TAGS = new Set([
+const ALLOWED_MARKDOWN_TAGS = new Set([
   'a', 'b', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   'hr', 'i', 'img', 'input', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup',
   'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
 ])
 
-export const ALLOWED_MARKDOWN_ATTRS = new Set([
+const ALLOWED_MARKDOWN_ATTRS = new Set([
   'alt', 'checked', 'class', 'colspan', 'data-code', 'data-src', 'disabled', 'href', 'rel',
   'rowspan', 'src', 'start', 'target', 'title', 'type',
 ])
 
-export const ALLOWED_SVG_TAGS = new Set(['svg', 'path', 'rect', 'circle', 'line', 'polyline', 'polygon'])
+const ALLOWED_SVG_TAGS = new Set(['svg', 'path', 'rect', 'circle', 'line', 'polyline', 'polygon'])
 
-export const ALLOWED_SVG_ATTRS = new Set([
+const ALLOWED_SVG_ATTRS = new Set([
   'class', 'viewbox', 'width', 'height', 'fill', 'stroke', 'stroke-width', 'stroke-linecap',
   'stroke-linejoin', 'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'points', 'aria-hidden',
 ])

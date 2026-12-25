@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { downloadWithAuth } from '@/lib/auth'
 import { extractApiError } from '@/lib/http'
 import type { BotFileItem } from './drawer/types'
@@ -28,6 +28,10 @@ export function useAgentFiles({
   const [botFiles, setBotFiles] = useState<BotFileItem[]>([])
   const [isLoadingFiles, setIsLoadingFiles] = useState(false)
   const [isCleaningFiles, setIsCleaningFiles] = useState(false)
+
+  useEffect(() => {
+    setIsCleaningFiles(false)
+  }, [activeBotId])
 
   const fetchBotFiles = useCallback(
     async (botId?: string, requestEpoch = requestEpochRef.current) => {

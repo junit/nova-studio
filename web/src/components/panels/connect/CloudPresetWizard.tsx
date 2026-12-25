@@ -125,7 +125,7 @@ export const CloudPresetWizard: React.FC<CloudPresetWizardProps> = ({
             接入常用阿里云产品（点一下即可自动填充）
           </CardTitle>
           <CardDescription className="text-xs">
-            记得先在「共享凭据」中保存阿里云 AccessKey，之后接入的阿里云服务会自动共用凭据。
+            记得先在「账号凭据」中保存阿里云 AccessKey，之后接入的阿里云服务会自动共用凭据。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">

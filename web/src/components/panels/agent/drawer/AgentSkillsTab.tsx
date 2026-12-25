@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { getAccessToken } from '@/lib/auth'
-import { Code2, Trash2 } from 'lucide-react'
+import { Trash2 } from 'lucide-react'
 import { ScriptSkillItem } from './types'
 
 interface AgentSkillsTabProps {
@@ -66,15 +66,6 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
                 {s.name}
               </span>
               <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => onInspectScriptSkill(s)}
-                  className="text-slate-400 hover:text-blue-500 p-0.5 rounded cursor-pointer"
-                  title="查看脚本代码"
-                  aria-label="查看脚本代码"
-                >
-                  <Code2 className="h-3 w-3" />
-                </button>
                 <button
                   type="button"
                   onClick={() => onDeleteScriptSkill(s.name)}

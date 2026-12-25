@@ -259,7 +259,7 @@ export function setOtherText(draft: QuestionDraft, question: AgentQuestionItem, 
   return activateOther({ ...draft, other: text }, question)
 }
 
-export function isQuestionAnswered(draft: QuestionDraft | undefined, question: AgentQuestionItem): boolean {
+function isQuestionAnswered(draft: QuestionDraft | undefined, question: AgentQuestionItem): boolean {
   if (!draft) return false
   return draft.selected.length > 0 || (question.allow_other !== false && draft.otherActive && draft.other.trim().length > 0)
 }

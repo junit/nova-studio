@@ -28,30 +28,8 @@ const BADGE_COLOR_CLASSES: Record<string, string> = {
     'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-400 border-purple-200 dark:border-purple-800',
 }
 
-const DOT_COLOR_CLASSES: Record<string, string> = {
-  emerald: 'bg-emerald-500',
-  blue: 'bg-blue-500',
-  purple: 'bg-purple-500',
-}
-
-const ACTIVE_CARD_CLASSES: Record<string, string> = {
-  emerald:
-    'bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/80 shadow-2xs',
-  blue: 'bg-blue-50/90 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200/80 dark:border-blue-800/80 shadow-2xs',
-  purple:
-    'bg-purple-50/90 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border-purple-200/80 dark:border-purple-800/80 shadow-2xs',
-}
-
 export function getServiceBadgeClasses(badgeColor?: string): string {
   return BADGE_COLOR_CLASSES[badgeColor || ''] || BADGE_COLOR_CLASSES.purple
-}
-
-export function getServiceDotClass(badgeColor?: string): string {
-  return DOT_COLOR_CLASSES[badgeColor || ''] || DOT_COLOR_CLASSES.blue
-}
-
-export function getServiceActiveCardClasses(badgeColor?: string): string {
-  return ACTIVE_CARD_CLASSES[badgeColor || ''] || ACTIVE_CARD_CLASSES.blue
 }
 
 export function getServiceMeta<T extends ServiceAppearanceMeta>(

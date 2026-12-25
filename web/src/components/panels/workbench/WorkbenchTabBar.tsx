@@ -417,7 +417,6 @@ export const WorkbenchTabBar: React.FC<WorkbenchTabBarProps> = ({
               className="flex w-full items-center justify-between px-2.5 py-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <span>关闭标签页</span>
-              <span className="font-mono text-[10px] text-slate-400">⌘W</span>
             </button>
             <button
               type="button"

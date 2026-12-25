@@ -154,6 +154,17 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     void fetchHistory({ ifStaleMs: 5000 })
   }, [fetchHistory])
 
+  useEffect(() => {
+    if (!selectedTask) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        clearSelected()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [selectedTask, clearSelected])
+
   // 导出 CSV（全量或仅失败）
   const handleExport = (taskId: string, onlyFailed = false) => {
     downloadWithAuth(
@@ -640,7 +651,15 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
       {/* Task Details Modal (高保真明细弹窗) */}
       {selectedTask && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/80 p-2 sm:p-4 backdrop-blur-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`任务回执: ${selectedTask.api_name || selectedTask.api_id}`}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) clearSelected()
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/80 p-2 sm:p-4 backdrop-blur-xs"
+        >
           <div className="flex max-h-[92vh] sm:max-h-[88vh] w-full max-w-5xl flex-col rounded-xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden animate-in fade-in-50 zoom-in-95 duration-150">
             {/* Modal Header */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 p-3 sm:p-4 px-4 sm:px-6 bg-slate-50/60 dark:bg-slate-950/50">

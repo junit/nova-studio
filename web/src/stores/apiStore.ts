@@ -12,6 +12,8 @@ import {
   resolveApiProtocol,
   resolveProtocolCapabilities,
   sanitizeDraftForStorage,
+  sanitizeJsonTextForStorage,
+  sanitizeUrlForStorage,
 } from '@/lib/workbench-protocol'
 import type { AssertionRule } from '@/lib/workbench-assertions'
 
@@ -338,11 +340,12 @@ export interface ToastMessage {
   onAction?: () => void
 }
 
-export type SettingsSection = 'services' | 'accounts' | 'mcp_server' | 'model' | 'network' | 'security'
+export type SettingsSection = 'services' | 'accounts' | 'mcp_server' | 'extensions' | 'model' | 'network' | 'security' | 'sandbox' | 'evals'
 
 export interface SettingsNavigationTarget {
   section?: SettingsSection
   serviceId?: string
+  subTab?: string
 }
 
 interface ApiState {
@@ -365,6 +368,7 @@ interface ApiState {
   unifiedProviderProfiles: UnifiedProviderProfile[]
   unifiedServiceEnvs: UnifiedServiceEnvironment[]
   settingsTarget: SettingsNavigationTarget | null
+  settingsDirty: boolean
   serviceConfigRevision: number
   loadedServices: Record<string, boolean>
   loadingServiceApis: Record<string, boolean>
@@ -376,6 +380,7 @@ interface ApiState {
   fetchUnifiedEnvironments: () => Promise<void>
   setSettingsTarget: (target: SettingsNavigationTarget | null) => void
   clearSettingsTarget: () => void
+  setSettingsDirty: (dirty: boolean) => void
   bumpServiceConfigRevision: () => void
   setActiveServiceId: (serviceId: string) => void
   fetchServiceApis: (serviceId: string, opts?: { force?: boolean }) => Promise<ApiMeta[]>
@@ -604,6 +609,7 @@ function saveLocalApiHistory(apiId: string, history: InvokeHistoryItem[]) {
       payload: sanitizeInvokeResponseForStorage(item.payload) as Record<string, any>,
       response: sanitizeInvokeResponseForStorage(item.response),
       requestDraftSnapshot: sanitizeDraftForStorage(item.requestDraftSnapshot),
+      ...(item.adhocUrl !== undefined ? { adhocUrl: sanitizeUrlForStorage(item.adhocUrl) } : {}),
     }))
     writeAppStorage(localStorage, `api_hist_${apiId}`, JSON.stringify(sanitized))
   } catch (e) {
@@ -685,8 +691,8 @@ function savePersistedTabsState(tabs: ApiTab[], activeTabId: string | null) {
     tabs.forEach((t) => {
       const syncedDraft = sanitizeDraftForStorage(t.requestDraft)
       drafts[t.apiId] = {
-        formData: t.formData,
-        jsonText: t.jsonText,
+        formData: sanitizeInvokeResponseForStorage(t.formData) as Record<string, any>,
+        jsonText: sanitizeJsonTextForStorage(t.jsonText),
         requestDraft: syncedDraft,
         isModified: t.isModified,
         requestTab: t.requestTab,
@@ -696,7 +702,7 @@ function savePersistedTabsState(tabs: ApiTab[], activeTabId: string | null) {
         ...(t.isAdhoc
           ? {
               isAdhoc: true,
-              adhocUrl: t.adhocUrl || '',
+              adhocUrl: sanitizeUrlForStorage(t.adhocUrl || ''),
               adhocMethod: t.adhocMethod || 'GET',
               adhocApi: t.api,
             }
@@ -794,6 +800,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
   unifiedProviderProfiles: [],
   unifiedServiceEnvs: [],
   settingsTarget: null,
+  settingsDirty: false,
   serviceConfigRevision: 0,
   loadedServices: {},
   loadingServiceApis: {},
@@ -871,6 +878,7 @@ export const useApiStore = create<ApiState>((set, get) => ({
 
   setSettingsTarget: (target) => set({ settingsTarget: target }),
   clearSettingsTarget: () => set({ settingsTarget: null }),
+  setSettingsDirty: (dirty) => set({ settingsDirty: dirty }),
   bumpServiceConfigRevision: () =>
     set((state) => ({ serviceConfigRevision: state.serviceConfigRevision + 1 })),
 

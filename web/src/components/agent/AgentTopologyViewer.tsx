@@ -17,12 +17,17 @@ import {
   ChevronDown,
   Info,
   Zap,
-  Play
+  Play,
+  Copy,
+  Check,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { copyText } from '@/lib/clipboard'
+import { MarkdownView } from '@/components/common/MarkdownView'
 
 export interface OrchestrationEvent {
+  orchestration_id?: string
   caller_bot_id: string
   caller_bot_name?: string
   target_bot_id: string
@@ -98,6 +103,8 @@ interface AgentTopologyViewerProps {
   mode?: 'inline' | 'full' | 'modal'
   /** 行内模式传入的协同记录列表 */
   orchestrations?: OrchestrationEvent[]
+  /** 是否处于流式执行中（决定完成后自动折叠为单行标题栏） */
+  isStreaming?: boolean
   /** 弹窗模式控制 */
   isOpen?: boolean
   onClose?: () => void
@@ -110,13 +117,27 @@ interface AgentTopologyViewerProps {
 export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
   mode = 'inline',
   orchestrations = [],
+  isStreaming = false,
   isOpen = true,
   onClose,
   onSelectBot,
   activeBotId,
 }) => {
-  const [expandedIndex, setExpandedIndex] = useState<number | null>(0)
+  const hasRunningOrch = Boolean(
+    isStreaming || orchestrations.some((o) => o.status === 'running'),
+  )
+  const [isCardExpanded, setIsCardExpanded] = useState<boolean>(hasRunningOrch)
+  const [userToggledCard, setUserToggledCard] = useState<boolean>(false)
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
+  const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'error'>('all')
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [topologyData, setTopologyData] = useState<TopologyData | null>(null)
+
+  useEffect(() => {
+    if (!userToggledCard) {
+      setIsCardExpanded(hasRunningOrch)
+    }
+  }, [hasRunningOrch, userToggledCard])
   const [loading, setLoading] = useState<boolean>(false)
   const [selectedNode, setSelectedNode] = useState<TopologyNode | null>(null)
   const [hoveredLink, setHoveredLink] = useState<TopologyLink | null>(null)
@@ -164,142 +185,6 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
     }
   }, [mode, isOpen])
 
-  // -------------------------------------------------------------
-  // 1. 行内协同链路展示 (Inline Message Card)
-  // -------------------------------------------------------------
-  if (mode === 'inline') {
-    if (!orchestrations || orchestrations.length === 0) return null
-
-    return (
-      <div className="my-2.5 rounded-xl border border-sky-200/90 dark:border-sky-800/80 bg-linear-to-br from-sky-50/70 via-indigo-50/40 to-white dark:from-[#0c1427] dark:via-[#0e172a] dark:to-[#0b101e] shadow-2xs overflow-hidden">
-        {/* 卡片头部 */}
-        <div className="flex items-center justify-between px-3.5 py-2 border-b border-sky-100 dark:border-sky-900/60 bg-sky-100/50 dark:bg-sky-950/40 select-none">
-          <div className="flex items-center gap-2">
-            <span className="relative flex h-2.5 w-2.5">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-sky-500"></span>
-            </span>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-900 dark:text-sky-200">
-              <GitFork className="h-3.5 w-3.5 text-sky-500" />
-              <span>多智能体协同流水</span>
-              <Badge variant="outline" className="text-[10px] px-1.5 py-0 h-4 border-sky-300 dark:border-sky-700 text-sky-700 dark:text-sky-300">
-                {orchestrations.length} 次调度
-              </Badge>
-            </div>
-          </div>
-          <span className="text-[11px] text-sky-600/80 dark:text-sky-400/80 font-mono flex items-center gap-1">
-            <Activity className="h-3 w-3" />
-            分布式协同已闭环
-          </span>
-        </div>
-
-        {/* 协同流水步骤列表 */}
-        <div className="p-3 space-y-2.5">
-          {orchestrations.map((orch, idx) => {
-            const isExpanded = expandedIndex === idx
-            const isSuccess = orch.status === 'success' || orch.status === 'ready'
-            const isRunning = orch.status === 'running'
-
-            return (
-              <div
-                key={idx}
-                className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 shadow-2xs overflow-hidden transition-all duration-200"
-              >
-                {/* 节点流向指示栏 */}
-                <div
-                  onClick={() => setExpandedIndex(isExpanded ? null : idx)}
-                  className="flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors select-none"
-                >
-                  <div className="flex items-center gap-2 text-xs min-w-0">
-                    {/* 调用方 */}
-                    <div className="flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
-                      <span className="text-sm">🤖</span>
-                      <span className="truncate max-w-[100px]">{orch.caller_bot_name || '主控助手'}</span>
-                    </div>
-
-                    {/* 动态脉冲箭头 */}
-                    <div className="flex items-center gap-1 px-1.5 text-sky-500 shrink-0">
-                      <div className="h-px w-3 bg-sky-400 dark:bg-sky-500"></div>
-                      <ArrowRight className="h-3.5 w-3.5 animate-pulse" />
-                    </div>
-
-                    {/* 被调用方 */}
-                    <div className="flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 px-2 py-0.5 rounded-md border border-sky-200/70 dark:border-sky-800/70">
-                      <span className="text-sm">{orch.target_avatar || '🤖'}</span>
-                      <span className="truncate max-w-[120px]">@{orch.target_bot_name || orch.target_bot_id}</span>
-                    </div>
-
-                    {/* 状态徽标 */}
-                    {isRunning ? (
-                      <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border-amber-300 text-[10px] px-1.5 py-0 h-4 flex items-center gap-0.5">
-                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                        执行中
-                      </Badge>
-                    ) : isSuccess ? (
-                      <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 border-emerald-300 text-[10px] px-1.5 py-0 h-4 flex items-center gap-0.5">
-                        <CheckCircle2 className="h-2.5 w-2.5" />
-                        协同成功
-                      </Badge>
-                    ) : (
-                      <Badge className="bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300 border-rose-300 text-[10px] px-1.5 py-0 h-4 flex items-center gap-0.5">
-                        <AlertCircle className="h-2.5 w-2.5" />
-                        异常
-                      </Badge>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
-                    {typeof orch.elapsed_seconds === 'number' && (
-                      <span className="flex items-center gap-0.5 font-mono">
-                        <Clock className="h-3 w-3" />
-                        {orch.elapsed_seconds}s
-                      </span>
-                    )}
-                    {isExpanded ? (
-                      <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-                    )}
-                  </div>
-                </div>
-
-                {/* 展开的委托任务与执行反馈详情 */}
-                {isExpanded && (
-                  <div className="px-3 pb-3 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40 text-xs space-y-2">
-                    {/* 任务描述 */}
-                    <div className="space-y-1">
-                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                        📋 委派执行任务：
-                      </span>
-                      <div className="p-2 rounded-md bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-800 dark:text-slate-200 leading-relaxed font-mono text-[11px]">
-                        {orch.task}
-                      </div>
-                    </div>
-
-                    {/* 结论预览 */}
-                    {orch.result_preview && (
-                      <div className="space-y-1">
-                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          🎯 协同反馈产出摘要：
-                        </span>
-                        <div className="p-2 rounded-md bg-emerald-50/50 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/60 text-slate-700 dark:text-slate-300 leading-relaxed text-[11px]">
-                          {orch.result_preview}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    )
-  }
-
-  // -------------------------------------------------------------
-  // 2. 全局网络拓扑图 (Full Graph / Modal)
-  // -------------------------------------------------------------
   const nodes = topologyData?.nodes || []
   const links = topologyData?.links || []
   const recentEvents = topologyData?.recent_events || []
@@ -331,6 +216,471 @@ export const AgentTopologyViewer: React.FC<AgentTopologyViewerProps> = ({
 
     return map
   }, [nodes, centerX, centerY])
+
+  // -------------------------------------------------------------
+  // 1. 行内协同链路展示 (Inline Message Card — 进度条 + 筛选 + 一键全展 + 摘要预览)
+  // -------------------------------------------------------------
+  if (mode === 'inline') {
+    if (!orchestrations || orchestrations.length === 0) return null
+
+    const total = orchestrations.length
+    const runningCount = orchestrations.filter((o) => o.status === 'running').length
+    const errorCount = orchestrations.filter((o) => o.status === 'error').length
+    const successCount = orchestrations.filter((o) => o.status === 'success' || o.status === 'ready').length
+    const doneCount = successCount + errorCount
+    const isParallel = total >= 2
+
+    const elapsedValues = orchestrations
+      .map((o) => o.elapsed_seconds)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    const maxElapsed = elapsedValues.length > 0 ? Math.max(...elapsedValues) : null
+
+    const progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0
+    const displayBarPct = runningCount > 0 && progressPct < 12 ? 12 : progressPct
+
+    const getKey = (orch: OrchestrationEvent, idx: number) =>
+      orch.orchestration_id || `${orch.target_bot_id || orch.target_bot_name}-${idx}`
+    const isItemExpanded = (orch: OrchestrationEvent, idx: number) => {
+      const k = getKey(orch, idx)
+      if (k in expandedKeys) return expandedKeys[k]
+      return orch.status === 'error' || total === 1
+    }
+
+    const allExpanded = orchestrations.every((o, i) => isItemExpanded(o, i))
+    const toggleAllExpanded = () => {
+      const nextVal = !allExpanded
+      const nextMap: Record<string, boolean> = {}
+      orchestrations.forEach((o, i) => {
+        nextMap[getKey(o, i)] = nextVal
+      })
+      setExpandedKeys(nextMap)
+    }
+
+    const effectiveFilter: 'all' | 'running' | 'error' =
+      (statusFilter === 'running' && runningCount === 0) ||
+      (statusFilter === 'error' && errorCount === 0)
+        ? 'all'
+        : statusFilter
+
+    const indexedItems = orchestrations
+      .map((orch, idx) => ({ orch, idx, key: getKey(orch, idx) }))
+      .filter(({ orch }) => {
+        if (effectiveFilter === 'running') return orch.status === 'running'
+        if (effectiveFilter === 'error') return orch.status === 'error'
+        return true
+      })
+
+    const showFilterPills = total >= 3 || (total >= 2 && errorCount > 0)
+
+    const dotClass = runningCount > 0
+      ? 'bg-blue-500'
+      : errorCount > 0
+      ? 'bg-rose-500'
+      : 'bg-emerald-500'
+    const barClass = runningCount > 0
+      ? 'bg-blue-500 animate-pulse'
+      : errorCount > 0
+      ? 'bg-amber-500'
+      : 'bg-emerald-500'
+    const statusSummaryText = runningCount > 0
+      ? `已完成 ${doneCount}/${total}`
+      : errorCount > 0
+      ? `成功 ${successCount} · 异常 ${errorCount}`
+      : `已完成 ${total}/${total}`
+
+    const handleCopyPreview = async (key: string, text: string) => {
+      const ok = await copyText(text)
+      if (!ok) return
+      setCopiedKey(key)
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev))
+      }, 1800)
+    }
+
+    const toggleOuterCard = () => {
+      setUserToggledCard(true)
+      setIsCardExpanded((prev) => !prev)
+    }
+
+    if (!isCardExpanded) {
+      return (
+        <button
+          type="button"
+          aria-expanded={false}
+          onClick={toggleOuterCard}
+          className="w-full min-h-[36px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-slate-100/70 dark:bg-slate-900/70 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 transition-colors border border-slate-200/70 dark:border-slate-800/80 text-xs select-none cursor-pointer"
+        >
+          <div className="flex items-center gap-2 flex-1 min-w-0 overflow-hidden">
+            <span className="relative flex h-2 w-2 shrink-0">
+              {runningCount > 0 && (
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
+              )}
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`} />
+            </span>
+            <GitFork className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+            <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+              {isParallel ? '多智能体并行协同' : '智能体协同调度'}
+            </span>
+            <span
+              className={`hidden sm:inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium font-mono shrink-0 ${
+                runningCount > 0
+                  ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                  : errorCount > 0
+                  ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                  : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+              }`}
+            >
+              {statusSummaryText}
+            </span>
+            {runningCount === 0 && maxElapsed !== null && (
+              <span className="hidden sm:inline-flex items-center gap-0.5 text-[10px] font-mono text-slate-400 shrink-0">
+                <Clock className="h-2.5 w-2.5" />
+                {maxElapsed}s
+              </span>
+            )}
+          </div>
+          <span className="flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 shrink-0">
+            <span>查看详情</span>
+            <ChevronDown className="h-3.5 w-3.5" />
+          </span>
+        </button>
+      )
+    }
+
+    return (
+      <div className="my-2 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        {/* 顶部整体进度条 */}
+        <div className="h-1 w-full bg-slate-100 dark:bg-slate-800/80 overflow-hidden">
+          <div
+            className={`h-full transition-all duration-300 ${barClass}`}
+            style={{ width: `${displayBarPct}%` }}
+          />
+        </div>
+
+        {/* 卡片头部（点击整行可收起） */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={true}
+          onClick={toggleOuterCard}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              toggleOuterCard()
+            }
+          }}
+          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-950/40 hover:bg-slate-100/70 dark:hover:bg-slate-900/70 select-none cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="relative flex h-2 w-2 shrink-0">
+              {runningCount > 0 && (
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
+              )}
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`} />
+            </span>
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-0">
+              <GitFork className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+              <span className="truncate">{isParallel ? '多智能体并行协同' : '智能体协同调度'}</span>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium font-mono shrink-0 ${
+                runningCount > 0
+                  ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                  : errorCount > 0
+                  ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                  : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+              }`}
+            >
+              {runningCount > 0 && <RefreshCw className="h-2.5 w-2.5 animate-spin" />}
+              <span>{statusSummaryText}</span>
+            </span>
+            {runningCount === 0 && maxElapsed !== null && (
+              <span className="hidden sm:inline-flex items-center gap-0.5 text-[10px] font-mono text-slate-400 shrink-0" title="最慢子任务耗时">
+                <Clock className="h-2.5 w-2.5" />
+                {maxElapsed}s
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+            {showFilterPills && (
+              <div className="inline-flex items-center rounded-lg border border-slate-200/80 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('all')}
+                  className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                    effectiveFilter === 'all'
+                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 font-medium'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  全部 {total}
+                </button>
+                {runningCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('running')}
+                    className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                      effectiveFilter === 'running'
+                        ? 'bg-blue-600 text-white font-medium'
+                        : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50'
+                    }`}
+                  >
+                    运行中 {runningCount}
+                  </button>
+                )}
+                {errorCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('error')}
+                    className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                      effectiveFilter === 'error'
+                        ? 'bg-rose-600 text-white font-medium'
+                        : 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50'
+                    }`}
+                  >
+                    异常 {errorCount}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {isParallel && (
+              <button
+                type="button"
+                onClick={toggleAllExpanded}
+                className="px-2 py-1 rounded-lg border border-slate-200/80 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer transition-colors"
+              >
+                {allExpanded ? '全部收起' : '全部展开'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleOuterCard}
+              className="inline-flex items-center gap-0.5 pl-1 text-[11px] text-blue-600 dark:text-blue-400 hover:opacity-80 cursor-pointer"
+            >
+              <span>收起</span>
+              <ChevronDown className="h-3.5 w-3.5 rotate-180" />
+            </button>
+          </div>
+        </div>
+
+        {/* 协同子任务卡片列表 */}
+        <div
+          className={`p-3 ${
+            indexedItems.length >= 2 ? 'grid grid-cols-1 md:grid-cols-2 gap-2.5 items-start' : 'space-y-2.5'
+          }`}
+        >
+          {indexedItems.map(({ orch, idx, key: itemKey }) => {
+            const isSuccess = orch.status === 'success' || orch.status === 'ready'
+            const isRunning = orch.status === 'running'
+            const isError = orch.status === 'error'
+            const isExpanded = isItemExpanded(orch, idx)
+            const canJump = Boolean(
+              onSelectBot &&
+                orch.target_bot_id &&
+                orch.target_bot_id !== activeBotId &&
+                orch.target_bot_id !== orch.target_bot_name,
+            )
+            const targetLabel = orch.target_bot_name || orch.target_bot_id
+
+            return (
+              <div
+                key={itemKey}
+                className={`rounded-xl border overflow-hidden transition-all duration-150 ${
+                  isError
+                    ? 'border-rose-200/90 dark:border-rose-900/70 bg-rose-50/20 dark:bg-rose-950/10'
+                    : isRunning
+                    ? 'border-blue-200/90 dark:border-blue-900/70 bg-blue-50/15 dark:bg-blue-950/10'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/30 hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                {/* 卡片头部（严格单行不折行） */}
+                <div
+                  onClick={() =>
+                    setExpandedKeys((prev) => ({
+                      ...prev,
+                      [itemKey]: !isExpanded,
+                    }))
+                  }
+                  className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-slate-100/60 dark:hover:bg-slate-800/40 transition-colors select-none min-w-0"
+                >
+                  <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                    {!isParallel && (
+                      <>
+                        <span className="truncate max-w-[84px] text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          {orch.caller_bot_name || '主控助手'}
+                        </span>
+                        <ArrowRight className={`h-3 w-3 shrink-0 text-slate-400 ${isRunning ? 'animate-pulse text-blue-500' : ''}`} />
+                      </>
+                    )}
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-xs">
+                      {orch.target_avatar || '🤖'}
+                    </span>
+                    <span
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate min-w-0"
+                      title={`@${targetLabel}`}
+                    >
+                      @{targetLabel}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isRunning ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-blue-100/80 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300 px-1.5 py-0.5 text-[10px] font-medium">
+                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                        执行中
+                      </span>
+                    ) : isSuccess ? (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-100/80 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 text-[10px] font-medium">
+                        <CheckCircle2 className="h-2.5 w-2.5" />
+                        完成
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-rose-100/80 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 px-1.5 py-0.5 text-[10px] font-medium">
+                        <AlertCircle className="h-2.5 w-2.5" />
+                        异常
+                      </span>
+                    )}
+
+                    {typeof orch.elapsed_seconds === 'number' && (
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {orch.elapsed_seconds}s
+                      </span>
+                    )}
+
+                    {canJump && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onSelectBot?.(orch.target_bot_id)
+                        }}
+                        className="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:text-blue-400 dark:hover:bg-blue-950/60 cursor-pointer transition-colors"
+                        title="跳转到该助手会话"
+                        aria-label={`跳转到 ${targetLabel}`}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
+
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
+                        isExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                {/* 收起态：始终可见的任务摘要与结果预览 */}
+                {!isExpanded && (
+                  <div
+                    onClick={() =>
+                      setExpandedKeys((prev) => ({
+                        ...prev,
+                        [itemKey]: true,
+                      }))
+                    }
+                    className="px-3 pb-2.5 pt-0.5 space-y-1.5 cursor-pointer text-[11px]"
+                  >
+                    <p className="text-slate-500 dark:text-slate-400 line-clamp-1" title={orch.task}>
+                      <span className="text-slate-400 dark:text-slate-500">委派：</span>
+                      {orch.task}
+                    </p>
+                    {isRunning && !orch.result_preview ? (
+                      <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                        <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse shrink-0" />
+                        <span>正在独立分析与执行子任务…</span>
+                      </div>
+                    ) : orch.result_preview ? (
+                      <p
+                        className={`line-clamp-2 leading-relaxed rounded-lg px-2 py-1 border ${
+                          isError
+                            ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200/70 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 font-mono'
+                            : 'bg-white dark:bg-slate-900 border-slate-200/70 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {orch.result_preview}
+                      </p>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* 展开态：完整委派任务 + Markdown 反馈渲染 + 一键复制 */}
+                {isExpanded && (
+                  <div className="px-3 pb-3 pt-2 border-t border-slate-200/70 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs space-y-2.5">
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                        委派任务
+                      </span>
+                      <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-200 leading-relaxed font-mono text-[11px] break-words whitespace-pre-wrap">
+                        {orch.task}
+                      </div>
+                    </div>
+
+                    {isRunning && !orch.result_preview && (
+                      <div className="flex items-center gap-1.5 p-2 rounded-lg bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-800/50 text-blue-700 dark:text-blue-300 text-[11px]">
+                        <RefreshCw className="h-3 w-3 animate-spin shrink-0" />
+                        <span>正在独立分析与执行子任务…</span>
+                      </div>
+                    )}
+
+                    {orch.result_preview && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-[10px] font-semibold uppercase tracking-wide ${
+                              isError
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {isError ? '协同异常详情' : '协同反馈结果'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyPreview(itemKey, orch.result_preview!)}
+                            className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            {copiedKey === itemKey ? (
+                              <>
+                                <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                <span className="text-emerald-600 dark:text-emerald-400">已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-2.5 w-2.5" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        {isError ? (
+                          <div className="max-h-64 overflow-y-auto p-2.5 rounded-lg border bg-rose-50/70 dark:bg-rose-950/30 border-rose-200/80 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
+                            {orch.result_preview}
+                          </div>
+                        ) : (
+                          <div className="max-h-64 overflow-y-auto p-2.5 rounded-lg border bg-slate-50/70 dark:bg-slate-950/60 border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-200 text-[11px] leading-relaxed">
+                            <MarkdownView content={orch.result_preview} />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    )
+  }
+
+  // -------------------------------------------------------------
+  // 2. 全局网络拓扑图 (Full Graph / Modal)
+  // -------------------------------------------------------------
 
   const content = (
     <div className="flex flex-col h-full w-full bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-2xl overflow-hidden shadow-2xl border border-slate-200 dark:border-slate-800">

@@ -159,6 +159,8 @@ export const PartitionedRequestEditor: React.FC<PartitionedRequestEditorProps> =
 
   useEffect(() => {
     setExpandedParamRows({})
+    setBulkMode({})
+    setBulkText({})
   }, [api.api_id])
 
   const toggleBulkMode = (section: 'queryParams' | 'headers' | 'cookies' | 'bodyUrlEncoded', prefix: string) => {

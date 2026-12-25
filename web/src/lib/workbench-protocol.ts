@@ -1,5 +1,6 @@
 import type { ApiField, ApiMeta, CloudService, OpenApiEnvSummary } from '../stores/apiStore'
 import { escapeSingleQuotedShellArg, quoteShellSingle } from './safe-url.ts'
+import { sanitizeInvokeResponseForStorage } from './storage-sanitize.ts'
 
 export type ApiProtocol = 'openapi' | 'api3' | 'rest' | 'aliyun_acs3' | 'custom_http_rpc'
 export type ProtocolId =
@@ -34,7 +35,7 @@ export interface ProtocolCapabilities {
   lro_style?: string
 }
 
-export const DEFAULT_PROTOCOL_CAPABILITIES: Record<string, ProtocolCapabilities> = {
+const DEFAULT_PROTOCOL_CAPABILITIES: Record<string, ProtocolCapabilities> = {
   tc_im_v4: {
     protocol_id: 'tc_im_v4',
     display_name: '腾讯云 IM v4 REST',
@@ -153,7 +154,7 @@ export const DEFAULT_PROTOCOL_CAPABILITIES: Record<string, ProtocolCapabilities>
   },
 }
 
-export const HTTP_STATUS_TEXT: Record<number, string> = {
+const HTTP_STATUS_TEXT: Record<number, string> = {
   200: 'OK',
   201: 'Created',
   202: 'Accepted',
@@ -305,7 +306,7 @@ export function resolveOpenApiPathTemplate(
   return candidate.startsWith('/') ? candidate : `/${candidate}`
 }
 
-export function extractPathTemplateVars(pathTemplate: string): string[] {
+function extractPathTemplateVars(pathTemplate: string): string[] {
   const vars: string[] = []
   const seen = new Set<string>()
   const re = /\{([^{}]+)\}/g
@@ -1698,6 +1699,46 @@ const SENSITIVE_DRAFT_HEADER_NAMES = new Set([
 ])
 
 const SENSITIVE_DRAFT_PARAM_RE = /(?:^|[_-])(token|secret|password|passwd|apikey|api_key|access_key|private_key|signature|usersig|auth|cookie|credential)(?:$|[_-])/i
+const SENSITIVE_JSON_TEXT_RE = /(?:^|[^a-z0-9])(token|secret|password|passwd|api_?key|access_?key|private_?key|signature|usersig|auth|cookie|credential)(?:$|[^a-z0-9])/i
+
+/**
+ * Strip embedded userinfo credentials and sensitive query parameters from a URL before persisting to localStorage.
+ */
+export function sanitizeUrlForStorage(rawUrl?: string): string {
+  const input = String(rawUrl || '').trim()
+  if (!input) return ''
+  try {
+    const isAbsolute = /^[a-z][a-z0-9+.-]*:\/\//i.test(input)
+    const parsed = new URL(input, isAbsolute ? undefined : 'http://local.invalid')
+    if (isAbsolute) {
+      parsed.username = ''
+      parsed.password = ''
+    }
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_DRAFT_PARAM_RE.test(key.trim())) {
+        parsed.searchParams.set(key, '')
+      }
+    }
+    return isAbsolute ? parsed.toString() : `${parsed.pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return input.replace(/([?&](?:[^=&]*(?:token|secret|password|passwd|api_?key|access_?key|private_?key|signature|usersig|auth|cookie|credential)[^=&]*)=)[^&#]*/gi, '$1')
+  }
+}
+
+/**
+ * Redact sensitive keys from JSON text before persisting to localStorage.
+ */
+export function sanitizeJsonTextForStorage(raw?: string): string {
+  const text = String(raw || '')
+  if (!text.trim()) return text
+  try {
+    const parsed = JSON.parse(text)
+    const sanitized = sanitizeInvokeResponseForStorage(parsed)
+    return JSON.stringify(sanitized, null, 2)
+  } catch {
+    return SENSITIVE_JSON_TEXT_RE.test(text) ? '' : text
+  }
+}
 
 /**
  * Strip binary file blobs and ephemeral override secrets before saving tab drafts to localStorage.
@@ -1725,10 +1766,18 @@ export function sanitizeDraftForStorage(
         ? { ...row, value: '' }
         : row
     ),
+    bodyUrlEncoded: (draft.bodyUrlEncoded || []).map((row) =>
+      SENSITIVE_DRAFT_PARAM_RE.test((row.key || '').trim())
+        ? { ...row, value: '' }
+        : row
+    ),
+    bodyJsonText: sanitizeJsonTextForStorage(draft.bodyJsonText),
     bodyBinary: null,
     bodyFormData: (draft.bodyFormData || []).map((row) =>
       row.type === 'file'
         ? { ...row, dataBase64: undefined, filename: undefined, fileSize: undefined }
+        : SENSITIVE_DRAFT_PARAM_RE.test((row.key || '').trim())
+        ? { ...row, value: '' }
         : row
     ),
   }

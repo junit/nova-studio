@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react'
+import { MODELS_UPDATED_EVENT, type AvailableChatModel } from '@/lib/model-registry'
 import {
   Bot,
   Sparkles,
@@ -15,6 +16,7 @@ import {
   Copy,
   Check,
   Shield,
+  ShieldCheck,
   Search,
   ExternalLink,
   History,
@@ -41,7 +43,10 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   ChevronDown,
+  Cpu,
   Layers,
+  Maximize2,
+  Minimize2,
   Plug,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -60,24 +65,51 @@ import { CodeEditor } from '@/components/common/CodeEditor'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { downloadWithAuth, getAccessToken, openWithAuth } from '@/lib/auth'
 import { SlashCommandMenu, SlashCommandSelection } from './agent/SlashCommandMenu'
+import { AgentChatHeader } from './agent/AgentChatHeader'
+import { AgentChatComposer } from './agent/AgentChatComposer'
+import { EvolutionProposalBanner } from './agent/EvolutionProposalBanner'
+import { ProactiveSuggestionsBanner } from './agent/ProactiveSuggestionsBanner'
 import { AgentChatMessages } from './agent/AgentChatMessages'
 import { AgentBotDialogs } from './agent/AgentBotDialogs'
 import { AgentPanelModals } from './agent/AgentPanelModals'
+import { ExperienceDistillDialog, type ExperienceDistillResult } from './agent/ExperienceDistillDialog'
+import { ArtifactPreviewDrawer, type PreviewableArtifactFile } from './agent/ArtifactPreviewDrawer'
+import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
+import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
+import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
 import type { ScriptSkillDraft, SkillSecurityScanReport } from './agent/SkillSecurityReportView'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { findPendingQuestion } from '@/lib/agent-questions'
+import {
+  DEFAULT_SESSION_KB_OVERRIDE,
+  buildChatKnowledgePayload,
+  clearAllSessionKnowledge,
+  hasSessionKnowledgeOverride,
+  resolveEffectiveSharedKbs,
+  toggleSessionSharedKb,
+  type SessionKnowledgeOverride,
+  type SessionSharedKbItem,
+} from '@/lib/session-knowledge'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { dialogStyles } from '@/components/common/dialogStyles'
 import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
+import { readAppStorage, writeAppStorage } from '@/lib/storage'
+import { bumpEntryFence, createThreadLedger, recordLiveWrite, recordTombstone } from '@/lib/threadLedger'
 import { McpInputInbox } from './agent/McpInputInbox'
 import type { ScriptSkillItem } from './agent/drawer/types'
 import type {
   ActiveRunSummary,
   AttachmentData,
   ChatMessage,
+  EvolutionProposalItem,
+  MemoryConsolidationHistoryItem,
+  MemoryConsolidationReport,
+  PatrolConfig,
+  ProactiveSuggestionItem,
+  ResumableCheckpoint,
 } from './agent/types'
 import { useAgentAttachments } from './agent/useAgentAttachments'
 import { useAgentFiles } from './agent/useAgentFiles'
@@ -87,7 +119,7 @@ import { useAgentInteractions } from './agent/useAgentInteractions'
 import { useAgentChat } from './agent/useAgentChat'
 import { useAgentHistoryScroll } from './agent/useAgentHistoryScroll'
 import { useAgentCommandCatalog } from './agent/useAgentCommandCatalog'
-import { useAgentComposer } from './agent/useAgentComposer'
+import { useAgentComposer, type MentionExtensionItem } from './agent/useAgentComposer'
 import {
   buildBotFilterOptions,
   classifyBotCategory,
@@ -101,16 +133,12 @@ import {
 } from './agent/drawer/types'
 
 
+import { AgentEditProfileDialog, type EditProfileFormData } from './agent/AgentEditProfileDialog'
+
 const AVATAR_PRESETS = ['🤖', '⚡', '🛡️', '🔍', '📊', '🚀', '💬', '👑', '🛠️', '🎯', '💡', '🐧', '🐱', '🦊', '🌐']
 
-const AgentSettingsDialog = lazyComponent(() =>
-  import('./agent/AgentSettingsDialog').then(({ AgentSettingsDialog }) => ({ default: AgentSettingsDialog }))
-)
 const ExtensionManagerDialog = lazyComponent(() =>
   import('./agent/ExtensionManagerDialog').then(({ ExtensionManagerDialog }) => ({ default: ExtensionManagerDialog }))
-)
-const AgentTopologyViewer = lazyComponent(() =>
-  import('@/components/agent/AgentTopologyViewer').then(({ AgentTopologyViewer }) => ({ default: AgentTopologyViewer }))
 )
 const ScriptSkillEditor = lazyComponent(() =>
   import('./agent/ScriptSkillEditor').then(({ ScriptSkillEditor }) => ({ default: ScriptSkillEditor }))
@@ -180,11 +208,26 @@ const inferAvatarFromText = (text: string): string => {
   return '🤖'
 }
 
-export const AgentPanel: React.FC = () => {
+export interface AgentPanelProps {
+  onNavigateToSettings?: () => void
+  onNavigateToExtensions?: () => void
+}
+
+export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
+  const { onNavigateToSettings, onNavigateToExtensions } = props ?? {}
   const showToast = useApiStore((state) => state.showToast)
   const apis = useApiStore((state) => state.apis)
   const activeServiceId = useApiStore((state) => state.activeServiceId)
   const cloudServices = useApiStore((state) => state.cloudServices)
+  const setSettingsTarget = useApiStore((state) => state.setSettingsTarget)
+  const openModelSettings = useCallback(() => {
+    setSettingsTarget({ section: 'model' })
+    onNavigateToSettings?.()
+  }, [setSettingsTarget, onNavigateToSettings])
+  const openSecuritySettings = useCallback(() => {
+    setSettingsTarget({ section: 'security' })
+    onNavigateToSettings?.()
+  }, [setSettingsTarget, onNavigateToSettings])
   const availableServices = cloudServices.length > 0 ? cloudServices : DEFAULT_CLOUD_SERVICES
   const totalApisCount =
     availableServices.reduce((sum, s) => sum + (s.api_count || 0), 0) || apis.length
@@ -307,6 +350,7 @@ export const AgentPanel: React.FC = () => {
   const activeRunPollSequenceRef = useRef(0)
   const activeRunRevisionsRef = useRef<Record<string, number>>({})
   const lastTerminalRunRef = useRef<Record<string, string>>({})
+  const threadLedgerRef = useRef(createThreadLedger())
   const markActiveRunChange = (botId: string) => {
     activeRunRevisionsRef.current[botId] = (activeRunRevisionsRef.current[botId] || 0) + 1
   }
@@ -504,6 +548,32 @@ export const AgentPanel: React.FC = () => {
   // 资产右侧抽屉 / Tab
   const [activeTab, setActiveTab] = useState<AgentAssetTab>('prompt')
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false)
+  const [chatWidthMode, setChatWidthMode] = useState<'standard' | 'wide'>(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const saved = readAppStorage(localStorage, 'agent_chat_width_mode')
+        if (saved === 'wide' || saved === 'standard') return saved
+      }
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+    return 'standard'
+  })
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        writeAppStorage(localStorage, 'agent_chat_width_mode', chatWidthMode)
+      }
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+  }, [chatWidthMode])
+  const chatContainerWidthClass =
+    chatWidthMode === 'wide'
+      ? 'max-w-6xl'
+      : isDrawerOpen
+      ? 'max-w-4xl'
+      : 'max-w-4xl 2xl:max-w-5xl'
   const [showTopologyModal, setShowTopologyModal] = useState<boolean>(false)
 
   // 响应式屏幕尺寸与抽屉自适应状态
@@ -512,6 +582,38 @@ export const AgentPanel: React.FC = () => {
   )
   const isMobile = windowWidth < 1024
   const [isMobileListOpen, setIsMobileListOpen] = useState<boolean>(false)
+
+  const [previewArtifact, setPreviewArtifact] = useState<PreviewableArtifactFile | null>(null)
+  const {
+    activeLiveBrowser,
+    setActiveLiveBrowser,
+    liveBrowserSessionId,
+    setLiveBrowserSessionId,
+    browserViewMode,
+    setBrowserViewMode,
+    hasActiveLiveBrowser,
+    startingLiveBrowser,
+    startLiveBrowser,
+    syncLiveBrowserStatus,
+    handleCloseLiveBrowserBar,
+  } = useAgentLiveBrowser({ activeBotId, isGenerating })
+
+  const autoOpenedHelpApprovalRef = useRef<string>('')
+  useEffect(() => {
+    const helpMsg = [...messages].reverse().find(
+      (msg) =>
+        msg.pendingApproval
+        && msg.pendingApproval.kind === 'browser_help'
+        && !msg.pendingApproval.decision,
+    )
+    const helpApproval = helpMsg?.pendingApproval
+    const liveSid = String(helpApproval?.payload?.live_session_id || '').trim()
+    if (!helpApproval || !liveSid) return
+    if (autoOpenedHelpApprovalRef.current === helpApproval.approval_id) return
+    autoOpenedHelpApprovalRef.current = helpApproval.approval_id
+    setLiveBrowserSessionId(liveSid)
+    setBrowserViewMode('expanded')
+  }, [messages, setLiveBrowserSessionId, setBrowserViewMode])
 
   useEffect(() => {
     const handleResize = () => setWindowWidth(window.innerWidth)
@@ -523,13 +625,31 @@ export const AgentPanel: React.FC = () => {
   // 上传知识库文档
   // 图片点击大图全屏预览弹窗状态 (Image Lightbox)
   const [previewImage, setPreviewImage] = useState<{ url: string; name?: string } | null>(null)
+  const [isReadOnlyMode, setIsReadOnlyMode] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== 'undefined' && readAppStorage(localStorage, 'agent_read_only_mode') === 'true'
+    } catch {
+      return false
+    }
+  })
   const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false)
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        writeAppStorage(localStorage, 'agent_read_only_mode', isReadOnlyMode ? 'true' : 'false')
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [isReadOnlyMode])
 
   // 监听键盘 Escape 键关闭大图预览与历史审批弹窗
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPreviewImage(null)
+        setPreviewArtifact(null)
         setShowApprovalHistory(false)
         setShowAutomationsDialog(false)
       }
@@ -549,29 +669,25 @@ export const AgentPanel: React.FC = () => {
   const modeMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    const onSearchShortcut = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        const target = e.target as HTMLElement | null
-        const tag = target?.tagName
-        if (
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          target?.isContentEditable ||
-          document.querySelector('dialog[open]')
-        ) {
-          return
-        }
-        if (activeBotId) {
-          e.preventDefault()
-          setShowMoreMenu(false)
-          setShowHistorySearchDialog(true)
-        }
+    const onSelectBotEvent = (e: Event) => {
+      const botId = String((e as CustomEvent<{ botId?: string }>).detail?.botId || '').trim()
+      if (botId && bots.some((b) => b.id === botId)) {
+        setActiveBotId(botId)
       }
     }
-    window.addEventListener('keydown', onSearchShortcut)
-    return () => window.removeEventListener('keydown', onSearchShortcut)
-  }, [activeBotId])
+    const onOpenHistorySearchEvent = () => {
+      if (activeBotId) {
+        setShowMoreMenu(false)
+        setShowHistorySearchDialog(true)
+      }
+    }
+    window.addEventListener('nova:select-bot', onSelectBotEvent)
+    window.addEventListener('nova:open-history-search', onOpenHistorySearchEvent)
+    return () => {
+      window.removeEventListener('nova:select-bot', onSelectBotEvent)
+      window.removeEventListener('nova:open-history-search', onOpenHistorySearchEvent)
+    }
+  }, [activeBotId, bots])
 
   useEffect(() => {
     setShowModeMenu(false)
@@ -642,7 +758,13 @@ export const AgentPanel: React.FC = () => {
 
   // 编辑智能体资料弹窗 (名称、头像、描述、能力模式)
   const [isEditProfileModalOpen, setIsEditProfileModalOpen] = useState<boolean>(false)
-  const [editProfileData, setEditProfileData] = useState({ name: '', avatar: '🤖', description: '', service_scope: 'all' })
+  const [editProfileData, setEditProfileData] = useState<EditProfileFormData>({
+    name: '',
+    avatar: '🤖',
+    description: '',
+    service_scope: 'all',
+    reasoning_effort: '',
+  })
   const [isSavingProfile, setIsSavingProfile] = useState<boolean>(false)
   const [isSwitchingScope, setIsSwitchingScope] = useState<boolean>(false)
 
@@ -681,6 +803,9 @@ export const AgentPanel: React.FC = () => {
   const [extensionDialog, setExtensionDialog] = useState<{ connectionId?: string; packageId?: string; tab?: 'skill_package' | 'mcp'; draft?: { markdown: string; files: Record<string, string> } } | null>(null)
   const [editingScriptSkill, setEditingScriptSkill] = useState<ScriptSkillItem | null>(null)
   const [distillingMessageId, setDistillingMessageId] = useState<string | null>(null)
+  const [distillingExperienceMessageId, setDistillingExperienceMessageId] = useState<string | null>(null)
+  const [experienceDialogData, setExperienceDialogData] = useState<ExperienceDistillResult | null>(null)
+  const [capturingEvalMessageId, setCapturingEvalMessageId] = useState<string | null>(null)
   const [skillDraftPayload, setSkillDraftPayload] = useState<{
     draft: ScriptSkillDraft
     securityScan: SkillSecurityScanReport | null
@@ -722,10 +847,6 @@ export const AgentPanel: React.FC = () => {
   }, [])
   const [packagesRefresh, setPackagesRefresh] = useState(0)
 
-  // 模型配置
-  const [isModelModalOpen, setIsModelModalOpen] = useState<boolean>(false)
-  const modelSettingsTriggerRef = useRef<HTMLButtonElement>(null)
-
   const [ownershipSubject, setOwnershipSubject] = useState('')
 
   const handleTransferOwnership = async () => {
@@ -758,6 +879,16 @@ export const AgentPanel: React.FC = () => {
   const [isMentionDropdownOpen, setIsMentionDropdownOpen] = useState<boolean>(false)
   const [mentionFilter, setMentionFilter] = useState<string>('')
   const [selectedMentionIndex, setSelectedMentionIndex] = useState<number>(0)
+  const [boundExtensions, setBoundExtensions] = useState<MentionExtensionItem[]>([])
+  const [pinnedExtensions, setPinnedExtensions] = useState<MentionExtensionItem[]>([])
+  const [sessionSharedKbs, setSessionSharedKbs] = useState<SessionSharedKbItem[]>([])
+  const [sharedKbsRefresh, setSharedKbsRefresh] = useState(0)
+  const [sessionKbOverride, setSessionKbOverride] = useState<SessionKnowledgeOverride>(
+    DEFAULT_SESSION_KB_OVERRIDE,
+  )
+  const [isKnowledgePopoverOpen, setIsKnowledgePopoverOpen] = useState(false)
+  const composerKnowledgeRef = useRef<HTMLDivElement>(null)
+  const lastReadOnlyBotRef = useRef<string>('')
   const [isSlashMenuOpen, setIsSlashMenuOpen] = useState(false)
   const [selectedSlashIndex, setSelectedSlashIndex] = useState(0)
   const [slashArguments, setSlashArguments] = useState<Record<string, Record<string, string>>>({})
@@ -783,6 +914,43 @@ export const AgentPanel: React.FC = () => {
   })
   const [isAdminUser, setIsAdminUser] = useState(false)
   const [currentIdentity, setCurrentIdentity] = useState({ subject: '', authMode: '' })
+  const [availableModelCatalog, setAvailableModelCatalog] = useState<{
+    active_model_id?: string
+    active_provider?: string
+    active_model?: string
+    active_reasoning_effort?: string
+    models?: AvailableChatModel[]
+    profiles: Array<{
+      provider: string
+      provider_name: string
+      model_name: string
+      models: string[]
+      reasoning_effort?: string
+      has_api_key?: boolean
+      is_default?: boolean
+    }>
+  }>({ profiles: [] })
+  const [sessionModelOverrides, setSessionModelOverrides] = useState<Record<string, { model_id?: string; provider?: string; model_name?: string }>>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.sessionStorage.getItem('nova:session-model-overrides') : null
+      return raw ? JSON.parse(raw) : {}
+    } catch {
+      return {}
+    }
+  })
+  const [sessionReasoningOverrides, setSessionReasoningOverrides] = useState<Record<string, string>>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.sessionStorage.getItem('nova:session-reasoning-overrides') : null
+      return raw ? JSON.parse(raw) : {}
+    } catch {
+      return {}
+    }
+  })
+  const [isModelPopoverOpen, setIsModelPopoverOpen] = useState(false)
+  const [isReasoningPopoverOpen, setIsReasoningPopoverOpen] = useState(false)
+  const [isUpdatingQuickModel, setIsUpdatingQuickModel] = useState(false)
+  const composerModelRef = useRef<HTMLDivElement>(null)
+  const composerReasoningRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     fetch('/api/auth/me')
@@ -794,6 +962,152 @@ export const AgentPanel: React.FC = () => {
       })
       .catch(() => { if (isCurrentPanel()) setIsAdminUser(false) })
   }, [])
+
+  const fetchAvailableModelsCatalog = useCallback(() => {
+    fetch('/api/agent/models/available')
+      .then((response) => response.ok ? response.json() : null)
+      .then((data) => {
+        if (!isCurrentPanel() || !data || !Array.isArray(data.profiles)) return
+        setAvailableModelCatalog({
+          active_model_id: data.active_model_id,
+          active_provider: data.active_provider,
+          active_model: data.active_model,
+          active_reasoning_effort: data.active_reasoning_effort,
+          models: Array.isArray(data.models) ? data.models : undefined,
+          profiles: data.profiles,
+        })
+      })
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    fetchAvailableModelsCatalog()
+    if (typeof window === 'undefined') return
+    const onModelsUpdated = () => fetchAvailableModelsCatalog()
+    window.addEventListener(MODELS_UPDATED_EVENT, onModelsUpdated)
+    return () => window.removeEventListener(MODELS_UPDATED_EVENT, onModelsUpdated)
+  }, [fetchAvailableModelsCatalog])
+
+  useEffect(() => {
+    if (!isModelPopoverOpen && !isReasoningPopoverOpen && !isKnowledgePopoverOpen) return
+    const handleOutside = (event: MouseEvent) => {
+      const target = event.target as Node | null
+      if (isModelPopoverOpen && composerModelRef.current && target && !composerModelRef.current.contains(target)) {
+        setIsModelPopoverOpen(false)
+      }
+      if (isReasoningPopoverOpen && composerReasoningRef.current && target && !composerReasoningRef.current.contains(target)) {
+        setIsReasoningPopoverOpen(false)
+      }
+      if (isKnowledgePopoverOpen && composerKnowledgeRef.current && target && !composerKnowledgeRef.current.contains(target)) {
+        setIsKnowledgePopoverOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    return () => document.removeEventListener('mousedown', handleOutside)
+  }, [isModelPopoverOpen, isReasoningPopoverOpen, isKnowledgePopoverOpen])
+
+  const activeQueuedSteers = useMemo(() => {
+    const latestStreaming = [...messages].reverse().find((msg) => msg.isStreaming)
+    return latestStreaming?.queuedSteers || []
+  }, [messages])
+
+  const activeSessionModel = activeBotId ? sessionModelOverrides[activeBotId] : undefined
+  const activeSessionReasoning = activeBotId ? (sessionReasoningOverrides[activeBotId] || '') : ''
+  const matchedSessionModel = activeSessionModel?.model_id
+    ? availableModelCatalog.models?.find((m) => m.id === activeSessionModel.model_id)
+    : undefined
+  const assistantDefaultModelLabel =
+    activeBot?.model_override?.model_name ||
+    availableModelCatalog.active_model ||
+    llmConfig.model_name ||
+    DEFAULT_MODEL_NAME
+  const assistantDefaultReasoning = (
+    activeBot?.model_override?.reasoning_effort ||
+    availableModelCatalog.active_reasoning_effort ||
+    llmConfig.reasoning_effort ||
+    'default'
+  ) as string
+  const effectiveBotModelName =
+    matchedSessionModel?.display_name ||
+    matchedSessionModel?.model_name ||
+    activeSessionModel?.model_name ||
+    assistantDefaultModelLabel
+  const effectiveBotProvider =
+    matchedSessionModel?.provider ||
+    activeSessionModel?.provider ||
+    activeBot?.model_override?.provider ||
+    availableModelCatalog.active_provider ||
+    llmConfig.provider ||
+    DEFAULT_PROVIDER_ID
+  const effectiveBotReasoning = (activeSessionReasoning || assistantDefaultReasoning) as string
+  const hasExplicitReasoningOverride = Boolean(activeSessionReasoning)
+  const hasExplicitModelOverride = Boolean(activeSessionModel?.model_id || activeSessionModel?.model_name)
+  const canQuickEditModel = Boolean(activeBot && !isGenerating && !isUpdatingQuickModel)
+
+  const REASONING_SHORT_LABELS: Record<string, string> = {
+    default: '默认',
+    off: '关闭',
+    low: '轻度',
+    medium: '中度',
+    high: '深度',
+  }
+
+  const handleQuickUpdateModelOverride = useCallback(
+    async (patch: { model_id?: string; provider?: string; model_name?: string; reasoning_effort?: string }) => {
+      if (!activeBotId) return
+      const botId = activeBotId
+      if ('model_id' in patch || 'provider' in patch || 'model_name' in patch) {
+        const nextId = (patch.model_id ?? '').trim()
+        const nextModel = (patch.model_name ?? '').trim()
+        const nextProv = (patch.provider ?? '').trim()
+        setSessionModelOverrides((prev) => {
+          const next = { ...prev }
+          if (!nextId && !nextModel) {
+            delete next[botId]
+          } else {
+            next[botId] = {
+              ...(nextId ? { model_id: nextId } : {}),
+              ...(nextProv ? { provider: nextProv } : {}),
+              ...(nextModel ? { model_name: nextModel } : {}),
+            }
+          }
+          try {
+            window.sessionStorage.setItem('nova:session-model-overrides', JSON.stringify(next))
+          } catch {}
+          return next
+        })
+        setIsModelPopoverOpen(false)
+        showToast({
+          type: 'success',
+          message: nextModel || nextId
+            ? `当前会话已临时切换为 ${nextModel || nextId}（不影响助手默认配置）`
+            : '当前会话已恢复跟随助手默认模型',
+        })
+      }
+      if ('reasoning_effort' in patch) {
+        const nextEffort = (patch.reasoning_effort ?? '').trim()
+        setSessionReasoningOverrides((prev) => {
+          const next = { ...prev }
+          if (!nextEffort) {
+            delete next[botId]
+          } else {
+            next[botId] = nextEffort
+          }
+          try {
+            window.sessionStorage.setItem('nova:session-reasoning-overrides', JSON.stringify(next))
+          } catch {}
+          return next
+        })
+        setIsReasoningPopoverOpen(false)
+        const label = nextEffort
+          ? REASONING_SHORT_LABELS[nextEffort] || nextEffort
+          : '跟随助手默认'
+        showToast({ type: 'success', message: `当前会话思考强度已切换为「${label}」` })
+      }
+      setIsUpdatingQuickModel(false)
+    },
+    [activeBotId, showToast],
+  )
 
 
   // 动态推荐指令刷新状态
@@ -818,10 +1132,17 @@ export const AgentPanel: React.FC = () => {
     fetchBotTemplates()
   }, [])
 
-  // 切换智能体时拉取详情与历史
+  // 切换智能体时拉取详情与历史，并记住上次选中的智能体
   useLayoutEffect(() => {
     if (activeBotId) {
       activeBotIdRef.current = activeBotId
+      try {
+        if (typeof localStorage !== 'undefined') {
+          writeAppStorage(localStorage, 'agent_active_bot_id', activeBotId)
+        }
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
       const requestEpoch = ++botRequestEpochRef.current
       invalidateHistoryRequests()
       invalidateInteractionRequests()
@@ -839,11 +1160,15 @@ export const AgentPanel: React.FC = () => {
       historyDeleteControllerRef.current?.abort()
       historyDeleteControllerRef.current = null
       setIsClearingHistory(false)
+      setIsStartingNewTopic(false)
+      setIsUpdatingQuickModel(false)
+      setIsSwitchingScope(false)
       const summaryBot = bots.find((item) => item.id === activeBotId)
       setActiveBot(summaryBot ? { ...summaryBot } : null)
       setIsRefreshingPrompts(false)
       setIsSavingBasePrompt(false)
       setIsSavingProfile(false)
+      bumpEntryFence(threadLedgerRef.current, activeBotId)
       setMessages([])
       setDurableApprovals([])
       approvalHistoryAbortRef.current?.abort()
@@ -874,8 +1199,8 @@ export const AgentPanel: React.FC = () => {
       setDeletingScriptSkill(null)
       setDeletingScriptBusy(false)
       setIsEditProfileModalOpen(false)
-      setIsModelModalOpen(false)
       setPreviewImage(null)
+      setPreviewArtifact(null)
       loadBotDetails(activeBotId, requestEpoch)
       loadBotHistory(activeBotId, requestEpoch)
     }
@@ -917,6 +1242,143 @@ export const AgentPanel: React.FC = () => {
     mentionFilter,
   })
 
+  useEffect(() => {
+    if (!activeBotId) {
+      setBoundExtensions([])
+      setPinnedExtensions([])
+      return
+    }
+    const controller = new AbortController()
+    let alive = true
+    const token = getAccessToken()
+    setPinnedExtensions([])
+    void Promise.all([
+      fetch('/api/extensions', { cache: 'no-store', signal: controller.signal }).then((r) => (r.ok ? r.json() : null)),
+      fetch(`/api/extensions/bots/${encodeURIComponent(activeBotId)}/bindings`, { cache: 'no-store', signal: controller.signal }).then((r) => (r.ok ? r.json() : null)),
+    ])
+      .then(([cat, links]) => {
+        if (!alive || token !== getAccessToken() || !cat?.assets || !links) return
+        const ids = new Set<string>([...(links.personal || []), ...(links.templates || [])])
+        const items: MentionExtensionItem[] = cat.assets
+          .filter((a: any) => a && a.enabled && ids.has(a.id) && (a.kind === 'mcp' || a.kind === 'skill_package'))
+          .map((a: any) => ({
+            id: String(a.id),
+            name: String(a.name || a.id),
+            kind: a.kind === 'mcp' ? 'mcp' : 'skill_package',
+            description: String(a.config?.usage_instructions || a.config?.description || ''),
+          }))
+          .sort((a: MentionExtensionItem, b: MentionExtensionItem) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'mcp' ? -1 : 1))
+        setBoundExtensions(items)
+      })
+      .catch(() => {
+        if (alive) setBoundExtensions([])
+      })
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [activeBotId, packagesRefresh])
+
+  useEffect(() => {
+    if (!activeBot?.id || lastReadOnlyBotRef.current === activeBot.id) return
+    lastReadOnlyBotRef.current = activeBot.id
+    if (typeof activeBot.capabilities?.default_read_only === 'boolean') {
+      setIsReadOnlyMode(Boolean(activeBot.capabilities.default_read_only))
+    }
+  }, [activeBot?.id, activeBot?.capabilities?.default_read_only])
+
+  const filteredMentionExtensions = useMemo(() => {
+    const q = mentionFilter.trim().toLowerCase()
+    const pinnedIds = new Set(pinnedExtensions.map((p) => `${p.kind}:${p.id}`))
+    return boundExtensions.filter((item) => {
+      if (pinnedIds.has(`${item.kind}:${item.id}`)) return false
+      if (!q) return true
+      return item.name.toLowerCase().includes(q) || (item.description || '').toLowerCase().includes(q)
+    })
+  }, [boundExtensions, mentionFilter, pinnedExtensions])
+
+  const pinnedMcpIds = useMemo(
+    () => pinnedExtensions.filter((item) => item.kind === 'mcp').map((item) => item.id),
+    [pinnedExtensions],
+  )
+  const pinnedSkillIds = useMemo(
+    () => pinnedExtensions.filter((item) => item.kind === 'skill_package').map((item) => item.id),
+    [pinnedExtensions],
+  )
+  useEffect(() => {
+    if (!activeBotId) {
+      setSessionSharedKbs([])
+      setSessionKbOverride(DEFAULT_SESSION_KB_OVERRIDE)
+      setIsKnowledgePopoverOpen(false)
+      return
+    }
+    const controller = new AbortController()
+    let alive = true
+    const token = getAccessToken()
+    fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge/shared`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!alive || token !== getAccessToken() || !Array.isArray(data?.knowledge_bases)) return
+        setSessionSharedKbs(data.knowledge_bases)
+      })
+      .catch(() => {
+        if (alive) setSessionSharedKbs([])
+      })
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [activeBotId, sharedKbsRefresh])
+
+  useEffect(() => {
+    setSessionKbOverride(DEFAULT_SESSION_KB_OVERRIDE)
+    setIsKnowledgePopoverOpen(false)
+  }, [activeBotId])
+
+  const activeSessionSharedKbs = useMemo(
+    () => resolveEffectiveSharedKbs(sessionSharedKbs, sessionKbOverride),
+    [sessionSharedKbs, sessionKbOverride],
+  )
+  const chatKnowledgePayload = useMemo(
+    () => buildChatKnowledgePayload(sessionSharedKbs, sessionKbOverride),
+    [sessionSharedKbs, sessionKbOverride],
+  )
+  const filteredMentionKbs = useMemo(() => {
+    const q = mentionFilter.trim().toLowerCase()
+    const activeIds = new Set(activeSessionSharedKbs.map((kb) => kb.kb_id))
+    return sessionSharedKbs.filter((kb) => {
+      if (activeIds.has(kb.kb_id)) return false
+      if (!q) return true
+      return kb.name.toLowerCase().includes(q) || (kb.description || '').toLowerCase().includes(q)
+    })
+  }, [sessionSharedKbs, activeSessionSharedKbs, mentionFilter])
+
+  const handleToggleSessionSharedKb = useCallback((kbId: string) => {
+    setSessionKbOverride((prev) => toggleSessionSharedKb(sessionSharedKbs, prev, kbId))
+  }, [sessionSharedKbs])
+  const handleTogglePrivateKb = useCallback(() => {
+    setSessionKbOverride((prev) => ({ ...prev, includePrivateKb: !prev.includePrivateKb }))
+  }, [])
+  const handleResetSessionKnowledge = useCallback(() => {
+    setSessionKbOverride(DEFAULT_SESSION_KB_OVERRIDE)
+  }, [])
+  const handleClearSessionKnowledge = useCallback(() => {
+    setSessionKbOverride(clearAllSessionKnowledge(sessionSharedKbs))
+  }, [sessionSharedKbs])
+
+  const handlePinExtension = useCallback((item: MentionExtensionItem) => {
+    setPinnedExtensions((prev) =>
+      prev.some((p) => p.kind === item.kind && p.id === item.id) ? prev : [...prev, item].slice(0, 8),
+    )
+  }, [])
+  const handleRemovePinnedExtension = useCallback((item: MentionExtensionItem) => {
+    setPinnedExtensions((prev) => prev.filter((p) => !(p.kind === item.kind && p.id === item.id)))
+  }, [])
+  const handleClearPinnedExtensions = useCallback(() => setPinnedExtensions([]), [])
+
   const fetchBots = async (options?: { refreshActiveRuns?: boolean }) => {
     if (!isCurrentPanel()) return
     try {
@@ -927,7 +1389,16 @@ export const AgentPanel: React.FC = () => {
       if (data.bots) {
         setBots(data.bots)
         if (!data.bots.some((b: BotSummary) => b.id === activeBotIdRef.current) && data.bots.length > 0) {
-          const fallbackBot = data.bots.find((b: BotSummary) => b.is_default) || data.bots[0]
+          let savedBotId: string | null = null
+          try {
+            savedBotId = typeof localStorage !== 'undefined'
+              ? readAppStorage(localStorage, 'agent_active_bot_id')
+              : null
+          } catch {
+            savedBotId = null
+          }
+          const savedBot = savedBotId ? data.bots.find((b: BotSummary) => b.id === savedBotId) : undefined
+          const fallbackBot = savedBot || data.bots.find((b: BotSummary) => b.is_default) || data.bots[0]
           setIsLoadingHistory(true)
           setActiveBotId(fallbackBot.id)
         }
@@ -1038,6 +1509,7 @@ export const AgentPanel: React.FC = () => {
     setIsLoadingKnowledge,
     isUploadingKnowledge,
     setIsUploadingKnowledge,
+    isReindexingKnowledge,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -1053,6 +1525,7 @@ export const AgentPanel: React.FC = () => {
     handleDeleteKnowledgeDoc,
     handleRetryKnowledgeDoc,
     handleBatchDeleteKnowledgeDocs,
+    handleReindexKnowledge,
     handleTestSearchKnowledge,
   } = useAgentKnowledge({
     activeBotId,
@@ -1062,6 +1535,15 @@ export const AgentPanel: React.FC = () => {
     confirmAction: requestConfirm,
     showToast,
   })
+
+  const enabledPrivateDocsCount = useMemo(
+    () => knowledgeDocs.filter((doc) => doc.enabled !== false).length,
+    [knowledgeDocs],
+  )
+  const hasKnowledgeOverride = useMemo(
+    () => hasSessionKnowledgeOverride(sessionSharedKbs, sessionKbOverride, enabledPrivateDocsCount),
+    [sessionSharedKbs, sessionKbOverride, enabledPrivateDocsCount],
+  )
 
   const {
     consumeSSEStream,
@@ -1080,6 +1562,7 @@ export const AgentPanel: React.FC = () => {
     setActiveRunsMap,
     markActiveRunChange,
     lastTerminalRunRef,
+    threadLedgerRef,
     fetchActiveRuns,
     scheduleStreamRecovery,
     cancelStreamRecovery,
@@ -1118,6 +1601,7 @@ export const AgentPanel: React.FC = () => {
     attachResumedRun: (botId, resumedRunId) => {
       if (!isCurrentBotRequest(botId, botRequestEpochRef.current)) return
       const placeholderId = `ast-${Date.now()}`
+      recordLiveWrite(threadLedgerRef.current, botId, placeholderId)
       setMessages((previous) => [
         ...previous,
         {
@@ -1168,11 +1652,21 @@ export const AgentPanel: React.FC = () => {
     isStopping,
     isClearingHistory,
     isStartingNewTopic,
+    readOnlyMode: isReadOnlyMode,
+    pinnedMcpIds,
+    pinnedSkillIds,
+    onClearPinnedExtensions: handleClearPinnedExtensions,
+    selectedSharedKbIds: chatKnowledgePayload.selected_shared_kb_ids,
+    includePrivateKb: chatKnowledgePayload.include_private_kb,
+    sessionModelId: activeSessionModel?.model_id,
+    sessionReasoningEffort: activeSessionReasoning || undefined,
+    onResetSessionKnowledge: handleResetSessionKnowledge,
     lastAssistantMessageId,
     requestEpochRef: botRequestEpochRef,
     abortControllerRef,
     historyDeleteControllerRef,
     lastTerminalRunRef,
+    threadLedgerRef,
     userScrolledUpRef,
     isCurrentPanel,
     isCurrentBotRequest,
@@ -1201,12 +1695,41 @@ export const AgentPanel: React.FC = () => {
     showToast,
   })
 
+  const handleSteerRun = useCallback(async (text: string): Promise<boolean> => {
+    const trimmed = text.trim()
+    if (!trimmed || !activeBotId || isStopping) return false
+    const botId = activeBotId
+    const epoch = botRequestEpochRef.current
+    try {
+      const res = await fetch(`/api/agent/bots/${botId}/steer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: trimmed }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, epoch)) return false
+      if (!res.ok || payload?.success === false) {
+        showToast({ type: 'error', message: payload?.detail || '补充指令注入失败，当前任务可能已结束' })
+        return false
+      }
+      showToast({ type: 'info', message: '已注入补充指令，将在当前步骤完成后生效' })
+      return true
+    } catch (err: any) {
+      if (isCurrentBotRequest(botId, epoch)) {
+        showToast({ type: 'error', message: err?.message || '补充指令发送失败' })
+      }
+      return false
+    }
+  }, [activeBotId, isStopping, showToast])
+
   const {
     handleInputChange,
     handleInputKeyDown,
     handleComposerSubmit,
     handleSelectSlashCommand,
     handleSelectMentionBot,
+    handleSelectMentionKb,
+    handleSelectMentionExtension,
     handleStartMention,
   } = useAgentComposer({
     activeBotId,
@@ -1224,6 +1747,10 @@ export const AgentPanel: React.FC = () => {
     isMentionDropdownOpen,
     selectedMentionIndex,
     filteredMentionBots,
+    filteredMentionKbs,
+    filteredMentionExtensions,
+    onSelectMentionKb: (kb) => handleToggleSessionSharedKb(kb.kb_id),
+    onPinExtension: handlePinExtension,
     setInputMessage,
     setIsSlashMenuOpen,
     setSelectedSlashIndex,
@@ -1235,6 +1762,8 @@ export const AgentPanel: React.FC = () => {
     handleSendMessage,
     submitQuestionReply: (question, text) => handleQuestionResponse(question, 'reply', { text }),
     onReplyWithAttachments: () => showToast({ type: 'info', message: '回复提问时不能附带文件，请先移除附件' }),
+    isBotBusy,
+    onSteerRun: handleSteerRun,
   })
 
   const fetchLlmConfig = async () => {
@@ -1482,6 +2011,451 @@ export const AgentPanel: React.FC = () => {
     return false
   }
 
+  const [evolutionProposals, setEvolutionProposals] = useState<EvolutionProposalItem[]>([])
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
+  const [resumableCheckpoint, setResumableCheckpoint] = useState<ResumableCheckpoint | null>(null)
+  const [consolidationHistory, setConsolidationHistory] = useState<MemoryConsolidationHistoryItem[]>([])
+  const [patrolConfig, setPatrolConfig] = useState<PatrolConfig | null>(null)
+  const [proactiveSuggestions, setProactiveSuggestions] = useState<ProactiveSuggestionItem[]>([])
+  const [busySuggestionId, setBusySuggestionId] = useState<string | null>(null)
+  const [isRunningPatrol, setIsRunningPatrol] = useState(false)
+  const prevGeneratingForEvoRef = useRef<boolean>(false)
+
+  const fetchConsolidationHistory = useCallback(async (botId: string) => {
+    if (!botId) {
+      setConsolidationHistory((prev) => (prev.length === 0 ? prev : []))
+      return
+    }
+    const token = getAccessToken()
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/memory/consolidate/history?limit=5`,
+        { cache: 'no-store' },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId && token === getAccessToken()) {
+        const nextList = Array.isArray(data?.history) ? (data.history as MemoryConsolidationHistoryItem[]) : []
+        setConsolidationHistory((prev) => (prev.length === 0 && nextList.length === 0 ? prev : nextList))
+      }
+    } catch {
+      // Fail-open
+    }
+  }, [])
+
+  const fetchBotPatrol = useCallback(async (botId: string) => {
+    if (!botId) {
+      setPatrolConfig((prev) => (prev === null ? prev : null))
+      setProactiveSuggestions((prev) => (prev.length === 0 ? prev : []))
+      return
+    }
+    const token = getAccessToken()
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/patrol`,
+        { cache: 'no-store' },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId && token === getAccessToken()) {
+        if (data?.config && typeof data.config === 'object') {
+          setPatrolConfig(data.config as PatrolConfig)
+        }
+        const nextList = Array.isArray(data?.suggestions) ? (data.suggestions as ProactiveSuggestionItem[]) : []
+        setProactiveSuggestions((prev) => (prev.length === 0 && nextList.length === 0 ? prev : nextList))
+      }
+    } catch {
+      // Fail-open
+    }
+  }, [])
+
+  const fetchResumableCheckpoint = useCallback(async (botId: string) => {
+    if (!botId) {
+      setResumableCheckpoint((prev) => (prev === null ? prev : null))
+      return
+    }
+    const token = getAccessToken()
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/checkpoints/latest`,
+        { cache: 'no-store' },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId && token === getAccessToken()) {
+        const ckpt = data?.checkpoint && typeof data.checkpoint === 'object' ? (data.checkpoint as ResumableCheckpoint) : null
+        setResumableCheckpoint((prev) => (prev === null && ckpt === null ? prev : ckpt))
+      }
+    } catch {
+      // Fail-open: checkpoint discovery is optional metadata.
+    }
+  }, [])
+
+  const fetchEvolutionProposals = useCallback(async (botId: string) => {
+    if (!botId) {
+      setEvolutionProposals((prev) => (prev.length === 0 ? prev : []))
+      return
+    }
+    const token = getAccessToken()
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/evolution/proposals?status=pending&limit=10`,
+        { cache: 'no-store' },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId && token === getAccessToken()) {
+        const nextList = Array.isArray(data?.proposals) ? data.proposals : []
+        setEvolutionProposals((prev) => (prev.length === 0 && nextList.length === 0 ? prev : nextList))
+      }
+    } catch {
+      // Fail-open: evolution proposals are optional background hints.
+    }
+  }, [])
+
+  useEffect(() => {
+    setEvolutionProposals((prev) => (prev.length === 0 ? prev : []))
+    setResumableCheckpoint((prev) => (prev === null ? prev : null))
+    setConsolidationHistory((prev) => (prev.length === 0 ? prev : []))
+    setPatrolConfig((prev) => (prev === null ? prev : null))
+    setProactiveSuggestions((prev) => (prev.length === 0 ? prev : []))
+    if (activeBotId) {
+      void fetchEvolutionProposals(activeBotId)
+      void fetchResumableCheckpoint(activeBotId)
+      void fetchConsolidationHistory(activeBotId)
+      void fetchBotPatrol(activeBotId)
+    }
+  }, [activeBotId, fetchEvolutionProposals, fetchResumableCheckpoint, fetchConsolidationHistory, fetchBotPatrol])
+
+  useEffect(() => {
+    const wasGenerating = prevGeneratingForEvoRef.current
+    prevGeneratingForEvoRef.current = isGenerating
+    if (wasGenerating && !isGenerating && activeBotId) {
+      const botId = activeBotId
+      const timer = setTimeout(() => {
+        if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId) {
+          void fetchEvolutionProposals(botId)
+          void fetchResumableCheckpoint(botId)
+        }
+      }, 600)
+      return () => clearTimeout(timer)
+    }
+    return undefined
+  }, [isGenerating, activeBotId, fetchEvolutionProposals, fetchResumableCheckpoint])
+
+  const handleResumeCheckpoint = async (checkpoint: ResumableCheckpoint, messageId: string) => {
+    const botId = activeBotId
+    if (!botId || !checkpoint?.run_id || isBotBusy || isClearingHistory) return
+    const requestEpoch = botRequestEpochRef.current
+    const requestToken = getAccessToken()
+    const assistantMsgId = `ast-resume-${Date.now()}`
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    invalidateHistoryRequests()
+    setIsGenerating(true)
+    markActiveRunChange(botId)
+    setResumableCheckpoint(null)
+    const placeholderMessage: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      codeBlocks: [],
+      executionLogs: [],
+      isStreaming: true,
+      streamStatus: 'thinking',
+      currentStep: Math.max(1, (checkpoint.step_number || 0) + 1),
+      startTime: Date.now(),
+      timestamp: new Date().toISOString(),
+    }
+    try {
+      const response = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/runs/${encodeURIComponent(checkpoint.run_id)}/resume`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+        },
+      )
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        throw new Error(
+          typeof errorData.detail === 'string'
+            ? errorData.detail
+            : `HTTP ${response.status}`,
+        )
+      }
+      if (!isCurrentBotRequest(botId, requestEpoch) || requestToken !== getAccessToken()
+        || abortControllerRef.current !== controller) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      if (threadLedgerRef.current) {
+        recordTombstone(threadLedgerRef.current, botId, messageId)
+        recordLiveWrite(threadLedgerRef.current, botId, assistantMsgId)
+      }
+      setMessages((previous) =>
+        previous.map((message) => (message.id === messageId ? placeholderMessage : message)),
+      )
+      await consumeSSEStream(response, assistantMsgId, botId, controller)
+    } catch (error: any) {
+      if (error?.name !== 'AbortError' && isCurrentBotRequest(botId, requestEpoch)
+        && requestToken === getAccessToken() && abortControllerRef.current === controller) {
+        showToast({ type: 'error', message: error?.message || '从断点继续执行失败' })
+        void fetchResumableCheckpoint(botId)
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null
+        setIsGenerating(false)
+      }
+    }
+  }
+
+  const handleAcceptEvolutionProposal = useCallback(async (proposalId: string) => {
+    if (!activeBotId) return
+    setBusyProposalId(proposalId)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/evolution/proposals/${encodeURIComponent(proposalId)}/accept`,
+        { method: 'POST' },
+      )
+      if (res.ok) {
+        const data = await res.json()
+        setEvolutionProposals((prev) => prev.filter((item) => item.proposal_id !== proposalId))
+        showToast({ type: 'success', message: `已采纳技能「${data?.skill?.name || ''}」` })
+        loadBotDetails(activeBotId)
+      } else {
+        showToast({ type: 'error', message: await extractApiError(res, '采纳技能提案失败') })
+      }
+    } catch {
+      showToast({ type: 'error', message: '采纳技能提案失败' })
+    } finally {
+      setBusyProposalId(null)
+    }
+  }, [activeBotId, loadBotDetails, showToast])
+
+  const handleDismissEvolutionProposal = useCallback(async (proposalId: string) => {
+    if (!activeBotId) return
+    setBusyProposalId(proposalId)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/evolution/proposals/${encodeURIComponent(proposalId)}/dismiss`,
+        { method: 'POST' },
+      )
+      if (res.ok) {
+        const data = await res.json()
+        const days = data?.proposal?.backoff_days
+        setEvolutionProposals((prev) => prev.filter((item) => item.proposal_id !== proposalId))
+        showToast({
+          type: 'info',
+          message: days ? `已静默当前会话，${days} 天内暂不再提醒` : '已静默当前会话',
+        })
+      } else {
+        showToast({ type: 'error', message: await extractApiError(res, '关闭提案失败') })
+      }
+    } catch {
+      showToast({ type: 'error', message: '关闭提案失败' })
+    } finally {
+      setBusyProposalId(null)
+    }
+  }, [activeBotId, showToast])
+
+  const handleConsolidateMemories = async (dryRun: boolean): Promise<MemoryConsolidationReport | null> => {
+    if (!activeBotId) return null
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/memory/consolidate?dry_run=${dryRun ? 'true' : 'false'}`,
+        { method: 'POST' },
+      )
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '整理记忆失败') })
+        return null
+      }
+      const data = await res.json()
+      const report: MemoryConsolidationReport = {
+        before_count: Number(data.before_count || 0),
+        after_count: Number(data.after_count || 0),
+        l1_deduped: Number(data.l1_deduped || 0),
+        l1_expired: Number(data.l1_expired || 0),
+        l2_clustered: Number(data.l2_clustered || 0),
+        l3_merged: Number(data.l3_merged || 0),
+        l3_backed_off: Boolean(data.l3_backed_off),
+        deleted_keys: Array.isArray(data.deleted_keys) ? data.deleted_keys : [],
+        updated_keys: Array.isArray(data.updated_keys) ? data.updated_keys : [],
+        dry_run: Boolean(data.dry_run),
+        history_id: typeof data.history_id === 'string' ? data.history_id : undefined,
+        undoable: Boolean(data.undoable),
+      }
+      if (!dryRun) {
+        showToast({
+          type: 'success',
+          message: `整理完成：${report.before_count} → ${report.after_count} 条记忆`,
+        })
+        loadBotDetails(activeBotId)
+        void fetchConsolidationHistory(activeBotId)
+      }
+      return report
+    } catch {
+      showToast({ type: 'error', message: '整理记忆失败' })
+      return null
+    }
+  }
+
+  const handleUndoConsolidation = async (historyId: string): Promise<boolean> => {
+    if (!activeBotId || !historyId) return false
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/memory/consolidate/${encodeURIComponent(historyId)}/undo`,
+        { method: 'POST' },
+      )
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '撤销整理失败') })
+        return false
+      }
+      const data = await res.json()
+      showToast({
+        type: 'success',
+        message: `已撤销上次整理：恢复 ${Number(data.restored_count || 0)} 条，回滚 ${Number(data.reverted_count || 0)} 条`,
+      })
+      loadBotDetails(activeBotId)
+      void fetchConsolidationHistory(activeBotId)
+      return true
+    } catch {
+      showToast({ type: 'error', message: '撤销整理失败' })
+      return false
+    }
+  }
+
+  const handleSavePatrolConfig = async (patch: { enabled: boolean; interval_minutes: number; focus: string }): Promise<boolean> => {
+    if (!activeBotId) return false
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/patrol`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '保存巡检配置失败') })
+        return false
+      }
+      const data = await res.json()
+      if (data?.config) setPatrolConfig(data.config as PatrolConfig)
+      showToast({ type: 'success', message: patch.enabled ? '已启用定时只读巡检' : '已保存巡检配置' })
+      return true
+    } catch {
+      showToast({ type: 'error', message: '保存巡检配置失败' })
+      return false
+    }
+  }
+
+  const handleRunPatrolNow = async () => {
+    if (!activeBotId || isRunningPatrol) return
+    setIsRunningPatrol(true)
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/patrol/run`, {
+        method: 'POST',
+      })
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '执行巡检失败') })
+        return
+      }
+      const data = await res.json()
+      if (data?.config) setPatrolConfig(data.config as PatrolConfig)
+      if (Array.isArray(data?.suggestions)) setProactiveSuggestions(data.suggestions as ProactiveSuggestionItem[])
+      const createdCount = Array.isArray(data?.created) ? data.created.length : 0
+      showToast({
+        type: createdCount > 0 ? 'success' : 'info',
+        message: createdCount > 0 ? `巡检完成，发现 ${createdCount} 条待关注建议` : '巡检完成，暂无新增异常或建议',
+      })
+    } catch {
+      showToast({ type: 'error', message: '执行巡检失败' })
+    } finally {
+      setIsRunningPatrol(false)
+    }
+  }
+
+  const handleAcceptSuggestion = async (suggestion: ProactiveSuggestionItem) => {
+    if (!activeBotId) return
+    setBusySuggestionId(suggestion.suggestion_id)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/suggestions/${encodeURIComponent(suggestion.suggestion_id)}/accept`,
+        { method: 'POST' },
+      )
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '处理建议失败') })
+        return
+      }
+      setProactiveSuggestions((prev) => prev.filter((item) => item.suggestion_id !== suggestion.suggestion_id))
+      await handleSendMessage(suggestion.ask || suggestion.title)
+    } catch {
+      showToast({ type: 'error', message: '处理建议失败' })
+    } finally {
+      setBusySuggestionId(null)
+    }
+  }
+
+  const handleDismissSuggestion = async (suggestionId: string) => {
+    if (!activeBotId) return
+    setBusySuggestionId(suggestionId)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/suggestions/${encodeURIComponent(suggestionId)}/dismiss`,
+        { method: 'POST' },
+      )
+      if (!res.ok) {
+        showToast({ type: 'error', message: await extractApiError(res, '忽略建议失败') })
+        return
+      }
+      setProactiveSuggestions((prev) => prev.filter((item) => item.suggestion_id !== suggestionId))
+      showToast({ type: 'info', message: '已忽略该建议，后续巡检不再重复提醒' })
+    } catch {
+      showToast({ type: 'error', message: '忽略建议失败' })
+    } finally {
+      setBusySuggestionId(null)
+    }
+  }
+
+  const latestUndoableConsolidation = useMemo(
+    () => consolidationHistory.find((item) => item.status === 'applied') || null,
+    [consolidationHistory],
+  )
+
+  const handleSaveBotConfig = async (patch: Record<string, any>): Promise<boolean> => {
+    if (!activeBotId) return false
+    const botId = activeBotId
+    const requestEpoch = botRequestEpochRef.current
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch)) return false
+      if (!res.ok) {
+        showToast({ type: 'error', message: typeof data?.detail === 'string' ? data.detail : '保存智能体配置失败' })
+        return false
+      }
+      if (data.bot) {
+        setActiveBot(data.bot)
+        setBots((prev) => prev.map((b) => (b.id === data.bot.id ? { ...b, ...data.bot } : b)))
+      } else {
+        void loadBotDetails(botId)
+      }
+      if (typeof patch?.capabilities?.default_read_only === 'boolean') {
+        setIsReadOnlyMode(Boolean(patch.capabilities.default_read_only))
+      }
+      showToast({ type: 'success', message: '智能体配置已保存并生效' })
+      return true
+    } catch (e: any) {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        showToast({ type: 'error', message: e?.message || '保存失败，请检查网络' })
+      }
+      return false
+    }
+  }
+
   const handleSaveBasePrompt = async (newPrompt: string) => {
     if (!activeBotId) return
     const botId = activeBotId
@@ -1527,6 +2501,7 @@ export const AgentPanel: React.FC = () => {
       avatar: activeBot.avatar || '🤖',
       description: activeBot.description || '',
       service_scope: (activeBot.service_scope || 'all').toLowerCase(),
+      reasoning_effort: activeBot.model_override?.reasoning_effort || '',
     })
     setIsEditProfileModalOpen(true)
   }
@@ -1541,6 +2516,14 @@ export const AgentPanel: React.FC = () => {
     }
     setIsSavingProfile(true)
     try {
+      const nextOverride: Record<string, any> = { ...(activeBot?.model_override || {}) }
+      delete nextOverride.api_key_masked
+      delete nextOverride.has_api_key
+      if (editProfileData.reasoning_effort) {
+        nextOverride.reasoning_effort = editProfileData.reasoning_effort
+      } else {
+        delete nextOverride.reasoning_effort
+      }
       const res = await fetch(`/api/agent/bots/${activeBotId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -1549,6 +2532,9 @@ export const AgentPanel: React.FC = () => {
           avatar: editProfileData.avatar.trim() || '🤖',
           description: editProfileData.description.trim(),
           service_scope: editProfileData.service_scope || 'all',
+          ...(Object.keys(nextOverride).length > 0
+            ? { model_override: nextOverride }
+            : { clear_model_override: true }),
         }),
       })
       const data = await res.json()
@@ -1702,6 +2688,96 @@ export const AgentPanel: React.FC = () => {
       showToast({ type: 'error', message: err?.message || '提炼脚本技能草案失败' })
     } finally {
       setDistillingMessageId((curr) => (curr === msg.id ? null : curr))
+    }
+  }
+
+  const findPairedUserPrompt = (msgId: string): string => {
+    const idx = messages.findIndex((item) => item.id === msgId)
+    if (idx > 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (messages[i].role === 'user' && messages[i].content.trim()) {
+          return messages[i].content.trim()
+        }
+      }
+    }
+    return ''
+  }
+
+  const handleDistillExperience = async (msg: ChatMessage) => {
+    if (!activeBotId || distillingExperienceMessageId) return
+    const botAtStart = activeBotId
+    const epochAtStart = botRequestEpochRef.current
+    const pairedUserPrompt = findPairedUserPrompt(msg.id)
+    setDistillingExperienceMessageId(msg.id)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botAtStart)}/experience/distill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_prompt: pairedUserPrompt,
+          assistant_content: msg.content || '',
+          code_blocks: (msg.codeBlocks || []).map((b) => ({
+            step: b.step,
+            code: b.code,
+            status: b.status || null,
+          })),
+        }),
+      })
+      const data = await resp.json()
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '提炼经验失败')
+      }
+      if (!isCurrentBotRequest(botAtStart, epochAtStart)) return
+      setExperienceDialogData({
+        skill_draft: data.skill_draft || null,
+        guidelines: Array.isArray(data.guidelines) ? data.guidelines : [],
+        memories: Array.isArray(data.memories) ? data.memories : [],
+        knowledge_doc: data.knowledge_doc || null,
+      })
+    } catch (err: any) {
+      showToast({ type: 'error', message: err?.message || '提炼三库经验失败' })
+    } finally {
+      setDistillingExperienceMessageId((curr) => (curr === msg.id ? null : curr))
+    }
+  }
+
+  const handleCaptureEvalCase = async (msg: ChatMessage) => {
+    if (!activeBotId || capturingEvalMessageId) return
+    const botAtStart = activeBotId
+    const pairedUserPrompt = findPairedUserPrompt(msg.id)
+    const expectedTools = Array.from(
+      new Set(
+        (msg.codeBlocks || [])
+          .map((b) => (((b as { tool_name?: string }).tool_name) || '').trim())
+          .filter(Boolean),
+      ),
+    )
+    setCapturingEvalMessageId(msg.id)
+    try {
+      const resp = await fetch('/api/agent/evals/cases/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bot_id: botAtStart,
+          source_message_id: msg.id,
+          prompt: pairedUserPrompt,
+          assistant_content: msg.content || '',
+          expected_tools: expectedTools,
+          baseline_metrics: msg.metadata?.metrics || {},
+        }),
+      })
+      const data = await resp.json()
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '收录评测用例失败')
+      }
+      showToast({
+        type: 'success',
+        message: '已收录至「系统配置 → 评测回放」用例集',
+      })
+    } catch (err: any) {
+      showToast({ type: 'error', message: err?.message || '收录评测用例失败' })
+    } finally {
+      setCapturingEvalMessageId((curr) => (curr === msg.id ? null : curr))
     }
   }
 
@@ -2018,13 +3094,12 @@ export const AgentPanel: React.FC = () => {
         {/* 底部模型接入状态 */}
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
           <div className="flex items-center justify-between mb-1">
-            <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">模型配置</span>
+            <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">全局默认模型</span>
             {isAdminUser && (
             <button
-              ref={modelSettingsTriggerRef}
-              aria-haspopup="dialog"
-              aria-expanded={isModelModalOpen}
-              onClick={() => setIsModelModalOpen(true)}
+              type="button"
+              onClick={openModelSettings}
+              title="前往系统配置 → 模型配置"
               className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5 cursor-pointer"
             >
               <Settings className="h-3 w-3" />
@@ -2042,452 +3117,72 @@ export const AgentPanel: React.FC = () => {
       {/* 2. 中间主区域：会话沙箱与代码执行 */}
       <section className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
         {/* 会话顶部状态栏 */}
-        <div className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-3 sm:px-4 flex items-center justify-between backdrop-blur-sm z-20 shrink-0 min-w-0">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            {isMobile && (
-              <button
-                type="button"
-                onClick={() => setIsMobileListOpen(true)}
-                className="lg:hidden flex items-center justify-center h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer shadow-2xs hover:border-blue-400"
-                title="打开智能体列表"
-              >
-                <Menu className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              </button>
-            )}
-            <div
-              onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-              className="flex items-center gap-2 min-w-0 cursor-pointer group"
-              title="点击打开设置与智能体详情"
-            >
-              {isLoadingBots && !activeBot ? (
-                <div className="flex items-center gap-2 min-w-0">
-                  <div className="w-6 h-6 rounded-lg bg-slate-200/80 dark:bg-slate-800 animate-pulse shrink-0" />
-                  <div className="space-y-1.5">
-                    <div className="h-3.5 w-28 rounded bg-slate-200/80 dark:bg-slate-800 animate-pulse" />
-                    <div className="h-2.5 w-44 rounded bg-slate-200/60 dark:bg-slate-800/70 animate-pulse" />
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <span className="text-xl group-hover:scale-105 transition-transform shrink-0">{activeBot?.avatar || '🤖'}</span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                      <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
-                        <span>{activeBot?.name || '智能体助手'}</span>
-                      </h2>
-                      {activeBot?.readonly_definition ? (
-                        activeBot?.can_create_bots || activeBot?.is_default ? (
-                          <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold shrink-0">
-                            孵化核心 · 全量业务
-                          </Badge>
-                        ) : (
-                          <Badge variant="secondary" className="font-mono text-[9px] px-1.5 py-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
-                            专属域 · {getServiceMeta(availableServices, (activeBot?.service_scope || 'all').toLowerCase()).shortName}
-                          </Badge>
-                        )
-                      ) : activeBot ? (() => {
-                        const currentScope = (activeBot.service_scope || 'all').toLowerCase()
-                        const isModeReadonly = isSwitchingScope || activeBot?.permissions?.can_edit_definition === false
-                        const matchedSvc = availableServices.find((s) => s.id.toLowerCase() === currentScope)
-                        const triggerTone = currentScope === 'none'
-                          ? 'bg-emerald-50/90 hover:bg-emerald-100/80 dark:bg-emerald-950/60 dark:hover:bg-emerald-950/90 text-emerald-700 dark:text-emerald-300 border-emerald-200/90 dark:border-emerald-800/80'
-                          : currentScope === 'all'
-                          ? 'bg-blue-50/90 hover:bg-blue-100/80 dark:bg-blue-950/60 dark:hover:bg-blue-950/90 text-blue-700 dark:text-blue-300 border-blue-200/90 dark:border-blue-800/80'
-                          : 'bg-indigo-50/90 hover:bg-indigo-100/80 dark:bg-indigo-950/60 dark:hover:bg-indigo-950/90 text-indigo-700 dark:text-indigo-300 border-indigo-200/90 dark:border-indigo-800/80'
-                        const activeLabel = currentScope === 'none'
-                          ? '轻量对话'
-                          : currentScope === 'all'
-                          ? '全量业务'
-                          : `仅 ${matchedSvc?.shortName || matchedSvc?.name || activeBot.service_scope}`
-                        const selectScope = (nextScope: string, event: React.MouseEvent) => {
-                          event.stopPropagation()
-                          setShowModeMenu(false)
-                          if (nextScope !== currentScope) {
-                            void handleQuickSwitchServiceScope(nextScope)
-                          }
-                        }
-
-                        return (
-                          <div
-                            className="relative shrink-0"
-                            ref={modeMenuRef}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              aria-label="即时切换能力模式"
-                              aria-haspopup="listbox"
-                              aria-expanded={showModeMenu}
-                              data-service-scope={currentScope}
-                              disabled={isModeReadonly}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setShowMoreMenu(false)
-                                setShowModeMenu((prev) => !prev)
-                              }}
-                              title="实时切换当前智能体运行模式（下一轮对话即刻生效，保留人设与历史）"
-                              className={`inline-flex items-center gap-1 h-6 px-2 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${triggerTone}`}
-                            >
-                              {currentScope === 'none' ? (
-                                <MessageSquare className="h-3 w-3 shrink-0" />
-                              ) : currentScope === 'all' ? (
-                                <Layers className="h-3 w-3 shrink-0" />
-                              ) : getServiceProtocolMeta(matchedSvc).isExternal ? (
-                                <Plug className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <Server className="h-3 w-3 shrink-0" />
-                              )}
-                              <span>{activeLabel}</span>
-                              {isSwitchingScope ? (
-                                <Loader2 className="h-3 w-3 shrink-0 animate-spin opacity-70" />
-                              ) : (
-                                <ChevronDown className={`h-3 w-3 shrink-0 opacity-65 transition-transform duration-150 ${showModeMenu ? 'rotate-180' : ''}`} />
-                              )}
-                            </button>
-
-                            {showModeMenu && (
-                              <div
-                                role="listbox"
-                                aria-label="能力模式选项"
-                                className="absolute left-0 top-full mt-1.5 w-64 max-h-80 overflow-y-auto bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-0.5 animate-in fade-in duration-100"
-                              >
-                                <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                                  通用运行模式
-                                </div>
-
-                                <button
-                                  type="button"
-                                  role="option"
-                                  aria-selected={currentScope === 'none'}
-                                  data-scope-option="none"
-                                  onClick={(e) => selectScope('none', e)}
-                                  className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
-                                    currentScope === 'none'
-                                      ? 'bg-emerald-50/80 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200'
-                                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                                  }`}
-                                >
-                                  <span className="h-6 w-6 rounded-md bg-emerald-100/90 dark:bg-emerald-900/60 text-emerald-600 dark:text-emerald-300 flex items-center justify-center shrink-0">
-                                    <MessageSquare className="h-3.5 w-3.5" />
-                                  </span>
-                                  <div className="flex-1 min-w-0">
-                                    <div className="font-semibold text-slate-900 dark:text-slate-100">轻量对话</div>
-                                    <div className="text-[10px] text-slate-400 truncate">纯自然沟通、长期记忆与文档知识库</div>
-                                  </div>
-                                  {currentScope === 'none' && <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  role="option"
-                                  aria-selected={currentScope === 'all'}
-                                  data-scope-option="all"
-                                  onClick={(e) => selectScope('all', e)}
-                                  className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
-                                    currentScope === 'all'
-                                      ? 'bg-blue-50/80 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200'
-                                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                                  }`}
-                                >
-                                  <span className="h-6 w-6 rounded-md bg-blue-100/90 dark:bg-blue-900/60 text-blue-600 dark:text-blue-300 flex items-center justify-center shrink-0">
-                                    <Layers className="h-3.5 w-3.5" />
-                                  </span>
-                                  <div className="flex-1 min-w-0">
-                                    <div className="font-semibold text-slate-900 dark:text-slate-100">全量业务</div>
-                                    <div className="text-[10px] text-slate-400 truncate">挂载全部业务接口与 Python 代码沙箱</div>
-                                  </div>
-                                  {currentScope === 'all' && <Check className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
-                                </button>
-
-                                {(availableServices.length > 0 || (activeBot.service_scope && !['none', 'all'].includes(currentScope) && !matchedSvc)) && (
-                                  <>
-                                    <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
-                                    <div className="px-2 pt-0.5 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                                      指定单一业务域
-                                    </div>
-                                    {availableServices.map((svc) => {
-                                      const svcId = svc.id.toLowerCase()
-                                      const isSelected = currentScope === svcId
-                                      return (
-                                        <button
-                                          key={svc.id}
-                                          type="button"
-                                          role="option"
-                                          aria-selected={isSelected}
-                                          data-scope-option={svcId}
-                                          onClick={(e) => selectScope(svcId, e)}
-                                          className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
-                                            isSelected
-                                              ? 'bg-indigo-50/80 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200'
-                                              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                                          }`}
-                                        >
-                                          <span className="h-6 w-6 rounded-md bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
-                                            {getServiceProtocolMeta(svc).isExternal ? <Plug className="h-3.5 w-3.5" /> : <Server className="h-3.5 w-3.5" />}
-                                          </span>
-                                          <div className="flex-1 min-w-0">
-                                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                                              仅 {svc.shortName || svc.name}
-                                            </div>
-                                            <div className="text-[10px] text-slate-400 truncate">
-                                              {svc.id} · {getServiceProtocolMeta(svc).label}
-                                            </div>
-                                          </div>
-                                          {isSelected && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />}
-                                        </button>
-                                      )
-                                    })}
-                                    {activeBot.service_scope && !['none', 'all'].includes(currentScope) && !matchedSvc && (
-                                      <button
-                                        type="button"
-                                        role="option"
-                                        aria-selected={true}
-                                        data-scope-option={currentScope}
-                                        onClick={(e) => selectScope(currentScope, e)}
-                                        className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors bg-indigo-50/80 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200"
-                                      >
-                                        <span className="h-6 w-6 rounded-md bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
-                                          <Plug className="h-3.5 w-3.5" />
-                                        </span>
-                                        <div className="flex-1 min-w-0">
-                                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                                            仅 {activeBot.service_scope}
-                                          </div>
-                                          <div className="text-[10px] text-slate-400 truncate">{currentScope}</div>
-                                        </div>
-                                        <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                                      </button>
-                                    )}
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )
-                      })() : null}
-                      {(activeBot?.service_scope || 'all').toLowerCase() !== 'none' &&
-                        activeBot?.runtime_profile?.delegation_enabled !== false && (
-                          <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-slate-500 border-slate-200 dark:border-slate-800 hidden xl:inline-flex items-center gap-1 font-normal" title="无需输入 @ 符号，直接在对话中使用自然语言（如'让风控官查违规'）即可自动调度协同">
-                            <AtSign className="h-2.5 w-2.5 text-blue-500" />
-                            <span>支持自然语言协同</span>
-                          </Badge>
-                        )}
-                    </div>
-                    <p className="text-[10px] text-slate-400 truncate max-w-xs sm:max-w-md">
-                      {activeBot?.description ||
-                        ((activeBot?.service_scope || 'all').toLowerCase() === 'none'
-                          ? '轻量对话模式 · 聚焦自然沟通、长期记忆与文档知识库'
-                          : '统一业务接口网关与自动化运维代码编排')}
-                    </p>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleNewTopic}
-              disabled={isStartingNewTopic || isClearingHistory}
-              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-              aria-label="开启新话题"
-              title="开启新话题（保留长期记忆与滚动历史，隔离上文与沙箱变量）"
-            >
-              <MessageSquarePlus className="h-3.5 w-3.5 sm:mr-1" />
-              <span className="hidden sm:inline">{isStartingNewTopic ? '切换中' : '新话题'}</span>
-            </Button>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setShowClearHistoryConfirm(true)}
-              disabled={isClearingHistory || isStartingNewTopic}
-              className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
-              aria-label="清空聊天记录"
-              title="清空聊天记录"
-            >
-              <History className="h-3.5 w-3.5 sm:mr-1" />
-              <span className="hidden sm:inline">{isClearingHistory ? '正在清空' : '清空'}</span>
-            </Button>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-              className={`h-8 px-2 sm:px-2.5 text-xs font-medium cursor-pointer ${
-                isDrawerOpen
-                  ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-700'
-                  : 'text-slate-700 dark:text-slate-300'
-              }`}
-              title="智能体设置与资产"
-            >
-              <Settings className="h-3.5 w-3.5 sm:mr-1 text-slate-500" />
-              <span className="hidden sm:inline">设置</span>
-              {(activeBot?.guidelines_count || activeBot?.script_skills_count || activeBot?.memories_count) ? (
-                <span className="ml-1 px-1.5 py-0.2 rounded-full text-[9px] bg-blue-600 text-white font-mono">
-                  {(activeBot?.guidelines_count || 0) + (activeBot?.script_skills_count || 0) + (activeBot?.memories_count || 0)}
-                </span>
-              ) : null}
-            </Button>
-
-            {/* 更多操作下拉菜单：收纳扩展、协同拓扑、历史审批与导出报告 */}
-            <div className="relative" ref={moreMenuRef}>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowMoreMenu((prev) => !prev)}
-                className={`h-8 px-2 text-xs font-medium cursor-pointer ${
-                  showMoreMenu
-                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
-                    : 'text-slate-700 dark:text-slate-300'
-                }`}
-                aria-label="更多操作"
-                title="更多操作（扩展、拓扑、导出报告、历史审批）"
-              >
-                {isExporting ? (
-                  <Loader2 className="h-3.5 w-3.5 text-blue-500 animate-spin" />
-                ) : (
-                  <MoreHorizontal className="h-4 w-4" />
-                )}
-              </Button>
-
-              {showMoreMenu && (
-                <div className="absolute right-0 top-full mt-1.5 w-60 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-0.5 animate-in fade-in duration-100">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreMenu(false)
-                      setExtensionDialog({})
-                    }}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <Blocks className="h-4 w-4 text-slate-500 shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">我的扩展</div>
-                      <div className="text-[10px] text-slate-400 truncate">技能包与 MCP 工具连接授权</div>
-                    </div>
-                  </button>
-
-                  {!isLightweightMode && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false)
-                        setShowTopologyModal(true)
-                      }}
-                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                    >
-                      <Share2 className="h-4 w-4 text-sky-500 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">协同拓扑</div>
-                        <div className="text-[10px] text-slate-400 truncate">查看多智能体协作与调度关系</div>
-                      </div>
-                    </button>
-                  )}
-
-                  {!isLightweightMode && activeBotId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false)
-                        setShowApprovalHistory(true)
-                        void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
-                      }}
-                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                    >
-                      <Shield className="h-4 w-4 text-amber-500 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">历史审批记录</div>
-                        <div className="text-[10px] text-slate-400 truncate">查看已处理的持久化高危门禁</div>
-                      </div>
-                    </button>
-                  )}
-
-                  {activeBotId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false)
-                        setShowHistorySearchDialog(true)
-                      }}
-                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                    >
-                      <Search className="h-4 w-4 text-emerald-500 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">历史会话检索</span>
-                          <span className="font-mono text-[10px] text-slate-400">⌘K</span>
-                        </div>
-                        <div className="text-[10px] text-slate-400 truncate">跨话题搜索过往排障与结论</div>
-                      </div>
-                    </button>
-                  )}
-
-                  {activeBotId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false)
-                        setShowAutomationsDialog(true)
-                      }}
-                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                    >
-                      <Clock className="h-4 w-4 text-blue-500 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">定时巡检与 Webhook</div>
-                        <div className="text-[10px] text-slate-400 truncate">定时自动执行与企业 IM 推送</div>
-                      </div>
-                    </button>
-                  )}
-
-                  <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
-                  <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                    导出会话报告
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleExportChat('html')}
-                    disabled={isExporting}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <Globe className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                    <div className="flex-1 min-w-0 flex items-center justify-between">
-                      <span className="font-medium">下载 HTML 报告</span>
-                      <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">.html</span>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handlePreviewHtml}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5 text-blue-500 shrink-0" />
-                    <span className="font-medium">新标签页预览 HTML</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleExportChat('markdown')}
-                    disabled={isExporting}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
-                  >
-                    <FileText className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
-                    <div className="flex-1 min-w-0 flex items-center justify-between">
-                      <span className="font-medium">下载 Markdown 报告</span>
-                      <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">.md</span>
-                    </div>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <AgentChatHeader
+          isMobile={isMobile}
+          onOpenMobileList={() => setIsMobileListOpen(true)}
+          isLoadingBots={isLoadingBots}
+          activeBot={activeBot}
+          activeBotId={activeBotId}
+          availableServices={availableServices}
+          isSwitchingScope={isSwitchingScope}
+          showModeMenu={showModeMenu}
+          setShowModeMenu={setShowModeMenu}
+          modeMenuRef={modeMenuRef}
+          onQuickSwitchServiceScope={handleQuickSwitchServiceScope}
+          chatWidthMode={chatWidthMode}
+          onToggleChatWidth={() => setChatWidthMode((prev) => (prev === 'wide' ? 'standard' : 'wide'))}
+          isStartingNewTopic={isStartingNewTopic}
+          isClearingHistory={isClearingHistory}
+          onNewTopic={handleNewTopic}
+          onRequestClearHistory={() => setShowClearHistoryConfirm(true)}
+          isDrawerOpen={isDrawerOpen}
+          onToggleDrawer={() => setIsDrawerOpen(!isDrawerOpen)}
+          showMoreMenu={showMoreMenu}
+          setShowMoreMenu={setShowMoreMenu}
+          moreMenuRef={moreMenuRef}
+          isExporting={isExporting}
+          isLightweightMode={isLightweightMode}
+          showBrowserButton={!isLightweightMode && Boolean(activeBotId) && Boolean(activeBot?.runtime_profile?.browser_enabled)}
+          hasActiveLiveBrowser={hasActiveLiveBrowser}
+          liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
+          startingLiveBrowser={startingLiveBrowser}
+          onOpenOrStartBrowser={() => {
+            if (activeLiveBrowser?.session_id) {
+              setLiveBrowserSessionId(activeLiveBrowser.session_id)
+              setBrowserViewMode('expanded')
+            } else {
+              void startLiveBrowser({ takeover: true, openMode: 'expanded' }).then((res) => {
+                if (!res.ok) {
+                  showToast({ type: 'error', message: res.error || '启动隔离浏览器失败' })
+                }
+              })
+            }
+          }}
+          onOpenExtensions={() => {
+            setActiveTab('extensions')
+            setIsDrawerOpen(true)
+          }}
+          onOpenTopology={() => setShowTopologyModal(true)}
+          onOpenApprovalHistory={() => {
+            setShowApprovalHistory(true)
+            void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
+          }}
+          onOpenHistorySearch={() => setShowHistorySearchDialog(true)}
+          onOpenAutomations={() => setShowAutomationsDialog(true)}
+          onExportChat={handleExportChat}
+          onPreviewHtml={handlePreviewHtml}
+        />
 
         {/* 聊天气泡列表 */}
+        <div className="relative flex-1 min-h-0 flex flex-col">
+        <ChatQuestionOutline
+          messages={messages}
+          scrollContainerRef={messagesContainerRef}
+          hasMoreHistory={hasMoreHistory}
+          isLoadingMoreHistory={isLoadingMoreHistory}
+          onLoadEarlierHistory={loadEarlierHistory}
+          onScrollToBottom={() => scrollToBottom()}
+        />
         <div
           ref={messagesContainerRef}
           onScroll={handleScroll}
@@ -2611,6 +3306,7 @@ export const AgentPanel: React.FC = () => {
                 activeBotId={activeBotId}
                 activeRun={activeRunsMap[activeBotId]}
                 modelName={activeBot?.model_override?.model_name || llmConfig.model_name}
+                containerWidthClass={chatContainerWidthClass}
                 lastAssistantMessageId={lastAssistantMessageId}
                 isBotBusy={isBotBusy}
                 isStopping={isStopping}
@@ -2622,12 +3318,31 @@ export const AgentPanel: React.FC = () => {
                 canDistillSkill={!isLightweightMode}
                 distillingMessageId={distillingMessageId}
                 onDistillSkill={(msg) => void handleDistillSkill(msg)}
+                distillingExperienceMessageId={distillingExperienceMessageId}
+                onDistillExperience={(msg) => void handleDistillExperience(msg)}
+                capturingEvalMessageId={capturingEvalMessageId}
+                onCaptureEvalCase={(msg) => void handleCaptureEvalCase(msg)}
                 getAttachmentIcon={getAttachmentIcon}
                 setPreviewImage={setPreviewImage}
+                onPreviewArtifact={setPreviewArtifact}
+                onOpenLiveDesktop={(sid) => {
+                  setLiveBrowserSessionId(sid)
+                  setBrowserViewMode('expanded')
+                }}
+                activeLiveSessionId={activeLiveBrowser?.session_id || ''}
                 handleEditUserMessage={handleEditUserMessage}
                 handleRegenerate={handleRegenerate}
+                resumableCheckpoint={resumableCheckpoint}
+                onResumeCheckpoint={(ckpt, msgId) => void handleResumeCheckpoint(ckpt, msgId)}
                 handleExportAllFiles={handleExportAllFiles}
-                onOpenExtensions={(connectionId) => setExtensionDialog({ connectionId })}
+                onOpenExtensions={(connectionId) =>
+                  !connectionId && onNavigateToExtensions
+                    ? onNavigateToExtensions()
+                    : setExtensionDialog({ connectionId })
+                }
+                onSelectBot={(botId) => {
+                  if (botId && botId !== activeBotId) setActiveBotId(botId)
+                }}
                 handleApprovalDecision={handleApprovalDecision}
                 handleQuestionResponse={handleQuestionResponse}
                 handleSendMessage={handleSendMessage}
@@ -2642,9 +3357,14 @@ export const AgentPanel: React.FC = () => {
                 && !messages.some((msg) => msg.pendingApproval?.approval_id === item.approval_id),
             )
             .map((item) => (
-              <div key={item.approval_id} className="max-w-4xl mx-auto px-2 sm:px-4">
+              <div key={item.approval_id} className={`${chatContainerWidthClass} mx-auto px-2 sm:px-4`}>
                 <ConsentGateCard
                   approval={item}
+                  activeBotId={activeBotId}
+                  onOpenLiveDesktop={(sid) => {
+                    setLiveBrowserSessionId(sid)
+                    setBrowserViewMode('expanded')
+                  }}
                   onDecide={(decision) => handleApprovalDecision(item.approval_id, decision)}
                   isResolving={isStopping || isClearingHistory || isResolvingApproval === item.approval_id}
                 />
@@ -2664,223 +3384,222 @@ export const AgentPanel: React.FC = () => {
             </button>
           )}
         </div>
+        </div>
 
-        {/* 底部输入框：去除通栏白色底框与生硬顶边框，改用悬浮自适应现代聊天卡片 */}
-        <div className="p-4 pt-1 shrink-0 bg-transparent relative z-10">
-          <div className="max-w-4xl mx-auto px-2 sm:px-4 relative" data-slash-composer>
-            {isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null && <SlashCommandMenu
-              commands={filteredSlashCommands} selectedIndex={selectedSlashIndex} loading={slashCommandsLoading} error={slashCommandsError}
-              onSelect={handleSelectSlashCommand} onHover={setSelectedSlashIndex} />}
-            {activeSlashCommand && <SlashCommandSelection command={activeSlashCommand} values={slashArguments[activeSlashCommand.id] || {}}
-              onChange={(name, value) => setSlashArguments(previous => ({ ...previous, [activeSlashCommand.id]: { ...previous[activeSlashCommand.id], [name]: value } }))}
-              onRemove={() => { setInputMessage(value => value.replace(/^\s*\S+\s*/, '')); setIsSlashMenuOpen(false) }} />}
-            {/* @智能体协同指挥浮动选择面板 */}
-            {isMentionDropdownOpen && filteredMentionBots.length > 0 && (
-              <div
-                ref={mentionDropdownRef}
-                className="absolute bottom-full mb-2.5 left-2 sm:left-4 w-80 max-w-[calc(100vw-32px)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden z-50 p-1.5 animate-in fade-in slide-in-from-bottom-2 duration-150"
-              >
-                <div className="px-2.5 py-1.5 text-[10px] font-semibold text-slate-400 dark:text-slate-500 flex items-center justify-between border-b border-slate-100 dark:border-slate-800 mb-1">
-                  <span className="flex items-center gap-1 text-blue-600 dark:text-blue-400">
-                    <AtSign className="h-3 w-3" />
-                    <span>协同指挥智能体</span>
+        {/* 常驻可视浏览器会话状态条（小窗或放大面板最小化后显示，可随时恢复或主动销毁） */}
+        {activeLiveBrowser && browserViewMode === 'minimized' && (
+          <div className="px-4 pt-1 shrink-0 relative z-10">
+            <div className={`${chatContainerWidthClass} mx-auto px-2 sm:px-4`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-sky-200/80 dark:border-sky-900/70 bg-sky-50/90 dark:bg-sky-950/50 text-xs shadow-2xs">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span
+                    className={`h-2 w-2 rounded-full shrink-0 ${
+                      activeLiveBrowser.takeover_active ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500 animate-pulse'
+                    }`}
+                  />
+                  <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <span className="font-semibold text-sky-900 dark:text-sky-200 shrink-0">
+                    {isGenerating && activeLiveBrowser.takeover_active
+                      ? 'AI 等待你交还操控'
+                      : activeLiveBrowser.takeover_active
+                      ? '浏览器人工操控中'
+                      : '隔离浏览器运行中'}
                   </span>
-                  <span>↑↓ 选择 · Enter 插入</span>
-                </div>
-                <div className="max-h-48 overflow-y-auto space-y-0.5">
-                  {filteredMentionBots.map((bot, idx) => (
-                    <button
-                      key={bot.id}
-                      type="button"
-                      onClick={() => handleSelectMentionBot(bot)}
-                      onMouseEnter={() => setSelectedMentionIndex(idx)}
-                      className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center gap-2.5 transition-colors cursor-pointer ${
-                        selectedMentionIndex === idx
-                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-200'
-                      }`}
+                  {(activeLiveBrowser.title || activeLiveBrowser.url) && (
+                    <span
+                      className="text-[11px] font-mono text-sky-700/80 dark:text-sky-300/80 truncate"
+                      title={activeLiveBrowser.url}
                     >
-                      <span className="text-lg leading-none shrink-0">{bot.avatar || '🤖'}</span>
-                      <div className="flex-1 min-w-0">
-                        <div className="text-xs font-bold truncate flex items-center gap-1.5">
-                          <span>{bot.name}</span>
-                          {(bot.can_create_bots || bot.is_default) && (
-                            <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-normal">
-                              孵化核心
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
-                          {bot.description || '协助处理专业业务需求与自动化任务'}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
+                      {activeLiveBrowser.title ? `${activeLiveBrowser.title} · ` : ''}
+                      {activeLiveBrowser.url}
+                    </span>
+                  )}
                 </div>
-              </div>
-            )}
-
-            {/* 待发送附件展示栏 */}
-            {attachedFiles.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 mb-2 p-1.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700/60">
-                {attachedFiles.map((att, idx) => (
-                  <div
-                    key={att.id || idx}
-                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs shadow-2xs group"
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveBrowserSessionId(activeLiveBrowser.session_id)
+                      setBrowserViewMode('pip')
+                    }}
+                    className="px-2 py-0.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white/80 dark:bg-slate-900/70 text-sky-700 dark:text-sky-300 hover:bg-sky-100/80 dark:hover:bg-sky-900/50 text-[11px] font-medium cursor-pointer transition-colors"
                   >
-                    {att.data_url || (att.category === 'image' && att.url) ? (
-                      <AuthenticatedImage
-                        src={att.data_url || att.url}
-                        alt={att.name}
-                        onClick={() => setPreviewImage({ url: att.url || att.data_url || '', name: att.name })}
-                        className="w-4 h-4 object-cover rounded-xs cursor-zoom-in hover:opacity-80"
-                        title="点击查看原图"
-                      />
-                    ) : (
-                      getAttachmentIcon(att.category, att.type)
-                    )}
-                    <span className="max-w-[150px] truncate text-slate-700 dark:text-slate-200 font-medium" title={att.name}>
-                      {att.name}
-                    </span>
-                    <span className="text-[10px] text-slate-400">
-                      ({att.size_formatted || `${Math.round(att.size / 1024)} KB`})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        revokeLocalPreviewUrl(attachedFiles[idx]?.data_url)
-                        setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))
-                      }}
-                      className="text-slate-400 hover:text-rose-500 transition-colors ml-0.5 cursor-pointer"
-                      title="移除附件"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ))}
-                {isUploadingFile && (
-                  <div className="flex items-center gap-1 px-2 py-1 text-xs text-blue-500 font-medium animate-pulse">
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>解析上传中...</span>
-                  </div>
-                )}
+                    悬浮小窗
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveBrowserSessionId(activeLiveBrowser.session_id)
+                      setBrowserViewMode('expanded')
+                    }}
+                    className="px-2 py-0.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                  >
+                    悬浮大窗 / 接管
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCloseLiveBrowserBar()}
+                    className="px-2 py-0.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-white/80 dark:bg-slate-900/70 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-medium cursor-pointer transition-colors"
+                    title="关闭并销毁当前浏览器容器"
+                  >
+                    关闭销毁
+                  </button>
+                </div>
               </div>
-            )}
-
-            <div
-              onDragOver={handleDragOver}
-              onDragLeave={handleDragLeave}
-              onDrop={handleDrop}
-              className={`flex items-end gap-2 bg-white dark:bg-slate-900 rounded-2xl border p-2.5 shadow-sm transition-all ${
-                isDraggingOver
-                  ? 'border-blue-500 bg-blue-50/20 dark:bg-blue-950/20 ring-2 ring-blue-500/20'
-                  : 'border-slate-200/90 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 focus-within:border-blue-500 dark:focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/10'
-              }`}
-            >
-              <textarea
-                ref={textareaRef}
-                value={inputMessage}
-                onChange={handleInputChange}
-                onKeyDown={handleInputKeyDown}
-                onPaste={handlePaste}
-                aria-label="消息输入"
-                aria-controls={isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null ? 'agent-slash-commands' : undefined}
-                aria-activedescendant={isSlashMenuOpen && !pendingQuestion && !isGenerating && slashQuery !== null && filteredSlashCommands.length ? `slash-command-${selectedSlashIndex}` : undefined}
-                placeholder={
-                  pendingQuestion
-                    ? '直接输入文字回复智能体的提问（Enter 发送），或在上方卡片中选择'
-                    : attachedFiles.length > 0
-                    ? `已附加 ${attachedFiles.length} 个文件，可直接按 Enter 发送自动解析，或补充具体分析需求...`
-                    : isLightweightMode
-                    ? `给 ${activeBot?.name || '智能体'} 发消息，支持文档附件分析、知识库检索或输入 / 选择技能... (Enter 发送)`
-                    : `给 ${activeBot?.name || '智能体'} 发送指令，输入 / 选择技能与 MCP 提示${isDelegationEnabled ? '、@智能体协同' : ''}，或调度 ${totalApisCount} 项接口... (Enter 发送)`
-                }
-                rows={2}
-                className="flex-1 bg-transparent resize-none border-0 focus:outline-hidden text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 p-1 leading-relaxed max-h-[180px] overflow-y-auto"
-              />
-
-              {/* 文件上传触发按钮 */}
-              <label
-                title="上传文件 (DOCX, XLSX, CSV, TXT, PDF, 图片等)"
-                className={`h-8.5 px-2 rounded-xl text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs font-medium cursor-pointer shrink-0 ${
-                  isUploadingFile ? 'opacity-50 cursor-not-allowed' : ''
-                }`}
-              >
-                {isUploadingFile ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
-                ) : (
-                  <Paperclip className="h-3.5 w-3.5 text-blue-500" />
-                )}
-                <span className="hidden sm:inline text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  {isUploadingFile ? '上传中' : '文件'}
-                </span>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  onChange={handleFileInputChange}
-                  disabled={isUploadingFile || isGenerating}
-                  className="hidden"
-                  accept=".docx,.xlsx,.xls,.csv,.txt,.json,.md,.log,.pdf,image/*"
-                />
-              </label>
-
-              {/* 快捷输入 @ 协同指挥按钮（仅非轻量且允许协同时显示） */}
-              {isDelegationEnabled && (
-                <button
-                  type="button"
-                  onClick={handleStartMention}
-                  title="协同指挥其他智能体 (@)"
-                  className="h-8.5 px-2 rounded-xl text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs font-medium cursor-pointer shrink-0"
-                >
-                  <AtSign className="h-3.5 w-3.5 text-blue-500" />
-                  <span className="hidden sm:inline text-[11px] font-medium text-slate-600 dark:text-slate-300">协同</span>
-                </button>
-              )}
-
-              {pendingQuestion && (
-                <button
-                  type="button"
-                  onClick={() => void handleComposerSubmit()}
-                  disabled={isStopping || isClearingHistory || !inputMessage.trim() || submittingQuestionId !== null}
-                  title="回复智能体的提问"
-                  aria-label="回复智能体的提问"
-                  className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              )}
-              {isBotBusy ? (
-                <button
-                  type="button"
-                  onClick={handleStopGeneration}
-                  disabled={isStopping || isClearingHistory}
-                  className="h-8.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  <span>{isStopping ? '正在停止' : '停止'}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleComposerSubmit()}
-                  disabled={isClearingHistory || (!inputMessage.trim() && attachedFiles.length === 0)}
-                  className="h-8.5 w-8.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-            <div className="text-center mt-1.5 select-none">
-              <span className="text-[10px] text-slate-400 dark:text-slate-500 truncate block max-w-xs sm:max-w-none mx-auto">
-                {isLightweightMode
-                  ? '轻量对话模式 · 支持文档/图片附件、知识库检索与长期记忆 · Enter 发送 / Shift+Enter 换行'
-                  : '支持上传 DOCX、XLSX、CSV、TXT、PDF 与图片 · 支持 Python 脚本处理与多 Agent 协同 · Enter 发送 / Shift+Enter 换行'}
-              </span>
             </div>
           </div>
-        </div>
+        )}
+
+        <ProactiveSuggestionsBanner
+          suggestions={proactiveSuggestions}
+          busySuggestionId={busySuggestionId}
+          chatContainerWidthClass={chatContainerWidthClass}
+          onAccept={handleAcceptSuggestion}
+          onDismiss={handleDismissSuggestion}
+        />
+
+        <EvolutionProposalBanner
+          proposals={evolutionProposals}
+          busyProposalId={busyProposalId}
+          chatContainerWidthClass={chatContainerWidthClass}
+          onAccept={handleAcceptEvolutionProposal}
+          onDismiss={handleDismissEvolutionProposal}
+        />
+
+        {/* 底部输入框：去除通栏白色底框与生硬顶边框，改用悬浮自适应现代聊天卡片 */}
+        <AgentChatComposer
+          chatContainerWidthClass={chatContainerWidthClass}
+          isSlashMenuOpen={isSlashMenuOpen}
+          pendingQuestion={pendingQuestion}
+          isGenerating={isGenerating}
+          slashQuery={slashQuery}
+          filteredSlashCommands={filteredSlashCommands}
+          selectedSlashIndex={selectedSlashIndex}
+          slashCommandsLoading={slashCommandsLoading}
+          slashCommandsError={slashCommandsError}
+          onSelectSlashCommand={handleSelectSlashCommand}
+          onHoverSlashIndex={setSelectedSlashIndex}
+          activeSlashCommand={activeSlashCommand}
+          slashArguments={slashArguments}
+          onChangeSlashArgument={(commandId, name, value) =>
+            setSlashArguments((previous) => ({
+              ...previous,
+              [commandId]: { ...previous[commandId], [name]: value },
+            }))
+          }
+          onRemoveSlashCommand={() => {
+            setInputMessage((value) => value.replace(/^\s*\S+\s*/, ''))
+            setIsSlashMenuOpen(false)
+          }}
+          isMentionDropdownOpen={isMentionDropdownOpen}
+          filteredMentionBots={filteredMentionBots}
+          filteredMentionKbs={filteredMentionKbs}
+          filteredMentionExtensions={filteredMentionExtensions}
+          pinnedExtensions={pinnedExtensions}
+          mentionDropdownRef={mentionDropdownRef}
+          selectedMentionIndex={selectedMentionIndex}
+          onSelectMentionBot={handleSelectMentionBot}
+          onSelectMentionKb={handleSelectMentionKb}
+          onSelectMentionExtension={handleSelectMentionExtension}
+          onRemovePinnedExtension={handleRemovePinnedExtension}
+          onHoverMentionIndex={setSelectedMentionIndex}
+          sessionSharedKbs={sessionSharedKbs}
+          activeSessionSharedKbs={activeSessionSharedKbs}
+          enabledPrivateDocsCount={enabledPrivateDocsCount}
+          includePrivateKb={sessionKbOverride.includePrivateKb}
+          hasKnowledgeOverride={hasKnowledgeOverride}
+          isKnowledgePopoverOpen={isKnowledgePopoverOpen}
+          setIsKnowledgePopoverOpen={setIsKnowledgePopoverOpen}
+          composerKnowledgeRef={composerKnowledgeRef}
+          onToggleSessionSharedKb={handleToggleSessionSharedKb}
+          onTogglePrivateKb={handleTogglePrivateKb}
+          onResetSessionKnowledge={handleResetSessionKnowledge}
+          onClearSessionKnowledge={handleClearSessionKnowledge}
+          attachedFiles={attachedFiles}
+          isUploadingFile={isUploadingFile}
+          getAttachmentIcon={getAttachmentIcon}
+          onPreviewImage={(img) => setPreviewImage(img)}
+          onRemoveAttachment={(idx) => {
+            revokeLocalPreviewUrl(attachedFiles[idx]?.data_url)
+            setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))
+          }}
+          activeQueuedSteers={activeQueuedSteers}
+          isDraggingOver={isDraggingOver}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          textareaRef={textareaRef}
+          fileInputRef={fileInputRef}
+          inputMessage={inputMessage}
+          onInputChange={handleInputChange}
+          onInputKeyDown={handleInputKeyDown}
+          onPaste={handlePaste}
+          onFileInputChange={handleFileInputChange}
+          isBotBusy={isBotBusy}
+          isStopping={isStopping}
+          isClearingHistory={isClearingHistory}
+          isLightweightMode={isLightweightMode}
+          isDelegationEnabled={isDelegationEnabled}
+          activeBot={activeBot}
+          totalApisCount={totalApisCount}
+          onStartMention={handleStartMention}
+          composerModelRef={composerModelRef}
+          composerReasoningRef={composerReasoningRef}
+          isModelPopoverOpen={isModelPopoverOpen}
+          setIsModelPopoverOpen={setIsModelPopoverOpen}
+          isReasoningPopoverOpen={isReasoningPopoverOpen}
+          setIsReasoningPopoverOpen={setIsReasoningPopoverOpen}
+          effectiveBotProvider={effectiveBotProvider}
+          effectiveBotModelName={effectiveBotModelName}
+          effectiveBotReasoning={effectiveBotReasoning}
+          sessionModelId={activeSessionModel?.model_id || ''}
+          sessionReasoningEffort={activeSessionReasoning}
+          assistantDefaultModelLabel={assistantDefaultModelLabel}
+          assistantDefaultReasoningLabel={REASONING_SHORT_LABELS[assistantDefaultReasoning] || assistantDefaultReasoning}
+          reasoningShortLabels={REASONING_SHORT_LABELS}
+          hasExplicitModelOverride={hasExplicitModelOverride}
+          hasExplicitReasoningOverride={hasExplicitReasoningOverride}
+          canQuickEditModel={canQuickEditModel}
+          availableModelCatalog={availableModelCatalog}
+          llmConfig={llmConfig}
+          onQuickUpdateModelOverride={handleQuickUpdateModelOverride}
+          isAdminUser={isAdminUser}
+          onOpenModelSettings={openModelSettings}
+          isReadOnlyMode={isReadOnlyMode}
+          onToggleReadOnlyMode={() => setIsReadOnlyMode((prev) => !prev)}
+          submittingQuestionId={submittingQuestionId}
+          onSubmit={handleComposerSubmit}
+          onSteerSubmit={() => {
+            const text = inputMessage
+            const botId = activeBotId
+            const epoch = botRequestEpochRef.current
+            void handleSteerRun(text).then((ok) => {
+              if (ok && isCurrentBotRequest(botId, epoch)) {
+                setInputMessage((current) => (current === text ? '' : current))
+              }
+            })
+          }}
+          onStopGeneration={handleStopGeneration}
+        />
       </section>
+
+      <BrowserLiveDrawer
+        open={Boolean(liveBrowserSessionId && activeBotId && browserViewMode !== 'minimized')}
+        mode={browserViewMode === 'expanded' ? 'expanded' : 'pip'}
+        onModeChange={(nextMode) => {
+          setBrowserViewMode(nextMode)
+        }}
+        botId={activeBotId}
+        sessionId={liveBrowserSessionId || ''}
+        isGenerating={isGenerating}
+        onStatusSync={syncLiveBrowserStatus}
+        onClose={() => setBrowserViewMode('minimized')}
+        onSessionClosed={() => {
+          setActiveLiveBrowser(null)
+          setLiveBrowserSessionId(null)
+          setBrowserViewMode('minimized')
+        }}
+      />
 
       <AgentAssetDrawer
         isDrawerOpen={isDrawerOpen}
@@ -2902,11 +3621,22 @@ export const AgentPanel: React.FC = () => {
         prompt={{
           activeBot,
           llmConfig,
+          availableModelCatalog,
+          isAdminUser,
           botFilesCount: botFiles.length,
           onSaveBasePrompt: handleSaveBasePrompt,
+          onSaveBotConfig: handleSaveBotConfig,
           isSavingBasePrompt,
           onOpenEditProfileModal: handleOpenEditProfileModal,
-          onOpenModelModal: () => setIsModelModalOpen(true),
+          onOpenModelModal: openModelSettings,
+          onOpenSecuritySettings: openSecuritySettings,
+          onOpenAutomations: () => setShowAutomationsDialog(true),
+          onOpenHistorySearch: () => setShowHistorySearchDialog(true),
+          onOpenTopology: () => setShowTopologyModal(true),
+          onOpenApprovalHistory: () => {
+            setShowApprovalHistory(true)
+            void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
+          },
           onDeleteActiveBot: handleDeleteActiveBot,
           onDeleteGuideline: (gId) => setDeletingGuidelineId(gId),
           onDeleteMemory: (key) => setDeletingMemoryKey(key),
@@ -2914,6 +3644,24 @@ export const AgentPanel: React.FC = () => {
             setInspectingSkill(skill)
             setIsSkillModalOpen(true)
           },
+          patrolConfig,
+          isRunningPatrol,
+          onSavePatrolConfig: handleSavePatrolConfig,
+          onRunPatrolNow: handleRunPatrolNow,
+          showToast,
+        }}
+        extensions={{
+          botId: activeBotId,
+          refreshKey: packagesRefresh,
+          onOpenManager: (opts) => {
+            if (!opts?.connectionId && !opts?.packageId && onNavigateToExtensions) {
+              onNavigateToExtensions()
+              return
+            }
+            setExtensionDialog(opts || {})
+          },
+          onOpenExtensionsCenter: onNavigateToExtensions,
+          onBindingsChanged: () => setPackagesRefresh((v) => v + 1),
           showToast,
         }}
         skills={{
@@ -2926,7 +3674,10 @@ export const AgentPanel: React.FC = () => {
           onDeleteScriptSkill: setDeletingScriptSkill,
           botId: activeBotId,
           refreshKey: packagesRefresh,
-          onOpenPackages: (packageId) => setExtensionDialog({ tab: 'skill_package', packageId }),
+          onOpenPackages: (packageId) =>
+            onNavigateToExtensions
+              ? onNavigateToExtensions()
+              : setExtensionDialog({ tab: 'skill_package', packageId }),
           onEditScriptSkill: (skill) => {
             setSkillDraftPayload(null)
             setEditingScriptSkill(skill)
@@ -2948,7 +3699,9 @@ export const AgentPanel: React.FC = () => {
           onExportAllFiles: handleExportAllFiles,
           onDeleteBotFile: handleDeleteBotFile,
           onBatchDeleteBotFiles: handleBatchDeleteBotFiles,
+          onRefreshFiles: () => void fetchBotFiles(activeBotId),
           onPreviewImage: setPreviewImage,
+          onPreviewArtifact: setPreviewArtifact,
           getAttachmentIcon,
         }}
         knowledge={{
@@ -2957,6 +3710,7 @@ export const AgentPanel: React.FC = () => {
           knowledgeDocs,
           isLoadingKnowledge,
           isUploadingKnowledge,
+          isReindexingKnowledge,
           isSearchingKnowledge,
           knowledgeSearchQuery,
           setKnowledgeSearchQuery,
@@ -2968,10 +3722,16 @@ export const AgentPanel: React.FC = () => {
           onDeleteKnowledgeDoc: handleDeleteKnowledgeDoc,
           onRetryKnowledgeDoc: handleRetryKnowledgeDoc,
           onBatchDeleteKnowledgeDocs: handleBatchDeleteKnowledgeDocs,
+          onReindexKnowledge: handleReindexKnowledge,
           onTestSearchKnowledge: handleTestSearchKnowledge,
+          onRefreshKnowledge: () => void fetchKnowledgeDocs(activeBotId),
+          onSharedKbsChanged: () => setSharedKbsRefresh((v) => v + 1),
         }}
         onBatchDeleteGuidelines={handleBatchDeleteGuidelines}
         onBatchDeleteMemories={handleBatchDeleteMemories}
+        onConsolidateMemories={handleConsolidateMemories}
+        latestUndoableConsolidation={latestUndoableConsolidation}
+        onUndoConsolidation={handleUndoConsolidation}
       />
 
       <AgentBotDialogs
@@ -3103,141 +3863,17 @@ export const AgentPanel: React.FC = () => {
         </div>
       )}
 
-      {/* 服务级配置与当前认证范围的能力策略，共用一个草稿/保存入口。 */}
-      {isModelModalOpen && isAdminUser && (
-        <LazyBoundary>
-          <AgentSettingsDialog onClose={() => setIsModelModalOpen(false)} onModelSaved={setLlmConfig} returnFocusTo={modelSettingsTriggerRef.current} />
-        </LazyBoundary>
-      )}
-
-      {/* 6.5 编辑智能体资料弹窗 (名称、头像、描述) */}
-      {isEditProfileModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Edit3 className="h-4 w-4 text-blue-500" />
-                <span>编辑智能体资料</span>
-              </h3>
-              <button
-                onClick={() => setIsEditProfileModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer text-lg leading-none"
-              >
-                &times;
-              </button>
-            </div>
-
-            <div className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1.5 font-medium">选择或输入头像 (Emoji)</label>
-                <div className="flex items-center gap-2 mb-2">
-                  <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-xl shrink-0">
-                    {editProfileData.avatar || '🤖'}
-                  </div>
-                  <input
-                    type="text"
-                    value={editProfileData.avatar}
-                    onChange={(e) => setEditProfileData({ ...editProfileData, avatar: e.target.value })}
-                    placeholder="Emoji"
-                    maxLength={4}
-                    className="w-20 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-center font-mono"
-                  />
-                  <span className="text-[11px] text-slate-400">点击下方快速预设：</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5 p-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  {AVATAR_PRESETS.map((emoji) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      onClick={() => setEditProfileData({ ...editProfileData, avatar: emoji })}
-                      className={`w-7 h-7 rounded-lg text-sm flex items-center justify-center transition-all cursor-pointer ${
-                        editProfileData.avatar === emoji
-                          ? 'bg-blue-100 dark:bg-blue-900 border border-blue-400 scale-110 shadow-2xs'
-                          : 'hover:bg-white dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">智能体名称</label>
-                <input
-                  type="text"
-                  value={editProfileData.name}
-                  onChange={(e) => setEditProfileData({ ...editProfileData, name: e.target.value })}
-                  placeholder="如: 群组风控助手"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-medium"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">业务职责与定位描述</label>
-                <textarea
-                  value={editProfileData.description}
-                  onChange={(e) => setEditProfileData({ ...editProfileData, description: e.target.value })}
-                  placeholder="简要描述该智能体的专属场景和分工..."
-                  rows={3}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs resize-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">能力装配模式</label>
-                <select
-                  value={editProfileData.service_scope}
-                  onChange={(e) => setEditProfileData({ ...editProfileData, service_scope: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-medium"
-                >
-                  <option value="none">轻量对话模式 (none · 免挂载业务接口，无沙箱)</option>
-                  <option value="all">全量业务模式 (all · 全部已接入云与自定义服务 + 沙箱)</option>
-                  {availableServices.map((svc) => {
-                    const meta = getServiceProtocolMeta(svc)
-                    return (
-                      <option key={svc.id} value={svc.id.toLowerCase()}>
-                        指定业务域 ({svc.id} · {svc.name} [{meta.label}])
-                      </option>
-                    )
-                  })}
-                  {editProfileData.service_scope &&
-                    editProfileData.service_scope !== 'none' &&
-                    editProfileData.service_scope !== 'all' &&
-                    !availableServices.some((s) => s.id.toLowerCase() === editProfileData.service_scope.toLowerCase()) && (
-                      <option value={editProfileData.service_scope}>
-                        指定域 ({editProfileData.service_scope})
-                      </option>
-                    )}
-                </select>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  切换模式后下一轮对话即刻生效；历史与人设保持兼容，也可随时在顶部快捷切换。
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setIsEditProfileModalOpen(false)}
-                disabled={isSavingProfile}
-                className="cursor-pointer"
-              >
-                取消
-              </Button>
-              <Button
-                size="sm"
-                onClick={handleSaveProfile}
-                disabled={isSavingProfile || !editProfileData.name.trim()}
-                className="bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
-              >
-                {isSavingProfile ? '保存中...' : '保存资料'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* 编辑智能体资料弹窗 (名称、头像、描述、能力模式、思考强度) */}
+      <AgentEditProfileDialog
+        open={isEditProfileModalOpen}
+        data={editProfileData}
+        onChange={setEditProfileData}
+        onClose={() => setIsEditProfileModalOpen(false)}
+        onSave={handleSaveProfile}
+        saving={isSavingProfile}
+        avatarPresets={AVATAR_PRESETS}
+        availableServices={availableServices}
+      />
 
       {extensionDialog && (
         <LazyBoundary>
@@ -3317,6 +3953,38 @@ export const AgentPanel: React.FC = () => {
           setInputMessage((prev) => (prev ? `${prev.trimEnd()}\n\n${quoted}` : quoted))
         }}
         showToast={showToast}
+      />
+
+      <ExperienceDistillDialog
+        open={Boolean(experienceDialogData && activeBotId)}
+        botId={activeBotId}
+        data={experienceDialogData}
+        onClose={() => setExperienceDialogData(null)}
+        onCommitted={(summary, warnings) => {
+          showToast({
+            type: warnings.length > 0 ? 'warning' : 'success',
+            message: warnings.length > 0 ? `${summary}（${warnings[0]}）` : summary,
+          })
+          fetchBots()
+          if (activeBotId) {
+            void loadBotDetails(activeBotId)
+            void fetchKnowledgeDocs(activeBotId)
+          }
+        }}
+        onOpenSkillDraft={(draft) => {
+          setEditingScriptSkill(null)
+          setSkillDraftPayload({
+            draft: draft as ScriptSkillDraft,
+            securityScan: null,
+            astError: null,
+          })
+          setIsSaveSkillModalOpen(true)
+        }}
+      />
+
+      <ArtifactPreviewDrawer
+        file={previewArtifact}
+        onClose={() => setPreviewArtifact(null)}
       />
     </div>
   )

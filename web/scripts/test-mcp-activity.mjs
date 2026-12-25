@@ -307,3 +307,11 @@ test('unmount aborts all in-flight work and ignores late success or rejection', 
   assert.ok(poll.options.signal.aborted)
   cancel.reject(); poll.respond({ activities: [activity()] }); await inbox.flush()
 })
+test('stops polling when server reports no bound MCP extensions', async t => {
+  const inbox = mount(t)
+  inbox.sent[0].respond({ activities: [], has_mcp_bindings: false }); await inbox.flush()
+  assert.equal(inbox.text(), '')
+  assert.equal(inbox.timerCount(), 0)
+  inbox.advance(10000)
+  assert.equal(inbox.sent.length, 1)
+})

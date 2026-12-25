@@ -7,6 +7,7 @@ export function McpInputInbox({ botId, runId = '' }: { botId: string; runId?: st
   const identity = getAccessToken()
   const [requests, setRequests] = useState<McpInputRequest[]>([])
   const [error, setError] = useState('')
+  const [retrying, setRetrying] = useState(false)
   const epoch = useRef(0)
   const settled = useRef(new Set<string>())
   const reload = useRef<() => void>(() => {})
@@ -15,12 +16,16 @@ export function McpInputInbox({ botId, runId = '' }: { botId: string; runId?: st
     const generation = ++epoch.current
     let alive = true, timer: ReturnType<typeof setTimeout> | undefined
     let authorized = true
+    let hasBindings = true
+    let consecutiveFailures = 0
+    let activeRequestCount = 0
     let controller: AbortController | undefined
     let readEpoch = 0
     const current = () => alive && generation === epoch.current && identity === getAccessToken()
     settled.current = new Set()
     setRequests([])
     setError('')
+    setRetrying(false)
 
     async function poll() {
       if (!current() || !authorized || !botId) return
@@ -41,24 +46,48 @@ export function McpInputInbox({ botId, runId = '' }: { botId: string; runId?: st
         if (!current() || at !== readEpoch || abort.signal.aborted) return
         if (response.status === 401 || response.status === 403) {
           authorized = false
-          if (current() && at === readEpoch) setRequests([])
+          setRetrying(false)
+          if (current() && at === readEpoch) {
+            activeRequestCount = 0
+            setRequests([])
+          }
           return
         }
         if (!response.ok) throw new Error('待处理输入暂时无法同步，请稍后重试')
         const data = await response.json()
         if (current() && at === readEpoch && !abort.signal.aborted) {
-          setRequests((data.requests as McpInputRequest[]).filter(request => !settled.current.has(request.id)))
+          const nextRequests = (data.requests as McpInputRequest[]).filter(request => !settled.current.has(request.id))
+          consecutiveFailures = 0
+          activeRequestCount = nextRequests.length
+          setRetrying(false)
+          setRequests(nextRequests)
           setError('')
+          if (data.has_mcp_bindings === false && (data.requests as McpInputRequest[]).length === 0) hasBindings = false
         }
       } catch (cause) {
-        if (current() && at === readEpoch && (!abort.signal.aborted || timedOut)) setError(timedOut ? '待处理输入同步超时，将自动重试' : (cause as Error).message)
+        if (current() && at === readEpoch && (!abort.signal.aborted || timedOut)) {
+          setRetrying(false)
+          consecutiveFailures += 1
+          if (!timedOut || activeRequestCount > 0 || consecutiveFailures >= 2) {
+            setError(timedOut ? '待处理输入同步超时，将自动重试' : (cause as Error).message)
+          }
+        }
       } finally {
         clearDeadline()
         abort.signal.removeEventListener('abort', clearDeadline)
-        if (current() && authorized && at === readEpoch) timer = setTimeout(() => void poll(), 1500)
+        if (current() && authorized && hasBindings && at === readEpoch) {
+          const delay = consecutiveFailures <= 1 ? 1500 : Math.min(12000, 1500 * Math.pow(2, consecutiveFailures - 1))
+          timer = setTimeout(() => void poll(), delay)
+        }
       }
     }
-    reload.current = () => void poll()
+    reload.current = () => {
+      if (current()) {
+        hasBindings = true
+        setRetrying(true)
+        void poll()
+      }
+    }
     if (botId) void poll()
     return () => {
       alive = false
@@ -92,8 +121,19 @@ export function McpInputInbox({ botId, runId = '' }: { botId: string; runId?: st
   }
 
   if (!requests.length && !error) return null
-  return <section className="mx-auto w-full max-w-4xl space-y-3 px-2 sm:px-4" aria-label="外部服务待处理输入">
-    {error && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{error}</p>}
+  return <section className="mx-auto mb-2 w-full max-w-4xl space-y-2 px-2 sm:px-4" aria-label="外部服务待处理输入">
+    {error && (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+        <span role="status">{error}</span>
+        <button
+          type="button"
+          onClick={() => reload.current()}
+          className="shrink-0 rounded border border-amber-300/80 dark:border-amber-700 bg-white/80 dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer"
+        >
+          {retrying ? '重试中…' : '重试'}
+        </button>
+      </div>
+    )}
     {requests.map(request => <McpInputCard key={request.id} request={request} onRespond={respond} />)}
   </section>
 }

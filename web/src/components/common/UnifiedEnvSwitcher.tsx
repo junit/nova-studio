@@ -97,6 +97,11 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
         return next
       })
       showToast({ type: 'success', message: `已切换「${activeService.shortName || activeService.name}」至「${envName}」` }, 3000)
+    } catch (err) {
+      showToast(
+        { type: 'error', message: err instanceof Error ? err.message : '切换环境网络异常' },
+        3500
+      )
     } finally {
       setIsSwitching(false)
     }
@@ -128,6 +133,12 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
         { type: ok ? 'success' : 'error', message: ok ? `${activeService.name} 连通正常 (${costMs ?? 0}ms)` : json.message || '连接检查失败' },
         3500
       )
+    } catch (err) {
+      setProbeMap((prev) => ({ ...prev, [activeService.id]: { ok: false } }))
+      showToast(
+        { type: 'error', message: err instanceof Error ? err.message : '连接检查网络异常' },
+        3500
+      )
     } finally {
       setIsProbing(false)
     }
@@ -147,27 +158,32 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
       bumpServiceConfigRevision()
       const d = data.diff || {}
       showToast({ type: 'success', message: `同步完成：新增 ${d.added ?? 0} / 更新 ${d.updated ?? 0}` }, 4000)
+    } catch (err) {
+      showToast(
+        { type: 'error', message: err instanceof Error ? err.message : '同步网络异常' },
+        3500
+      )
     } finally {
       setIsSyncing(false)
     }
   }
 
   return (
-    <div className="relative" ref={menuRef}>
+    <div className="relative min-w-0 max-w-full" ref={menuRef}>
       <div className="flex items-center rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-850 p-0.5 shadow-2xs">
         <button
           type="button"
           onClick={() => setIsOpen((v) => !v)}
           title={`当前环境：${currentName} (${currentHost})`}
-          className="flex items-center gap-1.5 rounded-lg px-2 sm:px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer"
+          className="flex min-w-0 items-center gap-1.5 rounded-lg px-2 sm:px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer"
         >
           <span className={`h-2 w-2 rounded-full shrink-0 ${probeState?.ok === false ? 'bg-rose-500' : 'bg-emerald-500'}`} />
           <span className={`px-1 sm:px-1.5 py-0.2 rounded text-[9px] sm:text-[10px] font-mono font-bold border ${getTagBadgeStyle(currentTag)}`}>
             {currentTag}
           </span>
-          <span className="font-semibold text-slate-800 dark:text-slate-200 max-w-[85px] sm:max-w-[110px] truncate">{currentName}</span>
-          <span className="hidden md:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 max-w-[140px] truncate">{currentHost}</span>
-          <ChevronDown className={`h-3.5 w-3.5 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+          <span className="font-semibold text-slate-800 dark:text-slate-200 max-w-[72px] xl:max-w-[96px] truncate">{currentName}</span>
+          <span className="hidden 2xl:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 max-w-[140px] truncate">{currentHost}</span>
+          <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
         </button>
 
         <div className="hidden sm:block h-4 w-px bg-slate-200/80 dark:bg-slate-700 mx-0.5" />
@@ -177,10 +193,10 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
           disabled={isProbing}
           onClick={() => void handleProbe()}
           title={`测试「${activeService.name}」连通性`}
-          className="hidden sm:flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+          className="hidden sm:flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
         >
           <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin text-blue-600' : ''}`} />
-          <span>{isProbing ? '探测中...' : probeState?.cost_ms !== undefined ? `${probeState.cost_ms}ms` : '测连通'}</span>
+          <span className="hidden 2xl:inline">{isProbing ? '探测中...' : probeState?.cost_ms !== undefined ? `${probeState.cost_ms}ms` : '测连通'}</span>
         </button>
 
         {canSync && (
@@ -188,10 +204,11 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
             type="button"
             disabled={isSyncing}
             onClick={() => void handleSync()}
-            className="hidden md:flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-purple-700 dark:text-purple-300 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
+            title="同步 OpenAPI 文档"
+            className="hidden md:flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-purple-700 dark:text-purple-300 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"
           >
             <Globe className={`h-3 w-3 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? '同步中' : '同步'}</span>
+            <span className="hidden 2xl:inline">{isSyncing ? '同步中' : '同步'}</span>
           </button>
         )}
       </div>

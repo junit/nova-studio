@@ -203,6 +203,63 @@ const streamingMarkdown = new Marked({
   },
 })
 
+const RAG_CITATION_RE = /\[([^\[\]\s\/\\]{1,80}\.(?:md|txt|pdf|docx|doc|json|csv|tsv|log|xlsx|xls))#(\d{1,4})\]/gi
+const SKIP_CITATION_TAGS = new Set(['CODE', 'PRE', 'A', 'SCRIPT', 'STYLE'])
+
+function highlightRagCitations(root: Element): void {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const candidates: Text[] = []
+  let current = walker.nextNode()
+  while (current) {
+    const parent = current.parentElement
+    if (
+      parent &&
+      current.nodeValue &&
+      current.nodeValue.includes('#') &&
+      current.nodeValue.includes('[')
+    ) {
+      let node: Element | null = parent
+      let skip = false
+      while (node && node !== root) {
+        if (SKIP_CITATION_TAGS.has(node.tagName)) {
+          skip = true
+          break
+        }
+        node = node.parentElement
+      }
+      if (!skip) candidates.push(current as Text)
+    }
+    current = walker.nextNode()
+  }
+
+  for (const textNode of candidates) {
+    const raw = textNode.nodeValue || ''
+    RAG_CITATION_RE.lastIndex = 0
+    if (!RAG_CITATION_RE.test(raw)) continue
+    RAG_CITATION_RE.lastIndex = 0
+    const frag = document.createDocumentFragment()
+    let lastIdx = 0
+    let match: RegExpExecArray | null
+    while ((match = RAG_CITATION_RE.exec(raw)) !== null) {
+      if (match.index > lastIdx) {
+        frag.appendChild(document.createTextNode(raw.slice(lastIdx, match.index)))
+      }
+      const badge = document.createElement('span')
+      badge.setAttribute('data-rag-citation', 'true')
+      badge.setAttribute('title', `知识库引用来源: ${match[1]} (切片 #${match[2]})`)
+      badge.className =
+        'inline-flex items-center px-1.5 py-0.2 mx-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/70 font-mono text-[10px] align-baseline'
+      badge.textContent = match[0]
+      frag.appendChild(badge)
+      lastIdx = RAG_CITATION_RE.lastIndex
+    }
+    if (lastIdx < raw.length) {
+      frag.appendChild(document.createTextNode(raw.slice(lastIdx)))
+    }
+    textNode.parentNode?.replaceChild(frag, textNode)
+  }
+}
+
 const SafeMarkdownHtml: React.FC<{ html: string; className?: string }> = ({ html, className = '' }) => {
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -214,6 +271,7 @@ const SafeMarkdownHtml: React.FC<{ html: string; className?: string }> = ({ html
     if (!root) return
 
     sanitizeMarkdownTree(root)
+    highlightRagCitations(root)
 
     const fragment = document.createDocumentFragment()
     while (root.firstChild) {

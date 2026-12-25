@@ -26,7 +26,7 @@ type JobPage = { jobs: ExtensionJob[]; next_cursor: string | null }
 type Usage = { personal: Record<string, number>; limits: Record<string, number>; shared?: Record<string, number>; deployment?: Record<string, number>; deployment_limits?: Record<string, number> }
 type OAuthStatus = { asset_version: number; authorized: boolean; expires_at: number | null; refresh_available?: boolean; remote_revocation: { state: string; retry_available: boolean; retry_after?: number } | null }
 type RuntimeCatalog = { python: string; container_enabled: boolean; profiles: { id: string; label: string; suffixes: string[]; timeout: number }[] }
-type Props = { botId: string; initialConnection?: string; initialPackage?: string; initialTab?: 'skill_package' | 'mcp'; initialDraft?: { markdown: string; files: Record<string, string> }; onClose: () => void }
+type Props = { botId: string; initialConnection?: string; initialPackage?: string; initialTab?: 'skill_package' | 'mcp'; initialDraft?: { markdown: string; files: Record<string, string> }; embedded?: boolean; onClose: () => void }
 const input = 'w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500'
 const budgetFields = [
   { key: 'max_concurrency', label: '此连接并发上限', value: 2, min: 1, max: 4, step: 1 },
@@ -44,9 +44,9 @@ const authFields = Object.keys(authDefaults)
 const resourceDefaults: Config = { roots_enabled: false, roots: [], sampling_enabled: false, sampling_max_tokens: 1024 }
 const resourceFields = Object.keys(resourceDefaults)
 const revocationLabels: Record<string, string> = { pending: '等待请求远端撤销', running: '正在请求服务商撤销', succeeded: '服务商已接受全部令牌撤销请求', partial: '部分令牌已撤销，其余可重试', failed: '服务商未接受撤销请求，可重试', unknown: '远端结果未知，可主动重试', unsupported: '服务商未声明撤销端点，请在其账户设置中撤销', unsupported_auth: '服务商撤销端点不支持当前认证方式', unsafe_endpoint: '服务商撤销端点未通过来源校验', no_tokens: '没有可撤销的已保存令牌', expired: '远端撤销重试已过期，请在服务商账户设置中核对', credentials_unavailable: '原凭据不可用于远端撤销，请在服务商账户设置中核对' }
-const initialConfig: Config = { transport: 'streamable-http', url: '', auth_type: 'none', description: '', mode: 'auto', ...budgetDefaults, ...resourceDefaults }
+const initialConfig: Config = { transport: 'streamable-http', url: '', auth_type: 'none', description: '', usage_instructions: '', mode: 'auto', ...budgetDefaults, ...resourceDefaults }
 function advancedConfig(config: Config) {
-  return Object.fromEntries(Object.entries(config).filter(([key]) => !['transport', 'url', 'auth_type', 'description', 'mode', ...authFields, ...resourceFields, ...budgetFields.map(field => field.key)].includes(key)))
+  return Object.fromEntries(Object.entries(config).filter(([key]) => !['transport', 'url', 'auth_type', 'description', 'usage_instructions', 'mode', ...authFields, ...resourceFields, ...budgetFields.map(field => field.key)].includes(key)))
 }
 const newSkill = '---\nname: my-skill\ndescription: 说明适用任务与使用时机\nlicense: MIT\n---\n\n在这里编写技能指令。\n'
 type Confirmation = { title: string; description: string; confirmLabel: string; destructive?: boolean; action: () => void }
@@ -106,7 +106,7 @@ function StorageUsage({ value }: { value: Usage }) {
   </section>
 }
 
-export function ExtensionManagerDialog({ botId, initialConnection, initialPackage, initialTab, initialDraft, onClose }: Props) {
+export function ExtensionManagerDialog({ botId, initialConnection, initialPackage, initialTab, initialDraft, embedded = false, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useRef<HTMLHeadingElement>(null)
   const more = useRef<HTMLDetailsElement>(null)
@@ -195,10 +195,33 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     controller.signal.addEventListener('abort', clearDeadline, { once: true })
     try {
       const response = await fetch('/api/extensions' + url, { ...options, signal: controller.signal })
-      const value = await response.json()
+      let value: any = null
+      let rawText = ''
+      if (typeof response.text === 'function') {
+        rawText = await response.text()
+        if (rawText) {
+          try {
+            value = JSON.parse(rawText)
+          } catch {
+            value = null
+          }
+        }
+      } else {
+        try {
+          value = await response.json()
+        } catch {
+          value = null
+        }
+      }
       if (controller.signal.aborted) throw new Error('请求已中断')
       if (!response.ok) {
-        throw new ExtensionRequestError(response.status, value?.detail)
+        throw new ExtensionRequestError(
+          response.status,
+          value?.detail ?? (rawText && rawText.length < 240 ? rawText : undefined),
+        )
+      }
+      if (value === null) {
+        throw new ExtensionRequestError(response.status, '服务返回了非 JSON 响应，请稍后重试')
       }
       if (!current() || started !== lifetime.current) throw new Error('登录身份或界面已改变，请重新打开我的扩展')
       return value as T
@@ -276,13 +299,13 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     alive.current = true
     lifetime.current++
     const previous = document.activeElement as HTMLElement | null
-    dialog.current?.showModal()
+    if (!embedded) dialog.current?.showModal()
     title.current?.focus()
     void perform('加载中', async () => { await reload(initialConnection || initialPackage) })
     return () => {
       alive.current = false; epoch.current++; lifetime.current++; performing.current = null
       requests.current.forEach(controller => controller.abort())
-      dialog.current?.close(); previous?.focus()
+      if (!embedded) { dialog.current?.close(); previous?.focus() }
     }
   }, [])
   useEffect(() => {
@@ -673,9 +696,9 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     else action()
   }
 
-  return createPortal(<><dialog ref={dialog} onCancel={event => { event.preventDefault(); close() }} aria-labelledby="extensions-title" className={dialogStyles.shell}>
+  const content = (
     <div className="flex h-full min-h-0 flex-col">
-    <header className={dialogStyles.header}><div><h2 ref={title} tabIndex={-1} id="extensions-title" className={dialogStyles.title}>我的扩展</h2><p className={dialogStyles.subtitle}>安装技能、连接外部工具，为当前智能体扩展能力</p></div><button type="button" className={dialogStyles.close} aria-label="关闭我的扩展" onClick={close}><X className="h-5 w-5" /></button></header>
+    <header className={embedded ? 'flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800 bg-white dark:bg-slate-900' : dialogStyles.header}><div><h2 ref={title} tabIndex={-1} id="extensions-title" className={dialogStyles.title}>{embedded ? '扩展中心' : '我的扩展'}</h2><p className={dialogStyles.subtitle}>管理当前关联的外部 MCP 连接、SKILL.md 技能包与高级运行参数</p></div>{!embedded && <button type="button" className={dialogStyles.close} aria-label="关闭我的扩展" onClick={close}><X className="h-5 w-5" /></button>}</header>
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center justify-between gap-x-4 border-b border-slate-200 px-5 sm:px-6 dark:border-slate-800">
         <div role="tablist" aria-label="扩展类型" className="flex gap-5">{tabs.map(([kind, label]) => <button type="button" role="tab" key={kind} id={`extension-tab-${kind}`} aria-selected={family === kind} aria-controls="extension-content" tabIndex={family === kind ? 0 : -1} disabled={!loaded} onClick={() => { if (family !== kind || advancedPage) selectAsset(null, kind) }} onKeyDown={event => {
@@ -772,6 +795,20 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
               </>}
             </div>}
             <label className="block space-y-1 text-sm">用途与使用约束<textarea className={input} rows={3} value={config.description || ''} disabled={!definitionEditable} onChange={event => setConfig({ ...config, description: event.target.value })} /></label>
+            <label className="block space-y-1 text-sm">
+              <span>给智能体的使用说明（可选）</span>
+              <textarea
+                className={input}
+                rows={3}
+                placeholder="例如：查订单前必须先调用 list_tenants 获取 tenant_id；返回金额单位为分。"
+                value={config.usage_instructions || ''}
+                disabled={!definitionEditable}
+                onChange={event => setConfig({ ...config, usage_instructions: event.target.value })}
+              />
+              <span className="block text-xs text-slate-500 dark:text-slate-400">
+                会在已挂载此 MCP 的对话中作为非信任参考说明注入，帮助模型更准确地选择与调用工具。
+              </span>
+            </label>
             {!shared && <details className="space-y-3"><summary className="cursor-pointer text-sm">外部服务资源权限</summary>
               <p className="text-xs text-slate-500 dark:text-slate-400">Roots / Sampling 为协议兼容功能。保存后，每次共享目录、调用模型和发送模型结果仍需单独确认。</p>
               <label className="flex items-center gap-2 text-sm"><input aria-label="允许工作区 URI 请求" type="checkbox" checked={!!config.roots_enabled} disabled={!editable} onChange={event => authField('roots_enabled', event.target.checked)} />允许请求工作区 URI</label>
@@ -943,12 +980,22 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
                     : (agentDraftDirty || runtimeDraftDirty || importDraftDirty || packageDraftDirty) ? <span className="text-slate-500 dark:text-slate-400">{agentDraftDirty ? '智能体工具范围有未保存更改，请在上方保存' : runtimeDraftDirty ? '候选运行环境有未保存更改，请在上方操作' : importDraftDirty ? '导入草稿尚未完成导入' : '包表单有未添加的信息'}</span> : null}
         </div>
         <div className="ml-auto flex items-center gap-2">
-          <Button type="button" variant="outline" onClick={close}>关闭</Button>
+          {!embedded && <Button type="button" variant="outline" onClick={close}>关闭</Button>}
           {tab === 'mcp' && !linked && (!mcpAssociationReady || mcpPage === 'connection') && policyDirty() && <Button type="button" variant="outline" disabled={!mcpPolicySaveReady} onClick={() => void perform('保存工具选择', () => saveToolSelection(false))}>保存工具选择</Button>}
           {saveAction && <Button type="button" disabled={!!busy || !loaded || agentDraftDirty || runtimeDraftDirty || importDraftDirty || !(tab === 'mcp' ? connectionDirty : dirty()) || policyDirty() || tab === 'source' && selected?.visibility === 'personal' && !secretAvailable} onClick={saveCurrent}>{saveAction.label}</Button>}
         </div>
       </div>
     </footer>
     </div>
-  </dialog>{confirmation && <ConfirmationDialog title={confirmation.title} description={confirmation.description} confirmLabel={confirmation.confirmLabel} destructive={confirmation.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => { const action = confirmation.action; setConfirmation(null); action() }} />}</>, document.body)
+  )
+  const confirmNode = confirmation && <ConfirmationDialog title={confirmation.title} description={confirmation.description} confirmLabel={confirmation.confirmLabel} destructive={confirmation.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => { const action = confirmation.action; setConfirmation(null); action() }} />
+  if (embedded) {
+    return (
+      <div className="flex h-full min-h-0 flex-1 flex-col bg-white dark:bg-slate-900">
+        {content}
+        {confirmNode}
+      </div>
+    )
+  }
+  return createPortal(<><dialog ref={dialog} onCancel={event => { event.preventDefault(); close() }} aria-labelledby="extensions-title" className={dialogStyles.shell}>{content}</dialog>{confirmNode}</>, document.body)
 }

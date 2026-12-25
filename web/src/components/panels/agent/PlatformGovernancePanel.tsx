@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowLeft,
@@ -20,6 +20,8 @@ import {
   XCircle,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Switch } from '@/components/ui/switch'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import {
   usePlatformGovernanceForm,
@@ -29,12 +31,45 @@ import { modelLimits } from '@/lib/agent-settings'
 import { DEFAULT_BASE_URL } from '@/lib/defaults'
 import { CapabilitySettings } from './CapabilitySettings'
 import { ModelCombobox } from './ModelCombobox'
-import { PlatformSecuritySettings } from './PlatformSecuritySettings'
+import { type WebSearchSettingsCardHandle } from './WebSearchSettingsCard'
+import {
+  PlatformSecuritySettings,
+  type PlatformSecuritySettingsHandle,
+} from './PlatformSecuritySettings'
+
+import { ModelManagementPanel } from '../settings/models/ModelManagementPanel'
+import { SettingsPageShell, SettingsStickyFooter } from '../settings/SettingsPageShell'
+import { SETTINGS_SECTION_META } from '../settings/settingsNavMeta'
 
 export type PlatformGovernanceSection = 'model' | 'network' | 'security'
 
 const MODEL_INPUT_CLASS =
   'h-9 w-full rounded-xl border border-slate-200 bg-white px-3 text-xs text-slate-900 transition-colors placeholder:text-slate-400 focus-visible:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500'
+
+const EMBEDDING_PRESET_MODELS = [
+  'text-embedding-3-small',
+  'text-embedding-3-large',
+  'BAAI/bge-m3',
+  'Pro/BAAI/bge-m3',
+  'Qwen/Qwen3-Embedding-8B',
+  'nomic-embed-text',
+]
+
+const RERANK_PRESET_MODELS = [
+  'BAAI/bge-reranker-v2-m3',
+  'Pro/BAAI/bge-reranker-v2-m3',
+  'Qwen/Qwen3-Reranker-8B',
+  'gte-rerank-v2',
+  'rerank-v3.5',
+]
+
+const VISION_PRESET_MODELS = [
+  'gpt-4o-mini',
+  'glm-4v-flash',
+  'qwen2.5-vl-7b-instruct',
+  'gemini-2.5-flash',
+  'Pro/Qwen/Qwen2.5-VL-7B-Instruct',
+]
 
 function providerMeta(provider: ProviderOption): {
   label: string
@@ -89,16 +124,41 @@ function mentionsLocalPortPolicy(text: string): boolean {
   return /允许列表|本地模型端口|LOCAL_MODEL_ALLOWED_PORTS/.test(text)
 }
 
-export function PlatformGovernancePanel({
+export function PlatformGovernancePanel(props: {
+  section: PlatformGovernanceSection
+  onNavigateSection?: (next: PlatformGovernanceSection) => void
+  onDirtyChange?: (dirty: boolean) => void
+}) {
+  if (props.section === 'model') {
+    return (
+      <ModelManagementPanel
+        onNavigateSection={props.onNavigateSection}
+        onDirtyChange={props.onDirtyChange}
+      />
+    )
+  }
+  return <PlatformNetworkSecurityPanel {...props} />
+}
+
+function PlatformNetworkSecurityPanel({
   section,
   onNavigateSection,
+  onDirtyChange,
 }: {
   section: PlatformGovernanceSection
   onNavigateSection?: (next: PlatformGovernanceSection) => void
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const [confirmReload, setConfirmReload] = useState(false)
   const [showApiKey, setShowApiKey] = useState(false)
   const [providerQuery, setProviderQuery] = useState('')
+  const securityRef = useRef<PlatformSecuritySettingsHandle>(null)
+  const webSearchRef = useRef<WebSearchSettingsCardHandle>(null)
+  const [securityDirty, setSecurityDirty] = useState(false)
+  const [webSearchDirty, setWebSearchDirty] = useState(false)
+  const [savingSecurity, setSavingSecurity] = useState(false)
+  const [savingWebSearch, setSavingWebSearch] = useState(false)
+  const [securityNotice, setSecurityNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const {
     requests,
     savedModel,
@@ -109,6 +169,12 @@ export function PlatformGovernancePanel({
     providerOptions,
     apiKey,
     setApiKey,
+    embeddingApiKey,
+    setEmbeddingApiKey,
+    rerankApiKey,
+    setRerankApiKey,
+    visionApiKey,
+    setVisionApiKey,
     catalog,
     draft,
     setDraft,
@@ -126,12 +192,20 @@ export function PlatformGovernancePanel({
     testing,
     testResult,
     setTestResult,
+    testingRagKind,
+    ragTestResult,
+    clearRagTestResult,
+    testRagConnection,
+    ragModels,
+    fetchingRagModels,
+    ragModelNotice,
+    fetchRagModels,
+    clearRagModels,
     isViewingActiveProvider,
     viewedProviderDirty,
     dirtyProviderIds,
     policyDirty,
     deploymentDirty,
-    dirty,
     changed,
     changeModel,
     selectProvider,
@@ -208,6 +282,18 @@ export function PlatformGovernancePanel({
     return [...new Set(source.filter((item) => typeof item === 'string' && item.trim()))].slice(0, 12)
   }, [availableModels, selectedProvider])
 
+  useEffect(() => {
+    onDirtyChange?.(
+      Boolean(viewedProviderDirty || dirtyProviderIds.size > 0 || policyDirty || deploymentDirty || securityDirty || webSearchDirty),
+    )
+  }, [viewedProviderDirty, dirtyProviderIds.size, policyDirty, deploymentDirty, securityDirty, webSearchDirty, onDirtyChange])
+
+  useEffect(() => {
+    if (section !== 'security') {
+      setSecurityNotice(null)
+    }
+  }, [section])
+
   if (loading) {
     return (
       <div className="w-full p-6 flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400" role="status">
@@ -223,7 +309,7 @@ export function PlatformGovernancePanel({
         <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">仅管理员可管理全局平台策略</h3>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          模型配置、网络代理例外、以及全平台风控策略仅对管理员开放。如需调整联系系统管理员处理。
+          模型配置、网络访问与安全策略仅对管理员开放。如需调整联系系统管理员处理。
         </p>
       </div>
     )
@@ -256,13 +342,140 @@ export function PlatformGovernancePanel({
     (typeof modelLimits)[number]
   >
   const canLiveTest = Boolean(model.base_url.trim() && model.model_name.trim())
-  const modelBarDirty = section === 'model' ? viewedProviderDirty || policyDirty || deploymentDirty : dirty
+  const isBusySaving = saving || savingSecurity || savingWebSearch
+  const modelBarDirty = viewedProviderDirty || policyDirty || deploymentDirty
+  const hasSecurityPending = section === 'security' && securityDirty
+  const hasWebSearchPending = section === 'network' && webSearchDirty
+  const canSave = modelBarDirty || hasSecurityPending || hasWebSearchPending
   const saveButtonLabel =
-    saving && !activating
+    isBusySaving && !activating
       ? '保存中…'
       : section === 'model' && !isViewingActiveProvider && viewedProviderDirty
       ? `保存「${selectedProvider?.name || model.provider}」配置`
       : '保存更改'
+
+  async function handleUnifiedSave() {
+    if (isBusySaving) return
+    setSecurityNotice(null)
+    const shouldSaveGov = modelBarDirty
+    const shouldSaveSec = section === 'security' && securityDirty
+    const shouldSaveWebSearch = section === 'network' && webSearchDirty
+    if (shouldSaveGov) {
+      await save(
+        !isViewingActiveProvider
+          ? { activate: false }
+          : { activate: true },
+      )
+    }
+    if (shouldSaveWebSearch && webSearchRef.current) {
+      setSavingWebSearch(true)
+      try {
+        await webSearchRef.current.save()
+      } finally {
+        setSavingWebSearch(false)
+      }
+    }
+    if (shouldSaveSec && securityRef.current) {
+      setSavingSecurity(true)
+      try {
+        const ok = await securityRef.current.save()
+        if (!shouldSaveGov) {
+          setSecurityNotice(
+            ok
+              ? { ok: true, text: '安全策略已保存。' }
+              : { ok: false, text: '部分安全策略保存失败，请查看卡片内提示。' },
+          )
+        } else if (!ok) {
+          setSecurityNotice({ ok: false, text: '能力权限已处理，部分安全规则保存失败，请查看卡片内提示。' })
+        }
+      } finally {
+        setSavingSecurity(false)
+      }
+    }
+  }
+
+  function handleUnifiedReload() {
+    setSecurityNotice(null)
+    performReload()
+    if (section === 'security') {
+      securityRef.current?.reload()
+    }
+  }
+
+  const pageHeader =
+    section === 'network'
+      ? {
+          title: SETTINGS_SECTION_META.network.label,
+          description: SETTINGS_SECTION_META.network.description,
+        }
+      : {
+          title: SETTINGS_SECTION_META.security.label,
+          description: SETTINGS_SECTION_META.security.description,
+        }
+
+  const footerNode = (
+    <SettingsStickyFooter
+      status={
+        isBusySaving ? (
+          <span className="inline-flex items-center gap-2 text-slate-500 dark:text-slate-400">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            {activating ? '正在切换全局默认模型……' : '正在保存配置……'}
+          </span>
+        ) : error ? (
+          <span role="alert" className="text-rose-600 dark:text-rose-400">
+            {error}
+            {conflict ? '（配置已被其他管理员更新，请重新载入）' : ''}
+          </span>
+        ) : securityNotice ? (
+          <span
+            role={securityNotice.ok ? 'status' : 'alert'}
+            className={securityNotice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}
+          >
+            {securityNotice.text}
+          </span>
+        ) : notice ? (
+          <span role="status" className="text-emerald-700 dark:text-emerald-400">
+            {notice}
+          </span>
+        ) : section === 'model' && !isViewingActiveProvider && viewedProviderDirty ? (
+          <span className="text-amber-700 dark:text-amber-400">
+            正在编辑「{selectedProvider?.name || model.provider}」或全局参数未保存；仅保存档案不会切换全局默认模型
+          </span>
+        ) : canSave ? (
+          <span className="text-amber-700 dark:text-amber-400">有未保存的全局配置更改</span>
+        ) : (
+          <span className="text-slate-400 dark:text-slate-500">当前设置已与服务端同步</span>
+        )
+      }
+      actions={
+        <>
+          {(canSave || dirtyProviderIds.size > 0 || conflict || error) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isBusySaving}
+              onClick={() => (canSave || dirtyProviderIds.size > 0 ? setConfirmReload(true) : handleUnifiedReload())}
+              className="h-8 text-xs cursor-pointer"
+            >
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              重新载入
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            disabled={isBusySaving || testing || !canSave || conflict}
+            onClick={() => void handleUnifiedSave()}
+            className="h-8 text-xs cursor-pointer"
+          >
+            {isBusySaving && !activating && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+            {saveButtonLabel}
+          </Button>
+        </>
+      }
+    />
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -377,7 +590,7 @@ export function PlatformGovernancePanel({
 
           {/* 右侧：全局默认横幅 + 厂商独立档案卡片 + 全局运行参数 */}
           <div className="flex-1 min-w-0 overflow-y-auto bg-slate-50/50 p-4 dark:bg-slate-950 sm:p-6">
-            <div className="mx-auto max-w-4xl space-y-4">
+            <div className="mx-auto max-w-5xl space-y-4">
               {/* 全局当前默认状态栏 */}
               {savedModel && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-2 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/20">
@@ -518,7 +731,7 @@ export function PlatformGovernancePanel({
                         onClick={() => onNavigateSection('network')}
                         className="shrink-0 cursor-pointer font-medium underline underline-offset-2 hover:opacity-80"
                       >
-                        前往网络代理配置端口 →
+                        前往网络访问配置端口 →
                       </button>
                     )}
                   </div>
@@ -599,7 +812,7 @@ export function PlatformGovernancePanel({
                   {isLocalUrl && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-[11px] text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/25 dark:text-blue-300">
                       <span>
-                        检测到本地环回地址：开发模式默认放行非特权端口（如 3245 / 8317 / 1234 / 11434），生产模式可在「网络代理」按需追加。
+                        检测到本地环回地址：开发模式默认放行非特权端口（如 3245 / 8317 / 1234 / 11434），生产模式可在「网络访问」按需追加。
                       </span>
                       {onNavigateSection && (
                         <button
@@ -650,7 +863,7 @@ export function PlatformGovernancePanel({
                             onClick={() => onNavigateSection('network')}
                             className="shrink-0 cursor-pointer font-medium text-blue-600 underline underline-offset-2 hover:opacity-80 dark:text-blue-400"
                           >
-                            前往网络代理配置端口 →
+                            前往网络访问配置端口 →
                           </button>
                         )}
                       </div>
@@ -690,6 +903,55 @@ export function PlatformGovernancePanel({
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 dark:border-slate-800 md:grid-cols-2">
+                    <div>
+                      <label htmlFor="model-api-protocol" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        接口协议 (API Protocol)
+                      </label>
+                      <select
+                        id="model-api-protocol"
+                        value={model.api_protocol || 'auto'}
+                        onChange={(event) => {
+                          changed()
+                          setModel({ ...model, api_protocol: event.target.value as any })
+                        }}
+                        className={MODEL_INPUT_CLASS}
+                      >
+                        <option value="auto">自动识别（推荐）</option>
+                        <option value="openai-completions">OpenAI Completions</option>
+                        <option value="openai-responses">OpenAI Responses</option>
+                        <option value="anthropic-messages">Anthropic Messages</option>
+                        <option value="google-generative-ai">Google Gemini</option>
+                      </select>
+                      <p className="mt-1 text-[10px] leading-4 text-slate-400">
+                        直连官方 Claude / Gemini / Responses 自动启用原生缓存与思考签名回放。
+                      </p>
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        思考强度 (Reasoning Effort)
+                      </label>
+                      <SegmentedControl
+                        ariaLabel="思考强度"
+                        size="sm"
+                        fullWidth
+                        value={(model.reasoning_effort || 'default') as 'default' | 'off' | 'low' | 'medium' | 'high'}
+                        disabled={saving || testing}
+                        onChange={(val) => {
+                          changed()
+                          setModel({ ...model, reasoning_effort: val })
+                        }}
+                        options={[
+                          { value: 'default', label: '默认' },
+                          { value: 'off', label: '关闭' },
+                          { value: 'low', label: '轻度' },
+                          { value: 'medium', label: '中度' },
+                          { value: 'high', label: '深度' },
+                        ]}
+                      />
+                      <p className="mt-1 text-[10px] leading-4 text-slate-400">
+                        自动按厂商/模型族翻译参数；不支持的网关会自动无感降级。
+                      </p>
+                    </div>
                     <div>
                       <label htmlFor="model-summary-name" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
                         摘要压缩模型（可选）
@@ -832,23 +1094,599 @@ export function PlatformGovernancePanel({
                     })}
                   </div>
                 </div>
+
+                {/* Card 4: 知识库检索模型（Embedding / Rerank） */}
+                <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">知识库检索模型（混合 RAG）</h4>
+                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        启用后自动升级为 BM25 + 向量语义 RRF 混合召回；可直接复用全局默认或任意已配置厂商（免重复填地址与密钥），并支持远程拉取模型。异常时自动降级为 BM25。
+                      </p>
+                    </div>
+                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      全局生效 · 可选增强
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    {([
+                      {
+                        kind: 'embedding' as const,
+                        title: '向量模型 (Embedding)',
+                        switchLabel: '启用向量模型',
+                        placeholder: '如 text-embedding-3-small / BAAI/bge-m3',
+                        presets: EMBEDDING_PRESET_MODELS,
+                      },
+                      {
+                        kind: 'rerank' as const,
+                        title: '重排模型 (Rerank)',
+                        switchLabel: '启用重排模型',
+                        placeholder: '如 BAAI/bge-reranker-v2-m3',
+                        presets: RERANK_PRESET_MODELS,
+                      },
+                    ]).map(({ kind, title, switchLabel, placeholder, presets }) => {
+                      const isEmbedding = kind === 'embedding'
+                      const sub = isEmbedding ? model.embedding : model.rerank
+                      const rawKey = isEmbedding ? embeddingApiKey : rerankApiKey
+                      const setRawKey = isEmbedding ? setEmbeddingApiKey : setRerankApiKey
+                      const rawProvider = (sub?.provider || '').trim()
+                      const rawBaseUrl = (sub?.base_url || '').trim()
+                      const sourceValue = rawProvider || (rawBaseUrl ? 'custom' : '')
+                      const isCustom = sourceValue.toLowerCase() === 'custom'
+                      const reusableProviders = providerOptions.filter(
+                        (p) => configuredProviderIds.has(p.id) && p.id !== savedModel?.provider,
+                      )
+                      const selectedReuseOption = sourceValue && !isCustom
+                        ? providerOptions.find((p) => p.id === sourceValue)
+                        : activeDefaultProvider
+                      const selectedReuseSaved = sourceValue && !isCustom
+                        ? savedModel?.provider_profiles?.[sourceValue]
+                        : savedModel
+                      const reuseHost = (() => {
+                        const url = selectedReuseSaved?.base_url || selectedReuseOption?.default_base_url || ''
+                        if (!url) return ''
+                        try {
+                          return new URL(url).host
+                        } catch {
+                          return url
+                        }
+                      })()
+                      const mergedOptions = [...new Set([...ragModels[kind], ...presets])]
+                      const updateSub = (patch: Partial<{ enabled: boolean; provider: string; model_name: string; base_url: string; top_n: number }>) => {
+                        changed()
+                        clearRagTestResult(kind)
+                        if (isEmbedding) {
+                          setModel({
+                            ...model,
+                            embedding: {
+                              enabled: Boolean(model.embedding?.enabled),
+                              provider: model.embedding?.provider || '',
+                              model_name: model.embedding?.model_name || '',
+                              base_url: model.embedding?.base_url || '',
+                              api_key_masked: model.embedding?.api_key_masked,
+                              has_api_key: model.embedding?.has_api_key,
+                              ...patch,
+                            },
+                          })
+                        } else {
+                          setModel({
+                            ...model,
+                            rerank: {
+                              enabled: Boolean(model.rerank?.enabled),
+                              provider: model.rerank?.provider || '',
+                              model_name: model.rerank?.model_name || '',
+                              base_url: model.rerank?.base_url || '',
+                              top_n: model.rerank?.top_n ?? 4,
+                              api_key_masked: model.rerank?.api_key_masked,
+                              has_api_key: model.rerank?.has_api_key,
+                              ...patch,
+                            },
+                          })
+                        }
+                      }
+
+                      return (
+                        <div
+                          key={kind}
+                          className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/40 p-3.5 dark:border-slate-800 dark:bg-slate-950/40"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">{title}</span>
+                            <div className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                              <span>启用</span>
+                              <Switch
+                                id={`${kind}-enabled`}
+                                size="sm"
+                                aria-label={switchLabel}
+                                checked={Boolean(sub?.enabled)}
+                                disabled={saving || testing}
+                                onCheckedChange={(checked) => updateSub({ enabled: checked })}
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label htmlFor={`${kind}-provider`} className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                              接入来源
+                            </label>
+                            <select
+                              id={`${kind}-provider`}
+                              value={sourceValue}
+                              onChange={(event) => {
+                                const nextSource = event.target.value
+                                clearRagModels(kind)
+                                if (nextSource !== 'custom') {
+                                  setRawKey('')
+                                  updateSub({ provider: nextSource, base_url: '' })
+                                } else {
+                                  updateSub({ provider: 'custom' })
+                                }
+                              }}
+                              className={MODEL_INPUT_CLASS}
+                            >
+                              <option value="">
+                                复用当前全局默认（{activeDefaultProvider?.name || savedModel?.provider || '未设置'}）
+                              </option>
+                              {reusableProviders.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  复用已配置厂商 · {opt.name}
+                                </option>
+                              ))}
+                              <option value="custom">自定义接口地址与密钥</option>
+                            </select>
+                          </div>
+
+                          {!isCustom ? (
+                            <div className="flex items-center gap-1.5 rounded-lg border border-slate-200/70 bg-white/80 px-2.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300">
+                              <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                              <span className="truncate">
+                                复用「{selectedReuseOption?.name || sourceValue || '默认厂商'}」
+                                {reuseHost ? ` (${reuseHost})` : ''} 的接口地址与已保存密钥
+                              </span>
+                            </div>
+                          ) : (
+                            <>
+                              <div>
+                                <label htmlFor={`${kind}-base-url`} className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  Base URL
+                                </label>
+                                <input
+                                  id={`${kind}-base-url`}
+                                  type="text"
+                                  value={rawBaseUrl}
+                                  maxLength={2048}
+                                  placeholder="如 https://api.siliconflow.cn/v1"
+                                  aria-invalid={errorField === `${kind}-base-url`}
+                                  onChange={(event) => {
+                                    clearRagModels(kind)
+                                    updateSub({ provider: 'custom', base_url: event.target.value })
+                                  }}
+                                  className={`${MODEL_INPUT_CLASS} font-mono`}
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor={`${kind}-api-key`} className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  API Key
+                                  {sub?.has_api_key && (
+                                    <span className="ml-1.5 font-normal text-emerald-600 dark:text-emerald-400">
+                                      已保存 {sub.api_key_masked || '密钥'}
+                                    </span>
+                                  )}
+                                </label>
+                                <input
+                                  id={`${kind}-api-key`}
+                                  type="password"
+                                  autoComplete="new-password"
+                                  value={rawKey}
+                                  maxLength={4096}
+                                  placeholder={sub?.has_api_key ? '留空保持已保存密钥' : '输入 API Key（本地模型可留空）'}
+                                  aria-invalid={errorField === `${kind}-api-key`}
+                                  onChange={(event) => {
+                                    changed()
+                                    clearRagTestResult(kind)
+                                    setRawKey(event.target.value)
+                                  }}
+                                  className={`${MODEL_INPUT_CLASS} font-mono`}
+                                />
+                              </div>
+                            </>
+                          )}
+
+                          <div className={isEmbedding ? '' : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_84px]'}>
+                            <div>
+                              <div className="mb-1 flex items-center justify-between gap-2">
+                                <label htmlFor={`${kind}-model-name`} className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  模型标识
+                                </label>
+                                <span id={`${kind}-model-hint`} className="text-[10px] text-slate-400">
+                                  可远程拉取或手动输入
+                                </span>
+                              </div>
+                              <ModelCombobox
+                                inputId={`${kind}-model-name`}
+                                listboxId={`${kind}-models`}
+                                describedBy={`${kind}-model-hint`}
+                                value={sub?.model_name || ''}
+                                models={mergedOptions}
+                                disabled={saving || testing}
+                                invalid={errorField === `${kind}-model-name`}
+                                inputClassName={MODEL_INPUT_CLASS}
+                                fetching={fetchingRagModels[kind]}
+                                fetchLabel="拉取模型"
+                                placeholder={placeholder}
+                                onFetch={() => void fetchRagModels(kind)}
+                                onChange={(name) => updateSub({ model_name: name })}
+                              />
+                            </div>
+                            {!isEmbedding && (
+                              <div>
+                                <label htmlFor="rerank-top-n" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  Top N
+                                </label>
+                                <input
+                                  id="rerank-top-n"
+                                  type="number"
+                                  min={1}
+                                  max={20}
+                                  value={Number.isFinite(model.rerank?.top_n) ? model.rerank?.top_n : 4}
+                                  aria-invalid={errorField === 'rerank-top-n'}
+                                  onChange={(event) => updateSub({ top_n: event.target.valueAsNumber })}
+                                  className={`${MODEL_INPUT_CLASS} font-mono`}
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          {ragModelNotice[kind] && (
+                            <div
+                              role="status"
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-900/70 dark:text-slate-300"
+                            >
+                              <span className="break-all">{ragModelNotice[kind]}</span>
+                              {mentionsLocalPortPolicy(ragModelNotice[kind]) && onNavigateSection && (
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigateSection('network')}
+                                  className="shrink-0 cursor-pointer font-medium text-blue-600 underline underline-offset-2 hover:opacity-80 dark:text-blue-400"
+                                >
+                                  前往网络访问配置端口 →
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={saving || testingRagKind !== null || !(sub?.model_name || '').trim()}
+                              onClick={() => void testRagConnection(kind)}
+                              className="h-7 gap-1.5 rounded-lg px-2.5 text-[11px] cursor-pointer"
+                            >
+                              {testingRagKind === kind ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Activity className="h-3 w-3" />
+                              )}
+                              <span>{testingRagKind === kind ? '测试中...' : '测试连通'}</span>
+                            </Button>
+                            {ragTestResult[kind] && (
+                              <span
+                                className={`flex items-center gap-1 text-[11px] ${
+                                  ragTestResult[kind]!.ok
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : 'text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {ragTestResult[kind]!.ok ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                ) : (
+                                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                                )}
+                                <span className="break-all">{ragTestResult[kind]!.message}</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* Card 5: 视觉旁路模型（VLM 读图桥接） */}
+                {(() => {
+                  const sub = model.vision
+                  const rawProvider = (sub?.provider || '').trim()
+                  const rawBaseUrl = (sub?.base_url || '').trim()
+                  const sourceValue = rawProvider || (rawBaseUrl ? 'custom' : '')
+                  const isCustom = sourceValue.toLowerCase() === 'custom'
+                  const reusableProviders = providerOptions.filter(
+                    (p) => configuredProviderIds.has(p.id) && p.id !== savedModel?.provider,
+                  )
+                  const selectedReuseOption = sourceValue && !isCustom
+                    ? providerOptions.find((p) => p.id === sourceValue)
+                    : activeDefaultProvider
+                  const selectedReuseSaved = sourceValue && !isCustom
+                    ? savedModel?.provider_profiles?.[sourceValue]
+                    : savedModel
+                  const reuseHost = (() => {
+                    const url = selectedReuseSaved?.base_url || selectedReuseOption?.default_base_url || ''
+                    if (!url) return ''
+                    try {
+                      return new URL(url).host
+                    } catch {
+                      return url
+                    }
+                  })()
+                  const mergedOptions = [...new Set([...ragModels.vision, ...VISION_PRESET_MODELS])]
+                  const updateVision = (
+                    patch: Partial<{
+                      enabled: boolean
+                      provider: string
+                      model_name: string
+                      base_url: string
+                      api_protocol: 'auto' | 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
+                    }>,
+                  ) => {
+                    changed()
+                    clearRagTestResult('vision')
+                    setModel({
+                      ...model,
+                      vision: {
+                        enabled: Boolean(model.vision?.enabled),
+                        provider: model.vision?.provider || '',
+                        model_name: model.vision?.model_name || '',
+                        base_url: model.vision?.base_url || '',
+                        api_protocol: model.vision?.api_protocol || 'auto',
+                        api_key_masked: model.vision?.api_key_masked,
+                        has_api_key: model.vision?.has_api_key,
+                        ...patch,
+                      },
+                    })
+                  }
+
+                  return (
+                    <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                        <div>
+                          <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">视觉旁路模型（VLM 读图桥接）</h4>
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            当主模型不支持原生图片输入（如纯文本推理模型）时，自动调用 VLM 提取报错堆栈、曲线趋势与界面信息；同时赋能智能体 `inspect_image` 工具自检截图与图表。
+                          </p>
+                        </div>
+                        <div className="inline-flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span>启用</span>
+                          <Switch
+                            id="vision-enabled"
+                            size="sm"
+                            aria-label="启用视觉旁路模型"
+                            checked={Boolean(sub?.enabled)}
+                            disabled={saving || testing}
+                            onCheckedChange={(checked) => updateVision({ enabled: checked })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                        <div className="space-y-3">
+                          <div>
+                            <label htmlFor="vision-provider" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                              接入来源
+                            </label>
+                            <select
+                              id="vision-provider"
+                              value={sourceValue}
+                              onChange={(event) => {
+                                const nextSource = event.target.value
+                                clearRagModels('vision')
+                                if (nextSource !== 'custom') {
+                                  setVisionApiKey('')
+                                  updateVision({ provider: nextSource, base_url: '' })
+                                } else {
+                                  updateVision({ provider: 'custom' })
+                                }
+                              }}
+                              className={MODEL_INPUT_CLASS}
+                            >
+                              <option value="">
+                                复用当前全局默认（{activeDefaultProvider?.name || savedModel?.provider || '未设置'}）
+                              </option>
+                              {reusableProviders.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  复用已配置厂商 · {opt.name}
+                                </option>
+                              ))}
+                              <option value="custom">自定义接口地址与密钥</option>
+                            </select>
+                          </div>
+
+                          {!isCustom ? (
+                            <div className="flex items-center gap-1.5 rounded-lg border border-slate-200/70 bg-slate-50/60 px-2.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-300">
+                              <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                              <span className="truncate">
+                                复用「{selectedReuseOption?.name || sourceValue || '默认厂商'}」
+                                {reuseHost ? ` (${reuseHost})` : ''} 的接口地址与已保存密钥
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              <div>
+                                <label htmlFor="vision-base-url" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  Base URL
+                                </label>
+                                <input
+                                  id="vision-base-url"
+                                  type="text"
+                                  value={rawBaseUrl}
+                                  maxLength={2048}
+                                  placeholder="如 https://open.bigmodel.cn/api/paas/v4"
+                                  aria-invalid={errorField === 'vision-base-url'}
+                                  onChange={(event) => {
+                                    clearRagModels('vision')
+                                    updateVision({ provider: 'custom', base_url: event.target.value })
+                                  }}
+                                  className={`${MODEL_INPUT_CLASS} font-mono`}
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="vision-api-key" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  API Key
+                                  {sub?.has_api_key && (
+                                    <span className="ml-1.5 font-normal text-emerald-600 dark:text-emerald-400">
+                                      已保存 {sub.api_key_masked || '密钥'}
+                                    </span>
+                                  )}
+                                </label>
+                                <input
+                                  id="vision-api-key"
+                                  type="password"
+                                  autoComplete="new-password"
+                                  value={visionApiKey}
+                                  maxLength={4096}
+                                  placeholder={sub?.has_api_key ? '留空保持已保存密钥' : '输入 API Key（本地模型可留空）'}
+                                  aria-invalid={errorField === 'vision-api-key'}
+                                  onChange={(event) => {
+                                    changed()
+                                    clearRagTestResult('vision')
+                                    setVisionApiKey(event.target.value)
+                                  }}
+                                  className={`${MODEL_INPUT_CLASS} font-mono`}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-3">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
+                            <div>
+                              <div className="mb-1 flex items-center justify-between gap-2">
+                                <label htmlFor="vision-model-name" className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                  视觉模型标识
+                                </label>
+                                <span id="vision-model-hint" className="text-[10px] text-slate-400">
+                                  可远程拉取
+                                </span>
+                              </div>
+                              <ModelCombobox
+                                inputId="vision-model-name"
+                                listboxId="vision-models"
+                                describedBy="vision-model-hint"
+                                value={sub?.model_name || ''}
+                                models={mergedOptions}
+                                disabled={saving || testing}
+                                invalid={errorField === 'vision-model-name'}
+                                inputClassName={MODEL_INPUT_CLASS}
+                                fetching={fetchingRagModels.vision}
+                                fetchLabel="拉取模型"
+                                placeholder="如 glm-4v-flash / gpt-4o-mini"
+                                onFetch={() => void fetchRagModels('vision')}
+                                onChange={(name) => updateVision({ model_name: name })}
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor="vision-protocol" className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                协议
+                              </label>
+                              <select
+                                id="vision-protocol"
+                                value={sub?.api_protocol || 'auto'}
+                                onChange={(event) =>
+                                  updateVision({
+                                    api_protocol: event.target.value as 'auto' | 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai',
+                                  })
+                                }
+                                className={MODEL_INPUT_CLASS}
+                              >
+                                <option value="auto">自动识别</option>
+                                <option value="openai-completions">OpenAI 兼容</option>
+                                <option value="anthropic-messages">Anthropic</option>
+                                <option value="google-generative-ai">Gemini</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {ragModelNotice.vision && (
+                            <div
+                              role="status"
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-800/70 dark:text-slate-300"
+                            >
+                              <span className="break-all">{ragModelNotice.vision}</span>
+                              {mentionsLocalPortPolicy(ragModelNotice.vision) && onNavigateSection && (
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigateSection('network')}
+                                  className="shrink-0 cursor-pointer font-medium text-blue-600 underline underline-offset-2 hover:opacity-80 dark:text-blue-400"
+                                >
+                                  前往网络访问配置端口 →
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={saving || testingRagKind !== null || !(sub?.model_name || '').trim()}
+                              onClick={() => void testRagConnection('vision')}
+                              className="h-7 gap-1.5 rounded-lg px-2.5 text-[11px] cursor-pointer"
+                            >
+                              {testingRagKind === 'vision' ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Activity className="h-3 w-3" />
+                              )}
+                              <span>{testingRagKind === 'vision' ? '测试中...' : '测试视觉连通'}</span>
+                            </Button>
+                            {ragTestResult.vision && (
+                              <span
+                                className={`flex items-center gap-1 text-[11px] ${
+                                  ragTestResult.vision.ok
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : 'text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {ragTestResult.vision.ok ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                ) : (
+                                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                                )}
+                                <span className="break-all">{ragTestResult.vision.message}</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })()}
               </fieldset>
             </div>
           </div>
         </section>
       ) : (
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="w-full space-y-6 rounded-xl border border-slate-200/90 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <SettingsPageShell
+          title={pageHeader.title}
+          description={pageHeader.description}
+          footer={footerNode}
+        >
+          <div className="space-y-4">
             {section === 'network' && (
               <CapabilitySettings
                 catalog={catalog}
                 draft={draft}
                 page="web"
                 onPageChange={() => onNavigateSection?.('network')}
-                disabled={saving}
+                disabled={isBusySaving}
                 errorField={errorField}
                 defaultOpenDeployment
                 hideCapabilityWebLink
+                webSearchRef={webSearchRef}
+                onWebSearchDirtyChange={setWebSearchDirty}
                 onChange={(next) => {
                   changed()
                   setDraft(next)
@@ -863,7 +1701,7 @@ export function PlatformGovernancePanel({
                   draft={draft}
                   page="capabilities"
                   onPageChange={() => onNavigateSection?.('network')}
-                  disabled={saving}
+                  disabled={isBusySaving}
                   errorField={errorField}
                   hideCapabilityWebLink
                   onChange={(next) => {
@@ -871,74 +1709,19 @@ export function PlatformGovernancePanel({
                     setDraft(next)
                   }}
                 />
-                <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
-                  <PlatformSecuritySettings />
-                </div>
+                <PlatformSecuritySettings
+                  ref={securityRef}
+                  disabled={isBusySaving}
+                  managedByParent
+                  onDirtyChange={setSecurityDirty}
+                />
               </>
             )}
           </div>
-        </div>
+        </SettingsPageShell>
       )}
 
-      {/* 底部统一状态与保存条 */}
-      <div className="shrink-0 border-t border-slate-200 bg-white px-4 sm:px-6 py-3.5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex w-full flex-wrap items-center justify-between gap-3">
-          <div aria-live="polite" className="min-w-0 flex-1 text-sm">
-            {saving ? (
-              <span className="inline-flex items-center gap-2 text-slate-500 dark:text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {activating ? '正在切换全局默认模型……' : '正在保存配置……'}
-              </span>
-            ) : error ? (
-              <span role="alert" className="text-rose-600 dark:text-rose-400">
-                {error}
-                {conflict ? '（配置已被其他管理员更新，请重新载入）' : ''}
-              </span>
-            ) : notice ? (
-              <span role="status" className="text-emerald-700 dark:text-emerald-400">
-                {notice}
-              </span>
-            ) : section === 'model' && !isViewingActiveProvider && viewedProviderDirty ? (
-              <span className="text-amber-700 dark:text-amber-400">
-                正在编辑「{selectedProvider?.name || model.provider}」未保存更改；仅保存档案不会切换全局默认模型
-              </span>
-            ) : modelBarDirty ? (
-              <span className="text-slate-500 dark:text-slate-400">有未保存的全局配置更改</span>
-            ) : (
-              <span className="text-xs text-slate-400 dark:text-slate-500">当前设置已与服务端同步</span>
-            )}
-          </div>
-          <div className="ml-auto flex items-center gap-2">
-            {(modelBarDirty || dirtyProviderIds.size > 0 || conflict || error) && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={saving}
-                onClick={() => (modelBarDirty || dirtyProviderIds.size > 0 ? setConfirmReload(true) : performReload())}
-              >
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-                重新载入
-              </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving || testing || !modelBarDirty || conflict}
-              onClick={() =>
-                void save(
-                  section === 'model' && !isViewingActiveProvider
-                    ? { activate: false }
-                    : { activate: true },
-                )
-              }
-            >
-              {saving && !activating && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-              {saveButtonLabel}
-            </Button>
-          </div>
-        </div>
-      </div>
+      {section === 'model' && footerNode}
 
       {confirmReload && (
         <ConfirmationDialog
@@ -949,7 +1732,7 @@ export function PlatformGovernancePanel({
           onCancel={() => setConfirmReload(false)}
           onConfirm={() => {
             setConfirmReload(false)
-            performReload()
+            handleUnifiedReload()
           }}
         />
       )}

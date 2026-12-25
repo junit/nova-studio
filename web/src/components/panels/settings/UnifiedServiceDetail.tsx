@@ -228,24 +228,47 @@ export const UnifiedServiceDetail: React.FC<UnifiedServiceDetailProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 w-fit text-xs font-medium">
+      <div
+        role="tablist"
+        className="flex items-center gap-5 overflow-x-auto overflow-y-hidden border-b border-slate-200 dark:border-slate-800 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+      >
         {(
           [
-            ['envs', '环境与连接', Layers],
-            ['endpoints', `接口与风险 (${detail.endpoints?.length ?? detail.api_count ?? 0})`, ShieldAlert],
-            ['basics', '基本信息', Tag],
+            ['envs', '环境与连接', undefined, Layers],
+            ['endpoints', '接口与风险', detail.endpoints?.length ?? detail.api_count ?? 0, ShieldAlert],
+            ['basics', '基本信息', undefined, Tag],
           ] as const
-        ).map(([id, label, Icon]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setInnerTab(id)}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 cursor-pointer transition-colors ${innerTab === id ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}
-          >
-            <Icon className="h-3.5 w-3.5" />
-            <span>{label}</span>
-          </button>
-        ))}
+        ).map(([id, label, count, Icon]) => {
+          const active = innerTab === id
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setInnerTab(id)}
+              className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-medium transition-colors ${
+                active
+                  ? 'text-blue-700 dark:text-blue-300'
+                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{label}</span>
+              {typeof count === 'number' && (
+                <span className="rounded-full bg-slate-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  {count}
+                </span>
+              )}
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-blue-600 dark:bg-blue-400"
+                />
+              )}
+            </button>
+          )
+        })}
       </div>
 
       {banner && (

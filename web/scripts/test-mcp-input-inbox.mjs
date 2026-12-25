@@ -284,3 +284,13 @@ test('runId scopes input polling query for delegated runs', async t => {
   c = 0; ex.McpInputInbox({ botId: 'root-bot', runId: 'run-sub-1' }); while (runEffects.length) runEffects.shift()()
   assert.equal(runSent[0], '/api/extensions/inputs?bot_id=root-bot&run_id=run-sub-1')
 })
+
+test('stops polling when server reports no bound MCP extensions', async t => {
+  const inbox = mountInbox(t)
+  inbox.sent[0].respond({ requests: [], has_mcp_bindings: false })
+  await inbox.flush()
+  assert.deepEqual(inbox.ids(), [])
+  assert.equal(inbox.timerCount(), 0)
+  inbox.advance(10000)
+  assert.equal(inbox.sent.length, 1)
+})

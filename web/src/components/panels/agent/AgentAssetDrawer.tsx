@@ -1,6 +1,7 @@
 import type { ComponentProps } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { BookOpen, Brain, FileText, FolderArchive, Settings, Shield, X, Zap } from 'lucide-react'
+import { Blocks, BookOpen, Brain, FileText, FolderArchive, Settings, Shield, X, Zap } from 'lucide-react'
+import { AgentExtensionsTab } from './drawer/AgentExtensionsTab'
 import { AgentFilesTab } from './drawer/AgentFilesTab'
 import { AgentGuidelinesTab } from './drawer/AgentGuidelinesTab'
 import { AgentKnowledgeTab } from './drawer/AgentKnowledgeTab'
@@ -8,8 +9,9 @@ import { AgentMemoryTab } from './drawer/AgentMemoryTab'
 import { AgentPromptTab } from './drawer/AgentPromptTab'
 import { AgentSkillsTab } from './drawer/AgentSkillsTab'
 import type { BotSummary } from './drawer/types'
+import type { MemoryConsolidationHistoryItem, MemoryConsolidationReport } from './types'
 
-export type AgentAssetTab = 'prompt' | 'guidelines' | 'skills' | 'memory' | 'files' | 'knowledge'
+export type AgentAssetTab = 'prompt' | 'extensions' | 'guidelines' | 'skills' | 'memory' | 'files' | 'knowledge'
 
 interface AgentAssetDrawerProps {
   isDrawerOpen: boolean
@@ -29,17 +31,22 @@ interface AgentAssetDrawerProps {
   setOwnershipSubject: (subject: string) => void
   handleTransferOwnership: () => void
   prompt: ComponentProps<typeof AgentPromptTab>
+  extensions?: ComponentProps<typeof AgentExtensionsTab>
   skills: ComponentProps<typeof AgentSkillsTab>
   files: ComponentProps<typeof AgentFilesTab>
   knowledge: ComponentProps<typeof AgentKnowledgeTab>
   onBatchDeleteGuidelines?: (ids: string[]) => Promise<boolean> | void
   onBatchDeleteMemories?: (keys: string[]) => Promise<boolean> | void
+  onConsolidateMemories?: (dryRun: boolean) => Promise<MemoryConsolidationReport | null>
+  latestUndoableConsolidation?: MemoryConsolidationHistoryItem | null
+  onUndoConsolidation?: (historyId: string) => Promise<boolean> | void
 }
 
 export function AgentAssetDrawer({
   isDrawerOpen, onClose, windowWidth, activeTab, onSelectTab, activeBotId, activeBot,
   isAdminUser, currentIdentity, ownershipSubject, setOwnershipSubject, handleTransferOwnership,
-  prompt, skills, files, knowledge, onBatchDeleteGuidelines, onBatchDeleteMemories,
+  prompt, extensions, skills, files, knowledge, onBatchDeleteGuidelines, onBatchDeleteMemories,
+  onConsolidateMemories, latestUndoableConsolidation = null, onUndoConsolidation,
 }: AgentAssetDrawerProps) {
   const isCompact = windowWidth < 1440
 
@@ -140,20 +147,35 @@ export function AgentAssetDrawer({
               </div>
             )}
 
-            {/* Tab 切换栏 (6个 Tab: 人设设定、强化准则、自编技能、长期记忆、文件产出、企业知识库) */}
+            {/* Tab 切换栏 (7个 Tab: 设定、扩展、准则、技能、记忆、文件、知识库) */}
             <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs overflow-x-auto scrollbar-none">
               <button
                 onClick={() => onSelectTab('prompt')}
-                className={`flex-1 min-w-[70px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                className={`flex-1 min-w-[66px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
                   activeTab === 'prompt'
                     ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                     : 'text-slate-500 hover:text-slate-700'
                 }`}
-                title="查看与编辑人设、实时组装提示词与智能体档案"
+                title="模型、能力开关、基础人设与 Prompt 透视调试"
               >
                 <FileText className="h-3 w-3 shrink-0" />
                 <span>设定</span>
               </button>
+
+              {extensions && (
+                <button
+                  onClick={() => onSelectTab('extensions')}
+                  className={`flex-1 min-w-[66px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                    activeTab === 'extensions'
+                      ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                  title="快速挂载或解除 MCP 服务与 SKILL.md 标准技能包"
+                >
+                  <Blocks className="h-3 w-3 shrink-0" />
+                  <span>扩展</span>
+                </button>
+              )}
 
               <button
                 onClick={() => onSelectTab('guidelines')}
@@ -211,7 +233,7 @@ export function AgentAssetDrawer({
                     ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                     : 'text-slate-500 hover:text-slate-700'
                 }`}
-                title="挂载业务规范文档与排障手册 (Lightweight RAG)"
+                title="挂载业务规范文档与排障手册 (混合 RAG)"
               >
                 <BookOpen className="h-3 w-3" />
                 <span>知识库 ({knowledge.knowledgeDocs.length})</span>
@@ -220,6 +242,7 @@ export function AgentAssetDrawer({
 
             <div className="flex-1 overflow-y-auto p-3 text-xs space-y-3">
               {activeTab === 'prompt' && <AgentPromptTab key={activeBotId} {...prompt} />}
+              {activeTab === 'extensions' && extensions && <AgentExtensionsTab key={activeBotId} {...extensions} />}
               {activeTab === 'guidelines' && (
                 <AgentGuidelinesTab
                   guidelines={activeBot?.learned_guidelines || []}
@@ -235,9 +258,12 @@ export function AgentAssetDrawer({
                   memories={activeBot?.memories || []}
                   onDeleteMemory={prompt.onDeleteMemory}
                   onBatchDeleteMemories={onBatchDeleteMemories}
+                  onConsolidateMemories={onConsolidateMemories}
+                  latestUndoableConsolidation={latestUndoableConsolidation}
+                  onUndoConsolidation={onUndoConsolidation}
                 />
               )}
-              {activeTab === 'files' && <AgentFilesTab {...files} />}
+              {activeTab === 'files' && <AgentFilesTab {...files} activeBotId={activeBotId} />}
               {activeTab === 'knowledge' && <AgentKnowledgeTab {...knowledge} />}
             </div>
           </motion.aside>

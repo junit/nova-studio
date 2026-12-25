@@ -20,6 +20,7 @@ import {
   Sun,
   Moon,
   Bot,
+  Database,
   Sparkles,
   MessageSquare,
   Video,
@@ -55,9 +56,9 @@ function getBaseUrlHost(rawUrl?: string): string {
 }
 
 interface HeaderProps {
-  activeTab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings'
-  setActiveTab: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings') => void
-  onPrefetchTab?: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'settings') => void
+  activeTab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'knowledge' | 'settings'
+  setActiveTab: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'knowledge' | 'settings') => void
+  onPrefetchTab?: (tab: 'sandbox' | 'docs' | 'batch' | 'agent' | 'knowledge' | 'settings') => void
 }
 
 export const getTagBadgeStyle = (tag: string) => {
@@ -95,6 +96,14 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
   const [serviceSearch, setServiceSearch] = useState('')
   const [openApiGroupFilter, setOpenApiGroupFilter] = useState<string>('__all__')
   const serviceMenuRef = useRef<HTMLDivElement>(null)
+  const isApiWorkspace = activeTab === 'sandbox' || activeTab === 'docs' || activeTab === 'batch'
+
+  useEffect(() => {
+    if (!isApiWorkspace) {
+      setIsServiceMenuOpen(false)
+      setServiceSearch('')
+    }
+  }, [isApiWorkspace])
 
   useEffect(() => {
     fetchProtocolCapabilities()
@@ -179,9 +188,10 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
   }
 
   return (
-    <header className="sticky top-0 z-40 flex h-14 w-full items-center justify-between border-b border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-3 sm:px-5 backdrop-blur-md transition-colors gap-2">
-      {/* Brand logo & Workspace/Service Switcher Dropdown */}
-      <div className="relative shrink-0" ref={serviceMenuRef}>
+    <header className="sticky top-0 z-40 flex h-14 w-full items-center justify-between lg:grid lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:items-center border-b border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 px-3 sm:px-5 backdrop-blur-md transition-colors gap-2">
+      {/* Brand logo & Workspace/Service Switcher Dropdown (API 工作区显示服务切换，其余工作区保持纯净品牌栏) */}
+      {isApiWorkspace ? (
+      <div className="relative min-w-0 max-w-full lg:justify-self-start" ref={serviceMenuRef}>
         <button
           type="button"
           onClick={() => {
@@ -189,7 +199,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
             setIsServiceMenuOpen(next)
             if (!next) setServiceSearch('')
           }}
-          className="group flex items-center gap-2 sm:gap-2.5 px-2 py-1 -ml-1 rounded-xl hover:bg-slate-100/90 dark:hover:bg-slate-800/80 transition-all cursor-pointer text-left border border-transparent hover:border-slate-200/80 dark:hover:border-slate-750"
+          className="group flex max-w-full min-w-0 items-center gap-2 sm:gap-2.5 px-2 py-1 -ml-1 rounded-xl hover:bg-slate-100/90 dark:hover:bg-slate-800/80 transition-all cursor-pointer text-left border border-transparent hover:border-slate-200/80 dark:hover:border-slate-750"
             title="点击切换当前服务（腾讯云 / 阿里云 / OpenAPI / 自定义 HTTP）"
         >
           {/* Logo App Icon with dynamic gradient */}
@@ -221,7 +231,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
               <span className="text-xs sm:text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
                 Nova Studio
               </span>
-              <span className="hidden md:inline text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <span className="hidden md:inline max-w-[120px] 2xl:max-w-[190px] truncate text-xs font-semibold text-slate-500 dark:text-slate-400">
                 · {activeService.shortName || activeService.name}
               </span>
               <Badge
@@ -541,13 +551,14 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
                 onClick={() => {
                   setIsServiceMenuOpen(false)
                   setServiceSearch('')
+                  useApiStore.getState().setSettingsTarget({ section: 'services' })
                   setActiveTab('settings')
                 }}
                 className="w-full flex items-center justify-between px-3 py-1.5 rounded-lg text-xs font-medium text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-purple-950/40 transition-colors cursor-pointer"
               >
                 <span className="flex items-center gap-1.5">
                   <Link2 className="h-3.5 w-3.5" />
-                  <span>管理服务配置与共享凭据</span>
+                  <span>管理服务配置与账号凭据</span>
                 </span>
                 <span className="text-[10px] text-slate-400">设置页 →</span>
               </button>
@@ -555,9 +566,44 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           </div>
         )}
       </div>
+      ) : (
+      <div className="flex items-center gap-2 sm:gap-2.5 px-2 py-1 -ml-1 min-w-0 max-w-full lg:justify-self-start select-none">
+        <div
+          className={`flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl text-white shadow-md shrink-0 ${
+            activeTab === 'knowledge'
+              ? 'bg-gradient-to-tr from-sky-600 to-cyan-500 shadow-sky-500/20'
+              : activeTab === 'settings'
+              ? 'bg-gradient-to-tr from-slate-700 to-slate-600 shadow-slate-500/20'
+              : 'bg-gradient-to-tr from-blue-600 to-indigo-600 shadow-blue-500/20'
+          }`}
+        >
+          {activeTab === 'knowledge' ? (
+            <Database className="h-4 w-4 sm:h-5 sm:w-5" />
+          ) : activeTab === 'settings' ? (
+            <Settings className="h-4 w-4 sm:h-5 sm:w-5" />
+          ) : (
+            <Bot className="h-4 w-4 sm:h-5 sm:w-5" />
+          )}
+        </div>
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <span className="text-xs sm:text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+              Nova Studio
+            </span>
+          </div>
+          <p className="hidden xl:block text-[10px] text-slate-400 dark:text-slate-500 font-medium leading-none mt-0.5">
+            {activeTab === 'knowledge'
+              ? '共享知识库中心'
+              : activeTab === 'settings'
+              ? '系统配置与平台治理'
+              : '智能助手工作台'}
+          </p>
+        </div>
+      </div>
+      )}
 
       {/* Center Navigation Tabs (桌面端 Apifox / Postman 风格导航，屏幕小于 1024px 收纳到底部原生栏) */}
-      <nav className="hidden lg:flex items-center gap-1 rounded-xl bg-slate-100/90 dark:bg-slate-950/70 p-1 border border-slate-200/60 dark:border-slate-800 shadow-inner shrink-0">
+      <nav className="hidden lg:flex lg:justify-self-center items-center gap-1 rounded-xl bg-slate-100/90 dark:bg-slate-950/70 p-1 border border-slate-200/60 dark:border-slate-800 shadow-inner shrink-0">
         <button
           onClick={() => setActiveTab('sandbox')}
           onMouseEnter={() => onPrefetchTab?.('sandbox')}
@@ -616,6 +662,20 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
         </button>
 
         <button
+          onClick={() => setActiveTab('knowledge')}
+          onMouseEnter={() => onPrefetchTab?.('knowledge')}
+          onFocus={() => onPrefetchTab?.('knowledge')}
+          className={`flex items-center gap-1.5 rounded-lg px-2.5 xl:px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer border ${
+            activeTab === 'knowledge'
+              ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs dark:shadow-sm border-slate-200/60 dark:border-slate-700'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 border-transparent'
+          }`}
+        >
+          <Database className="h-3.5 w-3.5" />
+          <span>知识库</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('settings')}
           onMouseEnter={() => onPrefetchTab?.('settings')}
           onFocus={() => onPrefetchTab?.('settings')}
@@ -631,13 +691,30 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
       </nav>
 
       {/* Right status & tools */}
-      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-        <UnifiedEnvSwitcher
-          activeService={activeService}
-          onNavigateSettings={() => setActiveTab('settings')}
-          getTagBadgeStyle={getTagBadgeStyle}
-          isProductionEnvTag={isProductionEnvTag}
-        />
+      <div className="flex items-center justify-end gap-1.5 sm:gap-2.5 min-w-0 max-w-full lg:justify-self-end">
+        {isApiWorkspace && (
+          <UnifiedEnvSwitcher
+            activeService={activeService}
+            onNavigateSettings={() => setActiveTab('settings')}
+            getTagBadgeStyle={getTagBadgeStyle}
+            isProductionEnvTag={isProductionEnvTag}
+          />
+        )}
+
+        {/* Global Command Palette Trigger (⌘K) */}
+        <button
+          type="button"
+          onClick={() => window.dispatchEvent(new CustomEvent('nova:open-command-palette'))}
+          title="打开全局命令面板 (⌘K / Ctrl+K)"
+          aria-label="打开全局命令面板"
+          className="hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-850 text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-750 transition-all cursor-pointer shadow-2xs shrink-0 text-[11px]"
+        >
+          <Search className="h-3.5 w-3.5" />
+          <span className="hidden xl:inline">跳转</span>
+          <kbd className="rounded bg-slate-200/70 dark:bg-slate-800 px-1 py-0.5 text-[9px] font-mono text-slate-500 dark:text-slate-400 leading-none">
+            ⌘K
+          </kbd>
+        </button>
 
         {/* Theme Mode Toggle Button */}
         <button
@@ -653,8 +730,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab, onPrefe
           )}
         </button>
 
-        {/* Official / Spec Doc Link (仅在存在 docUrl 或阿里云内置文档入口时展示) */}
-        {(() => {
+        {/* Official / Spec Doc Link (仅在 API 工作区且存在 docUrl 或阿里云内置文档入口时展示) */}
+        {isApiWorkspace && (() => {
           const safeDocUrl = safeHttpUrl(activeService.docUrl || (isAliyunActive ? 'https://next.api.aliyun.com' : ''))
           if (!safeDocUrl) return null
           return (

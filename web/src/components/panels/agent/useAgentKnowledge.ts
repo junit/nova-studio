@@ -25,6 +25,7 @@ export function useAgentKnowledge({
   const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDoc[]>([])
   const [isLoadingKnowledge, setIsLoadingKnowledge] = useState(false)
   const [isUploadingKnowledge, setIsUploadingKnowledge] = useState(false)
+  const [isReindexingKnowledge, setIsReindexingKnowledge] = useState(false)
   const [knowledgeSearchQuery, setKnowledgeSearchQuery] = useState('')
   const [knowledgeSearchResults, setKnowledgeSearchResults] = useState<any[]>([])
   const [isSearchingKnowledge, setIsSearchingKnowledge] = useState(false)
@@ -38,6 +39,8 @@ export function useAgentKnowledge({
     searchAbortRef.current = null
     searchEpochRef.current += 1
     setIsSearchingKnowledge(false)
+    setIsReindexingKnowledge(false)
+    setIsUploadingKnowledge(false)
     return () => {
       searchAbortRef.current?.abort()
       searchAbortRef.current = null
@@ -278,6 +281,42 @@ export function useAgentKnowledge({
     return false
   }
 
+  const handleReindexKnowledge = async () => {
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (!botId || isReindexingKnowledge) return
+    try {
+      setIsReindexingKnowledge(true)
+      const response = await fetch(`/api/agent/bots/${botId}/knowledge/reindex`, {
+        method: 'POST',
+      })
+      if (response.ok) {
+        const data = await response.json()
+        if (isCurrentBotRequest(botId, requestEpoch)) {
+          const updatedDocs = Number(data.updated_docs || 0)
+          const embeddedChunks = Number(data.embedded_chunks || 0)
+          const skippedDocs = Number(data.skipped_docs || 0)
+          showToast?.({
+            type: updatedDocs > 0 ? 'success' : 'info',
+            message: updatedDocs > 0
+              ? `已补建 ${updatedDocs} 份文档向量（${embeddedChunks} 个切片，跳过 ${skippedDocs} 份）`
+              : `所有就绪文档均已完成向量化（跳过 ${skippedDocs} 份）`,
+          })
+          await fetchKnowledgeDocs(botId, requestEpoch)
+        }
+      } else {
+        showToast?.({ type: 'error', message: await extractApiError(response, '补建向量索引失败') })
+      }
+    } catch (error) {
+      console.error('Reindex knowledge error:', error)
+      showToast?.({ type: 'error', message: '补建向量索引异常' })
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        setIsReindexingKnowledge(false)
+      }
+    }
+  }
+
   const handleTestSearchKnowledge = async () => {
     const query = knowledgeSearchQuery.trim()
     if (!query || !activeBotId) return
@@ -332,6 +371,7 @@ export function useAgentKnowledge({
     setIsLoadingKnowledge,
     isUploadingKnowledge,
     setIsUploadingKnowledge,
+    isReindexingKnowledge,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -347,6 +387,7 @@ export function useAgentKnowledge({
     handleDeleteKnowledgeDoc,
     handleRetryKnowledgeDoc,
     handleBatchDeleteKnowledgeDocs,
+    handleReindexKnowledge,
     handleTestSearchKnowledge,
   }
 }

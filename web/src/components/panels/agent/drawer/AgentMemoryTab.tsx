@@ -1,26 +1,37 @@
 import React, { useEffect, useState } from 'react'
-import { Trash2 } from 'lucide-react'
+import { RotateCcw, Sparkles, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import type { MemoryConsolidationHistoryItem, MemoryConsolidationReport } from '../types'
 import { MemoryItem } from './types'
 
 interface AgentMemoryTabProps {
   memories: MemoryItem[]
   onDeleteMemory: (key: string) => void
   onBatchDeleteMemories?: (keys: string[]) => Promise<boolean> | void
+  onConsolidateMemories?: (dryRun: boolean) => Promise<MemoryConsolidationReport | null>
+  latestUndoableConsolidation?: MemoryConsolidationHistoryItem | null
+  onUndoConsolidation?: (historyId: string) => Promise<boolean> | void
 }
 
 export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
   memories,
   onDeleteMemory,
   onBatchDeleteMemories,
+  onConsolidateMemories,
+  latestUndoableConsolidation = null,
+  onUndoConsolidation,
 }) => {
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+  const [isConsolidating, setIsConsolidating] = useState(false)
+  const [isUndoing, setIsUndoing] = useState(false)
+  const [consolidationPreview, setConsolidationPreview] = useState<MemoryConsolidationReport | null>(null)
 
   useEffect(() => {
     const valid = new Set((memories || []).map((m) => m.key))
     setSelectedKeys((prev) => prev.filter((k) => valid.has(k)))
+    setConsolidationPreview(null)
   }, [memories])
 
   const allSelected = memories.length > 0 && selectedKeys.length === memories.length
@@ -41,34 +52,152 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
     }
   }
 
+  const handlePreviewConsolidation = async () => {
+    if (!onConsolidateMemories) return
+    setIsConsolidating(true)
+    try {
+      const report = await onConsolidateMemories(true)
+      if (report) setConsolidationPreview(report)
+    } finally {
+      setIsConsolidating(false)
+    }
+  }
+
+  const handleApplyConsolidation = async () => {
+    if (!onConsolidateMemories) return
+    setIsConsolidating(true)
+    try {
+      const report = await onConsolidateMemories(false)
+      if (report) setConsolidationPreview(null)
+    } finally {
+      setIsConsolidating(false)
+    }
+  }
+
   return (
     <div className="space-y-3">
       <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-300 leading-relaxed">
         🧠 <strong>长期事实记忆 (Memory)</strong>：智能体会自动从对话中提炼出关键业务实体（测试群 ID、特定账号、环境地址等），自主在后台调用 <code>save_memory</code> 记录。跨会话永久有效。
       </div>
 
-      {memories.length > 0 && onBatchDeleteMemories && (
+      {(onBatchDeleteMemories || onConsolidateMemories || (latestUndoableConsolidation && onUndoConsolidation)) && (memories.length > 0 || Boolean(latestUndoableConsolidation)) && (
         <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-[11px]">
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-600 dark:text-slate-400">
-            <input
-              type="checkbox"
-              checked={allSelected}
-              onChange={() => setSelectedKeys(allSelected ? [] : memories.map((m) => m.key))}
-              className="rounded border-slate-300"
-            />
-            <span>全选 ({memories.length})</span>
-          </label>
-          {selectedKeys.length > 0 && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={isBatchDeleting}
-              onClick={() => void handleBatchDelete()}
-              className="h-6 px-2 text-[10px] gap-1 text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-800 dark:hover:bg-rose-950/40 cursor-pointer"
-            >
-              <Trash2 className="h-2.5 w-2.5" />
-              <span>批量删除 ({selectedKeys.length})</span>
-            </Button>
+          {onBatchDeleteMemories && memories.length > 0 ? (
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-600 dark:text-slate-400">
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={() => setSelectedKeys(allSelected ? [] : memories.map((m) => m.key))}
+                className="rounded border-slate-300"
+              />
+              <span>全选 ({memories.length})</span>
+            </label>
+          ) : (
+            <span className="text-slate-500 dark:text-slate-400">共 {memories.length} 条记忆</span>
+          )}
+          <div className="flex items-center gap-1.5 flex-wrap justify-end">
+            {latestUndoableConsolidation && onUndoConsolidation && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isUndoing || isConsolidating}
+                onClick={async () => {
+                  setIsUndoing(true)
+                  try {
+                    await onUndoConsolidation(latestUndoableConsolidation.history_id)
+                  } finally {
+                    setIsUndoing(false)
+                  }
+                }}
+                className="h-6 px-2 text-[10px] gap-1 text-amber-700 dark:text-amber-300 border-amber-200 hover:bg-amber-50 dark:border-amber-800 dark:hover:bg-amber-950/40 cursor-pointer"
+                title="恢复上次睡眠整理前移除或合并的记忆条目"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                <span>{isUndoing ? '撤销中...' : '撤销上次整理'}</span>
+              </Button>
+            )}
+            {onConsolidateMemories && memories.length >= 2 && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isConsolidating}
+                onClick={() => void handlePreviewConsolidation()}
+                className="h-6 px-2 text-[10px] gap-1 text-blue-600 dark:text-blue-400 border-blue-200 hover:bg-blue-50 dark:border-blue-800 dark:hover:bg-blue-950/40 cursor-pointer"
+                title="执行三层睡眠整理预览（精确去重 / 过期清理 / 相似聚类）"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>{isConsolidating ? '整理中...' : '一键整理'}</span>
+              </Button>
+            )}
+            {selectedKeys.length > 0 && onBatchDeleteMemories && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isBatchDeleting}
+                onClick={() => void handleBatchDelete()}
+                className="h-6 px-2 text-[10px] gap-1 text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-800 dark:hover:bg-rose-950/40 cursor-pointer"
+              >
+                <Trash2 className="h-2.5 w-2.5" />
+                <span>批量删除 ({selectedKeys.length})</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {consolidationPreview && (
+        <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/35 text-[11px] space-y-2">
+          {consolidationPreview.deleted_keys.length === 0 && consolidationPreview.updated_keys.length === 0 ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-700 dark:text-slate-200">当前记忆库很干净，没有重复或过期条目。</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setConsolidationPreview(null)}
+                className="h-6 px-2 text-[10px] cursor-pointer"
+              >
+                收起
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div className="space-y-1 text-slate-700 dark:text-slate-200">
+                <div className="font-medium">
+                  整理预览：{consolidationPreview.before_count} → {consolidationPreview.after_count} 条
+                </div>
+                <div className="text-[10px] text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-2 gap-y-0.5">
+                  {consolidationPreview.l1_deduped > 0 && <span>精确去重 {consolidationPreview.l1_deduped}</span>}
+                  {consolidationPreview.l1_expired > 0 && <span>过期清理 {consolidationPreview.l1_expired}</span>}
+                  {consolidationPreview.l2_clustered > 0 && <span>相似聚类 {consolidationPreview.l2_clustered}</span>}
+                  {consolidationPreview.l3_merged > 0 && <span>智能合并 {consolidationPreview.l3_merged}</span>}
+                </div>
+                {consolidationPreview.deleted_keys.length > 0 && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono break-all">
+                    将移除：{consolidationPreview.deleted_keys.slice(0, 6).join(', ')}
+                    {consolidationPreview.deleted_keys.length > 6 ? ` 等 ${consolidationPreview.deleted_keys.length} 项` : ''}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isConsolidating}
+                  onClick={() => setConsolidationPreview(null)}
+                  className="h-6 px-2 text-[10px] cursor-pointer"
+                >
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={isConsolidating}
+                  onClick={() => void handleApplyConsolidation()}
+                  className="h-6 px-2.5 text-[10px] bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+                >
+                  {isConsolidating ? '执行中...' : '确认整理'}
+                </Button>
+              </div>
+            </>
           )}
         </div>
       )}

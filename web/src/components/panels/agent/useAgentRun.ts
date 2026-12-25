@@ -6,6 +6,12 @@ import type {
 import { getAccessToken } from '@/lib/auth'
 import { readSSEEvents } from '@/lib/sse'
 import {
+  nextLedgerTick,
+  reconcileSnapshotMessages,
+  recordLiveWrite,
+  type ThreadLedgerState,
+} from '@/lib/threadLedger'
+import {
   closePendingQuestions,
   interactionsFromMetadata,
   receiveQuestion,
@@ -16,9 +22,31 @@ import type {
   ActiveRunSummary,
   ChatMessage,
 } from './types'
-import { executionStatus } from './runUtils'
+import { executionStatus, mapHistoryEntryToChatMessage } from './runUtils'
 
 type ActiveRunsMap = Record<string, ActiveRunSummary>
+
+function upsertOrchestration(list: any[], incoming: any): any[] {
+  const next = [...list]
+  const incomingId =
+    incoming && typeof incoming.orchestration_id === 'string'
+      ? incoming.orchestration_id.trim()
+      : ''
+  if (incomingId) {
+    const idx = next.findIndex(
+      (item) =>
+        item &&
+        typeof item.orchestration_id === 'string' &&
+        item.orchestration_id.trim() === incomingId,
+    )
+    if (idx >= 0) {
+      next[idx] = { ...next[idx], ...incoming }
+      return next
+    }
+  }
+  next.push(incoming)
+  return next
+}
 
 function applyChunkDeltaToMessage(
   msg: ChatMessage,
@@ -66,6 +94,7 @@ interface UseAgentRunOptions {
   setActiveRunsMap: Dispatch<SetStateAction<ActiveRunsMap>>
   markActiveRunChange: (botId: string) => void
   lastTerminalRunRef: MutableRefObject<Record<string, string>>
+  threadLedgerRef?: MutableRefObject<ThreadLedgerState>
   fetchActiveRuns: () => Promise<void>
   scheduleStreamRecovery: (botId: string, epoch: number) => void
   cancelStreamRecovery: () => void
@@ -100,6 +129,7 @@ export function useAgentRun({
   setActiveRunsMap,
   markActiveRunChange,
   lastTerminalRunRef,
+  threadLedgerRef,
   fetchActiveRuns,
   scheduleStreamRecovery,
   cancelStreamRecovery,
@@ -159,6 +189,9 @@ export function useAgentRun({
       const contentDelta = pendingContentDelta
       pendingThoughtDelta = ''
       pendingContentDelta = ''
+      if (threadLedgerRef?.current) {
+        recordLiveWrite(threadLedgerRef.current, botId, assistantMsgId)
+      }
       setMessages((prev) =>
         prev.map((msg) => (msg.id === assistantMsgId ? applyChunkDeltaToMessage(msg, thoughtDelta, contentDelta) : msg))
       )
@@ -277,6 +310,12 @@ export function useAgentRun({
             return prev
           })
 
+          if (threadLedgerRef?.current) {
+            const liveIds = typeof payload.message_id === 'string' && payload.message_id
+              ? [assistantMsgId, payload.message_id]
+              : [assistantMsgId]
+            recordLiveWrite(threadLedgerRef.current, botId, liveIds)
+          }
           setMessages((prev) =>
             prev.map((msg) => {
               if (msg.id !== assistantMsgId) return msg
@@ -294,6 +333,9 @@ export function useAgentRun({
                 if (Array.isArray(run.interactions)) {
                   updated.metadata = { ...updated.metadata, interactions: run.interactions }
                   updated.questionCards = interactionsFromMetadata(updated.metadata)
+                }
+                if (run.metrics && typeof run.metrics === 'object') {
+                  updated.metadata = { ...updated.metadata, metrics: run.metrics }
                 }
                 if (run.thought) updated.thought = run.thought
                 if (run.code_blocks && Array.isArray(run.code_blocks)) {
@@ -326,12 +368,30 @@ export function useAgentRun({
                 if (run.status === 'done' || run.status === 'error' || run.status === 'stopped') {
                   updated.isStreaming = false
                   updated.streamStatus = run.status === 'error' ? 'error' : 'done'
+                  updated.queuedSteers = []
                   updated.questionCards = closePendingQuestions(updated.questionCards, run.status === 'stopped' ? 'cancelled' : 'closed')
                 }
               } else if (currentEvent === 'thought') {
                 const clean = (payload.content || '').trim()
                 if (clean) {
                   updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + clean
+                }
+              } else if (currentEvent === 'steer_queued') {
+                const msgText = String(payload.message || '').trim()
+                if (msgText) {
+                  updated.queuedSteers = [...(updated.queuedSteers || []), msgText]
+                }
+              } else if (currentEvent === 'steer_applied') {
+                const msgText = String(payload.message || '').trim()
+                const stepNum = payload.step || updated.currentStep || 1
+                if (msgText) {
+                  const prevQueued = updated.queuedSteers || []
+                  const matchIdx = prevQueued.indexOf(msgText)
+                  updated.queuedSteers = matchIdx >= 0
+                    ? prevQueued.filter((_, i) => i !== matchIdx)
+                    : prevQueued.slice(1)
+                  const line = `#### 💬 步骤 ${stepNum} 已注入补充指令\n\n${msgText}`
+                  updated.thought = (updated.thought ? updated.thought + '\n\n' : '') + line
                 }
               } else if (currentEvent === 'code_start') {
                 updated.streamStatus = 'executing'
@@ -374,6 +434,7 @@ export function useAgentRun({
                   output: payload.output || '',
                   status,
                   ...(typeof payload.kind === 'string' ? { kind: payload.kind } : {}),
+                  ...(typeof payload.duration_s === 'number' ? { duration_s: payload.duration_s } : {}),
                 }
                 if (logIndex >= 0) {
                   existingLogs[logIndex] = logItem
@@ -398,6 +459,16 @@ export function useAgentRun({
                   updated.codeBlocks = updated.codeBlocks.map((code) =>
                     (code.step || 1) === stepNum ? { ...code, status } : code
                   )
+                }
+              } else if (currentEvent === 'status') {
+                const nextStatus = payload?.stream_status
+                if (
+                  nextStatus === 'thinking' ||
+                  nextStatus === 'coding' ||
+                  nextStatus === 'executing' ||
+                  nextStatus === 'answering'
+                ) {
+                  updated.streamStatus = nextStatus
                 }
               } else if (currentEvent === 'approval_required') {
                 updated.pendingApproval = payload
@@ -424,9 +495,14 @@ export function useAgentRun({
                 updated.questionCards = resolveQuestionInList(updated.questionCards, payload)
                 updated.streamStatus = 'executing'
               } else if (currentEvent === 'orchestration') {
-                const existingOrchestrations = [...(updated.orchestrations || [])]
-                existingOrchestrations.push(payload)
-                updated.orchestrations = existingOrchestrations
+                updated.orchestrations = upsertOrchestration(updated.orchestrations || [], payload)
+              } else if (currentEvent === 'plan_updated') {
+                if (Array.isArray(payload.todos)) {
+                  updated.plan = payload.todos
+                }
+              } else if (currentEvent === 'browser_event') {
+                const prev = Array.isArray(updated.browserEvents) ? updated.browserEvents : []
+                updated.browserEvents = prev.length >= 50 ? prev : [...prev, payload]
               } else if (currentEvent === 'answer_start') {
                 updated.streamStatus = 'answering'
                 if (payload.reset) {
@@ -458,8 +534,18 @@ export function useAgentRun({
                 updated.content = text || updated.content
               } else if (currentEvent === 'done' || currentEvent === 'stopped') {
                 updated.isStreaming = false
-                if (typeof payload.message_id === 'string') {
-                  updated.metadata = { ...updated.metadata, persisted_message_id: payload.message_id }
+                updated.queuedSteers = []
+                const nextRunId = streamRunId || (typeof updated.metadata?.run_id === 'string' ? updated.metadata.run_id : undefined)
+                if (typeof payload.message_id === 'string' || nextRunId || (payload.metrics && typeof payload.metrics === 'object')) {
+                  updated.metadata = {
+                    ...updated.metadata,
+                    ...(typeof payload.message_id === 'string' ? { persisted_message_id: payload.message_id } : {}),
+                    ...(nextRunId ? { run_id: nextRunId } : {}),
+                    ...(payload.metrics && typeof payload.metrics === 'object' ? { metrics: payload.metrics } : {}),
+                  }
+                }
+                if (typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)) {
+                  updated.timestamp = new Date(payload.timestamp * 1000).toISOString()
                 }
                 updated.streamStatus = payload.status === 'error' ? 'error' : 'done'
                 updated.questionCards = closePendingQuestions(
@@ -468,6 +554,15 @@ export function useAgentRun({
                 )
                 if (payload.orchestrations) {
                   updated.orchestrations = payload.orchestrations
+                }
+                if (Array.isArray(payload.browser_events) && payload.browser_events.length > 0) {
+                  updated.browserEvents = payload.browser_events
+                }
+                if (Array.isArray(payload.citations) && payload.citations.length > 0) {
+                  updated.citations = payload.citations
+                }
+                if (Array.isArray(payload.plan)) {
+                  updated.plan = payload.plan
                 }
                 if (payload.attachments && payload.attachments.length > 0) {
                   updated.attachments = payload.attachments
@@ -484,7 +579,11 @@ export function useAgentRun({
                 }
               } else if (currentEvent === 'error') {
                 updated.isStreaming = false
+                updated.queuedSteers = []
                 updated.streamStatus = 'error'
+                if (streamRunId) {
+                  updated.metadata = { ...updated.metadata, run_id: streamRunId }
+                }
                 updated.content = `❌ **执行遇到错误**: ${payload.error || '未知异常'}`
                 updated.questionCards = closePendingQuestions(updated.questionCards)
               }
@@ -512,6 +611,9 @@ export function useAgentRun({
 
       if (!terminalEventReceived && !controller.signal.aborted) {
         scheduleStreamRecovery(botId, requestEpoch)
+        if (threadLedgerRef?.current) {
+          recordLiveWrite(threadLedgerRef.current, botId, assistantMsgId)
+        }
         setMessages((prev) =>
           prev.map((message) => message.id === assistantMsgId
             ? {
@@ -642,6 +744,7 @@ export function useAgentRun({
     try {
       userScrolledUpRef.current = false
       setShowScrollBottom(false)
+      const requestedAt = threadLedgerRef?.current ? nextLedgerTick(threadLedgerRef.current) : 0
 
       const [response, activeResponse] = await Promise.all([
         fetch(`/api/agent/bots/${botId}/history?limit=30`, { signal: switchSignal }),
@@ -658,27 +761,7 @@ export function useAgentRun({
 
       let initialMessages: ChatMessage[] = []
       if (data.history) {
-        initialMessages = data.history.map((history: any) => ({
-          id: history.id || `msg-${Math.random()}`,
-          role: history.role,
-          content: history.content,
-          attachments: history.metadata?.attachments || [],
-          thought: history.metadata?.thought || '',
-          codeBlocks: (history.metadata?.code_blocks || []).map((code: any) => ({
-            ...code,
-            status: executionStatus(code.status),
-          })),
-          executionLogs: (history.metadata?.execution_logs || []).map((log: any) => ({
-            ...log,
-            status: executionStatus(log.status),
-          })),
-          toolCalls: history.metadata?.tool_calls || [],
-          orchestrations: history.metadata?.orchestrations || [],
-          metadata: history.metadata || {},
-          timestamp: history.timestamp,
-          isStreaming: false,
-          streamStatus: 'done',
-        }))
+        initialMessages = data.history.map((history: any) => mapHistoryEntryToChatMessage(history))
       }
 
       if (typeof runJson.has_active_run !== 'boolean') throw new Error('后台任务状态不完整')
@@ -729,6 +812,9 @@ export function useAgentRun({
             return question ? upsertQuestion(cards, question) : cards
           })(),
           toolCalls: [],
+          orchestrations: activeRunData.orchestrations || [],
+          browserEvents: activeRunData.browser_events || [],
+          plan: activeRunData.plan || [],
           metadata: {
             ...(activeRunData.command ? { command: activeRunData.command } : {}),
             ...(activeRunData.message_id ? { persisted_message_id: activeRunData.message_id } : {}),
@@ -743,7 +829,11 @@ export function useAgentRun({
         initialMessages.push(inProgressAssistant)
 
         revokeDetachedPreviewUrls(initialMessages)
-        setMessages(initialMessages)
+        setMessages((prev) =>
+          threadLedgerRef?.current
+            ? reconcileSnapshotMessages(threadLedgerRef.current, botId, prev, initialMessages, requestedAt)
+            : initialMessages
+        )
         setIsGenerating(true)
         markActiveRunChange(botId)
         setActiveRunsMap((prev) => ({
@@ -783,7 +873,11 @@ export function useAgentRun({
           return next
         })
         revokeDetachedPreviewUrls(initialMessages)
-        setMessages(initialMessages)
+        setMessages((prev) =>
+          threadLedgerRef?.current
+            ? reconcileSnapshotMessages(threadLedgerRef.current, botId, prev, initialMessages, requestedAt)
+            : initialMessages
+        )
         setIsGenerating(false)
 
         requestAnimationFrame(() => {
@@ -801,35 +895,22 @@ export function useAgentRun({
             historyRetryTimerRef.current = null
             if (!isCurrentHistory()) return
             try {
+              const retryRequestedAt = threadLedgerRef?.current ? nextLedgerTick(threadLedgerRef.current) : 0
               const retryResponse = await fetch(`/api/agent/bots/${botId}/history?limit=30`)
               const retryData = await retryResponse.json()
               if (isCurrentHistory() && retryResponse.ok && retryData.history
                 && retryData.history.length > initialMessages.length) {
                 setHasMoreHistory(Boolean(retryData.has_more))
                 setTotalHistoryCount(retryData.total || retryData.history.length || 0)
-                const nextRetryMessages = retryData.history.map((history: any) => ({
-                  id: history.id || `msg-${Math.random()}`,
-                  role: history.role,
-                  content: history.content,
-                  attachments: history.metadata?.attachments || [],
-                  thought: history.metadata?.thought || '',
-                  codeBlocks: (history.metadata?.code_blocks || []).map((code: any) => ({
-                    ...code,
-                    status: executionStatus(code.status),
-                  })),
-                  executionLogs: (history.metadata?.execution_logs || []).map((log: any) => ({
-                    ...log,
-                    status: executionStatus(log.status),
-                  })),
-                  toolCalls: history.metadata?.tool_calls || [],
-                  orchestrations: history.metadata?.orchestrations || [],
-                  metadata: history.metadata || {},
-                  timestamp: history.timestamp,
-                  isStreaming: false,
-                  streamStatus: 'done' as const,
-                }))
+                const nextRetryMessages = retryData.history.map((history: any) =>
+                  mapHistoryEntryToChatMessage(history, { forceDoneStatus: true })
+                )
                 revokeDetachedPreviewUrls(nextRetryMessages)
-                setMessages(nextRetryMessages)
+                setMessages((prev) =>
+                  threadLedgerRef?.current
+                    ? reconcileSnapshotMessages(threadLedgerRef.current, botId, prev, nextRetryMessages, retryRequestedAt)
+                    : nextRetryMessages
+                )
                 requestAnimationFrame(() => {
                   if (!isCurrentHistory()) return
                   if (pinToBottomIfFollowing) {

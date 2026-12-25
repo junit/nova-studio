@@ -1,8 +1,10 @@
 import React, { useMemo, type ReactNode } from 'react'
-import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FolderArchive, Loader2, RotateCcw, Sparkles } from 'lucide-react'
+import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, Layers, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
+import { formatCacheDiagnostics } from '@/lib/cacheDiagnostics'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
+import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { DEFAULT_MODEL_NAME } from '@/lib/defaults'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import {
@@ -10,11 +12,15 @@ import {
   type AgentQuestionAnswer, type AgentQuestionData, type AgentQuestionFollowup,
 } from '@/lib/agent-questions'
 import { AgentExecutionRun, buildAgentRunFromMessage } from './AgentMessageCards'
+import { AgentPlanCard } from './AgentPlanCard'
 import { AgentQuestionCard } from './AgentQuestionCard'
+import { BrowserActivityCard } from './BrowserActivityCard'
+import { CitationPopoverBar } from './CitationPopoverBar'
+import { isPreviewableArtifact, type PreviewableArtifactFile } from './ArtifactPreviewDrawer'
 import { ConsentGateCard } from './ConsentGateCard'
 import { McpActivityInbox } from './McpActivityInbox'
 import type { BotSummary } from './drawer/types'
-import type { ActiveRunSummary, ChatMessage } from './types'
+import type { ActiveRunSummary, ChatMessage, ResumableCheckpoint } from './types'
 
 interface AgentChatMessagesProps {
   messages: ChatMessage[]
@@ -22,6 +28,7 @@ interface AgentChatMessagesProps {
   activeBotId: string
   activeRun?: ActiveRunSummary
   modelName?: string
+  containerWidthClass?: string
   lastAssistantMessageId?: string
   isBotBusy: boolean
   isStopping: boolean
@@ -33,12 +40,22 @@ interface AgentChatMessagesProps {
   canDistillSkill?: boolean
   distillingMessageId?: string | null
   onDistillSkill?: (message: ChatMessage) => void
+  distillingExperienceMessageId?: string | null
+  onDistillExperience?: (message: ChatMessage) => void
+  capturingEvalMessageId?: string | null
+  onCaptureEvalCase?: (message: ChatMessage) => void
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
+  onPreviewArtifact?: (file: PreviewableArtifactFile) => void
+  onOpenLiveDesktop?: (sessionId: string) => void
+  activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
+  resumableCheckpoint?: ResumableCheckpoint | null
+  onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
+  onSelectBot?: (botId: string) => void
   handleApprovalDecision: (approvalId: string, decision: 'approve' | 'reject') => void
   handleQuestionResponse: (
     question: AgentQuestionData,
@@ -88,6 +105,7 @@ interface AgentMessageRowProps {
   activeBotId: string
   activeRun?: ActiveRunSummary
   modelName?: string
+  containerWidthClass?: string
   isLastAssistantMessage: boolean
   isBotBusy: boolean
   isStopping: boolean
@@ -100,12 +118,22 @@ interface AgentMessageRowProps {
   canDistillSkill?: boolean
   distillingMessageId?: string | null
   onDistillSkill?: (message: ChatMessage) => void
+  distillingExperienceMessageId?: string | null
+  onDistillExperience?: (message: ChatMessage) => void
+  capturingEvalMessageId?: string | null
+  onCaptureEvalCase?: (message: ChatMessage) => void
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
+  onPreviewArtifact?: (file: PreviewableArtifactFile) => void
+  onOpenLiveDesktop?: (sessionId: string) => void
+  activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
+  resumableCheckpoint?: ResumableCheckpoint | null
+  onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
+  onSelectBot?: (botId: string) => void
   handleApprovalDecision: (approvalId: string, decision: 'approve' | 'reject') => void
   handleQuestionResponse: (
     question: AgentQuestionData,
@@ -121,6 +149,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   activeBotId,
   activeRun,
   modelName,
+  containerWidthClass = 'max-w-4xl',
   isLastAssistantMessage,
   isBotBusy,
   isStopping,
@@ -133,12 +162,22 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   canDistillSkill = false,
   distillingMessageId = null,
   onDistillSkill,
+  distillingExperienceMessageId = null,
+  onDistillExperience,
+  capturingEvalMessageId = null,
+  onCaptureEvalCase,
   getAttachmentIcon,
   setPreviewImage,
+  onPreviewArtifact,
+  onOpenLiveDesktop,
+  activeLiveSessionId,
   handleEditUserMessage,
   handleRegenerate,
+  resumableCheckpoint = null,
+  onResumeCheckpoint,
   handleExportAllFiles,
   onOpenExtensions,
+  onSelectBot,
   handleApprovalDecision,
   handleQuestionResponse,
   handleSendMessage,
@@ -149,10 +188,11 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
     return (
       <div
         data-chat-message
+        data-message-id={msg.id}
         data-topic-boundary="true"
         role="separator"
         aria-label={label}
-        className="w-full max-w-4xl mx-auto px-2 sm:px-4 my-2 flex items-center gap-3 text-[11px] text-slate-400 dark:text-slate-500 select-none"
+        className={`w-full ${containerWidthClass} mx-auto px-2 sm:px-4 my-2 flex items-center gap-3 text-[11px] text-slate-400 dark:text-slate-500 select-none`}
       >
         <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
         <span className="px-3 py-1 rounded-full bg-slate-100/90 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-medium">
@@ -168,9 +208,10 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
       /* 用户消息：无头像、无名字，纯粹极简右侧气泡，移动划过时才展示操作 */
       <div
         data-chat-message
-        className="flex flex-col items-end w-full max-w-4xl mx-auto px-2 sm:px-4 group"
+        data-message-id={msg.id}
+        className={`flex flex-col items-end w-full ${containerWidthClass} mx-auto px-2 sm:px-4 group`}
       >
-        <div className="max-w-2xl p-3.5 rounded-2xl bg-blue-600 text-white text-xs leading-relaxed shadow-sm text-left select-text whitespace-pre-wrap">
+        <div className="max-w-2xl 2xl:max-w-3xl p-3.5 rounded-2xl bg-blue-600 text-white text-xs leading-relaxed shadow-sm text-left select-text whitespace-pre-wrap">
           {/* 消息附带的文档/图片展示 */}
           {msg.attachments && msg.attachments.length > 0 && (
             <div className="mb-2 space-y-1.5 not-prose">
@@ -285,12 +326,19 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
       (msg.thought && msg.thought.trim())
   )
 
+  const planItems = msg.plan && msg.plan.length > 0 ? msg.plan : (msg.metadata?.plan || [])
+
   return (
     /* 智能体消息：无头像、无名字，全宽优雅自适应阅读流 */
     <div
       data-chat-message
-      className="w-full max-w-4xl mx-auto px-2 sm:px-4 space-y-1.5 text-left min-w-0 group"
+      className={`w-full ${containerWidthClass} mx-auto px-2 sm:px-4 space-y-1.5 text-left min-w-0 group`}
     >
+      {/* 复杂任务实时清单卡片 */}
+      {planItems.length > 0 && (
+        <AgentPlanCard key={msg.id} todos={planItems} isStreaming={Boolean(msg.isStreaming)} />
+      )}
+
       {/* 会话内嵌执行轨迹 (第一级概览 + 第二级步骤 + 第三级技术按需展开) */}
       {hasExecutionRun && (
         <AgentExecutionRun
@@ -304,20 +352,37 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
               ? 'coding'
               : 'executing'
           }
+          startTime={msg.startTime}
+          activeBotId={activeBotId}
+          onSelectBot={onSelectBot}
           onCopyText={copyToClipboard}
           copiedId={copiedCodeId}
         />
       )}
 
-      {msg.isStreaming && activeBotId && activeRun?.status === 'running' && (
+      {msg.isStreaming && activeBotId && activeRun?.status === 'running' && activeRun.run_id && !activeRun.run_id.startsWith('run-ast-') && (
         <McpActivityInbox key={activeRun.run_id} botId={activeBotId} runId={activeRun.run_id} />
+      )}
+
+      {/* 浏览器沙箱实时/历史活动轨迹 */}
+      {msg.browserEvents && msg.browserEvents.length > 0 && (
+        <BrowserActivityCard
+          events={msg.browserEvents}
+          activeBotId={activeBotId}
+          isStreaming={msg.isStreaming}
+          activeLiveSessionId={activeLiveSessionId}
+          onPreviewImage={setPreviewImage}
+          onOpenLiveDesktop={onOpenLiveDesktop}
+        />
       )}
 
       {/* 人机协同高危操作安全门禁卡片 (Consent Gate) */}
       {msg.pendingApproval && (
         <ConsentGateCard
           approval={msg.pendingApproval}
+          activeBotId={activeBotId}
           onOpenExtensions={onOpenExtensions}
+          onOpenLiveDesktop={onOpenLiveDesktop}
           onDecide={(decision) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision)}
           isResolving={isStopping || isClearingHistory || isResolvingApproval === msg.pendingApproval.approval_id}
         />
@@ -358,6 +423,9 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 <span>正在流式组织最终专业回复...</span>
               </div>
             )}
+
+            {/* 知识库来源引用气泡条 */}
+            <CitationPopoverBar citations={msg.citations} content={msg.content} />
 
             {/* 产出物与生成文件一键下载中心 (Artifacts & Output Files Hub) */}
             {msg.attachments && msg.attachments.length > 0 && (
@@ -407,12 +475,26 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
-                          {att.category === 'image' && (
+                          {att.url && isPreviewableArtifact(att.name, att.type, att.category) && (
                             <button
                               type="button"
-                              onClick={() => setPreviewImage({ url: att.url || att.data_url || '', name: att.name })}
+                              onClick={() => {
+                                if (att.category === 'image' && !onPreviewArtifact) {
+                                  setPreviewImage({ url: att.url || att.data_url || '', name: att.name })
+                                } else if (onPreviewArtifact) {
+                                  onPreviewArtifact({
+                                    url: att.url || att.data_url || '',
+                                    name: att.name,
+                                    type: att.type,
+                                    category: att.category,
+                                    size_formatted: att.size_formatted,
+                                  })
+                                } else {
+                                  setPreviewImage({ url: att.url || att.data_url || '', name: att.name })
+                                }
+                              }}
                               className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-blue-600 transition-colors cursor-pointer"
-                              title="预览原图"
+                              title="在线预览"
                             >
                               <Eye className="h-3.5 w-3.5" />
                             </button>
@@ -441,8 +523,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             )}
           </div>
 
-          {/* ChatGPT 风格底部操作栏：默认隐藏，鼠标移动到消息或键盘聚焦时才显示；出错消息常显以便一键复制定位 */}
-          {!msg.isStreaming && (msg.content || msg.streamStatus === 'error' || (msg.codeBlocks?.length ?? 0) > 0) && (() => {
+          {/* ChatGPT 风格底部操作栏：默认隐藏，鼠标移动到消息或键盘聚焦时才显示；出错或已中断消息常显以便一键复制定位 */}
+          {!msg.isStreaming && (msg.content || msg.streamStatus === 'error' || Boolean(msg.metadata?.interrupted) || (msg.codeBlocks?.length ?? 0) > 0 || (msg.browserEvents?.length ?? 0) > 0 || Boolean(msg.thought)) && (() => {
             const activeBotName = bots.find((b) => b.id === activeBotId)?.name
             const diagRunId =
               (typeof msg.metadata?.run_id === 'string' && msg.metadata.run_id) ||
@@ -458,8 +540,10 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
               streamStatus: msg.streamStatus,
             })
             const isErrorTurn = msg.streamStatus === 'error'
+            const isInterruptedTurn = Boolean(msg.metadata?.interrupted)
+            const showDiagnosticsProminently = isErrorTurn || isInterruptedTurn
             return (
-            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${isErrorTurn ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
+            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
               <div className="flex items-center gap-1">
                 {msg.content && (
                 <button
@@ -483,8 +567,10 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                   type="button"
                   onClick={() => copyToClipboard(diagText, `${msg.id}-diag`)}
                   className={`flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors cursor-pointer ${
-                    isErrorTurn
-                      ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                    showDiagnosticsProminently
+                      ? isErrorTurn
+                        ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                        : 'bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50'
                       : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
                   }`}
                   title={`复制排障定位信息：${diagText}`}
@@ -497,19 +583,52 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                   ) : (
                     <>
                       <Bug className="h-3.5 w-3.5" />
-                      {isErrorTurn && <span className="text-[10px] font-medium">复制排障定位</span>}
+                      {showDiagnosticsProminently && <span className="text-[10px] font-medium">复制排障定位</span>}
                     </>
                   )}
                 </button>
+
+                {isLastAssistantMessage && (msg.metadata?.interrupted || isErrorTurn)
+                  && resumableCheckpoint
+                  && resumableCheckpoint.side_effect_safe
+                  && resumableCheckpoint.status === 'active'
+                  && (!diagRunId || resumableCheckpoint.run_id === diagRunId)
+                  && onResumeCheckpoint && (
+                  <button
+                    type="button"
+                    onClick={() => onResumeCheckpoint(resumableCheckpoint, msg.id)}
+                    disabled={isBotBusy || isClearingHistory}
+                    className="flex items-center gap-1 rounded-md px-1.5 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer disabled:opacity-50"
+                    title={
+                      resumableCheckpoint.resume_action === 'AUTO_AT' && resumableCheckpoint.resume_at
+                        ? `命中限流，系统将在冷却后自动续跑；也可点此立即从第 ${resumableCheckpoint.step_number} 步继续`
+                        : `从安全检查点第 ${resumableCheckpoint.step_number} 步继续执行`
+                    }
+                  >
+                    <Play className="h-3 w-3" />
+                    <span className="text-[10px] font-medium">
+                      {resumableCheckpoint.resume_action === 'AUTO_AT' && resumableCheckpoint.resume_at
+                        ? `冷却自动续跑 · 立即从第 ${resumableCheckpoint.step_number} 步继续`
+                        : `从第 ${resumableCheckpoint.step_number} 步继续`}
+                    </span>
+                  </button>
+                )}
 
                 {isLastAssistantMessage && <button
                   type="button"
                   onClick={() => handleRegenerate(msg.id)}
                   disabled={isBotBusy || isClearingHistory}
-                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                  title="重新生成回答"
+                  className={
+                    msg.metadata?.interrupted || isErrorTurn
+                      ? 'flex items-center gap-1 rounded-md px-1.5 py-1 bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50 transition-colors cursor-pointer disabled:opacity-50'
+                      : 'p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer'
+                  }
+                  title={msg.metadata?.interrupted || isErrorTurn ? '重新执行该任务' : '重新生成回答'}
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
+                  {(msg.metadata?.interrupted || isErrorTurn) && (
+                    <span className="text-[10px] font-medium">重试</span>
+                  )}
                 </button>}
 
                 {canDistillSkill && onDistillSkill && ((msg.codeBlocks?.length || 0) > 0 || (msg.metadata?.metrics?.code_executions ?? 0) > 0 || msg.content.length >= 40) && (
@@ -527,43 +646,160 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                     )}
                   </button>
                 )}
+
+                {onDistillExperience && msg.content.length >= 20 && (
+                  <button
+                    type="button"
+                    onClick={() => onDistillExperience(msg)}
+                    disabled={distillingExperienceMessageId === msg.id}
+                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
+                    title="沉淀经验到三库（记忆 / 准则 / 知识库）"
+                  >
+                    {distillingExperienceMessageId === msg.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                    ) : (
+                      <Layers className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+
+                {onCaptureEvalCase && (
+                  <button
+                    type="button"
+                    onClick={() => onCaptureEvalCase(msg)}
+                    disabled={capturingEvalMessageId === msg.id}
+                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer disabled:opacity-50"
+                    title="收录为评测回放用例"
+                  >
+                    {capturingEvalMessageId === msg.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-500" />
+                    ) : (
+                      <FlaskConical className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
               </div>
 
               <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
                 {msg.metadata?.metrics ? (
                   <>
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                      ⏱️ {msg.metadata.metrics.elapsed_seconds}s
-                    </span>
-                    <span
-                      className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-help"
-                      title={`输入 Token: ${msg.metadata.metrics.input_tokens} · 输出 Token: ${msg.metadata.metrics.output_tokens}`}
-                    >
-                      🔢 {msg.metadata.metrics.total_tokens} tokens
-                    </span>
+                    {(() => {
+                      const m = msg.metadata.metrics
+                      const rows: Array<{ label: string; value: string }> = [
+                        { label: '总耗时', value: `${m.elapsed_seconds}s` },
+                      ]
+                      if (typeof m.ttft_ms === 'number') rows.push({ label: '首字延迟 (TTFT)', value: `${m.ttft_ms}ms` })
+                      if (typeof m.llm_seconds === 'number' && m.llm_seconds > 0) rows.push({ label: '模型推理耗时', value: `${m.llm_seconds}s` })
+                      if (typeof m.tool_seconds === 'number' && m.tool_seconds > 0) rows.push({ label: '工具调用耗时', value: `${m.tool_seconds}s` })
+                      if (Array.isArray(m.steps) && m.steps.length > 0) rows.push({ label: '执行步数', value: `共 ${m.steps.length} 步` })
+                      return (
+                        <InfoTooltip title="耗时拆解" rows={rows} align="left">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
+                            ⏱️ {m.elapsed_seconds}s
+                          </span>
+                        </InfoTooltip>
+                      )
+                    })()}
+                    {(() => {
+                      const m = msg.metadata.metrics
+                      const rows: Array<{ label: string; value: string }> = [
+                        { label: '输入 Token', value: String(m.input_tokens) },
+                        { label: '输出 Token', value: String(m.output_tokens) },
+                        { label: '合计', value: String(m.total_tokens) },
+                      ]
+                      if (typeof m.token_scale === 'number' && m.token_scale !== 1) {
+                        rows.push({ label: '校准系数', value: `${m.token_scale}x` })
+                      }
+                      return (
+                        <InfoTooltip
+                          title="Token 消耗"
+                          rows={rows}
+                          note="本轮模型计费与上下文计量依据"
+                        >
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
+                            🔢 {m.total_tokens} tokens
+                          </span>
+                        </InfoTooltip>
+                      )
+                    })()}
+                    {(() => {
+                      const diag = formatCacheDiagnostics(msg.metadata.metrics)
+                      return (
+                        <>
+                          {diag.showCacheBadge && (
+                            <InfoTooltip
+                              title="Prompt Cache 缓存命中"
+                              rows={[
+                                { label: '命中率', value: `${diag.hitPct}%` },
+                                ...(diag.savedPct > 0 ? [{ label: '预估节省', value: `约 ${diag.savedPct}%` }] : []),
+                              ]}
+                              note={diag.cacheTooltip}
+                            >
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/60 transition-colors">
+                                ⚡ 缓存 {diag.hitPct}%{diag.savedPct > 0 ? ` · 省约 ${diag.savedPct}%` : ''}
+                              </span>
+                            </InfoTooltip>
+                          )}
+                          {diag.divergenceCount > 0 && (
+                            <InfoTooltip
+                              title="前缀缓存漂移"
+                              rows={[{ label: '漂移次数', value: `${diag.divergenceCount} 次` }]}
+                              note={diag.divergenceTooltip}
+                            >
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-900/60 transition-colors">
+                                ⚠ 漂移 {diag.divergenceCount}次
+                              </span>
+                            </InfoTooltip>
+                          )}
+                        </>
+                      )
+                    })()}
                     {(msg.metadata.metrics.context_usage?.context_window ?? 0) > 0 && (() => {
                       const usage = msg.metadata.metrics.context_usage!
                       const pct = Math.min(100, Math.round((usage.ratio || 0) * 100))
                       const tone = pct >= 85
-                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
+                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 hover:bg-rose-100/80 dark:hover:bg-rose-900/60'
                         : pct >= 70
-                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 hover:bg-amber-100/80 dark:hover:bg-amber-900/60'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
                       return (
-                        <span
-                          className={`px-1.5 py-0.5 rounded cursor-help ${tone}`}
-                          title={`当前上下文占用: ${usage.prompt_tokens} / ${usage.context_window} tokens（达到 70% 自动后台压缩）`}
+                        <InfoTooltip
+                          title="上下文窗口占用"
+                          align="right"
+                          rows={[
+                            { label: '当前已用', value: `${usage.prompt_tokens} tokens` },
+                            { label: '窗口上限', value: `${usage.context_window} tokens` },
+                            { label: '占比', value: `${pct}%` },
+                          ]}
+                          note="达到 70% 时会自动触发后台压缩，避免超限截断"
                         >
-                          🧠 {pct}%
-                        </span>
+                          <span className={`px-1.5 py-0.5 rounded transition-colors ${tone}`}>
+                            🧠 {pct}%
+                          </span>
+                        </InfoTooltip>
                       )
                     })()}
                     {msg.metadata.metrics.code_executions > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
-                        💻 {msg.metadata.metrics.code_executions}次执行
-                      </span>
+                      <InfoTooltip
+                        title="隔离沙箱执行"
+                        align="right"
+                        rows={[{ label: '执行次数', value: `${msg.metadata.metrics.code_executions} 次` }]}
+                        note="本轮在无网隔离容器中运行 Python / Shell / 脚本的次数"
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 hover:bg-blue-100/80 dark:hover:bg-blue-900/60 transition-colors">
+                          💻 {msg.metadata.metrics.code_executions}次执行
+                        </span>
+                      </InfoTooltip>
                     )}
-                    <span className="text-slate-400">{msg.metadata.metrics.model || modelName}</span>
+                    <InfoTooltip
+                      title="本轮调用模型"
+                      align="right"
+                      rows={[{ label: '模型 ID', value: msg.metadata.metrics.model || modelName || DEFAULT_MODEL_NAME }]}
+                    >
+                      <span className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors">
+                        {msg.metadata.metrics.model || modelName}
+                      </span>
+                    </InfoTooltip>
                   </>
                 ) : (
                   <>
@@ -584,11 +820,12 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
 const EMPTY_FOLLOWUP_REPLIES: ChatMessage[] = []
 
 export function AgentChatMessages({
-  messages, bots, activeBotId, activeRun, modelName, lastAssistantMessageId,
+  messages, bots, activeBotId, activeRun, modelName, containerWidthClass = 'max-w-4xl', lastAssistantMessageId,
   isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId,
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
-  getAttachmentIcon, setPreviewImage, handleEditUserMessage,
-  handleRegenerate, handleExportAllFiles, onOpenExtensions, handleApprovalDecision,
+  distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
+  getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
+  handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
   const followupsByMessageId = useMemo(() => {
@@ -622,6 +859,7 @@ export function AgentChatMessages({
             activeBotId={activeBotId}
             activeRun={msg.isStreaming ? activeRun : undefined}
             modelName={modelName}
+            containerWidthClass={containerWidthClass}
             isLastAssistantMessage={msg.id === lastAssistantMessageId}
             isBotBusy={isBotBusy}
             isStopping={isStopping}
@@ -634,12 +872,22 @@ export function AgentChatMessages({
             canDistillSkill={canDistillSkill}
             distillingMessageId={distillingMessageId}
             onDistillSkill={onDistillSkill}
+            distillingExperienceMessageId={distillingExperienceMessageId}
+            onDistillExperience={onDistillExperience}
+            capturingEvalMessageId={capturingEvalMessageId}
+            onCaptureEvalCase={onCaptureEvalCase}
             getAttachmentIcon={getAttachmentIcon}
             setPreviewImage={setPreviewImage}
+            onPreviewArtifact={onPreviewArtifact}
+            onOpenLiveDesktop={onOpenLiveDesktop}
+            activeLiveSessionId={activeLiveSessionId}
             handleEditUserMessage={handleEditUserMessage}
             handleRegenerate={handleRegenerate}
+            resumableCheckpoint={resumableCheckpoint}
+            onResumeCheckpoint={onResumeCheckpoint}
             handleExportAllFiles={handleExportAllFiles}
             onOpenExtensions={onOpenExtensions}
+            onSelectBot={onSelectBot}
             handleApprovalDecision={handleApprovalDecision}
             handleQuestionResponse={handleQuestionResponse}
             handleSendMessage={handleSendMessage}

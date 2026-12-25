@@ -9,11 +9,11 @@ import type { CapabilityCatalog, DeploymentNetwork, SaveSettingsOptions } from '
 function fixture() {
   const catalog: CapabilityCatalog = {
     version: 7, catalog_version: 'catalog-v1', disabled_ids: [], enabled_ids: [],
-    web_read: structuredClone(defaultWebPolicy), capabilities: [
+    web_fetch: structuredClone(defaultWebPolicy), capabilities: [
       { id: 'files', title: '文件', description: '', contexts: [], requires: [], enabled: {} },
       { id: 'pdf', title: 'PDF', description: '', contexts: [], requires: ['files'], enabled: {} },
       { id: 'reports', title: '报告', description: '', contexts: [], requires: ['pdf'], enabled: {} },
-      { id: 'web_read', title: '网页', description: '', contexts: [], requires: [], enabled: {}, default_enabled: false },
+      { id: 'web_fetch', title: '网页', description: '', contexts: [], requires: [], enabled: {}, default_enabled: false },
     ],
   }
   const model = { provider: 'custom', model_name: 'model-a', base_url: 'https://example.test/v1', temperature: 0.2,
@@ -52,13 +52,13 @@ test('backend-valid lower model limits save unchanged numeric values', async () 
 test('public web mode and imported star save without enumerating sites and retain deny rules', async () => {
   for (const star of [false, true]) {
     const { options, writes } = fixture()
-    options.draft = toggleCapability(options.catalog, options.draft, 'web_read', true)
+    options.draft = toggleCapability(options.catalog, options.draft, 'web_fetch', true)
     options.draft.webPolicy.mode = star ? 'allowlist' : 'all_public'
     options.draft.domainText = star ? '*' : ''
     options.draft.deniedDomainText = '*.blocked.example\nbad.example'
     assert.equal(draftWebPolicy(options.draft).mode, 'all_public')
     await saveSettings(options)
-    assert.deepEqual(writes[0].body.web_read, { ...defaultWebPolicy, mode: 'all_public', denied_domains: ['*.blocked.example', 'bad.example'] })
+    assert.deepEqual(writes[0].body.web_fetch, { ...defaultWebPolicy, mode: 'all_public', denied_domains: ['*.blocked.example', 'bad.example'] })
   }
 })
 
@@ -204,7 +204,7 @@ test('deployment conflict preserves pending origins and acknowledges only an alr
 test('all draft validation completes before the first write, including hidden network fields', async () => {
   const { options, writes } = fixture()
   options.model.model_name = 'changed'
-  options.draft = toggleCapability(options.catalog, options.draft, 'web_read', true)
+  options.draft = toggleCapability(options.catalog, options.draft, 'web_fetch', true)
   await assert.rejects(saveSettings(options), (error) => error instanceof SettingsValidationError && error.page === 'web' && error.field === 'web-domains')
   assert.equal(writes.length, 0)
 })
@@ -313,20 +313,20 @@ test('dependencies are resolved transitively without granting other capabilities
   const { options } = fixture()
   options.draft = toggleCapability(options.catalog, options.draft, 'files', false)
   assert.equal(effectiveCapability(options.catalog, options.draft, 'reports'), false)
-  assert.equal(effectiveCapability(options.catalog, options.draft, 'web_read'), false)
+  assert.equal(effectiveCapability(options.catalog, options.draft, 'web_fetch'), false)
   assert.deepEqual(options.draft.enabledIds, [])
 })
 
 test('default-off grant is explicit; disabling removes the grant and keeps network limits', () => {
   const { options } = fixture()
   options.draft.domainText = 'pages.example.test'
-  options.draft = toggleCapability(options.catalog, options.draft, 'web_read', true)
-  assert.deepEqual(options.draft.enabledIds, ['web_read'])
-  options.draft = toggleCapability(options.catalog, options.draft, 'web_read', false)
+  options.draft = toggleCapability(options.catalog, options.draft, 'web_fetch', true)
+  assert.deepEqual(options.draft.enabledIds, ['web_fetch'])
+  options.draft = toggleCapability(options.catalog, options.draft, 'web_fetch', false)
   assert.deepEqual(options.draft.enabledIds, [])
-  assert.deepEqual(options.draft.disabledIds, ['web_read'])
+  assert.deepEqual(options.draft.disabledIds, ['web_fetch'])
   assert.equal(options.draft.domainText, 'pages.example.test')
-  assert.equal(options.catalog.web_read!.allowed_domains.length, 0)
+  assert.equal(options.catalog.web_fetch!.allowed_domains.length, 0)
 })
 
 test('API validation arrays and non-JSON failures produce readable errors', async () => {

@@ -6,6 +6,7 @@ import {
   History,
   Key,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -93,6 +94,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [showCreateForm, setShowCreateForm] = useState(false)
+  const [editingRule, setEditingRule] = useState<AutomationItem | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   // 创建表单字段
@@ -157,6 +159,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
   if (!isOpen) return null
 
   const resetForm = () => {
+    setEditingRule(null)
     setName('')
     setKind('cron')
     setScheduleExpr('0 9 * * *')
@@ -167,7 +170,20 @@ export const AgentAutomationDialog: React.FC<Props> = ({
     setNotifySecret('')
   }
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const startEdit = (item: AutomationItem) => {
+    setEditingRule(item)
+    setName(item.name)
+    setKind(item.kind)
+    setScheduleExpr(item.schedule_expr || '0 9 * * *')
+    setTimezone(item.timezone || 'Asia/Shanghai')
+    setPrompt(item.prompt)
+    setNotifyChannel(item.notify_channel)
+    setNotifyUrl('')
+    setNotifySecret('')
+    setShowCreateForm(true)
+  }
+
+  const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim() || !prompt.trim()) {
       showToast({ type: 'error', message: '请填写名称与任务指令' })
@@ -175,6 +191,35 @@ export const AgentAutomationDialog: React.FC<Props> = ({
     }
     setSubmitting(true)
     try {
+      if (editingRule) {
+        const body: Record<string, any> = {
+          name: name.trim(),
+          prompt: prompt.trim(),
+          notify_channel: notifyChannel,
+        }
+        if (editingRule.kind === 'cron') {
+          body.schedule_expr = scheduleExpr.trim()
+          body.timezone = timezone.trim() || 'Asia/Shanghai'
+        }
+        if (notifyChannel === 'none') {
+          body.notify_url = ''
+          body.notify_secret = ''
+        } else {
+          if (notifyUrl.trim()) body.notify_url = notifyUrl.trim()
+          if (notifySecret.trim()) body.notify_secret = notifySecret.trim()
+        }
+        const res = await fetch(`/api/agent/automations/${encodeURIComponent(editingRule.automation_id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        if (!res.ok) throw new Error(await extractApiError(res, '更新自动化规则失败'))
+        showToast({ type: 'success', message: '自动化规则已更新' })
+        resetForm()
+        setShowCreateForm(false)
+        await fetchList()
+        return
+      }
       const res = await fetch('/api/agent/automations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -205,7 +250,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
       setShowCreateForm(false)
       await fetchList()
     } catch (err) {
-      showToast({ type: 'error', message: err instanceof Error ? err.message : '创建失败' })
+      showToast({ type: 'error', message: err instanceof Error ? err.message : editingRule ? '更新失败' : '创建失败' })
     } finally {
       setSubmitting(false)
     }
@@ -338,7 +383,15 @@ export const AgentAutomationDialog: React.FC<Props> = ({
               type="button"
               size="sm"
               variant={showCreateForm ? 'outline' : 'default'}
-              onClick={() => setShowCreateForm((v) => !v)}
+              onClick={() => {
+                if (showCreateForm) {
+                  resetForm()
+                  setShowCreateForm(false)
+                } else {
+                  resetForm()
+                  setShowCreateForm(true)
+                }
+              }}
               className="h-8 text-xs cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5 mr-1" />
@@ -402,7 +455,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
 
           {showCreateForm && (
             <form
-              onSubmit={handleCreate}
+              onSubmit={handleSubmitForm}
               className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3 text-xs"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -421,8 +474,9 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                   <label className="block font-medium mb-1">触发方式</label>
                   <select
                     value={kind}
+                    disabled={Boolean(editingRule)}
                     onChange={(e) => setKind(e.target.value as 'cron' | 'webhook')}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm disabled:opacity-60"
                   >
                     <option value="cron">定时巡检（Cron 表达式）</option>
                     <option value="webhook">外部 Webhook 告警触发</option>
@@ -507,7 +561,11 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                         type="url"
                         value={notifyUrl}
                         onChange={(e) => setNotifyUrl(e.target.value)}
-                        placeholder="https://..."
+                        placeholder={
+                          editingRule && editingRule.notify_target_masked && notifyChannel === editingRule.notify_channel
+                            ? '留空保持当前地址不变'
+                            : 'https://...'
+                        }
                         className="w-full font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm"
                       />
                     </div>
@@ -517,7 +575,11 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                         type="password"
                         value={notifySecret}
                         onChange={(e) => setNotifySecret(e.target.value)}
-                        placeholder="飞书/钉钉加签 Secret"
+                        placeholder={
+                          editingRule && editingRule.notify_target_masked && notifyChannel === editingRule.notify_channel
+                            ? '留空保持当前密钥不变'
+                            : '飞书/钉钉加签 Secret'
+                        }
                         className="w-full font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm"
                       />
                     </div>
@@ -537,7 +599,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                 </Button>
                 <Button type="submit" size="sm" disabled={submitting} className="cursor-pointer">
                   {submitting && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}
-                  创建规则
+                  {editingRule ? '保存修改' : '创建规则'}
                 </Button>
               </div>
             </form>
@@ -592,6 +654,15 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => startEdit(item)}
+                        className="h-7 px-2 text-xs cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3 mr-1" /> 编辑
+                      </Button>
                       <Button
                         type="button"
                         size="sm"

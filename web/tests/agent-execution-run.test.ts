@@ -57,6 +57,14 @@ function renderExecutionRun(initialProps: Record<string, unknown>) {
         effects.push(callback)
       }
     },
+    useRef(initial: unknown) {
+      const idx = cursor++
+      if (!hooks[idx]) hooks[idx] = { kind: 'ref', value: { current: initial } }
+      return hooks[idx].value
+    },
+    useCallback(fn: unknown) {
+      return fn
+    },
   }
 
   const modules: Record<string, unknown> = {

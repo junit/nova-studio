@@ -7,7 +7,6 @@ import {
   Plus,
   RefreshCw,
   Save,
-  Search,
   Server,
   Shield,
   ShieldAlert,
@@ -19,10 +18,14 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Switch } from '@/components/ui/switch'
 import { DEFAULT_CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
-import { inferApiAccessLevel } from '@/lib/mcp-policy'
+import { McpApiPolicyTree, type McpApiRuleState } from './McpApiPolicyTree'
+import { FilterSegmentedBar, SettingsPageShell, SettingsStickyFooter } from './settings/SettingsPageShell'
+import { SETTINGS_SECTION_META } from './settings/settingsNavMeta'
 
 type PolicyMode = 'readonly' | 'standard' | 'full'
 
@@ -115,25 +118,13 @@ const MODE_OPTIONS: Array<{
   },
 ]
 
-const ACCESS_BADGE: Record<string, { label: string; className: string }> = {
-  read: {
-    label: '只读',
-    className:
-      'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
-  },
-  write: {
-    label: '写操作',
-    className:
-      'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
-  },
-  high_risk: {
-    label: '高危',
-    className:
-      'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800',
-  },
+export interface McpServerSettingsCardProps {
+  onDirtyChange?: (dirty: boolean) => void
 }
 
-export const McpServerSettingsCard: React.FC = () => {
+export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
+  onDirtyChange,
+}) => {
   const {
     showToast,
     apis,
@@ -177,11 +168,8 @@ export const McpServerSettingsCard: React.FC = () => {
   const [saving, setSaving] = useState(false)
   const [previewing, setPreviewing] = useState(false)
 
-  const [allowInput, setAllowInput] = useState('')
-  const [denyInput, setDenyInput] = useState('')
-  const [apiSearch, setApiSearch] = useState('')
-  const [apiServiceFilter, setApiServiceFilter] = useState<string>('all')
-  const [apiAccessFilter, setApiAccessFilter] = useState<string>('all')
+  const [ruleTarget, setRuleTarget] = useState<'allow_apis' | 'deny_apis'>('allow_apis')
+  const [ruleInput, setRuleInput] = useState('')
   const [configTab, setConfigTab] = useState<'stdio' | 'streamable_http'>('stdio')
   const [copiedConfig, setCopiedConfig] = useState(false)
   const [previewSamples, setPreviewSamples] = useState<Record<string, SampleApiEntry>>({})
@@ -191,6 +179,10 @@ export const McpServerSettingsCard: React.FC = () => {
   const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const previewAbortRef = useRef<AbortController | null>(null)
   const loadAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
 
   const loadPolicy = async () => {
     loadAbortRef.current?.abort()
@@ -338,8 +330,7 @@ export const McpServerSettingsCard: React.FC = () => {
       if (prev[field].some((p) => p.toLowerCase() === clean.toLowerCase())) return prev
       return { ...prev, [field]: [...prev[field], clean] }
     })
-    if (field === 'allow_apis') setAllowInput('')
-    else setDenyInput('')
+    setRuleInput('')
   }
 
   const removePattern = (field: 'allow_apis' | 'deny_apis', pattern: string) => {
@@ -349,23 +340,42 @@ export const McpServerSettingsCard: React.FC = () => {
     }))
   }
 
-  const filteredCatalogApis = useMemo(() => {
-    const q = apiSearch.trim().toLowerCase()
-    return apis
-      .filter((api) => {
-        const st = (api.service_type || 'im').toLowerCase()
-        if (apiServiceFilter !== 'all' && st !== apiServiceFilter) return false
-        const inferredLevel = inferApiAccessLevel(api, previewSamples[api.api_id]?.access_level)
-        if (apiAccessFilter !== 'all' && inferredLevel !== apiAccessFilter) return false
-        if (!q) return true
-        return (
-          api.api_id.toLowerCase().includes(q) ||
-          (api.command || '').toLowerCase().includes(q) ||
-          (api.name || '').toLowerCase().includes(q)
-        )
-      })
-      .slice(0, 60)
-  }, [apis, apiSearch, apiServiceFilter, apiAccessFilter, previewSamples])
+  const applyApiRuleState = (apiIds: string[], state: McpApiRuleState) => {
+    if (apiIds.length === 0) return
+    const idSet = new Set(apiIds)
+    setPolicy((prev) => {
+      const nextAllow = prev.allow_apis.filter((id) => !idSet.has(id))
+      const nextDeny = prev.deny_apis.filter((id) => !idSet.has(id))
+      if (state === 'allow') {
+        const existing = new Set(nextAllow)
+        for (const id of apiIds) {
+          if (!existing.has(id)) {
+            existing.add(id)
+            nextAllow.push(id)
+          }
+        }
+      } else if (state === 'deny') {
+        const existing = new Set(nextDeny)
+        for (const id of apiIds) {
+          if (!existing.has(id)) {
+            existing.add(id)
+            nextDeny.push(id)
+          }
+        }
+      }
+      return { ...prev, allow_apis: nextAllow, deny_apis: nextDeny }
+    })
+  }
+
+  const catalogApiIdSet = useMemo(() => new Set(apis.map((a) => a.api_id)), [apis])
+  const customAllowRules = useMemo(
+    () => policy.allow_apis.filter((pat) => !catalogApiIdSet.has(pat)),
+    [policy.allow_apis, catalogApiIdSet],
+  )
+  const customDenyRules = useMemo(
+    () => policy.deny_apis.filter((pat) => !catalogApiIdSet.has(pat)),
+    [policy.deny_apis, catalogApiIdSet],
+  )
 
   const snippetText = useMemo(() => {
     if (!clientConfigs) return '{}'
@@ -395,63 +405,73 @@ export const McpServerSettingsCard: React.FC = () => {
   }
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 bg-slate-50/40 dark:bg-slate-950/60">
-      {/* Header Summary + Save */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-2xs">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              云能力 MCP 网关（独立进程 + /mcp 挂载网关）
-            </h3>
-            <Badge
-              variant="outline"
-              className={
-                policy.enabled
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
-                  : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400'
-              }
-            >
-              {policy.enabled ? '已启用' : '已停用'}
-            </Badge>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            脱离内置 smolagents 运行时，直接向 Claude Code / Cursor / Codex 等任意本地智能体开放受控多云与业务 API 调用能力。
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 mr-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={policy.enabled}
-              onChange={(e) => setPolicy((p) => ({ ...p, enabled: e.target.checked }))}
-              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-            />
-            <span>开启网关</span>
-          </label>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void loadPolicy()}
+    <SettingsPageShell
+      title={SETTINGS_SECTION_META.mcp_server.label}
+      badge={
+        <Badge
+          variant="outline"
+          className={
+            policy.enabled
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+              : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400'
+          }
+        >
+          {policy.enabled ? '已启用' : '已停用'}
+        </Badge>
+      }
+      description={SETTINGS_SECTION_META.mcp_server.description}
+      actions={
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span className="text-xs font-medium text-slate-700 dark:text-slate-300">开启网关</span>
+          <Switch
+            aria-label="开启网关"
+            checked={policy.enabled}
             disabled={saving}
-            className="h-8 text-xs gap-1 cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>重置</span>
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => void handleSave()}
-            disabled={saving || !dirty}
-            className="h-8 text-xs gap-1.5 bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
-          >
-            <Save className="h-3.5 w-3.5" />
-            <span>{saving ? '保存中...' : '保存并热更新'}</span>
-          </Button>
+            onCheckedChange={(checked) => setPolicy((p) => ({ ...p, enabled: checked }))}
+          />
         </div>
-      </div>
-
+      }
+      footer={
+        <SettingsStickyFooter
+          status={
+            saving ? (
+              <span className="inline-flex items-center gap-2 text-slate-500 dark:text-slate-400">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                正在保存并热更新 MCP 策略…
+              </span>
+            ) : dirty ? (
+              <span className="text-amber-700 dark:text-amber-400">有未保存的 MCP 网关策略更改</span>
+            ) : (
+              <span className="text-slate-400 dark:text-slate-500">当前策略已与服务端同步</span>
+            )
+          }
+          actions={
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void loadPolicy()}
+                disabled={saving}
+                className="h-8 text-xs gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>重置</span>
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => void handleSave()}
+                disabled={saving || !dirty}
+                className="h-8 text-xs gap-1.5 bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saving ? '保存中…' : '保存并热更新'}</span>
+              </Button>
+            </>
+          }
+        />
+      }
+    >
+      <div className="space-y-5">
       {/* Live Coverage Bar */}
       {coverage && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -503,7 +523,7 @@ export const McpServerSettingsCard: React.FC = () => {
               key={opt.id}
               type="button"
               onClick={() => setPolicy((p) => ({ ...p, mode: opt.id }))}
-              className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+              className={`text-left rounded-xl border p-4 transition-all cursor-pointer ${
                 active
                   ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30 ring-2 ring-blue-500/20'
                   : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
@@ -527,66 +547,58 @@ export const McpServerSettingsCard: React.FC = () => {
       {/* Execution Guardrails + Service Scope + Environment */}
       <Card className="dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-2xs">
         <CardHeader className="pb-3 pt-4 px-5">
-          <CardTitle className="text-sm font-bold">安全护栏、服务范围与凭据环境</CardTitle>
+          <CardTitle className="text-sm font-bold">权限范围与安全限制</CardTitle>
           <CardDescription className="text-xs">
             可限制仅暴露特定云服务或强制 Preview-Only，并支持 ≤ {coverage?.max_direct_tools ?? 20} 个白名单接口展开为独立 MCP 工具。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4 px-5 pb-5">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={policy.dry_run_only}
-                onChange={(e) => setPolicy((p) => ({ ...p, dry_run_only: e.target.checked }))}
-                className="mt-0.5 rounded border-slate-300 text-blue-600"
-              />
-              <div>
-                <div className="text-xs font-semibold flex items-center gap-1">
-                  <Eye className="h-3.5 w-3.5 text-blue-500" />
-                  <span>强制仅预览 (dry_run_only)</span>
+            <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/30">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                  <Eye className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+                  <span>仅预演不真实执行</span>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
                   所有 invoke_cloud_api 请求只组装参数并返回脱敏预览，不真实发出。
                 </div>
               </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={policy.require_high_risk_confirmation}
-                onChange={(e) =>
-                  setPolicy((p) => ({ ...p, require_high_risk_confirmation: e.target.checked }))
-                }
-                className="mt-0.5 rounded border-slate-300 text-blue-600"
+              <Switch
+                size="sm"
+                aria-label="强制仅预览"
+                checked={policy.dry_run_only}
+                onCheckedChange={(checked) => setPolicy((p) => ({ ...p, dry_run_only: checked }))}
               />
-              <div>
-                <div className="text-xs font-semibold flex items-center gap-1">
-                  <ShieldAlert className="h-3.5 w-3.5 text-rose-500" />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/30">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                  <ShieldAlert className="h-3.5 w-3.5 text-rose-500 shrink-0" />
                   <span>高危操作显式确认</span>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
                   在 full 模式下，调用高危接口必须显式传入 confirm_high_risk=true。
                 </div>
               </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={policy.expose_direct_tools}
-                onChange={(e) =>
-                  setPolicy((p) => ({ ...p, expose_direct_tools: e.target.checked }))
+              <Switch
+                size="sm"
+                aria-label="高危操作显式确认"
+                checked={policy.require_high_risk_confirmation}
+                onCheckedChange={(checked) =>
+                  setPolicy((p) => ({ ...p, require_high_risk_confirmation: checked }))
                 }
-                className="mt-0.5 rounded border-slate-300 text-blue-600"
               />
-              <div>
-                <div className="text-xs font-semibold flex items-center gap-1">
-                  <Terminal className="h-3.5 w-3.5 text-purple-500" />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/30">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                  <Terminal className="h-3.5 w-3.5 text-purple-500 shrink-0" />
                   <span>展开白名单为独立工具 (≤20)</span>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
                   当白名单精确命中 ≤ 20 项时，额外暴露 tc_&lt;api_id&gt; 独立工具。
                   {policy.expose_direct_tools && coverage && (
                     <span className="block font-mono text-blue-600 dark:text-blue-400 mt-0.5">
@@ -595,7 +607,15 @@ export const McpServerSettingsCard: React.FC = () => {
                   )}
                 </div>
               </div>
-            </label>
+              <Switch
+                size="sm"
+                aria-label="展开白名单为独立工具"
+                checked={policy.expose_direct_tools}
+                onCheckedChange={(checked) =>
+                  setPolicy((p) => ({ ...p, expose_direct_tools: checked }))
+                }
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
@@ -688,215 +708,103 @@ export const McpServerSettingsCard: React.FC = () => {
       </Card>
 
       {/* Fine-grained Allow / Deny API Picker */}
-      <Card className="dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-2xs">
+      <Card className="dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 shadow-xs">
         <CardHeader className="pb-3 pt-4 px-5">
-          <CardTitle className="text-sm font-bold">细粒度 API 白名单 / 黑名单控制</CardTitle>
+          <CardTitle className="text-sm font-semibold">接口黑白名单</CardTitle>
           <CardDescription className="text-xs">
-            支持通配符（例如 <code className="font-mono">live/Describe*</code>、<code className="font-mono">group_open_http_svc/get_*</code>）或从下方全量目录勾选；黑名单优先级始终高于白名单。
+            按服务与分类分组勾选具体接口（按钮本身直接体现加白/禁用状态）；上方仅用于添加通配符规则（如 <code className="font-mono">live/Describe*</code>）。黑名单优先级始终高于白名单。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4 px-5 pb-5">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Allowlist */}
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                白名单 allow_apis（留空 = 按上方模式放行）
-              </div>
-              <div className="flex gap-2">
-                <Input
-                  value={allowInput}
-                  onChange={(e) => setAllowInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      addPattern('allow_apis', allowInput)
-                    }
-                  }}
-                  placeholder="输入接口 ID/命令/通配符，回车添加"
-                  className="h-8 text-xs font-mono"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => addPattern('allow_apis', allowInput)}
-                  className="h-8 px-2.5 text-xs cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-              <div className="flex flex-wrap gap-1.5 min-h-[28px]">
-                {policy.allow_apis.length === 0 ? (
-                  <span className="text-[11px] text-slate-400">未限制白名单，将由模式策略决定。</span>
-                ) : (
-                  policy.allow_apis.map((pat) => (
-                    <span
-                      key={pat}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-mono text-emerald-800 dark:text-emerald-300"
-                    >
-                      {pat}
-                      <button
-                        type="button"
-                        onClick={() => removePattern('allow_apis', pat)}
-                        className="hover:text-rose-600 cursor-pointer"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-
-            {/* Denylist */}
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-rose-700 dark:text-rose-400">
-                黑名单 deny_apis（始终拒绝）
-              </div>
-              <div className="flex gap-2">
-                <Input
-                  value={denyInput}
-                  onChange={(e) => setDenyInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      addPattern('deny_apis', denyInput)
-                    }
-                  }}
-                  placeholder="输入禁用接口 ID/通配符，回车添加"
-                  className="h-8 text-xs font-mono"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => addPattern('deny_apis', denyInput)}
-                  className="h-8 px-2.5 text-xs cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-              <div className="flex flex-wrap gap-1.5 min-h-[28px]">
-                {policy.deny_apis.length === 0 ? (
-                  <span className="text-[11px] text-slate-400">暂无黑名单规则。</span>
-                ) : (
-                  policy.deny_apis.map((pat) => (
-                    <span
-                      key={pat}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-[11px] font-mono text-rose-800 dark:text-rose-300"
-                    >
-                      {pat}
-                      <button
-                        type="button"
-                        onClick={() => removePattern('deny_apis', pat)}
-                        className="hover:text-rose-600 cursor-pointer"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Searchable API Picker */}
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+          {/* 精简通配符规则输入区 */}
+          <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3 dark:border-slate-800 dark:bg-slate-950/40">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[200px]">
-                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2.5" />
-                <Input
-                  value={apiSearch}
-                  onChange={(e) => setApiSearch(e.target.value)}
-                  placeholder="搜索任意云接口名称、Action 或路径快速添加..."
-                  className="h-8 pl-8 text-xs"
-                />
-              </div>
-              <select
-                value={apiServiceFilter}
-                onChange={(e) => setApiServiceFilter(e.target.value)}
-                className="h-8 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 text-xs"
+              <SegmentedControl<'allow_apis' | 'deny_apis'>
+                ariaLabel="通配符规则类型"
+                size="sm"
+                value={ruleTarget}
+                onChange={setRuleTarget}
+                options={[
+                  { value: 'allow_apis', label: '通配符白名单' },
+                  { value: 'deny_apis', label: '通配符黑名单' },
+                ]}
+              />
+              <Input
+                value={ruleInput}
+                onChange={(e) => setRuleInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addPattern(ruleTarget, ruleInput)
+                  }
+                }}
+                placeholder="输入通配符规则，如 live/Describe*、group_open_http_svc/get_*"
+                className="h-8 flex-1 min-w-[200px] text-xs font-mono bg-white dark:bg-slate-900"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!ruleInput.trim()}
+                onClick={() => addPattern(ruleTarget, ruleInput)}
+                className="h-8 px-2.5 text-xs gap-1 cursor-pointer shrink-0 bg-white dark:bg-slate-900"
               >
-                <option value="all">全部服务</option>
-                {services.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={apiAccessFilter}
-                onChange={(e) => setApiAccessFilter(e.target.value)}
-                className="h-8 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 text-xs"
-              >
-                <option value="all">全部风险级别</option>
-                <option value="read">只读</option>
-                <option value="write">写操作</option>
-                <option value="high_risk">高危</option>
-              </select>
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加规则</span>
+              </Button>
             </div>
 
-            <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredCatalogApis.map((api) => {
-                const sample = previewSamples[api.api_id]
-                const lvl = inferApiAccessLevel(api, sample?.access_level)
-                const badge = ACCESS_BADGE[lvl] || ACCESS_BADGE.write
-                const inAllow = policy.allow_apis.includes(api.api_id)
-                const inDeny = policy.deny_apis.includes(api.api_id)
-                return (
-                  <div
-                    key={api.api_id}
-                    className="flex items-center justify-between gap-3 px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+            {(customAllowRules.length > 0 || customDenyRules.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800">
+                {customAllowRules.map((pat) => (
+                  <span
+                    key={`allow:${pat}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-mono text-emerald-800 dark:text-emerald-300"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
-                          {api.name}
-                        </span>
-                        <span className={`px-1.5 py-0.2 rounded text-[10px] font-medium border ${badge.className}`}>
-                          {badge.label}
-                        </span>
-                        <span className="text-[10px] font-mono text-slate-400">
-                          {(api.service_type || 'im').toUpperCase()}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
-                        {api.api_id} · {api.command}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={inAllow ? 'default' : 'outline'}
-                        onClick={() =>
-                          inAllow
-                            ? removePattern('allow_apis', api.api_id)
-                            : addPattern('allow_apis', api.api_id)
-                        }
-                        className="h-7 px-2 text-[11px] cursor-pointer"
-                      >
-                        {inAllow ? '已在白名单' : '+ 白名单'}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={inDeny ? 'destructive' : 'outline'}
-                        onClick={() =>
-                          inDeny
-                            ? removePattern('deny_apis', api.api_id)
-                            : addPattern('deny_apis', api.api_id)
-                        }
-                        className="h-7 px-2 text-[11px] cursor-pointer"
-                      >
-                        {inDeny ? '已在黑名单' : '禁用'}
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+                    <span className="text-[9px] font-sans font-semibold text-emerald-600 dark:text-emerald-400">白</span>
+                    <span>{pat}</span>
+                    <button
+                      type="button"
+                      onClick={() => removePattern('allow_apis', pat)}
+                      className="hover:text-rose-600 cursor-pointer"
+                      aria-label={`移除白名单规则 ${pat}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {customDenyRules.map((pat) => (
+                  <span
+                    key={`deny:${pat}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-[11px] font-mono text-rose-800 dark:text-rose-300"
+                  >
+                    <span className="text-[9px] font-sans font-semibold text-rose-600 dark:text-rose-400">禁</span>
+                    <span>{pat}</span>
+                    <button
+                      type="button"
+                      onClick={() => removePattern('deny_apis', pat)}
+                      className="hover:text-rose-600 cursor-pointer"
+                      aria-label={`移除黑名单规则 ${pat}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
+
+          {/* Unified Multi-Level API Policy Tree */}
+          <McpApiPolicyTree
+            apis={apis}
+            services={services}
+            allowApis={policy.allow_apis}
+            denyApis={policy.deny_apis}
+            previewSamples={previewSamples}
+            onApplyApiRule={applyApiRuleState}
+            onClearAllAllow={() => setPolicy((p) => ({ ...p, allow_apis: [] }))}
+            onClearAllDeny={() => setPolicy((p) => ({ ...p, deny_apis: [] }))}
+          />
         </CardContent>
       </Card>
 
@@ -908,36 +816,22 @@ export const McpServerSettingsCard: React.FC = () => {
       <Card className="dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-2xs">
         <CardHeader className="pb-3 pt-4 px-5 flex flex-row items-center justify-between gap-3">
           <div>
-            <CardTitle className="text-sm font-bold">本地智能体接入配置示例</CardTitle>
+            <CardTitle className="text-sm font-bold">客户端接入配置</CardTitle>
             <CardDescription className="text-xs">
               可用于 Claude Code / Cursor / Codex / Antigravity，独立于平台内置 Agent 运行。
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
-            <div className="flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setConfigTab('stdio')}
-                className={`px-2.5 py-1 rounded-md cursor-pointer ${
-                  configTab === 'stdio'
-                    ? 'bg-blue-600 text-white font-semibold'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                独立进程 (stdio)
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfigTab('streamable_http')}
-                className={`px-2.5 py-1 rounded-md cursor-pointer ${
-                  configTab === 'streamable_http'
-                    ? 'bg-blue-600 text-white font-semibold'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                HTTP 挂载 (/mcp)
-              </button>
-            </div>
+            <FilterSegmentedBar
+              ariaLabel="选择接入协议"
+              size="sm"
+              value={configTab}
+              onChange={setConfigTab}
+              options={[
+                { value: 'stdio', label: '独立进程 (stdio)' },
+                { value: 'streamable_http', label: 'HTTP 挂载 (/mcp)' },
+              ]}
+            />
             <Button
               type="button"
               size="sm"
@@ -957,6 +851,7 @@ export const McpServerSettingsCard: React.FC = () => {
         </CardContent>
       </Card>
       )}
-    </div>
+      </div>
+    </SettingsPageShell>
   )
 }

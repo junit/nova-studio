@@ -1,9 +1,8 @@
 import React, { useState, useRef } from 'react'
-import { DndContext, useDroppable } from '@dnd-kit/core'
 import { motion } from 'framer-motion'
-import { Upload, FileSpreadsheet, Sparkles, CheckCircle2 } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { Upload, FileSpreadsheet, CheckCircle2 } from 'lucide-react'
 import { useBatchStore } from '@/stores/batchStore'
+import { authHeaders } from '@/lib/auth'
 import { extractApiError } from '@/lib/http'
 
 interface DropzoneProps {
@@ -16,10 +15,6 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
   const [isDragOver, setIsDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const { setNodeRef } = useDroppable({
-    id: 'batch-file-dropzone',
-  })
-
   const uploadFile = async (file: File) => {
     setIsUploading(true)
     addLog('INFO', `正在上传解析文件: ${file.name} (${(file.size / 1024).toFixed(1)} KB)...`)
@@ -30,6 +25,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
     try {
       const res = await fetch('/api/batch/upload', {
         method: 'POST',
+        headers: authHeaders(),
         body: formData,
       })
       if (!res.ok) {
@@ -67,10 +63,8 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
   }
 
   return (
-    <DndContext>
-      <div
-        ref={setNodeRef}
-        onDragOver={(e) => {
+    <div
+      onDragOver={(e) => {
           e.preventDefault()
           setIsDragOver(true)
         }}
@@ -136,6 +130,5 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
           </div>
         )}
       </div>
-    </DndContext>
   )
 }

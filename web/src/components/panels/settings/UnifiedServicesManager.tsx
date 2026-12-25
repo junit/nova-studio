@@ -246,7 +246,7 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
 
   return (
     <div className="flex h-full flex-col md:flex-row overflow-hidden">
-      <aside className="w-full md:w-72 lg:w-80 xl:w-84 border-b md:border-b-0 md:border-r border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 flex flex-col shrink-0 max-h-60 md:max-h-none">
+      <aside className="w-full md:w-64 lg:w-68 xl:w-72 border-b md:border-b-0 md:border-r border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 flex flex-col shrink-0 max-h-60 md:max-h-none">
         <div className="p-3 border-b border-slate-100 dark:border-slate-800 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -298,8 +298,8 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
         </div>
       </aside>
 
-      <main className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
-        <div className="w-full space-y-4">
+      <main className="flex-1 min-w-0 overflow-y-auto bg-slate-50/50 dark:bg-slate-950 p-4 sm:p-6">
+        <div className="mx-auto max-w-6xl space-y-4">
           {feedback && (
             <div className={`flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs font-medium ${feedback.type === 'success' ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800' : 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-800'}`}>
               <div className="flex items-center gap-2">

@@ -41,7 +41,7 @@ const SYNTHETIC_DEFAULT_BUCKETS = new Set(['常规', 'default', 'Default'])
  * Derive static REST path segments for path-prefix grouping.
  * Example: "/api/v3/pet/{petId}/uploadImage" -> ["api", "v3"] or "/pet/{petId}" -> ["pet"]
  */
-export function derivePathPrefixSegments(pathTemplate: string): string[] {
+function derivePathPrefixSegments(pathTemplate: string): string[] {
   const cleaned = (pathTemplate || '').trim().split('?')[0]
   const rawParts = cleaned
     .split('/')

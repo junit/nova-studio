@@ -137,13 +137,13 @@ export const BatchCenter: React.FC = () => {
       if (serviceId && serviceId !== activeServiceId) {
         setActiveServiceId(serviceId)
         prevServiceIdRef.current = serviceId
-        return
+      } else {
+        prevServiceIdRef.current = activeServiceId
       }
-      prevServiceIdRef.current = activeServiceId
     }
     loadPresets()
     fetchHistory()
-    if (apiId) {
+    if (apiId && (!serviceId || serviceId === activeServiceId)) {
       fetchGuidance(apiId, serviceId || activeServiceId)
     }
   }, [])

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react'
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import {
   Code2,
   Terminal,
@@ -11,6 +11,7 @@ import {
   Clock,
   Sparkles,
   Info,
+  Wrench,
 } from 'lucide-react'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
@@ -318,8 +319,20 @@ interface AgentExecutionRunProps {
   currentStreamingStep?: number
   streamingStage?: 'thinking' | 'coding' | 'executing'
   orchestrations?: OrchestrationEvent[]
+  startTime?: number
+  activeBotId?: string
+  onSelectBot?: (botId: string) => void
   onCopyText: (text: string, id: string) => void
   copiedId: string | null
+}
+
+function parseToolCallCodeMeta(code?: string): { isToolCall: boolean; toolName: string } {
+  if (!code) return { isToolCall: false, toolName: '' }
+  const match = code.trimStart().match(/^#\s*调用工具:\s*([a-zA-Z0-9_.-]+)/)
+  if (match) {
+    return { isToolCall: true, toolName: match[1] }
+  }
+  return { isToolCall: false, toolName: '' }
 }
 
 export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
@@ -328,12 +341,20 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
   currentStreamingStep = 1,
   streamingStage,
   orchestrations,
+  startTime,
+  activeBotId,
+  onSelectBot,
   onCopyText,
   copiedId,
 }) => {
   // 第一级总览折叠状态：流式中默认展开查看过程；完成时默认收拢为概要栏，可点击随时重新展开
   const [isOverviewExpanded, setIsOverviewExpanded] = useState<boolean>(isStreaming)
   const [userToggledOverview, setUserToggledOverview] = useState<boolean>(false)
+  const [liveElapsedSec, setLiveElapsedSec] = useState<number>(() =>
+    startTime ? Math.max(0, Math.floor((Date.now() - startTime) / 1000)) : 0,
+  )
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const shouldAutoScrollRef = useRef<boolean>(true)
 
   // 步骤及技术细节展开控制（支持用户手工覆盖，否则走流式聚焦与按需展开默认策略）
   const [stepExpandOverrides, setStepExpandOverrides] = useState<Record<number, boolean>>({})
@@ -347,7 +368,26 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
     } else if (isStreaming && !userToggledOverview) {
       setIsOverviewExpanded(true)
     }
+    if (isStreaming) {
+      shouldAutoScrollRef.current = true
+    }
   }, [isStreaming, userToggledOverview])
+
+  // 流式执行中实时跳动秒表
+  useEffect(() => {
+    if (!isStreaming || !startTime) return
+    const update = () => setLiveElapsedSec(Math.max(0, Math.floor((Date.now() - startTime) / 1000)))
+    update()
+    const timer = window.setInterval(update, 1000)
+    return () => window.clearInterval(timer)
+  }, [isStreaming, startTime])
+
+  const handleContainerScroll = useCallback(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    shouldAutoScrollRef.current = distanceFromBottom <= 28
+  }, [])
 
   const stepsCount = run.steps.length
   const hasOrchestrations = Boolean(
@@ -362,6 +402,21 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
   )
   const isPureThought = run.isPureThought ?? !hasToolOrCodeActivity
   const elapsedLabel = run.elapsedSeconds ? ` · ${run.elapsedSeconds}s` : ''
+  const liveElapsedLabel = isStreaming && startTime ? ` · ${liveElapsedSec}s` : ''
+  const pureThoughtText = isPureThought
+    ? run.steps.map((s) => s.thoughtSummary).filter(Boolean).join('\n\n')
+    : ''
+  const streamScrollKey = isPureThought
+    ? pureThoughtText.length
+    : `${run.steps.length}:${run.steps.map((s) => `${s.thoughtSummary?.length || 0}:${s.code?.length || 0}:${s.output?.length || 0}:${s.status}`).join(',')}:${run.planning?.length || 0}`
+
+  // 智能吸底：流式输出时自动跟随最新内容；用户手动上滚时立即暂停
+  useEffect(() => {
+    if (!isStreaming || !isOverviewExpanded || !shouldAutoScrollRef.current) return
+    const el = scrollContainerRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+  }, [isStreaming, isOverviewExpanded, streamScrollKey])
 
   const toggleOverview = () => {
     setUserToggledOverview(true)
@@ -390,10 +445,6 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
   }
 
   if (isPureThought) {
-    const pureThoughtText = run.steps
-      .map((s) => s.thoughtSummary)
-      .filter(Boolean)
-      .join('\n\n')
     return (
       <div className="w-full space-y-1.5 select-text font-sans">
         <button
@@ -409,7 +460,7 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
               }`}
             />
             <span className="truncate">
-              {isStreaming ? '正在思考...' : `已深度思考${elapsedLabel}`}
+              {isStreaming ? `正在思考...${liveElapsedLabel}` : `已深度思考${elapsedLabel}`}
             </span>
           </span>
           <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0 ml-2">
@@ -424,6 +475,8 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
         {isOverviewExpanded && pureThoughtText && (
           <div
+            ref={scrollContainerRef}
+            onScroll={handleContainerScroll}
             className={`${
               isStreaming ? 'max-h-56 overflow-y-auto' : ''
             } ml-1.5 border-l-2 border-slate-200 dark:border-slate-700/80 pl-3 py-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed min-w-0 max-w-full animate-in fade-in-50 duration-150`}
@@ -474,7 +527,7 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
           <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
             {isStreaming
-              ? `${streamingTitle}（第 ${activeStep?.step || currentStreamingStep || 1} 步）`
+              ? `${streamingTitle}（第 ${activeStep?.step || currentStreamingStep || 1} 步）${liveElapsedLabel}`
               : run.status === 'failed'
               ? `执行异常 · 共 ${stepsCount} 步${elapsedLabel}`
               : `已完成 ${stepsCount} 步操作${elapsedLabel}`}
@@ -510,7 +563,10 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
         <LazyBoundary>
           <AgentTopologyViewer
             mode="inline"
+            isStreaming={isStreaming}
             orchestrations={run.orchestrations || orchestrations}
+            activeBotId={activeBotId}
+            onSelectBot={onSelectBot}
           />
         </LazyBoundary>
       )}
@@ -520,6 +576,8 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
       {/* ==================================================== */}
       {isOverviewExpanded && (
         <div
+          ref={scrollContainerRef}
+          onScroll={handleContainerScroll}
           className={`${
             isStreaming ? 'max-h-72 overflow-y-auto' : ''
           } ml-1 pl-3.5 pr-0.5 py-1 space-y-3 border-l-2 border-slate-200 dark:border-slate-800 min-w-0 max-w-full animate-in fade-in-50 duration-150`}
@@ -539,10 +597,14 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
           {/* 步骤列表 */}
           {run.steps.map((st) => {
             const parsedOutput = st.output ? parseExecutionOutput(st.output) : null
-            const analysis = st.code ? analyzePythonScript(st.code) : null
+            const toolMeta = parseToolCallCodeMeta(st.code)
+            const analysis = st.code && !toolMeta.isToolCall ? analyzePythonScript(st.code) : null
+            const isPlanToolStep = toolMeta.toolName === 'update_plan'
             const isStepExpanded =
               st.step in stepExpandOverrides
                 ? stepExpandOverrides[st.step]
+                : isPlanToolStep
+                ? false
                 : isStreaming
                 ? st.status === 'running' || st.step === latestStepNum
                 : true
@@ -550,27 +612,34 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
             const isOutputExpanded =
               st.step in expandedOutputs
                 ? expandedOutputs[st.step]
-                : Boolean(st.status === 'running' || parsedOutput?.isError || parsedOutput?.isFormatRetry)
+                : !isPlanToolStep && Boolean(st.status === 'running' || parsedOutput?.isError || parsedOutput?.isFormatRetry)
+
+            const stepLabel = `第 ${st.step} 步 · ${isPlanToolStep ? '更新任务计划' : st.title}`
 
             return (
               <div
                 key={st.step}
                 className="w-full min-w-0 max-w-full space-y-2 pb-2.5 last:pb-0 border-b border-slate-100 dark:border-slate-800/60 last:border-0"
               >
-                {/* 步骤标题行 */}
+                {/* 步骤标题行（严格单行左右布局，长标题省略不换行） */}
                 <div
                   onClick={() => toggleStep(st.step, isStepExpanded)}
-                  className="flex items-center justify-between text-xs select-none cursor-pointer group py-0.5 min-w-0"
+                  className="flex items-center justify-between gap-2 text-xs select-none cursor-pointer group py-0.5 min-w-0"
                 >
-                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                  <div className="flex items-center gap-2 flex-1 min-w-0">
                     <span className="flex items-center justify-center w-4.5 h-4.5 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-mono font-bold shrink-0">
                       {st.step}
                     </span>
 
-                    <span className="font-semibold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
-                      第 {st.step} 步 · {st.title}
+                    <span
+                      className="font-semibold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate min-w-0"
+                      title={stepLabel}
+                    >
+                      {stepLabel}
                     </span>
+                  </div>
 
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {/* 状态标 */}
                     {st.status === 'running' ? (
                       <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.2 rounded font-mono animate-pulse shrink-0">
@@ -593,7 +662,7 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
 
                     {/* 收起步骤时内联展示关键解析指标，不必点开就能看到结论数 */}
                     {!isStepExpanded && parsedOutput && parsedOutput.metrics.length > 0 && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.2 rounded shrink-0">
+                      <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.2 rounded shrink-0">
                         {parsedOutput.metrics[0].label}: {parsedOutput.metrics[0].value}
                       </span>
                     )}
@@ -604,13 +673,13 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                         <span>{st.duration_s}s</span>
                       </span>
                     ) : null}
-                  </div>
 
-                  <ChevronDown
-                    className={`h-3 w-3 text-slate-400 transition-transform duration-150 shrink-0 ${
-                      isStepExpanded ? 'rotate-180' : ''
-                    }`}
-                  />
+                    <ChevronDown
+                      className={`h-3 w-3 text-slate-400 transition-transform duration-150 shrink-0 ${
+                        isStepExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </div>
                 </div>
 
                 {/* 步骤内容主体 */}
@@ -629,7 +698,7 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                       </div>
                     )}
 
-                    {/* 2. 执行代码 · Python (默认收起，点击按需展开查看或一键复制) */}
+                    {/* 2. 执行代码 / 工具参数 (默认收起，点击按需展开查看或一键复制) */}
                     {st.code && (
                       <div className="w-full min-w-0 max-w-full space-y-1 pt-0.5">
                         <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none">
@@ -638,8 +707,16 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                             onClick={() => toggleCode(st.step)}
                             className="flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
                           >
-                            <Code2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                            <span>执行代码 · Python {analysis ? `(${analysis.lineCount} 行)` : ''}</span>
+                            {toolMeta.isToolCall ? (
+                              <Wrench className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                            ) : (
+                              <Code2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            )}
+                            <span>
+                              {toolMeta.isToolCall
+                                ? `工具参数 · ${toolMeta.toolName}`
+                                : `执行代码 · Python ${analysis ? `(${analysis.lineCount} 行)` : ''}`}
+                            </span>
                             <ChevronDown
                               className={`h-3 w-3 transition-transform duration-150 ${
                                 isCodeExpanded ? 'rotate-180' : ''
@@ -655,12 +732,14 @@ export const AgentExecutionRun: React.FC<AgentExecutionRunProps> = ({
                             {copiedId === `code-${st.step}` ? (
                               <>
                                 <Check className="h-2.5 w-2.5 text-emerald-500" />
-                                <span className="text-emerald-500 font-medium">已复制代码</span>
+                                <span className="text-emerald-500 font-medium">
+                                  {toolMeta.isToolCall ? '已复制参数' : '已复制代码'}
+                                </span>
                               </>
                             ) : (
                               <>
                                 <Copy className="h-2.5 w-2.5" />
-                                <span>复制代码</span>
+                                <span>{toolMeta.isToolCall ? '复制参数' : '复制代码'}</span>
                               </>
                             )}
                           </button>
@@ -899,11 +978,32 @@ export function buildAgentRunFromMessage(msg: {
 
     // 1. 优先提取：如果代码第一行带有中文意图注释 (例如 "# 1. 查询指定群组资料" -> "查询指定群组资料")
     if (codeItem?.code) {
-      const firstComment = codeItem.code.split('\n').map((l) => l.trim()).find((l) => l.startsWith('#'))
-      if (firstComment) {
-        const cleanComment = firstComment.replace(/^#+\s*(\d+[.、\s]*)?/, '').trim()
-        if (cleanComment && cleanComment.length >= 2 && cleanComment.length <= 26 && !cleanComment.includes('coding:')) {
-          title = cleanComment
+      const toolMeta = parseToolCallCodeMeta(codeItem.code)
+      const FRIENDLY_TOOL_TITLES: Record<string, string> = {
+        grep_files: '检索工作区文件内容',
+        read_file_lines: '按行读取工作区文件',
+        sandbox_shell: '执行容器工作区 Shell 命令',
+        inspect_image: 'VLM 视觉模型读图分析',
+        search_experience: '检索三库联动历史经验',
+        browser_open: '隔离浏览器打开网页',
+        browser_snapshot: '提取页面无障碍树快照',
+        browser_screenshot: '截取当前浏览器页面',
+        browser_click: '点击浏览器页面元素',
+        browser_type: '向浏览器表单输入文本',
+        browser_download: '隔离区下载页面文件',
+        browser_close: '关闭隔离浏览器容器',
+        web_search: '联网搜索公开网页',
+        web_fetch: '抓取网页正文与 PDF',
+      }
+      if (toolMeta.isToolCall && FRIENDLY_TOOL_TITLES[toolMeta.toolName]) {
+        title = FRIENDLY_TOOL_TITLES[toolMeta.toolName]
+      } else {
+        const firstComment = codeItem.code.split('\n').map((l) => l.trim()).find((l) => l.startsWith('#'))
+        if (firstComment) {
+          const cleanComment = firstComment.replace(/^#+\s*(\d+[.、\s]*)?/, '').trim()
+          if (cleanComment && cleanComment.length >= 2 && cleanComment.length <= 26 && !cleanComment.includes('coding:')) {
+            title = cleanComment
+          }
         }
       }
     }
@@ -927,7 +1027,7 @@ export function buildAgentRunFromMessage(msg: {
       thoughtSummary: thought || undefined,
       code: codeItem?.code,
       output: logItem?.output,
-      duration_s: undefined,
+      duration_s: typeof (logItem as any)?.duration_s === 'number' ? (logItem as any).duration_s : undefined,
     }
   }).filter((st) => Boolean(st.thoughtSummary || st.code || st.output || st.status === 'running'))
 

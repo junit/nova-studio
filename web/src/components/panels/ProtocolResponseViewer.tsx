@@ -51,8 +51,13 @@ function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function downloadBase64File(base64: string, contentType: string, filename: string) {
-  downloadBlob(base64ToBlob(base64, contentType), filename)
+function downloadBase64File(base64: string, contentType: string, filename: string): string | null {
+  try {
+    downloadBlob(base64ToBlob(base64, contentType), filename)
+    return null
+  } catch (err) {
+    return err instanceof Error ? err.message : '文件解码失败，无法下载'
+  }
 }
 
 function downloadTextFile(text: string, contentType: string, filename: string) {
@@ -74,13 +79,21 @@ const PdfInlinePreview: React.FC<{
   sizeBytes?: number
 }> = ({ base64, contentType, filename, sizeBytes }) => {
   const [blobUrl, setBlobUrl] = useState<string>('')
+  const [decodeError, setDecodeError] = useState<string>('')
 
   useEffect(() => {
-    const blob = base64ToBlob(base64, contentType || 'application/pdf')
-    const url = URL.createObjectURL(blob)
-    setBlobUrl(url)
+    let url = ''
+    try {
+      const blob = base64ToBlob(base64, contentType || 'application/pdf')
+      url = URL.createObjectURL(blob)
+      setBlobUrl(url)
+      setDecodeError('')
+    } catch (err) {
+      setBlobUrl('')
+      setDecodeError(err instanceof Error ? err.message : 'PDF Base64 解码失败')
+    }
     return () => {
-      URL.revokeObjectURL(url)
+      if (url) URL.revokeObjectURL(url)
     }
   }, [base64, contentType])
 
@@ -100,20 +113,28 @@ const PdfInlinePreview: React.FC<{
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => downloadBase64File(base64, contentType || 'application/pdf', filename)}
+          disabled={Boolean(decodeError)}
+          onClick={() => {
+            const errMsg = downloadBase64File(base64, contentType || 'application/pdf', filename)
+            if (errMsg) setDecodeError(errMsg)
+          }}
           className="h-7 text-xs gap-1.5 cursor-pointer"
         >
           <Download className="h-3.5 w-3.5" />
           下载 PDF
         </Button>
       </div>
-      {blobUrl && (
+      {decodeError ? (
+        <div className="flex-1 min-h-[160px] flex items-center justify-center rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-4 text-xs text-rose-700 dark:text-rose-300">
+          {decodeError}
+        </div>
+      ) : blobUrl ? (
         <iframe
           title={`PDF 预览: ${filename}`}
           src={blobUrl}
           className="flex-1 w-full min-h-[240px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
         />
-      )}
+      ) : null}
     </div>
   )
 }

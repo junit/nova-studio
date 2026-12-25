@@ -10,9 +10,13 @@ import {
   Check,
   AlertTriangle,
   Loader2,
+  Monitor,
+  Hand,
+  Users,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { copyText } from '@/lib/clipboard'
 
 export interface ApprovalData {
@@ -26,22 +30,29 @@ export interface ApprovalData {
   durable?: boolean
   expires_at?: number | null
   execution_result?: { ok?: boolean; error?: string } | null
-  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api'
+  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'batch_delegation'
   connection_id?: string
+  screenshot_file?: string
+  risk_level?: string
+  tasks?: Array<{ agent_name?: string; target_bot_id?: string; task?: string }>
 }
 
 interface ConsentGateCardProps {
   approval: ApprovalData
+  activeBotId?: string
   onDecide: (decision: 'approve' | 'reject') => void
   isResolving?: boolean
   onOpenExtensions?: (connectionId: string) => void
+  onOpenLiveDesktop?: (sessionId: string) => void
 }
 
 export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   approval,
+  activeBotId,
   onDecide,
   isResolving = false,
   onOpenExtensions,
+  onOpenLiveDesktop,
 }) => {
   const [showPayload, setShowPayload] = useState<boolean>(false)
   const [copiedPayload, setCopiedPayload] = useState<boolean>(false)
@@ -64,6 +75,233 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
         <div className="flex flex-wrap gap-2"><Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')}>确认本次执行</Button><Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')}>取消</Button></div>
       </>}
     </div>
+  }
+
+  if (approval.kind === 'batch_delegation') {
+    const p = approval.payload && typeof approval.payload === 'object' ? approval.payload : {}
+    const tasks = Array.isArray(approval.tasks)
+      ? approval.tasks
+      : Array.isArray(p.tasks)
+        ? p.tasks
+        : []
+    const isApproved = approval.decision === 'approve'
+    const isCancelled = Boolean(approval.decision && !isApproved)
+    return (
+      <div className="my-3 space-y-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 p-4 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-indigo-900 dark:text-indigo-200">
+            <Users className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span>
+              {isApproved
+                ? '已批准并发委派执行'
+                : isCancelled
+                  ? '已取消并发委派'
+                  : '并发委派确认'}
+            </span>
+          </div>
+          <Badge variant="outline" className="text-[10px] border-indigo-200 text-indigo-700 bg-white/80 dark:border-indigo-800 dark:text-indigo-300 dark:bg-indigo-950/50">
+            {tasks.length} 个并发任务
+          </Badge>
+        </div>
+
+        <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+          {tasks.map((item: { agent_name?: string; target_bot_id?: string; task?: string }, idx: number) => (
+            <div
+              key={`${item.target_bot_id || item.agent_name || 'task'}-${idx}`}
+              className="flex items-start gap-2 rounded-lg border border-indigo-100 dark:border-indigo-900/60 bg-white/85 dark:bg-slate-900/60 px-2.5 py-2"
+            >
+              <Badge variant="outline" className="shrink-0 text-[10px] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                {String(item.agent_name || item.target_bot_id || `子助手 ${idx + 1}`)}
+              </Badge>
+              <span className="text-[11px] text-slate-700 dark:text-slate-300 break-all leading-relaxed">
+                {String(item.task || '')}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {!approval.decision && (
+          <>
+            {approval.warning && (
+              <p className="text-[11px] text-indigo-800/90 dark:text-indigo-300/90">{approval.warning}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                disabled={isResolving}
+                onClick={() => onDecide('approve')}
+                className="h-7 text-xs bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+              >
+                批准并发执行
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isResolving}
+                onClick={() => onDecide('reject')}
+                className="h-7 text-xs cursor-pointer"
+              >
+                取消
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    )
+  }
+
+  if (approval.kind === 'browser_help') {
+    const p = approval.payload && typeof approval.payload === 'object' ? approval.payload : {}
+    const shotFile = String(approval.screenshot_file || p.screenshot_file || '').trim()
+    const shotUrl =
+      activeBotId && shotFile
+        ? `/api/agent/bots/${encodeURIComponent(activeBotId)}/files/${encodeURIComponent(shotFile)}`
+        : ''
+    const liveSessionId = String(p.live_session_id || '').trim()
+    const isCompleted = approval.decision === 'approve'
+    const isTimeout = approval.decision === 'timeout' || approval.decision === 'expired'
+    const isCancelled = Boolean(approval.decision && !isCompleted && !isTimeout)
+    return (
+      <div className="my-3 space-y-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/25 p-4 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-blue-900 dark:text-blue-200">
+            <Hand className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span>
+              {isCompleted
+                ? '已完成人工协助，智能体已继续执行'
+                : isTimeout
+                  ? '等待人工协助已超时（现场已保留）'
+                  : isCancelled
+                    ? '已取消人工协助'
+                    : '需要你协助操作浏览器'}
+            </span>
+          </div>
+          <Badge variant="outline" className="text-[10px] border-blue-200 text-blue-700 bg-white/80 dark:border-blue-800 dark:text-blue-300 dark:bg-blue-950/50">
+            人工协助
+          </Badge>
+        </div>
+
+        <div className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+          <div className="font-medium break-all">{String(p.reason || approval.target_summary || '请在浏览器中完成所需操作')}</div>
+          {(p.instructions || (!approval.decision && approval.warning)) && (
+            <p className="text-slate-600 dark:text-slate-400 break-all">
+              {String(p.instructions || approval.warning)}
+            </p>
+          )}
+          {p.url && <div className="font-mono text-slate-500 break-all">URL: {String(p.url)}</div>}
+        </div>
+
+        {shotUrl && (
+          <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+            <AuthenticatedImage
+              src={shotUrl}
+              alt="当前浏览器页面截图"
+              className="max-h-72 w-full object-contain"
+            />
+          </div>
+        )}
+
+        {!approval.decision && (
+          <div className="flex flex-wrap gap-2">
+            {liveSessionId && onOpenLiveDesktop && (
+              <Button
+                size="sm"
+                onClick={() => onOpenLiveDesktop(liveSessionId)}
+                className="h-7 gap-1.5 text-xs bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                打开实时桌面并操作
+              </Button>
+            )}
+            <Button
+              size="sm"
+              disabled={isResolving}
+              onClick={() => onDecide('approve')}
+              className="h-7 text-xs bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+            >
+              已完成，继续执行
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isResolving}
+              onClick={() => onDecide('reject')}
+              className="h-7 text-xs cursor-pointer"
+            >
+              取消协助
+            </Button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (approval.kind === 'browser_action') {
+    const p = approval.payload && typeof approval.payload === 'object' ? approval.payload : {}
+    const shotFile = String(approval.screenshot_file || p.screenshot_file || '').trim()
+    const shotUrl =
+      activeBotId && shotFile
+        ? `/api/agent/bots/${encodeURIComponent(activeBotId)}/files/${encodeURIComponent(shotFile)}`
+        : ''
+    const isApproved = approval.decision === 'approve'
+    const isRejected = approval.decision === 'reject' || approval.decision === 'timeout' || approval.decision === 'expired'
+    return (
+      <div className="my-3 space-y-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/25 p-4 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
+            <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              {isApproved
+                ? '已批准浏览器敏感操作'
+                : isRejected
+                  ? '已拒绝浏览器敏感操作'
+                  : '确认浏览器敏感操作'}
+            </span>
+          </div>
+          {approval.risk_level && (
+            <Badge variant="outline" className="text-[10px] border-rose-300 text-rose-700 bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:bg-rose-950/50">
+              {approval.risk_level === 'high_risk' ? '高危操作' : '写操作'}
+            </Badge>
+          )}
+        </div>
+        <div className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+          <div className="font-medium break-all">{approval.target_summary || approval.api_path}</div>
+          {p.url && <div className="font-mono text-slate-500 break-all">URL: {String(p.url)}</div>}
+          {(p.target_ref || p.target_role || p.target_text) && (
+            <div className="font-mono text-slate-500">
+              目标: [{String(p.target_ref || '-')}] &lt;{String(p.target_role || '-')}&gt; {String(p.target_text || '')}
+            </div>
+          )}
+          {p.text_preview && (
+            <div className="rounded bg-white/80 dark:bg-slate-900/70 px-2 py-1 font-mono text-slate-700 dark:text-slate-200 break-all">
+              输入内容预览：{String(p.text_preview)}
+            </div>
+          )}
+        </div>
+        {shotUrl && (
+          <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+            <AuthenticatedImage
+              src={shotUrl}
+              alt="待审批目标元素高亮截图"
+              className="max-h-72 w-full object-contain"
+            />
+          </div>
+        )}
+        {!approval.decision && (
+          <>
+            {approval.warning && <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">{approval.warning}</p>}
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')} className="h-7 text-xs bg-blue-600 hover:bg-blue-700 text-white cursor-pointer">
+                确认执行
+              </Button>
+              <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')} className="h-7 text-xs cursor-pointer">
+                拒绝
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    )
   }
 
   if (approval.kind === 'mcp_oauth') {

@@ -406,150 +406,186 @@ export const ServiceEnvironmentsTab: React.FC<ServiceEnvironmentsTabProps> = ({
             </div>
           </div>
         </CardHeader>
-        <CardContent className="px-5 pb-4 space-y-2">
-          {filteredEnvs.map((env) => {
-            const isSelected = !isCreating && editingEnvId === env.env_id
-            const summaryParts = buildEnvSummaryParts(env, protoId, isLive)
-            return (
-              <div
-                key={env.env_id}
-                role="button"
-                tabIndex={0}
-                onClick={() => startEdit(env)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    startEdit(env)
-                  }
-                }}
-                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'border-blue-500 ring-1 ring-blue-300/60 bg-blue-50/60 dark:bg-blue-950/30'
-                    : env.is_active
-                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/30 dark:bg-emerald-950/15 hover:border-blue-300'
-                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
-                }`}
-              >
-                <div className="min-w-0 space-y-1 flex-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold border ${getTagBadgeStyle(env.tag || 'PROD')}`}>
-                      {env.tag || 'PROD'}
-                    </span>
-                    <span className="font-bold text-slate-900 dark:text-slate-100">{env.name}</span>
-                    {env.provider_profile_id ? (
-                      (() => {
-                        const boundProfile = profileById.get(env.provider_profile_id)
-                        if (boundProfile) {
-                          return (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                onOpenAccounts(env.provider_profile_id)
-                              }}
-                              title="点击前往共享凭据查看或修改"
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:border-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer transition-colors"
-                            >
-                              <Key className="h-2.5 w-2.5 shrink-0 text-slate-400" />
-                              <span>共享凭据 · {boundProfile.name}</span>
-                            </button>
-                          )
-                        }
-                        return (
-                          <Badge variant="outline" className="text-[10px] border-rose-300 text-rose-700 bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:bg-rose-950/40 inline-flex items-center gap-1">
-                            <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-                            <span>共享凭据已失效 ({env.provider_profile_id})</span>
-                          </Badge>
-                        )
-                      })()
-                    ) : (
-                      <>
-                        <Badge variant="outline" className="text-[10px]">
-                          {AUTH_SCHEME_LABELS[env.auth_scheme] || env.auth_scheme}
-                        </Badge>
-                        {!env.has_credentials && implicitProviderProfile && (
-                          <button
+        <CardContent className="px-5 pb-4">
+          {filteredEnvs.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400">
+              没有匹配的运行环境
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
+              {filteredEnvs.map((env) => {
+                const isSelected = !isCreating && editingEnvId === env.env_id
+                const summaryParts = buildEnvSummaryParts(env, protoId, isLive)
+                const summaryText = summaryParts.join(' · ')
+                return (
+                  <div
+                    key={env.env_id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => startEdit(env)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        startEdit(env)
+                      }
+                    }}
+                    className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3 text-xs transition-all cursor-pointer ${
+                      isSelected
+                        ? 'border-blue-500 ring-1 ring-blue-400/50 bg-blue-50/50 dark:bg-blue-950/25 shadow-2xs'
+                        : env.is_active
+                          ? 'border-emerald-300/90 dark:border-emerald-800 bg-emerald-50/25 dark:bg-emerald-950/15 hover:border-blue-300'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    {/* Tier 1: Tag + Name + Active/Activate status */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold border shrink-0 ${getTagBadgeStyle(env.tag || 'PROD')}`}
+                        >
+                          {env.tag || 'PROD'}
+                        </span>
+                        <span
+                          title={env.name}
+                          className="font-bold text-slate-900 dark:text-slate-100 truncate"
+                        >
+                          {env.name}
+                        </span>
+                      </div>
+                      <div className="shrink-0">
+                        {env.is_active ? (
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-100/80 dark:bg-emerald-950/70 border border-emerald-200/80 dark:border-emerald-800 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            <Check className="h-2.5 w-2.5" />
+                            使用中
+                          </span>
+                        ) : (
+                          <Button
                             type="button"
+                            size="sm"
+                            variant="outline"
                             onClick={(e) => {
                               e.stopPropagation()
-                              onOpenAccounts(implicitProviderProfile.profile_id)
+                              if (isProductionEnvTag(env.tag, env.name)) setPendingProd({ mode: 'activate', env })
+                              else void performActivate(env.env_id)
                             }}
-                            title="未显式绑定时，默认复用同厂商当前激活的共享凭据"
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:border-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer transition-colors"
+                            className="h-6 px-2 text-[11px] cursor-pointer"
                           >
-                            <Key className="h-2.5 w-2.5 shrink-0 text-slate-400" />
-                            <span>默认复用 · {implicitProviderProfile.name}</span>
-                          </button>
+                            启用
+                          </Button>
                         )}
-                      </>
-                    )}
-                    <span className="text-[10px] text-slate-400">{env.visibility === 'personal' ? '仅自己' : '共享'}</span>
-                    {env.is_active && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                        <Check className="h-3 w-3" />使用中
-                      </span>
-                    )}
-                    {isSelected && (
-                      <span className="inline-flex items-center rounded bg-blue-100 dark:bg-blue-900/60 px-1.5 py-0.2 text-[10px] font-medium text-blue-700 dark:text-blue-200">
-                        当前查看
-                      </span>
-                    )}
+                      </div>
+                    </div>
+
+                    {/* Tier 2: Endpoint/parameter summary + credential source */}
+                    <div className="space-y-1.5 min-w-0">
+                      <div
+                        title={summaryText || undefined}
+                        className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate"
+                      >
+                        {summaryText || '未配置连接摘要'}
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {env.provider_profile_id ? (
+                          (() => {
+                            const boundProfile = profileById.get(env.provider_profile_id)
+                            if (boundProfile) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    onOpenAccounts(env.provider_profile_id)
+                                  }}
+                                  title="点击前往共享凭据查看或修改"
+                                  className="inline-flex items-center gap-1 max-w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:border-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer transition-colors"
+                                >
+                                  <Key className="h-2.5 w-2.5 shrink-0 text-slate-400" />
+                                  <span className="truncate">共享凭据 · {boundProfile.name}</span>
+                                </button>
+                              )
+                            }
+                            return (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] max-w-full border-rose-300 text-rose-700 bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:bg-rose-950/40 inline-flex items-center gap-1"
+                              >
+                                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                <span className="truncate">共享凭据已失效 ({env.provider_profile_id})</span>
+                              </Badge>
+                            )
+                          })()
+                        ) : (
+                          <>
+                            <Badge variant="outline" className="text-[10px] max-w-full truncate">
+                              {AUTH_SCHEME_LABELS[env.auth_scheme] || env.auth_scheme}
+                            </Badge>
+                            {!env.has_credentials && implicitProviderProfile && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onOpenAccounts(implicitProviderProfile.profile_id)
+                                }}
+                                title="未显式绑定时，默认复用同厂商当前激活的共享凭据"
+                                className="inline-flex items-center gap-1 max-w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:border-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer transition-colors"
+                              >
+                                <Key className="h-2.5 w-2.5 shrink-0 text-slate-400" />
+                                <span className="truncate">默认复用 · {implicitProviderProfile.name}</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Tier 3: Footer visibility/editing + compact actions */}
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-[10px] text-slate-400 shrink-0">
+                          {env.visibility === 'personal' ? '仅自己' : '共享'}
+                        </span>
+                        {isSelected && (
+                          <span className="inline-flex items-center text-[10px] font-medium text-blue-600 dark:text-blue-400 truncate">
+                            正在编辑
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={testingEnvId === env.env_id}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void onTestEnv(env.env_id)
+                          }}
+                          className="h-6 px-2 text-[11px] cursor-pointer"
+                        >
+                          {testingEnvId === env.env_id ? '测试中...' : '测连通'}
+                        </Button>
+                        {envs.length > 1 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            aria-label="删除环境"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setPendingDelete(env)
+                            }}
+                            className="h-6 w-6 p-0 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                    {summaryParts.map((part, idx) => (
-                      <span key={idx} className="truncate max-w-full">
-                        {part}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={testingEnvId === env.env_id}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void onTestEnv(env.env_id)
-                    }}
-                    className="h-7 px-2 text-[11px] cursor-pointer"
-                  >
-                    {testingEnvId === env.env_id ? '测试中...' : '测连通'}
-                  </Button>
-                  {!env.is_active && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (isProductionEnvTag(env.tag, env.name)) setPendingProd({ mode: 'activate', env })
-                        else void performActivate(env.env_id)
-                      }}
-                      className="h-7 px-2 text-[11px] cursor-pointer"
-                    >
-                      启用
-                    </Button>
-                  )}
-                  {envs.length > 1 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setPendingDelete(env)
-                      }}
-                      className="h-7 px-2 text-rose-600 cursor-pointer"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )
-          })}
+                )
+              })}
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -663,21 +699,23 @@ export const ServiceEnvironmentsTab: React.FC<ServiceEnvironmentsTabProps> = ({
             )}
             {isTc3 && (
               <div className="space-y-2">
-                <select
-                  value={envEndpoint}
-                  onChange={(e) => {
-                    const ep = e.target.value
-                    const hit = OFFICIAL_LIVE_REGIONS.find((r) => r.endpoint === ep)
-                    setEnvEndpoint(ep)
-                    if (hit) setEnvRegion(hit.region)
-                  }}
-                  className="w-full h-8 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-mono"
-                >
-                  {OFFICIAL_LIVE_REGIONS.map((r) => <option key={r.endpoint} value={r.endpoint}>{r.name}（{r.endpoint}）</option>)}
-                </select>
+                {isLive && (
+                  <select
+                    value={envEndpoint}
+                    onChange={(e) => {
+                      const ep = e.target.value
+                      const hit = OFFICIAL_LIVE_REGIONS.find((r) => r.endpoint === ep)
+                      setEnvEndpoint(ep)
+                      if (hit) setEnvRegion(hit.region)
+                    }}
+                    className="w-full h-8 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-mono"
+                  >
+                    {OFFICIAL_LIVE_REGIONS.map((r) => <option key={r.endpoint} value={r.endpoint}>{r.name}（{r.endpoint}）</option>)}
+                  </select>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <Input value={envRegion} onChange={(e) => setEnvRegion(e.target.value)} placeholder="ap-guangzhou" className="h-8 font-mono text-xs" />
-                  <Input value={envEndpoint} onChange={(e) => setEnvEndpoint(e.target.value)} placeholder="live.tencentcloudapi.com" className="sm:col-span-2 h-8 font-mono text-xs" />
+                  <Input value={envEndpoint} onChange={(e) => setEnvEndpoint(e.target.value)} placeholder={`${sid}.tencentcloudapi.com`} className="sm:col-span-2 h-8 font-mono text-xs" />
                 </div>
               </div>
             )}

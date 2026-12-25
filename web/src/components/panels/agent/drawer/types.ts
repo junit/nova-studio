@@ -41,16 +41,24 @@ export interface KnowledgeDoc {
   name: string
   stored_name: string
   file_type: string
+  folder_path?: string
+  source_type?: string
+  source_url?: string
   size: number
   size_formatted: string
   chunks_count: number
   enabled: boolean
   index_status?: 'indexing' | 'ready' | 'failed'
+  vector_indexed?: boolean
+  embedding_model?: string
   error_message?: string
   tags: string[]
   created_at: string
   preview?: string
 }
+
+export type ReasoningEffort = 'default' | 'off' | 'low' | 'medium' | 'high'
+export type ApiProtocol = 'auto' | 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai'
 
 export interface ProviderProfileData {
   model_name: string
@@ -59,6 +67,37 @@ export interface ProviderProfileData {
   has_api_key?: boolean
   summary_model_name?: string
   fallback_models?: string[]
+  reasoning_effort?: ReasoningEffort
+  api_protocol?: ApiProtocol
+}
+
+export interface EmbeddingConfigData {
+  enabled: boolean
+  provider?: string
+  model_name: string
+  base_url: string
+  api_key_masked?: string
+  has_api_key?: boolean
+}
+
+export interface RerankConfigData {
+  enabled: boolean
+  provider?: string
+  model_name: string
+  base_url: string
+  api_key_masked?: string
+  has_api_key?: boolean
+  top_n?: number
+}
+
+export interface VisionConfigData {
+  enabled: boolean
+  provider?: string
+  model_name: string
+  base_url: string
+  api_key_masked?: string
+  has_api_key?: boolean
+  api_protocol?: ApiProtocol
 }
 
 export interface LLMConfigData {
@@ -68,6 +107,8 @@ export interface LLMConfigData {
   api_key_masked?: string
   has_api_key?: boolean
   temperature: number
+  reasoning_effort?: ReasoningEffort
+  api_protocol?: ApiProtocol
   max_steps?: number
   context_budget?: number
   max_context_turns?: number
@@ -75,6 +116,9 @@ export interface LLMConfigData {
   fallback_models?: string[]
   topic_idle_timeout_minutes?: number
   provider_profiles?: Record<string, ProviderProfileData>
+  embedding?: EmbeddingConfigData
+  rerank?: RerankConfigData
+  vision?: VisionConfigData
 }
 
 export interface RuntimeVisibleService {
@@ -92,6 +136,15 @@ export interface RuntimeProfileData {
   cloud_enabled: boolean
   delegation_enabled: boolean
   script_skills_enabled: boolean
+  web_fetch_enabled?: boolean
+  web_fetch_mode?: string
+  web_search_enabled?: boolean
+  sandbox_shell_enabled?: boolean
+  browser_enabled?: boolean
+  browser_mode?: string
+  browser_allow_interactions?: boolean
+  browser_allow_downloads?: boolean
+  browser_live_desktop?: boolean
   visible_services: RuntimeVisibleService[]
   visible_apis_count: number
 }

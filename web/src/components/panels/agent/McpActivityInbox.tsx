@@ -16,12 +16,13 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
   const [busy, setBusy] = useState<string[]>([])
   const [error, setError] = useState('')
   const [actionError, setActionError] = useState('')
+  const [retrying, setRetrying] = useState(false)
   const epoch = useRef(0)
   const controls = useRef({ retry: () => {}, cancel: (_id: string) => {} })
 
   useEffect(() => {
     const generation = ++epoch.current
-    let alive = true, authorized = true, readEpoch = 0
+    let alive = true, authorized = true, hasBindings = true, consecutiveFailures = 0, readEpoch = 0
     let timer: ReturnType<typeof setTimeout> | undefined, pollController: AbortController | undefined
     const mutations = new Map<string, AbortController>(), settled = new Map<string, McpActivity>()
     const cancelling = new Set<string>()
@@ -31,7 +32,7 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
     const headers = identity ? { Authorization: `Bearer ${identity}` } : {}
     const url = `/api/extensions/activities?bot_id=${encodeURIComponent(botId)}`
       + (assetId ? `&asset_id=${encodeURIComponent(assetId)}` : '') + (runId ? `&run_id=${encodeURIComponent(runId)}` : '')
-    setActivities([]); setBusy([]); setError(''); setActionError('')
+    setActivities([]); setBusy([]); setError(''); setActionError(''); setRetrying(false)
 
     function deny() {
       authorized = false; clearTimeout(timer); latest = []; failedCancel = null
@@ -48,7 +49,9 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
     }
     function schedule() {
       clearTimeout(timer)
-      if (current() && authorized) timer = setTimeout(() => void poll(), 1500)
+      if (!current() || !authorized || !hasBindings) return
+      const delay = consecutiveFailures <= 1 ? 1500 : Math.min(12000, 1500 * Math.pow(2, consecutiveFailures - 1))
+      timer = setTimeout(() => void poll(), delay)
     }
     async function poll() {
       if (!current() || !authorized || !botId || !runId) return
@@ -62,12 +65,25 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
       try {
         const response = await fetch(url, { headers, signal: controller.signal, cache: 'no-store' })
         if (!current() || at !== readEpoch || controller.signal.aborted) return
-        if (response.status === 401 || response.status === 403) { deny(); return }
+        if (response.status === 401 || response.status === 403) { setRetrying(false); deny(); return }
         if (!response.ok) throw new Error('poll_failed')
-        const data: { activities: McpActivity[] } = await response.json()
-        if (current() && authorized && at === readEpoch && !controller.signal.aborted) { apply(data.activities); setError('') }
+        const data: { activities: McpActivity[]; has_mcp_bindings?: boolean } = await response.json()
+        if (current() && authorized && at === readEpoch && !controller.signal.aborted) {
+          consecutiveFailures = 0
+          setRetrying(false)
+          apply(data.activities)
+          setError('')
+          if (data.has_mcp_bindings === false && data.activities.length === 0) hasBindings = false
+        }
       } catch {
-        if (current() && at === readEpoch && (!controller.signal.aborted || timedOut)) setError(timedOut ? '活动同步超时，将自动重试' : '活动暂时无法同步，请重试')
+        if (current() && at === readEpoch && (!controller.signal.aborted || timedOut)) {
+          setRetrying(false)
+          consecutiveFailures += 1
+          const hasRunning = latest.some(item => item.state === 'running')
+          if (!timedOut || hasRunning || consecutiveFailures >= 2) {
+            setError(timedOut ? '活动同步超时，将自动重试' : '活动暂时无法同步，请重试')
+          }
+        }
       } finally {
         clearDeadline()
         controller.signal.removeEventListener('abort', clearDeadline)
@@ -103,7 +119,7 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
       }
     }
     controls.current = {
-      retry: () => { if (current()) { authorized = true; failedCancel = null; setActionError(''); void poll() } }, cancel: id => { void cancel(id) },
+      retry: () => { if (current()) { authorized = true; hasBindings = true; failedCancel = null; setActionError(''); setRetrying(true); void poll() } }, cancel: id => { void cancel(id) },
     }
     if (botId && runId) void poll()
     return () => {
@@ -115,12 +131,17 @@ export function McpActivityInbox({ botId, assetId, runId }: Props) {
 
   const running = activities.filter(item => item.state === 'running')
   if (!botId || !runId || !running.length && !error && !actionError) return null
-  return <section aria-label="当前外部工具调用" className="space-y-2 text-sm">
+  return <section aria-label="当前外部工具调用" className="my-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/75 px-3.5 py-2.5 space-y-2 text-xs shadow-2xs">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <p className="text-slate-600 dark:text-slate-400">正在使用外部工具</p>
-      {(error || actionError) && <Button type="button" size="sm" variant="outline" onClick={() => controls.current.retry()}>重试同步</Button>}
+      <p className="text-slate-600 dark:text-slate-400 font-medium">{running.length > 0 ? '正在使用外部工具' : '外部工具同步状态'}</p>
+      {(error || actionError) && (
+        <div className="flex items-center gap-2">
+          {retrying && <span className="text-[11px] text-slate-500 dark:text-slate-400 animate-pulse">正在重试同步…</span>}
+          <Button type="button" size="sm" variant="outline" onClick={() => controls.current.retry()}>重试同步</Button>
+        </div>
+      )}
     </div>
-    {(actionError || error) && <p role="alert" className="text-sm text-amber-700 dark:text-amber-300">{actionError || error}</p>}
+    {(actionError || error) && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{actionError || error}</p>}
     <ul className="divide-y divide-slate-200 dark:divide-slate-800">{running.map(item => {
       const progress = typeof item.progress === 'number' && Number.isFinite(item.progress) && item.progress >= 0 ? item.progress : null
       const total = typeof item.total === 'number' && Number.isFinite(item.total) && item.total >= 0 ? item.total : null
