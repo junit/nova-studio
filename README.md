@@ -2,9 +2,9 @@
 
 # Nova Studio
 
-**多协议接口调试、批量调用与智能助手平台**
+**多协议接口调试、批量调用、知识库与智能助手平台**
 
-*A unified multi-protocol API workbench, batch execution engine, AI assistant workspace, and MCP gateway.*
+*A unified multi-protocol API workbench, batch execution engine, knowledge base hub, AI agent harness, and MCP gateway.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.11-3.13](https://img.shields.io/badge/Python-3.11--3.13-brightgreen.svg)](https://www.python.org/)
@@ -22,12 +22,12 @@
 
 ## 项目简介
 
-**Nova Studio**（原 `Nova Studio`）是一套面向多云服务与内部业务接口的一体化可视化平台。它基于统一的多协议内核（`ProtocolDriver` / `AuthSigner` / `GuardedHttpTransport` / 两级 AES-256-GCM Vault），将**接口调试、文档中心、批量调用、智能助手、系统配置与 MCP 网关**收敛在同一套工作台中。
+**Nova Studio** 是一套面向多云服务与内部业务接口的一体化可视化平台。它基于统一的多协议内核（`ProtocolDriver` / `AuthSigner` / `GuardedHttpTransport` / 两级 AES-256-GCM Vault）与新一代智能体 Harness 运行时，将**接口调试、文档中心、批量调用、智能助手、知识库、系统配置与 MCP 网关**收敛在同一套工作台中。
 
 平台默认内置**腾讯云 IM v4（166 项）**与**腾讯云直播 CSS API 3.0（261 项）**作为开箱服务，同时支持在线或离线接入**阿里云 ACS3（RPC/ROA）**、**OpenAPI 3 / Swagger 2 / Postman** 以及**自定义 HTTP / RPC 网关**。
 
 - **开箱即用**：前端生产产物预编译至 `static/`，仅需 Python 3.11+ 即可启动完整 Web 服务，无需 Node.js 环境。
-- **统一运行命名空间**：展示名、环境变量、数据库与部署标识已统一为 `Nova Studio` / `NOVA_STUDIO_*` / `nova_studio.sqlite3`（见 [ADR-0006](docs/adr/0006-nova-studio-namespace-cutover.md)；原 `TC_STUDIO_*` 不再读取，腾讯云协议字段与 `OIDC_*` 保持原名）。
+- **统一运行命名空间**：展示名、环境变量、数据库与部署标识统一为 `Nova Studio` / `NOVA_STUDIO_*` / `nova_studio.sqlite3`（见 [ADR-0006](docs/adr/0006-nova-studio-namespace-cutover.md)；腾讯云协议字段与 `OIDC_*` 保持原名）。
 
 ---
 
@@ -45,10 +45,10 @@
 | `openapi_http` | OpenAPI 3 / Swagger 2 / Postman 导入服务 | `none` / `bearer` / `api_key` / `basic` / `headers` / `oauth2` / `endpoint_login` / `aws_sigv4` / `gcp_service_account` |
 | `custom_http_rpc` | 私有 HTTP / RPC 网关与 cURL 快速导入 | 支持上述通用认证、登录换票与自定义 HMAC 模板 |
 
-- **两级凭据保险库（AES-256-GCM Vault）**：支持跨服务复用的云厂商「共享凭据」档案与单服务多环境绑定/覆盖。
+- **两级凭据保险库（AES-256-GCM Vault）**：支持跨服务复用的云厂商「账号凭据」档案与单服务多环境绑定/覆盖。
 - **统一安全传输**：基于 `GuardedHttpTransport` 提供 SSRF / DNS 锁定、Fake-IP 策略、超时与响应体上限控制。
 
-### 2. 五大主工作区
+### 2. 六大主工作区
 
 1. **接口调试**
    - 根据后端下发的协议能力动态切换表单 / 分区参数（Path / Query / Header / Cookie / Body）编辑。
@@ -62,16 +62,25 @@
    - 任务状态、事件流（SSE 回放）与幂等键持久化落盘；执行历史支持查看明细回执、重跑「载入到批量调用」与 CSV 导出。
    <img src="docs/images/batch_runner.png" alt="批量调用" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/history.png" alt="执行历史" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
-4. **智能助手**
-   - 支持多助手会话、长期记忆、知识库 RAG、脚本技能、`SKILL.md` 技能包、外部 MCP 客户端（HTTP / SSE / 受控 stdio 容器）、PDF 报告生成与多助手协同拓扑。
-   - 对高危写操作内置人工审批门禁（Consent Gate），并与后端业务调用共用统一的权限评估与凭据脱敏链路。
+4. **智能助手（Agent Harness）**
+   - **稳定上下文与多协议模型层**：KV Prompt Cache 稳定前缀、分层上下文压缩（`tool_clear` 水位线、安全切点、文件台账、语义摘要缺口修补），原生适配 OpenAI Chat/Responses、Anthropic Messages 与 Google GenAI。
+   - **可靠性与长任务容错**：步骤级安全边界检查点（`HANDOFF`「从第 N 步继续」）、429/限流自动延后恢复（`AUTO_AT`）、外部写审批与 Webhook `Idempotency-Key` 幂等账本。
+   - **记忆整合与主动巡逻**：睡眠记忆整合支持一键撤销与 14 天防复写（`ReaddGuard`）；只读主动巡逻（`Look Around`）周期生成去重待办建议横幅，绝不污染主会话历史或触发写操作。
+   - **隔离协同、沙箱与联网**：默认隔离会话的多智能体协同（并发扇出 + ≥3 任务批量审批）、`Dockerfile.sandbox` 无网代码/Shell 沙箱、`Dockerfile.browser` 可视化浏览器沙箱（noVNC 悬浮小窗观察与大窗接管）、`web_search` 与集成 WebXtract 正文抽取的 `web_fetch`、脚本技能、`SKILL.md` 技能包与 PDF 报告生成。详见 [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md)。
    <img src="docs/images/agent_workbench.png" alt="智能助手" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/agent_topology.png" alt="多智能体协同拓扑" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
-5. **系统配置**
-   - 聚合 6 大分区：**服务配置**（与顶栏服务/环境实时双向联动，运行环境与共享凭据列表保持稳定顺序）、**共享凭据**、**MCP 网关**、**模型配置**、**网络代理**、**安全策略**。
+5. **知识库**
+   - 顶层**共享知识库池**与**智能体专属知识库**解耦并存，支持文档库 / FAQ 库、文件夹层级上传、手工新建与网页抓取导入、切片查看编辑。
+   - 聊天窗口实时展示已挂载知识库并支持会话内动态勾选切换；后端支持混合 RAG（Embedding 向量 + Rerank 精排）。
+   <img src="docs/images/knowledge_base.png" alt="共享知识库中心" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
+6. **系统配置（3 大分组 / 9 项治理页）**
+   - **服务与接入**：`服务配置`、`账号凭据`、`对外 MCP`
+   - **模型与工具**：`模型配置`（渠道 + 模型项分离、默认 Chat/Embedding/Rerank/VLM 角色、会话动态切模型）、`扩展技能`（全局管理外部 MCP 与技能包，智能体按需启用）、`沙箱环境`
+   - **安全与运维**：`网络访问`（允许名单 / 公网 + 拒绝名单双模策略）、`安全策略`、`评测追踪`（回放评测 + OTLP / Langfuse 独立导出与测试连接）
    <img src="docs/images/environments.png" alt="系统配置与多环境管理" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
-6. **响应式体验**
-   - 桌面端顶部 5 项四字主导航与左右可拖拽分栏；移动端自动切换为底部导航栏与抽屉式目录。
+   <img src="docs/images/settings_models.png" alt="模型配置与默认角色" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
+7. **响应式体验**
+   - 桌面端顶部 6 项主导航与左右可拖拽分栏；移动端自动切换为底部导航栏与抽屉式目录。
    <img src="docs/images/mobile.png" alt="移动端适配" width="320" style="border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.12);" />
 
 ### 3. 独立 / 挂载 MCP 网关
@@ -84,48 +93,61 @@
 
 ```text
 .
-├── app.py                        # FastAPI 入口、路由挂载、认证中间件与 SPA 托管
-├── nova_mcp_server.py              # 独立 MCP Server CLI 入口
+├── app.py                        # FastAPI 入口、路由挂载、后台调度/保留清理与 SPA 托管
+├── nova_mcp_server.py            # 独立 MCP Server CLI 入口
+├── nova_sandbox_gateway.py       # 远程代码沙箱 WebSocket 网关入口（含预热池）
+├── Dockerfile                    # 主服务镜像
+├── Dockerfile.sandbox            # 无网隔离 Python / Shell 沙箱镜像
+├── Dockerfile.browser            # 隔离浏览器镜像（无头 + Xvfb/x11vnc/noVNC 实时桌面）
+├── compose.yaml                  # 单机容器化部署配置
 ├── apis/                         # REST 路由层
 │   ├── unified_config_routes.py  # 统一服务 / 环境 / 风险配置 API (/api/config/*)
 │   ├── protocol_routes.py        # 协议能力、两级 Vault 与导入 API (/api/protocols/*)
 │   ├── openapi_routes.py         # OpenAPI 兼容路由 (/api/openapi/*)
 │   ├── workbench_routes.py       # 调试工作台、预设与变量 API
-│   ├── mcp_server_routes.py      # MCP 网关管理 API
-│   ├── agent*.py                 # 智能助手、会话、文件、知识库与自动化路由
-│   └── extensions.py             # 技能包与 MCP 客户端扩展路由
+│   ├── mcp_server_routes.py      # 对外 MCP 网关管理 API
+│   ├── agent*.py                 # 智能助手、会话、文件、知识库、自动化路由
+│   ├── agent_browser_live.py     # 可视化浏览器实时桌面代理与接管路由
+│   ├── agent_eval_routes.py      # 评测回放与可观测追踪路由
+│   └── extensions.py             # 技能包与外部 MCP 客户端路由
 ├── core/                         # 领域与执行内核
-│   ├── protocols/                # 统一多协议底座
-│   │   ├── drivers/              # tc_im_v4 / tc_api3 / aliyun_acs3 / openapi_http / custom_http_rpc
-│   │   ├── catalogs/             # 阿里云等动态目录提供者与存储
-│   │   ├── models.py             # OperationSpec / CanonicalRequest / InvocationResult
-│   │   ├── signers.py            # 统一签名器注册与精确脱敏声明
-│   │   ├── tokens.py             # OAuth2 / GCP JWT 令牌换取与缓存
-│   │   ├── transport.py          # GuardedHttpTransport (SSRF / Fake-IP / 超时防护)
-│   │   ├── vault.py              # 两级 AES-256-GCM 凭据保险库
-│   │   └── adapters.py           # 旧接口与统一执行上下文桥接层
+│   ├── protocols/                # 统一多协议底座（驱动 / 签名 / 令牌 / Transport / Vault）
+│   ├── agent/                    # 智能体 Harness 内核
+│   │   ├── native_agent.py       # 原生 Tool-Calling 循环、稳定前缀与断点续跑
+│   │   ├── engine.py             # 执行编排、能力快照与限流恢复对接
+│   │   ├── delegation_runner.py  # 隔离委派执行器与停止屏障
+│   │   ├── compaction/           # 分层上下文压缩、水位线清理、文件台账与缺口修补
+│   │   ├── collab/               # 隔离委派会话、并发扇出、批量审批与 PrefixCacheGate
+│   │   ├── evolution/            # 记忆整合/撤销/ReaddGuard 与零 LLM 门禁评测
+│   │   ├── protocols/            # OpenAI Responses / Anthropic Messages / Google GenAI
+│   │   ├── sandbox/              # Docker / Remote 沙箱后端、预热池与运行时策略
+│   │   ├── browser/              # 浏览器容器、出口代理（egress_proxy）与下载隔离扫描
+│   │   ├── checkpoint_store.py   # 步骤检查点存储（HANDOFF / AUTO_AT）
+│   │   ├── auto_resume_scheduler.py # 限流自动延后恢复调度器
+│   │   ├── mutation_receipts.py  # 写审批与 Webhook 幂等账本
+│   │   ├── proactive_patrol.py   # 只读主动巡逻与待办建议存储
+│   │   ├── model_registry.py     # 模型渠道、模型项与默认角色注册表
+│   │   ├── shared_kb.py          # 顶层共享知识库池服务
+│   │   ├── web_search.py         # 联网搜索适配器（Tavily / 博查 / Brave / SearXNG）
+│   │   ├── web_extract.py        # WebXtract 正文 Markdown 抽取
+│   │   ├── eval_store.py         # 评测用例与回放结果存储
+│   │   └── tracing.py            # OTLP / Langfuse 独立链路导出
+│   ├── extensions/               # 技能包、外部 MCP 客户端、OAuth/撤销与受控构建器
+│   ├── mcp_server/               # 对外 MCP 网关实现
 │   ├── batch_protocol.py         # 通用多协议批量编译、预检与结果提取
 │   ├── task_runner.py            # 持久化批量任务执行器与 SSE 事件流
 │   ├── doc_syncer.py             # 文档同步引擎（错误分类、自适应退避、失败重试）
-│   ├── registry.py               # 多租户服务与接口注册中心 (SSoT)
-│   ├── cloud_client.py           # 统一客户端门面
-│   ├── cloud_policy.py           # Fail-Closed 策略评估与高危拦截
-│   ├── mcp_server/               # 独立 / 挂载 MCP 网关实现
-│   ├── agent/                    # 智能助手引擎、记忆、PDF 报告与代码执行沙箱
-│   ├── extensions/               # 技能包、MCP 客户端与受控构建器
 │   ├── persistence*.py           # SQLite / PostgreSQL 持久化与任务状态存储
 │   └── namespace.py              # NOVA_STUDIO_* 命名空间与展示名常量
 ├── web/                          # React 19 + Vite + TailwindCSS v4 前端源码
 │   ├── src/components/common/    # Header / UnifiedEnvSwitcher / ApiSidebarShell
-│   ├── src/components/panels/    # workbench / docs / batch / settings / connect / agent
-│   ├── src/lib/                  # 协议适配器与批量工具库
+│   ├── src/components/panels/    # workbench / docs / batch / agent / knowledge / settings
 │   ├── src/stores/               # Zustand 状态管理
 │   └── tests/                    # 前端单元测试
 ├── static/                       # 预编译前端产物（由 pnpm run build 输出）
 ├── scripts/                      # 部署检查、备份恢复、多进程验收与截图脚本
 ├── tests/                        # 后端 pytest 测试套件
 ├── docs/                         # 项目文档中心（详见 docs/README.md）
-├── Dockerfile & compose.yaml     # 单机容器化部署配置
 └── network.example.toml          # 部署级出站网络与 Fake-IP 例外示例
 ```
 
@@ -137,6 +159,7 @@
 
 - Python 3.11 – 3.13（推荐 `uv` 管理锁定依赖）
 - 仅修改前端源码时需要 Node.js 22+ 与 `pnpm`
+- 启用代码沙箱 / 可视化浏览器时需要 Docker（Linux 生产环境推荐 gVisor / Kata 运行时）
 
 ### 1. 安装后端依赖
 
@@ -165,9 +188,14 @@ export NOVA_STUDIO_AUTH_ENABLED=false
 uv run --locked --no-dev uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-或直接运行 `python3 app.py`（会自动为本地启动设置 `development` / `AUTH_ENABLED=false` 默认值），打开 `http://127.0.0.1:8000`。
+或直接运行 `python3 app.py`，打开 `http://127.0.0.1:8000`。
 
-首次进入后，可以在 **系统配置 → 服务配置** 中配置内置服务凭据，或点击 **接入新服务** 导入阿里云产品、OpenAPI/Swagger/Postman 文档或自定义 HTTP/RPC 网关。
+如需使用智能体代码执行与可视化浏览器，请提前构建对应隔离镜像：
+
+```bash
+docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .
+docker build -f Dockerfile.browser -t nova-studio-browser:latest .
+```
 
 ### 3. 容器化单机部署
 
@@ -185,13 +213,12 @@ cd web
 pnpm install
 pnpm run dev
 pnpm run typecheck
-node --experimental-strip-types --test tests/*.test.ts
-node scripts/run-all-tests.mjs
+pnpm run test:all
 pnpm run build
 
 # 后端测试
 cd ..
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest tests/ -n auto -q
 ```
 
 ---
@@ -214,15 +241,15 @@ export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/
 
 | 角色 | 权限范围 | 保护机制 |
 | :--- | :--- | :--- |
-| `admin` / `administrator` | 服务与环境配置、共享凭据、模型/网络/安全策略、MCP 网关策略、管理所有执行历史 | 最高权限；复制未脱敏高权凭据时弹出安全警示 |
-| `operator` / `editor` | 接口调试、预览模式、批量调用（本人任务）、文档同步、智能助手与个人扩展 | 服务端自动脱敏响应与 cURL 中的敏感凭据（`<redacted>`） |
+| `admin` / `administrator` | 服务与环境配置、账号凭据、模型/扩展/沙箱/网络/安全/评测配置、对外 MCP 网关、管理所有执行历史 | 最高权限；复制未脱敏高权凭据时弹出安全警示 |
+| `operator` / `editor` | 接口调试、预览模式、批量调用（本人任务）、文档同步、智能助手、知识库与个人扩展 | 服务端自动脱敏响应与 cURL 中的敏感凭据（`<redacted>`） |
 | 匿名 / 未授权 | 仅限静态资源访问 | 开启认证时所有 `/api/` 路由严格返回 HTTP 401 |
 
-### 2. 代码执行隔离与持久化边界
+### 2. 执行隔离、出站防护与持久化
 
-- **Linux 生产环境**：CodeAgent 执行必须启用 `nsjail`（`NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail`，配合只读 rootfs 与 Kafel seccomp 策略）。
-- **macOS / Windows**：支持 `spawn` + JSON RPC 执行路径（不提供内核级 namespace/seccomp 隔离，面向公网或多租户生产环境请部署至 Linux `nsjail`）。
-- **持久化存储**：单机默认使用 SQLite（`storage/nova_studio.sqlite3`），多主机部署可切换至 PostgreSQL。详见 [SQLite 单机运维手册](docs/operations/sqlite-single-host-runbook.md) 与 [PostgreSQL 部署手册](docs/operations/postgres-deployment-runbook.md)。
+- **代码与浏览器双隔离容器**：`run_python` / `sandbox_shell` / 脚本技能运行在无网只读的 `Dockerfile.sandbox` 容器（支持 `docker` 与远程 `nova_sandbox_gateway.py` 预热池）；隔离浏览器运行在独立 `Dockerfile.browser` 容器内并强制经过 `egress_proxy.py` 出站校验与下载扫描。
+- **每日自动保留清理**：`app.py:_run_retention_sweep` 每日清理超期运行状态、幂等账本、终态检查点、已处理巡逻建议与超期记忆整合快照（默认 30 天，安全覆盖 14 天防复写窗口）。
+- **持久化存储**：单机默认 SQLite（`storage/nova_studio.sqlite3`），多主机部署可切换 PostgreSQL。详见 [SQLite 单机运维手册](docs/operations/sqlite-single-host-runbook.md) 与 [PostgreSQL 部署手册](docs/operations/postgres-deployment-runbook.md)。
 
 ---
 
@@ -230,7 +257,8 @@ export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/
 
 完整文档索引见 **[docs/README.md](docs/README.md)**，常用入口：
 
-- [架构决策记录 (ADR 0001–0005)](docs/adr/README.md)（含 [ADR-0005 多协议统一架构](docs/adr/0005-multi-protocol-platform-architecture.md)）
+- [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md)
+- [架构决策记录 (ADR 0001–0006)](docs/adr/README.md)（含 [ADR-0005 多协议统一架构](docs/adr/0005-multi-protocol-platform-architecture.md) · [ADR-0006 命名空间收口](docs/adr/0006-nova-studio-namespace-cutover.md)）
 - [批量调用与文档同步持久化契约](docs/api/batch-task-persistence-contract.md)
 - [MCP 网关说明](docs/mcp-server.md) · [MCP 使用指南](docs/MCP_SETUP_GUIDE.md) · [MCP 示例](docs/MCP_WORKING_EXAMPLES.md)
 - [技能与 MCP 支持范围](docs/SKILLS_AND_MCP_SUPPORT.md) · [沙箱能力与扩展约定](docs/SANDBOX_CAPABILITIES_AND_EXTENSION.md)

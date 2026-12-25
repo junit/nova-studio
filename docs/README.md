@@ -18,13 +18,14 @@
 
 ## 2. 接口契约与接入指南
 
+- [智能体 Harness 架构参考](AGENT_HARNESS_ARCHITECTURE.md) —— 上下文/KV 缓存、模型注册表、断点续跑与限流自动恢复、隔离多 Agent 协同、记忆撤销/防复写、只读主动巡逻、可观测与每日保留清理
 - [批量调用与文档同步持久化契约](api/batch-task-persistence-contract.md) —— 多协议批量任务、预检、幂等键、SSE 回放、文档同步失败重试与单机边界
 - [MCP 网关说明](mcp-server.md) —— 独立 / 挂载 `Nova Studio Cloud MCP Server` 的策略、工具与配置
-- [MCP 使用指南](MCP_SETUP_GUIDE.md) —— 用户侧添加、授权、选工具与关联智能助手的操作流程
+- [MCP 使用指南](MCP_SETUP_GUIDE.md) —— 在「系统配置 → 扩展技能」全局管理外部 MCP 与在智能体按需启用、认证与排障
 - [MCP 可试用示例](MCP_WORKING_EXAMPLES.md) —— HTTP 与 stdio 两个免密钥示例
-- [技能与 MCP 支持范围](SKILLS_AND_MCP_SUPPORT.md) —— 脚本技能、`SKILL.md` 技能包与 MCP 的契约边界
-- [沙箱能力与扩展约定](SANDBOX_CAPABILITIES_AND_EXTENSION.md) —— 受控执行器、能力注册与扩展规范
-- [网络策略参考](NETWORK_POLICY_REFERENCE.md) —— 出站域名规则、Fake-IP 例外与部署优先级
+- [技能与 MCP 支持范围](SKILLS_AND_MCP_SUPPORT.md) —— 脚本技能、`SKILL.md` 技能包、浏览器能力与 MCP 的契约边界
+- [沙箱能力与扩展约定](SANDBOX_CAPABILITIES_AND_EXTENSION.md) —— 隔离容器/远程沙箱、可视化浏览器、`web_fetch`/`web_search` 与能力目录规范
+- [网络策略参考](NETWORK_POLICY_REFERENCE.md) —— 双模出站策略、SSRF/Fake-IP 防护、浏览器代理与权威资料背景
 - [腾讯云 API 3.0 接入指南](TENCENTCLOUD_API3_INTEGRATION_GUIDE.md) —— 扩展内置腾讯云 API 3.0 服务目录与文档缓存
 - [PDF 报告生成说明](PDF_REPORT_GENERATION.md) —— 智能助手 PDF 报告生成与字体配置
 

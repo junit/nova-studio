@@ -1,12 +1,12 @@
 # Nova Studio Cloud MCP Server
 
-`core/mcp_server` 将 Nova Studio 已接入的多协议服务能力（内置腾讯云 IM / 云直播，以及阿里云、OpenAPI、自定义 HTTP/RPC 服务；包括接口目录文档、公共规范、请求签名预览、真实调用与云直播推拉流签名）封装为**完全脱离内置智能助手（`smolagents`）**的标准 MCP Server，供 Claude Code、Cursor、Codex、Antigravity 或任意兼容 MCP 的本地客户端直接接入。
+`core/mcp_server` 将 Nova Studio 已接入的多协议服务能力（内置腾讯云 IM / 云直播，以及阿里云、OpenAPI、自定义 HTTP/RPC 服务；包括接口目录文档、公共规范、请求签名预览、真实调用与云直播推拉流签名）封装为**完全脱离内置智能助手运行时（`AgentEngine`）**的标准 MCP Server，供 Claude Code、Cursor、Codex、Antigravity 或任意兼容 MCP 的本地客户端直接接入。
 
 > **命名空间说明**：底层 CLI 入口已统一为 `nova_mcp_server.py`，环境变量为 `NOVA_STUDIO_MCP_*`，策略资源 URI 为 `nova://policy`，直连工具前缀为 `nova_<api_id>`（见 [ADR-0006](adr/0006-nova-studio-namespace-cutover.md)）。
 
 ## 核心设计特点
 
-1. **共享云能力底座（零智能体依赖）**：与内置智能体共同复用 `core/cloud_policy.py`（`service/Action` 统一解析、词法权限分级、Fail-Closed 策略评估、预览脱敏、公共规范检索）、`core/registry.py`、`core/cloud_client.py` 与 `core/persistence.py`，不导入 `smolagents`、`AgentEngine` 或 `BotManager`。
+1. **共享云能力底座（零智能体依赖）**：与内置智能体共同复用 `core/cloud_policy.py`（`service/Action` 统一解析、词法权限分级、Fail-Closed 策略评估、预览脱敏、公共规范检索）、`core/registry.py`、`core/cloud_client.py` 与 `core/persistence.py`，不导入 `AgentEngine` 或 `BotManager`。
 2. **三档权限模式（Fail-Closed）**：
    - `readonly`（默认）：仅放行 `Describe / Get / List / Query / Search / Check / Fetch / Pull` 等词法只读接口与签名预览，拦截一切写操作与高危接口。
    - `standard`：放行只读接口与常规配置/发送/创建写接口，继续拦截删除、解散、销毁、封禁等高危接口。

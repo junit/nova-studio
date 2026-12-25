@@ -253,6 +253,48 @@ def seed_demo_data(base_url: str) -> None:
     if r2.get("task_id"):
         wait_for_batch_done(base_url, r2["task_id"])
 
+    # 4. Seed a sanitized demo Shared Knowledge Base + 2 manual docs
+    kb_resp = http_json(
+        "POST",
+        f"{base_url}/api/agent/knowledge-bases",
+        {
+            "name": "平台运维手册",
+            "description": "面向智能助手与值班同学的共享排障与规范知识库（示例脱敏数据）",
+            "tags": ["运维", "SRE", "示例"],
+            "kb_type": "document",
+        },
+    )
+    kb_id = (kb_resp.get("knowledge_base") or {}).get("kb_id") or ""
+    if kb_id:
+        http_json(
+            "POST",
+            f"{base_url}/api/agent/knowledge-bases/{kb_id}/docs/manual",
+            {
+                "title": "接口限流与重试规范",
+                "content": (
+                    "# 接口限流与重试规范\n\n"
+                    "1. 遇到 HTTP 429 或上游限流错误时，优先读取 `Retry-After` 响应头并执行指数退避。\n"
+                    "2. 涉及写入/删除的接口必须携带 `Idempotency-Key`，避免重试产生重复副作用。\n"
+                    "3. 批量调用建议并发度控制在 1–5，并提前进行前 200 行预检。\n"
+                ),
+                "tags": ["限流", "规范"],
+            },
+        )
+        http_json(
+            "POST",
+            f"{base_url}/api/agent/knowledge-bases/{kb_id}/docs/manual",
+            {
+                "title": "沙箱镜像构建与健康检查",
+                "content": (
+                    "# 沙箱镜像构建与健康检查\n\n"
+                    "- 代码沙箱镜像：`docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .`\n"
+                    "- 浏览器镜像：`docker build -f Dockerfile.browser -t nova-studio-browser:latest .`\n"
+                    "- 探活接口：`GET /healthz`，正常返回 HTTP 200。\n"
+                ),
+                "tags": ["沙箱", "部署"],
+            },
+        )
+
 
 def optimize_images(python_bin: str, specs: list[tuple[str, int, int]]) -> None:
     code = (
@@ -361,12 +403,24 @@ def main() -> None:
                 desktop.wait_for_timeout(1500)
                 snap("environments.png")
 
-                # 6. agent_workbench.png
+                # 6. settings_models.png (System Settings -> 模型配置)
+                models_nav = desktop.locator('nav[aria-label="系统配置导航"] button:has-text("模型配置")').first
+                models_nav.wait_for(state="visible", timeout=5000)
+                models_nav.click()
+                desktop.wait_for_timeout(1200)
+                snap("settings_models.png")
+
+                # 7. knowledge_base.png (共享知识库)
+                desktop.click('header nav button:has-text("知识库")')
+                desktop.wait_for_timeout(1500)
+                snap("knowledge_base.png")
+
+                # 8. agent_workbench.png
                 desktop.click('header nav button:has-text("智能助手")')
                 desktop.wait_for_timeout(1800)
                 snap("agent_workbench.png")
 
-                # 7. agent_topology.png
+                # 9. agent_topology.png
                 more_btn = desktop.locator('button[aria-label="更多操作"]').first
                 more_btn.wait_for(state="visible", timeout=5000)
                 more_btn.click()
@@ -380,7 +434,7 @@ def main() -> None:
                 desktop.wait_for_timeout(300)
                 desktop.close()
 
-                # 8. mobile.png (390x844 @2x)
+                # 10. mobile.png (390x844 @2x)
                 mobile = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
                 mobile.goto(base_url, wait_until="networkidle")
                 mobile.wait_for_timeout(1200)
@@ -390,7 +444,7 @@ def main() -> None:
                 browser.close()
 
             optimize_images(python_bin, captured)
-            print("All 8 Nova Studio screenshots updated successfully.")
+            print(f"All {len(captured)} Nova Studio screenshots updated successfully.")
         finally:
             proc.terminate()
             try:

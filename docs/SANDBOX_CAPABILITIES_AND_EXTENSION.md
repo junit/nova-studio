@@ -14,8 +14,9 @@
 | 模块 | 责任 |
 |---|---|
 | `core/agent/capabilities.py` | 能力定义、目录冻结、依赖解析、策略快照、SQLite CAS 和每次任务的资源会话 |
-| `core/agent/sandbox_policy.py` | 固定主 Agent 的有效模块集合，以及技能的模块/属性白名单 |
-| `core/agent/web_policy.py / web_access.py` | 不可变网页策略、精确目的地校验、固定地址的 TLS 与可终止网络进程 |
+| `core/agent/sandbox/` | 统一容器/远程沙箱后端（`docker`/`remote`）、协议通道隔离、生产运行时校验与预热池网关 |
+| `web_policy.py / web_access.py / web_extract.py / web_search.py` | 不可变网页与搜索策略、精确/公网双模校验、固定地址连接、WebXtract 正文抽取与可终止网络进程 |
+| `core/agent/browser/` | 隔离浏览器容器会话、无头与 `Xvfb + x11vnc + noVNC` 实时桌面、`egress_proxy.py` 出口代理与下载隔离扫描 |
 | `SqliteWebRequestLimiter` | 同一数据库内跨服务进程的并发租约与自然分钟配额 |
 | `core/agent/tools.py:build_bot_tools` | 兼容原有调用者，转交目录工厂组装工具 |
 | `AgentEngine.run_agent_stream / execute_subtask` | 使用同一个会话装配逻辑，持有任务资源生命周期 |
@@ -29,16 +30,24 @@
 |---|---|---|---|---|
 | `cloud` | 云调用、文档检索和已注册服务别名 | 是 | 是 | 是 |
 | `live_urls` | 推拉流地址生成 | 是 | 是 | 是 |
-| `files` | 受限 open、文件读取、保存和发布 | 是 | 是 | 是 |
+| `files` | 受限工作区、`read_file`、`list_files`、`grep_files`、`read_file_lines`、`inspect_image`、`query_table` 与用户级产物发布 | 是 | 是 | 是 |
+| `sandbox_shell` | 隔离容器 `/work` 内受控非交互式 Shell 命令（无外网、只读根文件系统） | 是 | 是 | 否 |
 | `pdf` | 中文 PDF 报告；依赖 `files` | 是 | 是 | 是 |
 | `charts` | 图表描述生成 | 是 | 是 | 是 |
 | `prompt` | 当前用户提示词改进 | 是 | 是 | 否 |
-| `memory` | 当前用户长期记忆 | 是 | 是 | 否 |
-| `skills` | 技能保存、列举和执行 | 是 | 是 | 否，避免递归启动技能 |
-| `delegation` | 同范围内的智能体协同 | 是 | 是 | 否 |
-| `knowledge` | 当前用户知识库检索 | 是 | 是 | 否 |
+| `memory` | 当前用户长期记忆、跨会话检索与经验三库联动（`save_memory`、`recall_memory`、`delete_memory`、`search_sessions`、`search_experience`） | 是 | 是 | 否 |
+| `script_skills` | 脚本技能保存、列举和隔离运行 | 是 | 是 | 否，避免递归启动技能 |
+| `skill_packages` | 读取和使用已安装的 `SKILL.md` 多文件包 | 是 | 是 | 否 |
+| `skill_package_scripts` | 在受控运行时中执行包内脚本；依赖 `skill_packages` | 是 | 是 | 否 |
+| `mcp` | 使用已配置的外部 MCP 工具、资源和提示 | 是 | 是 | 否 |
+| `delegation` | 同范围内的隔离态智能体协同（支持并发扇出、批量审批与续聊） | 是 | 是 | 否 |
+| `knowledge` | 知识库检索（共享知识库与智能体专属知识库） | 是 | 是 | 否 |
+| `ask_user` | 缺少关键信息时向发起人发起结构化选择题确认 | 是 | 否 | 否 |
+| `planning` | 复杂多步任务中维护用户可见的实时任务清单 | 是 | 是 | 否 |
 | `bot_creation` | 创建 BOT，仍仅内建全能助手可用 | 是 | 是 | 否 |
-| `web_read` | 批准域名的 HTTPS 网页文本；默认关闭 | 是 | 是 | 是 |
+| `web_fetch` | 抓取批准域名或公网策略允许的网页、JSON/RSS 与在线 PDF，经 WebXtract 抽取干净 Markdown；默认关闭 | 是 | 是 | 是 |
+| `web_search` | 通过已配置搜索引擎（Tavily / 博查 / Brave / SearXNG）检索公开网页线索；默认关闭 | 是 | 是 | 否 |
+| `browser` | 隔离浏览器容器访问（无头 / noVNC 实时桌面接管、快照、截图与受审批交互）；默认关闭，依赖 `files` | 是 | 是 | 否 |
 
 “是”表示目录支持该执行上下文，不代表授予新的用户权限。operator、所有权、租户范围、
 高风险审批、知识库和文件隔离规则仍在原有业务入口执行。公共 BOT 仍然是共享定义 + 用户独立运行资源。
@@ -58,7 +67,7 @@
 - 一次任务及其协同子任务、技能调用使用同一份不可变快照，避免任务中途工具集突然变化。
 - 运行中的任务不会立即撤权；紧急情况应同时停止对应任务。此开关不承诺全进程即时熔断。
 - 目录和依赖版本变化由部署完成；策略只选择已审查的能力，不接受模块路径、Python 源码或 pip 命令。
-- 原有能力保持默认启用以兼容已有任务。新增 `web_read` 声明 `default_enabled=False`，没有明确授权时不绑定入口。
+- 原有基础能力保持默认启用。`web_fetch`、`web_search` 与 `browser` 声明 `default_enabled=False`，没有明确授权时不绑定入口。
 - 新的外部资源能力应显式声明默认关闭。注册不会自动扩大 Python 模块白名单。
 
 ### 多进程并发更新
@@ -71,7 +80,7 @@ GET 返回 `version`、`catalog_version` 和能力清单。PUT 必须带上读�
   "catalog_version": "从 GET 原样取得的版本",
   "disabled_ids": ["cloud"],
   "enabled_ids": [],
-  "web_read": {"allowed_domains": [], "allowed_ports": [443]}
+  "web_fetch": {"allowed_domains": [], "allowed_ports": [443]}
 }
 ```
 
@@ -130,21 +139,20 @@ CAPABILITY_CATALOG.register(CapabilityDefinition(
 - 技能上下文的函数和命名工具自动生成 RPC 代理，无需再手工修改 worker 的分发名单。
 - 若能力需要可取消的昂贵原生计算，应在受控专用 worker 执行；不能把无限计算留在服务主线程。
 - 不把密钥、真实客户端或 context 本身写入模型 state。敏感工具依赖继续保存在宿主 `_TOOL_DEPS`。
-- 新增第三方依赖必须同步 `pyproject.toml`、兼容依赖声明和三份锁文件；运行环境与 nsjail rootfs 都要包含对应依赖。
+- 新增第三方依赖必须同步 `pyproject.toml`、兼容依赖声明、三份锁文件以及 `Dockerfile.sandbox` 沙箱镜像。
 
 ## 5. Python 白名单仍然存在
 
 | 项目 | 主会话 / 协同任务 | 保存技能 |
 |---|---|---|
-| 实现 | 独立 worker 中的 smolagents AST evaluator | AST 预检 + 独立 spawn worker + 受限 builtins/模块代理 |
-| 模块 | `collections,csv,datetime,itertools,json,math,queue,random,re,stat,statistics,time,unicodedata` | `csv,datetime,json,math,random,re,time` |
-| 成员限制 | 解释器的安全属性/模块结果检查 | `SKILL_MODULE_ATTRIBUTES` 显式成员白名单 |
-| 代码预算 | 默认每段 30 秒，宿主工具等待不计入该预算 | 默认 25 秒，人工审批等待补偿 |
-| OS 隔离 | macOS 受控 spawn/RPC；Linux 生产要求 nsjail，显式例外除外 | 当前固定 spawn，不自动继承主执行器的 nsjail |
+| 实现 | 统一容器/远程沙箱（`Dockerfile.sandbox`，`docker` 或 `remote` 网关，零 AST 阉割） | 同一套容器/远程沙箱（`execute_skill`，无宿主机 `fork`/`spawn` 执行） |
+| 模块 | 完整原生 Python 3.13 标准库 + 预装 `pandas`/`numpy`/`openpyxl`/`pillow`/`pypdf`/`reportlab`/`python-docx`/`matplotlib` | 同左 |
+| 成员限制 | 容器级隔离（`--network=none`、`--read-only`、`--cap-drop=ALL`、`--user=65534:65534`、CPU/内存/PID 限额），不再做语言层白名单限制 | 同左 |
+| 代码预算 | 默认每段 30 秒，宿主工具/审批等待不计入该预算 | 默认 25 秒，人工审批等待补偿 |
+| OS 隔离 | 本地/自建 Docker（支持 `runsc`/`kata` runtime）或远程 WebSocket 沙箱网关 `nova_sandbox_gateway.py` | 与主执行器完全统一 |
 
-`create_local_evaluator` 显式固定项目允许的有效模块，依赖升级不会自动扩大默认集合。
-低层调用者传 `[]` 时保留已经审查过的历史标准库基线。保存技能仍使用更窄的模块/属性策略。
-统一能力管理并不意味着两种解释器的 Python 语义、builtins 或 OS 隔离强度完全相同。
+主会话与保存技能统一运行在 `Dockerfile.sandbox` 容器镜像内，通过 `create_sandbox_executor` 调度。
+不再维护宿主机进程白名单执行器；容器隔离强度、网络禁连、只读根文件系统与运行时校验对主会话与技能完全一致。
 
 文件/PDF/图表能力现在可在三个上下文中使用，例如：
 
@@ -202,44 +210,35 @@ save_file("说明.docx", "# 使用说明\n正文内容", publish=True)
 
 ## 7. 以网络访问为例：后续怎么扩展
 
-### 7.1 已有接口和待实现部分
+### 7.1 已有接口与扩展能力
 
-已实现 `web_read`，导出 `read_web_page(url)`，支持主会话、协同和保存技能；**默认关闭**。
-Python 白名单没有开放 `requests`、`httpx`、`socket`。没有提供任意请求头、Cookie、代理、
-账号凭据、HTTP 写入、网页脚本执行或文件下载接口。
+当前已实现 `web_fetch`（导出 `web_fetch(url)`）、`web_search` 与 `browser`（`browser_open` / `browser_snapshot` / `browser_screenshot` / `browser_click` / `browser_type` / `browser_download` / `browser_request_help` / `browser_console` / `browser_network` / `browser_close`）；三者均**默认关闭**。
+Python 白名单仍不开放 `requests`、`httpx`、`socket`，真实网络请求和凭据均留在宿主侧受控执行器或浏览器出口代理内。
 
-管理员在“配置 → 模型与能力配置 → 网页访问”填写精确域名并启用“网页读取”；限额位于“高级限制”，
-再点底部统一的“保存更改”。开关与参数使用同一个 SQLite CAS 事务保存，下一任务读取新版本。
-模型配置和能力策略是不同存储边界；统一保存的校验、冲突和部分成功处理见[配置交互约定](archive/AGENT_SETTINGS_UX.md)。
-新能力沿用 `CapabilityDefinition` 注册与统一绑定；执行器没有维护第二份网络函数名单。
+管理员可在 **系统配置 → 网络访问** 配置网页抓取、联网搜索与浏览器的域名模式（允许名单或公网 + 拒绝名单）、端口及限额，并在 **系统配置 → 安全策略** 与对应智能体设置中开关具体能力；策略变更通过 SQLite CAS 原子保存，下一任务立即生效。
 
-启用后的任务可调用：
+启用 `web_fetch` 后的任务可调用：
 
 ```python
-page = read_web_page("https://docs.python.org/3/library/ssl.html")
+page = web_fetch("https://docs.python.org/3/library/ssl.html")
 print(page["title"])
 print(page["text"])
 ```
 
-示例域名必须先获管理员批准。返回值包括 `url/title/text/content_type/status/bytes_read/truncated/untrusted`；
-`untrusted` 固定为 true。过长正文在字节上限内读取后按字符上限截断并明确标记，不把响应伪装成文件附件。
-本次没有修改真实能力开关、批准任何真实站点或发起生产外网请求。
+返回值包含 `url/title/text/content_type/status/bytes_read/truncated/untrusted`（`untrusted` 固定为 `true`），正文经过 WebXtract（DOM 裁剪与 GBDT 规则）抽取为干净 Markdown，支持安全重定向、防压缩炸弹解压、并行调用与短时缓存。
 
 ### 7.2 调用链和能力划分
 
-调用链：模型调用函数 → 沙箱 RPC → 宿主身份/快照校验 → SQLite 配额 → 独立网络进程 → 有界文本结果。
-真实 HTTP 客户端、认证头、Cookie、密钥和连接器配置留在宿主；不得注入模型 state，
-也不得作为函数结果或客户端实例返回。工具依赖继续使用宿主 `_TOOL_DEPS` 等私有绑定。
-当前网页读取根本不接收凭据。网页正文是外部数据，不能替代用户授权或跳过原有业务鉴权/审批。
-
-后续能力仍分别注册，不通过一个“任意 HTTP”开关授予所有操作：
+调用链：模型调用函数 → 沙箱 RPC → 宿主身份/快照校验 → SQLite 配额 → 独立网络进程 / 浏览器出口代理 → 有界结果。
+真实 HTTP 客户端、认证头、Cookie、密钥和连接器配置留在宿主；不得注入模型 state，也不得作为函数结果或客户端实例返回。
+网页正文与浏览器页面内容均视为不可信外部数据，不能替代用户授权或跳过原有业务鉴权/审批。
 
 | 能力 | 状态与允许操作 | 额外约束 |
 |---|---|---|
-| `web_read` | 已实现，读取批准网页并返回文本 | HTTPS/443、精确域名、无调用者自带认证头 |
-| `web_download` | 未实现，拟下载批准文件并发布用户产物 | 应依赖 `files`，复用文件配额、格式检查和用户隔离 |
-| 业务 API 连接器 | 未因本次扩展实现，拟按业务操作读取指定服务 | 固定服务、参数 schema 和宿主凭据权限 |
-| 外部写操作 | 未因本次扩展实现 | 应补规范化鉴权/审批、幂等和有界重试 |
+| `web_fetch` | 已实现，抓取网页、JSON/RSS 与在线 PDF 并抽取干净 Markdown | 受网络访问策略、DNS 固定、安全重定向与防压缩炸弹校验约束 |
+| `web_search` | 已实现，通过 Tavily / 博查 / Brave / SearXNG 检索公开网页线索 | 默认关闭，返回结果固定标注不可信 |
+| `browser` | 已实现，独立容器浏览器访问、无障碍快照、截图与 noVNC 实时接管 | 依赖 `files`；独立 `Dockerfile.browser` 容器与 `egress_proxy.py` 出口代理；下载经过 `quarantine.py` 扫描 |
+| 业务 API 连接器 | 通过 MCP 或多协议服务接入实现 | 固定服务、参数 schema 与宿主凭据隔离 |
 
 内网 API 应作为指定连接器授权，不能通过一个“允许内网”选项同时开放全部内网地址。
 HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接口语义，不能仅根据方法名决定。
@@ -296,7 +295,7 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
   同一数据库硬上限 8 个并发、240 次/分钟；认证范围和用户还有各自配置的额度。
   拒绝请求不自动重试；已准入后失败的请求仍消耗本分钟额度，防止以失败重试绕过限流。
 - 此实现不要求 Redis。以后多主机时可将配额/租约替换为 Redis、持久化替换为 PostgreSQL，
-  保持 `read_web_page` 接口稳定。当前没有统一出口代理、多主机配额或宿主防火墙隔离验收。
+  保持 `web_fetch` 接口稳定。当前仍未做跨主机 Redis 配额分发验收。
 - 本能力只使用已声明的 Pydantic 与 Python 标准库，没有新增第三方依赖，无需扩大沙箱导入集合。
 - 部署时先升级全部服务进程，再保存 schema 2 设置。旧代码读到新 schema 会拒绝任务，
   不能在共享数据库中长期混跑新旧版本；目录指纹不是部署协调器，也不负责回滚数据库设置。
@@ -340,3 +339,24 @@ Linux/nsjail、OIDC、多主机、多 Pod 和 PostgreSQL/Redis 仍未因本轮�
 
 如果扩展的是纯计算库，仍需审查依赖、更新锁文件，并分别核对主会话和技能的模块/成员白名单；
 Python 模块白名单不会随目录注册自动扩大。网络、数据库、原生文件库等外部资源能力则优先使用上述宿主入口。
+
+## 8. 生产沙箱三大加固与低延迟机制
+
+面向多租户与高频代码执行场景，统一容器/远程沙箱（`core/agent/sandbox/` + `nova_sandbox_gateway.py`）落地了三项关键工程设计：
+
+1. **协议通道与用户输出物理隔离（防 C 扩展冲烂帧边界）**
+   - `worker.py` 启动第一时间用 `os.dup(0)` / `os.dup(1)` 将双向 length-prefixed JSON-RPC 协议通道迁移到独立描述符，并调用 `os.set_inheritable(fd, False)`（`O_CLOEXEC`），确保用户子进程即使显式传入 `close_fds=False` 也无法读取或污染协议帧。
+   - 随后创建捕获管道并把 fd `1` / `2` 重定向到管道写端（fd `0` 指向 `/dev/null`），由后台守护线程 `_FdCapturePump` 持续读取原生 C 库告警及子进程输出，实时回传 `stdout_chunk` 并在每次执行结束前通过随机排水标记（drain marker）完整落入 `logs`，彻底杜绝 `print()` 或 C 扩展日志破坏 JSON-RPC 帧边界。
+
+2. **Linux 生产环境默认禁止裸跑 `runc`（fail-closed）**
+   - `validate_docker_runtime_policy()` 在 `linux` + `NOVA_STUDIO_APP_ENV=prod|production` 下默认拒绝空 runtime 或 `runc`，必须显式配置内核隔离运行时 `NOVA_STUDIO_SANDBOX_DOCKER_RUNTIME=runsc`（gVisor）或 `kata`（Kata Containers）。
+   - macOS（自带 Linux VM 层）及开发/测试环境默认放行；若生产部署在单租户独立 VM 节点确需使用默认 `runc`，需显式设置 `NOVA_STUDIO_SANDBOX_ALLOW_RUNC_IN_PRODUCTION=true`（会输出明确告警日志）。
+
+3. **远程沙箱网关预热池（Warm Pool）与库预导入**
+   - `SandboxWarmPool` 在远程网关启动时预创建若干已完成 `NOVA_STUDIO_SANDBOX_PREIMPORT`（默认 `numpy,pandas,matplotlib,openpyxl,PIL`）并进入 `ready` 待命态的容器；会话到达后直接认领并立即下发缓存的 `ready` 帧，后台异步补池，用完即毁（严格单会话单容器，不跨会话复用状态）。
+   - 网关关闭时通过 FastAPI `lifespan` 统一终止并 `docker rm -f` 全部就绪与启动中容器，确保零残留。
+   - 相关环境变量：
+     - `NOVA_STUDIO_SANDBOX_WARM_POOL_SIZE`（网关默认 `2`，`0` 表示按需冷启动）
+     - `NOVA_STUDIO_SANDBOX_WARM_POOL_TTL_SECONDS`（默认 `600`，过期容器自动回收重建）
+     - `NOVA_STUDIO_SANDBOX_PREIMPORT`（逗号分隔模块名，网关开启预热池时默认 `numpy,pandas,matplotlib,openpyxl,PIL`）
+   - `GET /healthz` 暴露 `warm_pool_size`、`warm_pool_ready` 与 `preimport` 便于监控与就绪探针观察。
