@@ -6,6 +6,7 @@ import { LazyBoundary, lazyComponent } from '@/components/common/LazyBoundary'
 import { downloadWithAuth } from '@/lib/auth'
 import { safeHttpUrl } from '@/lib/safe-url'
 import { AgentAutomationDialog } from './AgentAutomationDialog'
+import { AgentBranchSnapshotDialog } from './AgentBranchSnapshotDialog'
 import { AgentHistorySearchDialog } from './AgentHistorySearchDialog'
 import { ConsentGateCard, type ApprovalData } from './ConsentGateCard'
 
@@ -47,6 +48,10 @@ export interface AgentPanelModalsProps {
   showHistorySearchDialog: boolean
   onCloseHistorySearchDialog: () => void
   onInsertHistoryQuote: (quoted: string) => void
+  showBranchSnapshotDialog?: boolean
+  onCloseBranchSnapshotDialog?: () => void
+  onReloadHistory?: () => Promise<void> | void
+  onReloadFiles?: () => Promise<void> | void
   showToast: (toast: { type: 'success' | 'error' | 'warning' | 'info'; message: string }) => void
 }
 
@@ -84,6 +89,10 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
   showHistorySearchDialog,
   onCloseHistorySearchDialog,
   onInsertHistoryQuote,
+  showBranchSnapshotDialog = false,
+  onCloseBranchSnapshotDialog,
+  onReloadHistory,
+  onReloadFiles,
   showToast,
 }) => {
   const safePreviewExternalUrl = previewImage ? safeHttpUrl(previewImage.url) : null
@@ -290,6 +299,18 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
             onInsertHistoryQuote(quoted)
           }}
           onSwitchBot={onSelectBot}
+        />
+      )}
+
+      {activeBotId && onCloseBranchSnapshotDialog && onReloadHistory && (
+        <AgentBranchSnapshotDialog
+          isOpen={showBranchSnapshotDialog}
+          activeBotId={activeBotId}
+          activeBotName={activeBotName}
+          onClose={onCloseBranchSnapshotDialog}
+          onReloadHistory={onReloadHistory}
+          onReloadFiles={onReloadFiles}
+          showToast={showToast}
         />
       )}
     </>

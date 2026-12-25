@@ -1,5 +1,5 @@
 import React, { useMemo, type ReactNode } from 'react'
-import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, Layers, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
+import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
 import { formatCacheDiagnostics } from '@/lib/cacheDiagnostics'
@@ -53,6 +53,8 @@ interface AgentChatMessagesProps {
   handleRegenerate: (messageId: string) => void
   resumableCheckpoint?: ResumableCheckpoint | null
   onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
+  onForkFromMessage?: (message: ChatMessage) => void
+  forkingMessageId?: string | null
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
@@ -131,6 +133,8 @@ interface AgentMessageRowProps {
   handleRegenerate: (messageId: string) => void
   resumableCheckpoint?: ResumableCheckpoint | null
   onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
+  onForkFromMessage?: (message: ChatMessage) => void
+  forkingMessageId?: string | null
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
@@ -175,6 +179,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   handleRegenerate,
   resumableCheckpoint = null,
   onResumeCheckpoint,
+  onForkFromMessage,
+  forkingMessageId = null,
   handleExportAllFiles,
   onOpenExtensions,
   onSelectBot,
@@ -663,6 +669,22 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                   </button>
                 )}
 
+                {onForkFromMessage && (
+                  <button
+                    type="button"
+                    onClick={() => onForkFromMessage(msg)}
+                    disabled={isBotBusy || isClearingHistory || forkingMessageId === msg.id}
+                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
+                    title="从此处无损分叉新分支"
+                  >
+                    {forkingMessageId === msg.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                    ) : (
+                      <GitBranch className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+
                 {onCaptureEvalCase && (
                   <button
                     type="button"
@@ -825,7 +847,7 @@ export function AgentChatMessages({
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
   getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
-  handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
+  handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
   const followupsByMessageId = useMemo(() => {
@@ -885,6 +907,8 @@ export function AgentChatMessages({
             handleRegenerate={handleRegenerate}
             resumableCheckpoint={resumableCheckpoint}
             onResumeCheckpoint={onResumeCheckpoint}
+            onForkFromMessage={onForkFromMessage}
+            forkingMessageId={forkingMessageId}
             handleExportAllFiles={handleExportAllFiles}
             onOpenExtensions={onOpenExtensions}
             onSelectBot={onSelectBot}

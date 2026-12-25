@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   FileText,
+  GitBranch,
   Globe,
   History,
   Layers,
@@ -66,6 +67,7 @@ export interface AgentChatHeaderProps {
   onOpenTopology: () => void
   onOpenApprovalHistory: () => void
   onOpenHistorySearch: () => void
+  onOpenBranchesAndSnapshots?: () => void
   onOpenAutomations: () => void
   onExportChat: (format: 'html' | 'markdown') => void
   onPreviewHtml: () => void
@@ -105,6 +107,7 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
   onOpenTopology,
   onOpenApprovalHistory,
   onOpenHistorySearch,
+  onOpenBranchesAndSnapshots,
   onOpenAutomations,
   onExportChat,
   onPreviewHtml,
@@ -541,6 +544,23 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
                       <span className="font-semibold text-slate-900 dark:text-slate-100">历史会话检索</span>
                     </div>
                     <div className="text-[10px] text-slate-400 truncate">跨话题搜索过往排障与结论</div>
+                  </div>
+                </button>
+              )}
+
+              {activeBotId && onOpenBranchesAndSnapshots && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false)
+                    onOpenBranchesAndSnapshots()
+                  }}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+                >
+                  <GitBranch className="h-4 w-4 text-indigo-500 shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">会话分支与工作区快照</div>
+                    <div className="text-[10px] text-slate-400 truncate">无损分叉切换对话、查看 Diff 与回退文件</div>
                   </div>
                 </button>
               )}

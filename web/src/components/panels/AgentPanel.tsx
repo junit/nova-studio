@@ -527,6 +527,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setTotalHistoryCount,
   })
 
+  const handleForkFromMessage = async (msg: ChatMessage) => {
+    const botId = activeBotId
+    if (!botId || forkingMessageId || isBotBusy || isClearingHistory) return
+    const targetMsgId = msg.metadata?.persisted_message_id || msg.id
+    if (!targetMsgId) return
+    setForkingMessageId(msg.id)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/branches/fork`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from_message_id: targetMsgId, capture_workspace: true }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '分叉会话失败')
+      }
+      await loadBotHistory(botId, botRequestEpochRef.current)
+      const branchName = String(data?.branch?.name || '新分支')
+      showToast({
+        type: 'success',
+        message: `已分叉到新分支「${branchName}」（原分支已完整保留）`,
+      })
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message: err instanceof Error ? err.message : '分叉会话失败',
+      })
+    } finally {
+      setForkingMessageId(null)
+    }
+  }
+
   const handleEditUserMessage = (msg: ChatMessage) => {
     setInputMessage(msg.content)
     const command = msg.metadata?.command
@@ -665,6 +698,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [showModeMenu, setShowModeMenu] = useState<boolean>(false)
   const [showAutomationsDialog, setShowAutomationsDialog] = useState<boolean>(false)
   const [showHistorySearchDialog, setShowHistorySearchDialog] = useState<boolean>(false)
+  const [showBranchSnapshotDialog, setShowBranchSnapshotDialog] = useState<boolean>(false)
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const modeMenuRef = useRef<HTMLDivElement>(null)
 
@@ -3185,6 +3220,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
             void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
           }}
           onOpenHistorySearch={() => setShowHistorySearchDialog(true)}
+          onOpenBranchesAndSnapshots={() => setShowBranchSnapshotDialog(true)}
           onOpenAutomations={() => setShowAutomationsDialog(true)}
           onExportChat={handleExportChat}
           onPreviewHtml={handlePreviewHtml}
@@ -3351,6 +3387,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 handleRegenerate={handleRegenerate}
                 resumableCheckpoint={resumableCheckpoint}
                 onResumeCheckpoint={(ckpt, msgId) => void handleResumeCheckpoint(ckpt, msgId)}
+                onForkFromMessage={(msg) => void handleForkFromMessage(msg)}
+                forkingMessageId={forkingMessageId}
                 handleExportAllFiles={handleExportAllFiles}
                 onOpenExtensions={(connectionId) =>
                   !connectionId && onNavigateToExtensions
@@ -3980,6 +4018,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         onInsertHistoryQuote={(quoted) => {
           setInputMessage((prev) => (prev ? `${prev.trimEnd()}\n\n${quoted}` : quoted))
         }}
+        showBranchSnapshotDialog={showBranchSnapshotDialog}
+        onCloseBranchSnapshotDialog={() => setShowBranchSnapshotDialog(false)}
+        onReloadHistory={() =>
+          activeBotId ? loadBotHistory(activeBotId, botRequestEpochRef.current) : undefined
+        }
+        onReloadFiles={() =>
+          activeBotId ? fetchBotFiles(activeBotId) : undefined
+        }
         showToast={showToast}
       />
 
