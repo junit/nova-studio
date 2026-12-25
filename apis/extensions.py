@@ -520,6 +520,76 @@ async def refresh_catalog(asset_id: str, user: CurrentUser = Depends(require_mcp
         return get_catalog(asset_id, user, extensions)
 
 
+@router.post("/mcp/{asset_id}/generate-usage")
+async def generate_mcp_usage_instructions(
+    asset_id: str,
+    user: CurrentUser = Depends(require_operator),
+    extensions: ExtensionService = Depends(service),
+):
+    """Generate concise Agent usage instructions from the synced MCP tool catalog."""
+    with errors():
+        asset, _config = extensions.mcp.asset(user.auth_scope, asset_id)
+        snapshot = extensions.store.get_catalog(user.auth_scope, asset_id)
+        tools = list((snapshot.get("catalog") or {}).get("tools") or [])
+        if not tools:
+            raise ValueError("请先同步 MCP 工具目录后再生成使用说明")
+
+        summarized = []
+        brief_names: list[str] = []
+        for tool in tools[:40]:
+            t_name = str(tool.get("name") or "").strip()
+            if not t_name:
+                continue
+            t_desc = str(tool.get("description") or "").replace("\n", " ").strip()[:180]
+            props = list(((tool.get("inputSchema") or {}).get("properties") or {}).keys())[:8]
+            summarized.append(f"- {t_name}({', '.join(props)}): {t_desc or '无说明'}")
+            if len(brief_names) < 8:
+                brief_names.append(t_name)
+
+        heuristic = (
+            f"当任务涉及「{asset['name']}」相关操作时优先调用对应工具。"
+            f"可用核心工具包括：{', '.join(brief_names)}{' 等' if len(tools) > len(brief_names) else ''}（共 {len(tools)} 个）。"
+            "调用写入或修改类工具前请先核对关键参数并遵循审批确认流程。"
+        )
+
+        def _try_llm() -> str | None:
+            try:
+                from apis import agent_dependencies
+
+                engine = agent_dependencies.agent_engine
+                if engine is None:
+                    return None
+                llm_cfg = engine.manager.get_llm_config()
+                if not str(getattr(llm_cfg, "api_key", "") or "").strip():
+                    return None
+                model = engine.create_summary_model(llm_cfg)
+                prompt = (
+                    "请根据以下 MCP 服务的工具目录，为 AI 智能体撰写一段简明扼要的中文「使用说明」。\n"
+                    "要求：\n"
+                    "1. 3 到 5 条要点，说明什么时候该调用此服务、核心工具分工、关键参数/前置依赖与风险提示。\n"
+                    "2. 不要使用 markdown 代码块，不要重复罗列所有参数定义。\n"
+                    "3. 总字数不超过 500 字。\n\n"
+                    f"服务名称：{asset['name']}\n"
+                    f"工具清单（共 {len(tools)} 个）：\n"
+                    + "\n".join(summarized)
+                )
+                reply = model([{"role": "user", "content": prompt}])
+                content = getattr(reply, "content", None)
+                if content is None and isinstance(reply, dict):
+                    content = reply.get("content")
+                text = str(content or "").strip()
+                if text:
+                    return text[:600]
+            except Exception:
+                return None
+            return None
+
+        llm_text = await run_in_threadpool(_try_llm)
+        if llm_text:
+            return {"usage_instructions": llm_text, "source": "llm"}
+        return {"usage_instructions": heuristic, "source": "heuristic"}
+
+
 class ObservationPayload(Payload):
     resource_uris: list[str] = Field(default_factory=list, max_length=8)
 
@@ -552,13 +622,33 @@ def stop_observation(asset_id: str, payload: StopObservationPayload, user: Curre
         return {"watch": McpObservations(extensions.store).stop(user.auth_scope, asset_id, payload.watch_id)}
 
 
+def _has_mcp_bindings(extensions: ExtensionService, scope: Any, bot_id: str | None) -> bool:
+    """Return True iff the user/bot currently has at least one enabled MCP extension bound."""
+    try:
+        items = (
+            extensions.store.list_bindings(scope, bot_id)
+            if bot_id
+            else extensions.store.list_assets(scope)
+        )
+        return any(
+            isinstance(item, dict)
+            and item.get("kind") == "mcp"
+            and bool(item.get("enabled", True))
+            for item in items
+        )
+    except Exception:
+        return True
+
+
 @router.get("/activities")
 def mcp_activities(bot_id: str | None = Query(default=None, max_length=128), asset_id: str | None = Query(default=None, max_length=128),
                    run_id: str | None = Query(default=None, max_length=256), user: CurrentUser = Depends(require_operator),
                    extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.store import encode
-        return Response(encode({"activities": McpActivities(extensions.store).list(user.auth_scope, bot_id=bot_id, asset_id=asset_id, run_id=run_id)}),
+        activities = McpActivities(extensions.store).list(user.auth_scope, bot_id=bot_id, asset_id=asset_id, run_id=run_id)
+        has_mcp_bindings = bool(activities) or _has_mcp_bindings(extensions, user.auth_scope, bot_id)
+        return Response(encode({"activities": activities, "has_mcp_bindings": has_mcp_bindings}),
                         media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
@@ -610,7 +700,9 @@ def pending_inputs(bot_id: str | None = Query(default=None, max_length=128), run
                    user: CurrentUser = Depends(require_operator), extensions: ExtensionService = Depends(service)):
     with errors():
         from core.extensions.store import encode
-        return Response(encode({"requests": McpInputs(extensions.store, extensions.vault).pending(user.auth_scope, bot_id=bot_id, run_id=run_id)}),
+        requests = McpInputs(extensions.store, extensions.vault).pending(user.auth_scope, bot_id=bot_id, run_id=run_id)
+        has_mcp_bindings = bool(requests) or _has_mcp_bindings(extensions, user.auth_scope, bot_id)
+        return Response(encode({"requests": requests, "has_mcp_bindings": has_mcp_bindings}),
                         media_type="application/json", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 

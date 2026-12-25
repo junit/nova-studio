@@ -16,7 +16,7 @@ import uuid
 import zipfile
 from contextlib import suppress
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -67,10 +67,27 @@ def cleanup_bot_files(bot_id: str, user: CurrentUser = Depends(current_user)):
     return {"success": True, "cleaned_count": deleted}
 
 
-@router.post("/bots/{bot_id}/upload", dependencies=[Depends(require_bot_access)])
+@router.post(
+    "/bots/{bot_id}/upload",
+    dependencies=[Depends(require_bot_access)],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
+)
 async def upload_bot_file(
     bot_id: str,
-    file: UploadFile = File(...),
+    request: Request,
     user: CurrentUser = Depends(current_user),
 ):
     """
@@ -78,9 +95,38 @@ async def upload_bot_file(
     支持 DOCX, XLSX/XLS, CSV, TXT, JSON, MD, LOG, PDF, 以及各类图片
     自动提取结构化数据摘要供大模型理解
     """
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
+
+    maximum = MAX_AGENT_UPLOAD_BYTES + 1024 * 1024
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > maximum:
+            raise HTTPException(status_code=413, detail="上传文件超过 50 MiB 限制")
+        body.extend(chunk)
+
+    async def _stream():
+        yield bytes(body)
+
+    try:
+        form = await MultiPartParser(request.headers, _stream(), max_files=1, max_fields=0).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(status_code=400, detail="上传表单无效，请仅使用 file 字段上传") from None
+    finally:
+        del body
+    try:
+        items = form.multi_items()
+        if len(items) != 1 or items[0][0] != "file" or not hasattr(items[0][1], "read"):
+            raise HTTPException(status_code=400, detail="请使用 file 字段上传文件")
+        file_obj = items[0][1]
+        original_filename = getattr(file_obj, "filename", "") or "uploaded_file"
+        file_content_type = getattr(file_obj, "content_type", None)
+        content = await file_obj.read(MAX_AGENT_UPLOAD_BYTES + 1)
+    finally:
+        await form.close()
 
     bot_dir = agent_dependencies.bot_manager._runtime_dir(bot_id)
     uploads_dir = os.path.join(bot_dir, "uploads")
@@ -88,7 +134,6 @@ async def upload_bot_file(
         os.makedirs(uploads_dir, exist_ok=True)
     except OSError as exc:
         raise HTTPException(status_code=500, detail="无法创建文件上传目录") from exc
-    original_filename = file.filename or "uploaded_file"
     safe_name = os.path.basename(original_filename)
     safe_name = re.sub(r"[^\w\.\-\u4e00-\u9fa5]", "_", safe_name)
     # Millisecond timestamps collide across two API processes.  The opaque
@@ -98,7 +143,6 @@ async def upload_bot_file(
     saved_name = f"{file_id}_{safe_name}"
     saved_path = os.path.abspath(os.path.join(uploads_dir, saved_name))
 
-    content = await file.read(MAX_AGENT_UPLOAD_BYTES + 1)
     if len(content) > MAX_AGENT_UPLOAD_BYTES:
         agent_dependencies._write_agent_audit(
             user,
@@ -208,7 +252,7 @@ async def upload_bot_file(
             file_id=file_id,
             original_name=safe_name,
             stored_name=saved_name,
-            content_type=file.content_type,
+            content_type=file_content_type,
             size_bytes=len(content),
             sha256=content_sha256,
             user_id=user.subject,
@@ -247,7 +291,7 @@ async def upload_bot_file(
 
     data_url = None
     if parsed["category"] == "image" and len(content) <= 3 * 1024 * 1024:
-        mime = file.content_type or f"image/{parsed['type']}"
+        mime = file_content_type or f"image/{parsed['type']}"
         b64 = base64.b64encode(content).decode("utf-8")
         data_url = f"data:{mime};base64,{b64}"
 
@@ -690,3 +734,81 @@ def export_all_bot_files(
             )
         },
     )
+
+
+def _quarantine_store_for_bot(bot_id: str):
+    from core.agent.browser.quarantine import QuarantineStore
+
+    uploads_dir = agent_dependencies.bot_manager._uploads_dir(bot_id)
+    return QuarantineStore(os.path.join(uploads_dir, ".browser_quarantine"))
+
+
+@router.get("/bots/{bot_id}/browser/quarantine", dependencies=[Depends(require_bot_access)])
+def list_browser_quarantine(bot_id: str):
+    """列出当前智能体浏览器沙箱隔离区中的待审下载文件"""
+    store = _quarantine_store_for_bot(bot_id)
+    return {"items": store.list_entries()}
+
+
+@router.post(
+    "/bots/{bot_id}/browser/quarantine/{quarantine_id}/promote",
+    dependencies=[Depends(require_bot_access)],
+)
+def promote_browser_quarantine_file(
+    bot_id: str,
+    quarantine_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """经人工确认后将隔离区文件移入智能体工作区"""
+    from core.agent.browser.quarantine import QuarantineError
+
+    store = _quarantine_store_for_bot(bot_id)
+    try:
+        promoted = store.promote_to_workspace(
+            quarantine_id,
+            bot_id=bot_id,
+            bot_manager=agent_dependencies.bot_manager,
+            user_id=user.subject,
+            max_files=MAX_AGENT_FILES_PER_BOT,
+        )
+    except QuarantineError as exc:
+        msg = str(exc)
+        status_code = 404 if "不存在" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.browser.quarantine.promote",
+        bot_id=bot_id,
+        metadata={
+            "quarantine_id": quarantine_id,
+            "file_id": promoted["file_id"],
+            "original_name": promoted["original_name"],
+            "sha256": promoted["sha256"],
+            "size_bytes": promoted["size"],
+        },
+    )
+    return {"success": True, "file": promoted}
+
+
+@router.delete(
+    "/bots/{bot_id}/browser/quarantine/{quarantine_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_browser_quarantine_file(
+    bot_id: str,
+    quarantine_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """删除隔离区中的浏览器下载文件"""
+    store = _quarantine_store_for_bot(bot_id)
+    if not store.delete_entry(quarantine_id):
+        raise HTTPException(status_code=404, detail="隔离区文件不存在")
+
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.browser.quarantine.delete",
+        bot_id=bot_id,
+        metadata={"quarantine_id": quarantine_id},
+    )
+    return {"success": True, "deleted": True}

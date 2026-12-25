@@ -385,6 +385,8 @@ def upsert_service_environment(
             activate=req.activate,
             scope=user.auth_scope,
         )
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -408,6 +410,8 @@ def activate_service_environment(
         saved = UnifiedCredentialVault().activate_service_environment(
             service_id, env_id, scope=user.auth_scope
         )
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -426,9 +430,12 @@ def delete_service_environment(
     env_id: str,
     user: CurrentUser = Depends(require_admin),
 ):
-    deleted = UnifiedCredentialVault().delete_service_environment(
-        service_id, env_id, scope=user.auth_scope
-    )
+    try:
+        deleted = UnifiedCredentialVault().delete_service_environment(
+            service_id, env_id, scope=user.auth_scope
+        )
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(
             status_code=404, detail=f"服务 '{service_id}' 下不存在环境 '{env_id}'"
@@ -609,29 +616,36 @@ def _assert_no_origin_override_with_stored_secrets(
     *,
     persisted_config: dict[str, Any],
     persisted_endpoint: str,
+    persisted_scheme: str = "",
     caller_config: dict[str, Any],
     caller_endpoint: str,
+    caller_scheme: str = "",
     caller_secrets: dict[str, str],
 ) -> None:
-    """Prevent reusing stored secrets against caller-overridden target origins/tenants."""
+    """Prevent reusing stored secrets against caller-overridden target origins/tenants/schemes."""
+    if caller_scheme and persisted_scheme and caller_scheme.strip().lower() != persisted_scheme.strip().lower():
+        raise HTTPException(
+            status_code=400,
+            detail="切换鉴权方式时请重新提供鉴权密钥，禁止复用已保存凭据",
+        )
     for url_key in ("token_url", "token_uri"):
         new_val = str(caller_config.get(url_key) or "").strip()
         old_val = str(persisted_config.get(url_key) or "").strip()
-        if new_val and old_val and _origin_key(new_val) != _origin_key(old_val):
+        if new_val and (not old_val or _origin_key(new_val) != _origin_key(old_val)):
             raise HTTPException(
                 status_code=400,
                 detail="修改目标地址时请重新提供鉴权密钥，禁止复用已保存凭据",
             )
     new_ep = str(caller_endpoint or "").strip()
     old_ep = str(persisted_endpoint or "").strip()
-    if new_ep and old_ep and _origin_key(new_ep) != _origin_key(old_ep):
+    if new_ep and (not old_ep or _origin_key(new_ep) != _origin_key(old_ep)):
         raise HTTPException(
             status_code=400,
             detail="修改目标地址时请重新提供鉴权密钥，禁止复用已保存凭据",
         )
     new_tenant = str(caller_config.get("tenant_id") or "").strip()
     old_tenant = str(persisted_config.get("tenant_id") or "").strip()
-    if new_tenant and old_tenant and new_tenant != old_tenant and not caller_secrets:
+    if new_tenant and (not old_tenant or new_tenant != old_tenant):
         raise HTTPException(
             status_code=400,
             detail="修改 tenant_id 时请重新提供鉴权密钥，禁止复用已保存凭据",
@@ -669,8 +683,10 @@ def test_auth_configuration_route(
                 _assert_no_origin_override_with_stored_secrets(
                     persisted_config=prof.get("auth_config") or {},
                     persisted_endpoint=str(prof.get("endpoint") or ""),
+                    persisted_scheme=str(prof.get("auth_scheme") or ""),
                     caller_config=caller_config,
                     caller_endpoint=caller_endpoint,
+                    caller_scheme=str(req.auth_scheme or ""),
                     caller_secrets=caller_secrets,
                 )
                 merged_config = {**(prof.get("auth_config") or {}), **merged_config}
@@ -690,8 +706,10 @@ def test_auth_configuration_route(
                 _assert_no_origin_override_with_stored_secrets(
                     persisted_config=env.get("auth_config") or {},
                     persisted_endpoint=str(env.get("endpoint") or ""),
+                    persisted_scheme=str(env.get("auth_scheme") or ""),
                     caller_config=caller_config,
                     caller_endpoint=caller_endpoint,
+                    caller_scheme=str(req.auth_scheme or ""),
                     caller_secrets=caller_secrets,
                 )
                 merged_config = {**(env.get("auth_config") or {}), **merged_config}
@@ -705,8 +723,10 @@ def test_auth_configuration_route(
                         _assert_no_origin_override_with_stored_secrets(
                             persisted_config=prof.get("auth_config") or {},
                             persisted_endpoint=str(prof.get("endpoint") or ""),
+                            persisted_scheme=str(prof.get("auth_scheme") or ""),
                             caller_config=caller_config,
                             caller_endpoint=caller_endpoint,
+                            caller_scheme=str(req.auth_scheme or ""),
                             caller_secrets=caller_secrets,
                         )
                         merged_config = {**(prof.get("auth_config") or {}), **merged_config}
@@ -852,7 +872,14 @@ def import_universal_api_service(
         legacy_oa_auth = {"none", "bearer", "api_key", "basic", "headers"}
         store_auth_type = resolved_auth_type if resolved_auth_type in legacy_oa_auth else "none"
 
-        saved = OpenApiServiceStore().upsert_service(
+        oa_store = OpenApiServiceStore()
+        existed_before = (
+            oa_store.get_service(
+                built["service_id"], scope=user.auth_scope, include_secrets=False, include_catalog=False
+            )
+            is not None
+        )
+        saved = oa_store.upsert_service(
             scope=user.auth_scope,
             service_id=built["service_id"],
             name=built["name"],
@@ -876,13 +903,6 @@ def import_universal_api_service(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"导入服务失败: {exc}") from exc
 
-    oa_store = OpenApiServiceStore()
-    existed_before = (
-        oa_store.get_service(
-            built["service_id"], scope=user.auth_scope, include_secrets=False, include_catalog=False
-        )
-        is not None
-    )
     try:
         clean_provider_pid = req.provider_profile_id.strip()
         extra_payload = {"default_params": dict(req.default_params)} if req.default_params else {}

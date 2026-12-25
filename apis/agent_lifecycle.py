@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from core.agent.bot_manager import ResourceQuotaExceeded
 from core.agent.risk import matching_confirmation_paths, resolve_api
@@ -21,6 +22,8 @@ from .agent_schemas import (
     BatchDeleteGuidelinesPayload,
     BatchDeleteMemoriesPayload,
     DistillScriptSkillPayload,
+    ExperienceCommitPayload,
+    ExperienceDistillPayload,
     GuidelineCreatePayload,
     GuidelineReplacePayload,
     MemoryPayload,
@@ -75,6 +78,7 @@ def delete_memory(bot_id: str, key: str):
     """删除长期记忆"""
     removed = agent_dependencies.bot_manager.delete_memory(bot_id, key)
     return {"success": removed}
+
 
 
 @router.post(
@@ -183,6 +187,7 @@ def delete_guideline(bot_id: str, guideline_id: str):
         guideline_id,
     )
     return {"success": removed}
+
 
 
 @router.post(
@@ -337,6 +342,144 @@ def distill_bot_script_skill(
         high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
     )
     return {"success": True, **result}
+
+
+@router.post(
+    "/bots/{bot_id}/experience/distill",
+    dependencies=[Depends(require_bot_access)],
+)
+def distill_bot_experience(
+    bot_id: str,
+    payload: ExperienceDistillPayload,
+):
+    """从单轮排障对话提炼三库联动候选经验（技能草稿 / 行为准则 / 长期记忆 / 知识库复盘文档）。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    from core.agent.experience_hub import distill_turn_experience
+
+    result = distill_turn_experience(
+        user_prompt=payload.user_prompt,
+        assistant_content=payload.assistant_content,
+        code_blocks=[block if isinstance(block, dict) else block.model_dump() for block in payload.code_blocks],
+        existing_memories=agent_dependencies.bot_manager.list_memories(bot_id),
+        existing_guidelines=bot.learned_guidelines,
+        existing_skills=agent_dependencies.bot_manager.list_script_skills(bot_id),
+        high_risk_keywords=agent_dependencies.bot_manager.get_high_risk_keywords(),
+    )
+    return {"success": True, **result}
+
+
+@router.post(
+    "/bots/{bot_id}/experience/commit",
+    dependencies=[Depends(require_bot_access)],
+)
+def commit_bot_experience(
+    bot_id: str,
+    payload: ExperienceCommitPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """批量将审核确认的经验沉淀到长期记忆、行为准则与私有知识库。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    saved_memories: list[dict] = []
+    saved_guidelines: list[dict] = []
+    saved_doc: dict | None = None
+    warnings: list[str] = []
+
+    for mem in payload.memories:
+        try:
+            item = agent_dependencies.bot_manager.save_memory(
+                bot_id, mem.key.strip(), mem.content.strip()
+            )
+            saved_memories.append(item.model_dump())
+        except Exception as exc:
+            warnings.append(f"记忆「{mem.key}」写入失败: {exc}")
+
+    if payload.guidelines:
+        can_edit_def = agent_dependencies.bot_manager.can_edit_bot_definition(
+            bot,
+            user_id=user.subject,
+            is_admin=user.is_admin,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+
+        if not can_edit_def:
+            warnings.append("当前权限不可修改该智能体的行为准则，已跳过准则写入")
+        else:
+            for g in payload.guidelines:
+                try:
+                    gl = agent_dependencies.bot_manager.add_learned_guideline(
+                        bot_id, g.instruction.strip(), (g.reason or "").strip()
+                    )
+                    if gl is not None:
+                        saved_guidelines.append(gl.model_dump())
+                except Exception as exc:
+                    warnings.append(f"准则写入失败: {exc}")
+
+    if payload.knowledge_doc is not None:
+        if getattr(bot, "visibility", "private") == "public":
+            warnings.append("公共智能体不支持写入私有知识库，已跳过文档沉淀")
+        else:
+            from core.agent.rag_manager import rag_manager as _rag_mgr
+
+            doc_info = payload.knowledge_doc
+            fname = doc_info.filename.strip() or "experience_postmortem.md"
+            if not fname.lower().endswith((".md", ".txt")):
+                fname = f"{fname}.md"
+            try:
+                saved_doc = _rag_mgr.add_document(
+                    bot_id,
+                    fname,
+                    doc_info.content.encode("utf-8"),
+                    tags=list(doc_info.tags or ["经验复盘"]),
+                )
+            except Exception as exc:
+                warnings.append(f"知识库文档写入失败: {exc}")
+
+    return {
+        "success": True,
+        "saved_memories": saved_memories,
+        "saved_guidelines": saved_guidelines,
+        "saved_knowledge_doc": saved_doc,
+        "warnings": warnings,
+    }
+
+
+@router.get(
+    "/bots/{bot_id}/experience/search",
+    dependencies=[Depends(require_bot_access)],
+)
+def search_bot_experience(
+    bot_id: str,
+    q: str = Query(default="", max_length=500),
+    sources: str = Query(default="", max_length=120),
+):
+    """联动检索当前智能体的脚本技能、行为准则、长期记忆与私有知识库。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    from core.agent.experience_hub import recall_unified_experience
+    from core.agent.rag_manager import rag_manager as _rag_mgr
+
+    source_list = [s.strip() for s in sources.split(",") if s.strip()] or None
+    res = recall_unified_experience(
+        query=q,
+        bot_id=bot_id,
+        memories=agent_dependencies.bot_manager.list_memories(bot_id),
+        guidelines=bot.learned_guidelines,
+        skills=agent_dependencies.bot_manager.list_script_skills(bot_id),
+        rag_manager_obj=_rag_mgr,
+        knowledge_enabled=True,
+        sources_filter=source_list,
+        skip_static_dedup=True,
+    )
+    return {"success": True, "query": q, "counts": res["counts"], "hits": res["hits"]}
 
 
 @router.post(
@@ -600,3 +743,362 @@ def delete_bot_skill(
             detail=str(exc),
         ) from exc
     return {"success": removed}
+
+
+def _evolution_store():
+    from core.agent.evolution import EvolutionStore
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    return EvolutionStore(db_path)
+
+
+@router.get(
+    "/bots/{bot_id}/evolution/proposals",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_evolution_proposals(
+    bot_id: str,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    user: CurrentUser = Depends(current_user),
+):
+    """查询智能体回合后自进化生成的技能提案及评测门控验证结果。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    store = _evolution_store()
+    proposals = store.list_proposals(
+        bot_id=bot_id,
+        status=status,
+        limit=limit,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    scope_state = store.get_scope_state(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {"success": True, "proposals": proposals, "scope_state": scope_state}
+
+
+@router.post(
+    "/bots/{bot_id}/evolution/proposals/{proposal_id}/accept",
+    dependencies=[Depends(require_bot_access)],
+)
+def accept_evolution_proposal(
+    bot_id: str,
+    proposal_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """采纳自进化技能提案并写入脚本技能库，同时重置静默退避。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    store = _evolution_store()
+    proposal = store.get_proposal(
+        proposal_id,
+        bot_id=bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not proposal:
+        raise HTTPException(status_code=404, detail="提案不存在")
+    draft = proposal.get("draft") or {}
+    skill_name = str(draft.get("name") or proposal.get("target_skill_name") or "").strip()
+    description = str(draft.get("description") or "").strip()
+    python_code = str(draft.get("python_code") or "").strip()
+    input_schema = draft.get("input_schema") if isinstance(draft.get("input_schema"), dict) else {}
+    if not skill_name or not python_code:
+        raise HTTPException(status_code=422, detail="提案缺少有效技能名称或代码")
+    try:
+        saved_skill = agent_dependencies.bot_manager.save_script_skill(
+            bot_id=bot_id,
+            name=skill_name,
+            description=description,
+            code=python_code,
+            input_schema=input_schema,
+            schema_format=str(draft.get("schema_format") or "description-map"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    accepted = store.accept_proposal(
+        proposal_id,
+        bot_id=bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {
+        "success": True,
+        "proposal": accepted,
+        "skill": saved_skill.model_dump(),
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/evolution/proposals/{proposal_id}/dismiss",
+    dependencies=[Depends(require_bot_access)],
+)
+def dismiss_evolution_proposal(
+    bot_id: str,
+    proposal_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """关闭自进化技能提案，永久静默该会话并递增跨会话指数退避。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    store = _evolution_store()
+    dismissed = store.dismiss_proposal(
+        proposal_id,
+        bot_id=bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not dismissed:
+        raise HTTPException(status_code=404, detail="提案不存在")
+    return {"success": True, "proposal": dismissed}
+
+
+@router.post(
+    "/bots/{bot_id}/memory/consolidate",
+    dependencies=[Depends(require_bot_access)],
+)
+def consolidate_bot_memory(
+    bot_id: str,
+    dry_run: bool = Query(default=False),
+    ttl_days: int = Query(default=90, ge=1, le=3650),
+    user: CurrentUser = Depends(current_user),
+):
+    """执行三层睡眠记忆整理（L1 去重过期 -> L2 聚类留存 -> L3 边界合并），并记录可撤销快照。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    from core.agent.evolution import apply_sleep_consolidation
+
+    report = apply_sleep_consolidation(
+        agent_dependencies.bot_manager,
+        bot_id,
+        dry_run=dry_run,
+        ttl_days=ttl_days,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {"success": True, **report}
+
+
+@router.get(
+    "/bots/{bot_id}/memory/consolidate/history",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_memory_consolidation_history(
+    bot_id: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    user: CurrentUser = Depends(current_user),
+):
+    """查询智能体记忆整理历史快照（用于一键撤销）。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        return {"success": True, "history": []}
+    from core.agent.evolution import MemoryConsolidationHistoryStore
+
+    rows = MemoryConsolidationHistoryStore(db_path).list_history(
+        bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+        limit=limit,
+    )
+    return {"success": True, "history": rows}
+
+
+@router.post(
+    "/bots/{bot_id}/memory/consolidate/{history_id}/undo",
+    dependencies=[Depends(require_bot_access)],
+)
+def undo_bot_memory_consolidation(
+    bot_id: str,
+    history_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """撤销指定的一次睡眠记忆整理，恢复被移除或合并前的记忆条目。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    from core.agent.evolution import undo_sleep_consolidation
+
+    try:
+        result = undo_sleep_consolidation(
+            agent_dependencies.bot_manager,
+            bot_id,
+            history_id,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=user.subject,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"success": True, **result}
+
+
+class PatrolConfigPayload(BaseModel):
+    enabled: bool = False
+    interval_minutes: int = Field(default=240, ge=15, le=1440)
+    focus: str = Field(default="", max_length=1000)
+
+
+def _patrol_store():
+    from core.agent.proactive_patrol import ProactivePatrolStore
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    return ProactivePatrolStore(db_path)
+
+
+@router.get(
+    "/bots/{bot_id}/patrol",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_patrol(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """查询智能体定时只读巡检配置与待处理建议列表。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    store = _patrol_store()
+    config = store.get_config(
+        bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    suggestions = store.list_suggestions(
+        bot_id,
+        status="open",
+        limit=20,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {"success": True, "config": config, "suggestions": suggestions}
+
+
+@router.put(
+    "/bots/{bot_id}/patrol",
+    dependencies=[Depends(require_bot_access)],
+)
+def update_bot_patrol(
+    bot_id: str,
+    payload: PatrolConfigPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """更新智能体定时只读巡检配置。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    store = _patrol_store()
+    config = store.upsert_config(
+        bot_id,
+        enabled=payload.enabled,
+        interval_minutes=payload.interval_minutes,
+        focus=payload.focus,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {"success": True, "config": config}
+
+
+@router.post(
+    "/bots/{bot_id}/patrol/run",
+    dependencies=[Depends(require_bot_access)],
+)
+def run_bot_patrol_now(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """立即执行一次严格只读、不污染会话历史的主动巡检。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    from core.agent.proactive_patrol import run_bot_read_only_patrol
+
+    store = _patrol_store()
+    try:
+        outcome = run_bot_read_only_patrol(
+            bot_id,
+            store=store,
+            bot_manager=agent_dependencies.bot_manager,
+            engine=agent_dependencies.agent_engine,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=user.subject,
+            is_admin=user.is_admin,
+            is_operator=user.is_operator,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"巡检执行失败: {exc}") from None
+    return {"success": True, **outcome}
+
+
+@router.post(
+    "/bots/{bot_id}/suggestions/{suggestion_id}/accept",
+    dependencies=[Depends(require_bot_access)],
+)
+def accept_patrol_suggestion(
+    bot_id: str,
+    suggestion_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """采纳一条主动巡检建议（标记为已启动处理并返回建议指令）。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    item = _patrol_store().accept_suggestion(
+        suggestion_id,
+        bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="建议不存在")
+    return {"success": True, "suggestion": item}
+
+
+@router.post(
+    "/bots/{bot_id}/suggestions/{suggestion_id}/dismiss",
+    dependencies=[Depends(require_bot_access)],
+)
+def dismiss_patrol_suggestion(
+    bot_id: str,
+    suggestion_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """忽略一条主动巡检建议（后续巡检不再重复提醒）。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    item = _patrol_store().dismiss_suggestion(
+        suggestion_id,
+        bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="建议不存在")
+    return {"success": True, "suggestion": item}

@@ -87,8 +87,10 @@ def get_mcp_server_policy(
     request: Request,
     user: CurrentUser = Depends(current_user),
 ):
-    """Get effective MCP server policy, coverage stats, and client snippets."""
-    policy = load_policy_from_store(issuer=user.issuer, tenant_id=user.tenant_id)
+    """Get effective MCP server policy (including env overrides), coverage stats, and client snippets."""
+    from core.mcp_server.policy import load_policy
+
+    policy = load_policy(issuer=user.issuer, tenant_id=user.tenant_id)
     coverage = summarize_policy_coverage(policy)
     return {
         "status": "success",
@@ -141,8 +143,10 @@ def update_mcp_server_policy(
                 "expose_direct_tools": payload.expose_direct_tools,
             },
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("tim.mcp_server_routes").warning("Failed to record MCP policy audit: %s", exc)
 
     return {
         "status": "success",

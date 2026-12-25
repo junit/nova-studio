@@ -9,8 +9,14 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from core.agent.checkpoint_store import (
+    StepCheckpointStore,
+    UncertainExecutionError,
+    checkpoint_public_summary,
+)
 from core.agent.commands import command_catalog, resolve_command
 from core.agent.durable_approvals import SqliteDurableApprovalStore, to_card_view
 from core.agent.questions import QuestionValidationError, resolve_question_followup
@@ -190,6 +196,7 @@ def _stream_remote_run_sse(
                             return
                     final_snap = dict(row["snapshot"] or {})
                     if stale and final_snap.get("status") == "running":
+                        await run_in_threadpool(agent_dependencies.agent_run_manager.reconcile_stale_runs)
                         final_snap["status"] = "error"
                         final_snap["error"] = "执行节点心跳超时，会话已中断"
                     final_payload = json.dumps({"run": final_snap}, ensure_ascii=False)
@@ -379,6 +386,24 @@ async def chat_with_bot_stream(
                     if recorded_command
                     else None
                 )
+            llm_override: Dict[str, Any] = {}
+            session_model_id = str(payload.session_model_id or "").strip()
+            if session_model_id:
+                from core.agent.model_registry import resolve_registered_model
+
+                saved_cfg = agent_dependencies.bot_manager.get_llm_config()
+                resolved_pair = resolve_registered_model(saved_cfg, session_model_id)
+                if resolved_pair is None:
+                    raise HTTPException(status_code=400, detail="指定的会话模型不存在")
+                reg_model, _reg_channel = resolved_pair
+                if not reg_model.enabled:
+                    raise HTTPException(status_code=400, detail="指定的会话模型已停用")
+                if reg_model.kind != "chat":
+                    raise HTTPException(status_code=400, detail="仅支持切换为已启用的对话模型")
+                llm_override["model_id"] = reg_model.id
+            if payload.session_reasoning_effort:
+                llm_override["reasoning_effort"] = payload.session_reasoning_effort
+
             return agent_dependencies.agent_run_manager.start_run(
                 bot_id=bot_id,
                 user_message=message,
@@ -393,6 +418,16 @@ async def chat_with_bot_stream(
                 tenant_id=user.tenant_id,
                 **({"command": command} if command else {}),
                 **({"question_followup": followup} if followup else {}),
+                read_only_mode=bool(payload.read_only_mode),
+                pinned_mcp_ids=list(payload.pinned_mcp_ids or []),
+                pinned_skill_ids=list(payload.pinned_skill_ids or []),
+                selected_shared_kb_ids=(
+                    list(payload.selected_shared_kb_ids)
+                    if payload.selected_shared_kb_ids is not None
+                    else None
+                ),
+                include_private_kb=bool(payload.include_private_kb),
+                **({"llm_override": llm_override} if llm_override else {}),
             )
 
     run = await run_in_threadpool(_prepare_and_start_run)
@@ -522,6 +557,17 @@ def start_new_bot_topic(
         )
         if hasattr(agent_dependencies.agent_engine, "clear_sandbox"):
             agent_dependencies.agent_engine.clear_sandbox(bot_id, user.subject)
+    try:
+        from core.agent.browser.session import persistent_browser_sessions
+
+        persistent_browser_sessions.close_for_bot(
+            bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except Exception:
+        pass
     return {"success": True, "marker": marker}
 
 
@@ -559,6 +605,137 @@ async def resume_chat_stream(
     raise HTTPException(status_code=404, detail="当前无进行中的会话任务")
 
 
+@router.get(
+    "/bots/{bot_id}/checkpoints/latest",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_latest_bot_checkpoint(
+    bot_id: str,
+    run_id: str | None = Query(default=None, max_length=128),
+    user: CurrentUser = Depends(current_user),
+):
+    """查询当前智能体最新可恢复的活跃步骤检查点元数据。"""
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    if not db_path:
+        return {"success": True, "checkpoint": None}
+    row = StepCheckpointStore(db_path).get_latest_for_bot(
+        bot_id,
+        run_id=run_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+        active_only=True,
+    )
+    return {
+        "success": True,
+        "checkpoint": checkpoint_public_summary(row) if row is not None else None,
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/runs/{run_id}/resume",
+    dependencies=[Depends(require_bot_access)],
+)
+async def resume_bot_run_from_checkpoint(
+    bot_id: str,
+    run_id: str,
+    user: CurrentUser = Depends(current_user),
+    request: Request = Depends(_optional_request),
+):
+    """从安全活跃检查点原子认领并流式续跑已中断的任务。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+
+    def _prepare_and_resume_run() -> AgentRun:
+        db_path = getattr(
+            getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+        )
+        if not db_path:
+            raise HTTPException(status_code=404, detail="当前环境未启用持久化检查点存储")
+        store = StepCheckpointStore(db_path)
+        with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+            if agent_dependencies.agent_run_manager.get_active_run(
+                bot_id,
+                user.subject,
+                user.issuer,
+                user.tenant_id,
+            ):
+                raise HTTPException(status_code=409, detail="当前已有进行中的会话任务，请等待其结束后再续跑")
+
+            ckpt = store.get_latest(
+                run_id,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                owner_subject=user.subject,
+            )
+            if ckpt is None or str(ckpt.get("bot_id") or "") != bot_id:
+                raise HTTPException(status_code=404, detail="未找到该运行对应的断点检查点")
+            if ckpt.get("status") != "active":
+                raise HTTPException(status_code=409, detail="该断点检查点已恢复、已完成或已失效")
+
+            try:
+                claimed = store.claim_for_resume(
+                    str(ckpt["checkpoint_id"]),
+                    expected_version=int(ckpt["version"]),
+                )
+            except UncertainExecutionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+
+            if claimed is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该断点检查点已被恢复或已失效，请刷新后重试",
+                )
+
+            last_user = agent_dependencies.bot_manager.get_last_user_message(
+                bot_id,
+                user_id=user.subject,
+            )
+            resume_task = (
+                str((claimed.get("state") or {}).get("task") or "").strip()
+                or str((last_user or {}).get("content") or "").strip()
+                or "继续完成上次中断的任务"
+            )
+
+            recent = agent_dependencies.bot_manager.get_history(
+                bot_id,
+                limit=1,
+                user_id=user.subject,
+            )
+            if recent:
+                tail = recent[-1]
+                tail_meta = tail.get("metadata") if isinstance(tail.get("metadata"), dict) else {}
+                if (
+                    tail.get("role") == "assistant"
+                    and str(tail_meta.get("run_id") or "") == run_id
+                    and (tail_meta.get("interrupted") or tail_meta.get("error"))
+                ):
+                    agent_dependencies.bot_manager.pop_last_assistant_message(
+                        bot_id,
+                        user_id=user.subject,
+                    )
+
+            return agent_dependencies.agent_run_manager.start_run(
+                bot_id=bot_id,
+                user_message=resume_task,
+                engine=agent_dependencies.agent_engine,
+                bot_manager=agent_dependencies.bot_manager,
+                skip_user_append=True,
+                user_id=user.subject,
+                is_admin=user.is_admin,
+                is_operator=user.is_operator,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                resume_checkpoint=claimed,
+            )
+
+    run = await run_in_threadpool(_prepare_and_resume_run)
+    return _invoke_stream_run_sse(run, request)
+
+
 @router.post(
     "/bots/{bot_id}/stop",
     dependencies=[Depends(require_bot_access)],
@@ -575,6 +752,35 @@ def stop_bot_chat(
         user.tenant_id,
     )
     return {"success": stopped}
+
+
+class SteerChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+
+
+@router.post(
+    "/bots/{bot_id}/steer",
+    dependencies=[Depends(require_bot_access)],
+)
+def steer_bot_chat(
+    bot_id: str,
+    req: SteerChatRequest,
+    user: CurrentUser = Depends(current_user),
+):
+    """向当前运行中的会话任务注入补充/纠偏指令。"""
+    queued = agent_dependencies.agent_run_manager.steer_run(
+        bot_id,
+        req.message,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    if not queued:
+        raise HTTPException(
+            status_code=409,
+            detail="当前无进行中的会话任务，无法注入补充指令",
+        )
+    return {"success": True, "queued": True}
 
 
 @router.get(
@@ -767,10 +973,12 @@ __all__ = [
     "available_chat_commands",
     "chat_with_bot_stream",
     "get_bot_active_run",
+    "get_latest_bot_checkpoint",
     "list_all_active_runs",
     "regenerate_bot_stream",
     "resolve_bot_approval",
     "resolve_bot_question",
+    "resume_bot_run_from_checkpoint",
     "resume_chat_stream",
     "search_bot_history",
     "stop_bot_chat",

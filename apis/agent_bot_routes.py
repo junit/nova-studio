@@ -8,7 +8,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core.agent.bot_manager import BotIdConflict, ResourceQuotaExceeded
-from core.auth import CurrentUser, current_user
+from core.auth import CurrentUser, current_user, require_operator
 
 from . import agent_dependencies
 from .agent_dependencies import (
@@ -42,7 +42,10 @@ def list_bots(user: CurrentUser = Depends(current_user)):
 
 
 @router.post("/bots/generate-preview")
-def generate_bot_preview(payload: GeneratePreviewPayload):
+def generate_bot_preview(
+    payload: GeneratePreviewPayload,
+    _user: CurrentUser = Depends(require_operator),
+):
     """根据智能体名称与目标，智能预生成人设、图标与 ID"""
     profile = agent_dependencies.bot_manager.generate_bot_profile(
         payload.name,
@@ -123,6 +126,21 @@ def create_bot(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
     if bot is None:
         raise HTTPException(status_code=409, detail="智能体 ID 创建冲突，请稍后重试")
+    extra_dirty = False
+    if payload.max_steps is not None:
+        bot.max_steps = payload.max_steps
+        extra_dirty = True
+    if payload.context_budget is not None:
+        bot.context_budget = payload.context_budget
+        extra_dirty = True
+    if payload.max_context_turns is not None:
+        bot.max_context_turns = payload.max_context_turns
+        extra_dirty = True
+    if payload.capabilities is not None:
+        bot.capabilities = payload.capabilities
+        extra_dirty = True
+    if extra_dirty:
+        agent_dependencies.bot_manager.save_bot(bot)
     return {"success": True, "bot": _format_bot_response(bot)}
 
 
@@ -157,6 +175,7 @@ def _format_bot_response(bot):
         )
 
     from core.agent.capabilities import (
+        _BOT_CAPABILITY_KEYS,
         _scope_capability_snapshot_for_bot,
         bot_allowed_services,
         load_capability_snapshot,
@@ -164,10 +183,12 @@ def _format_bot_response(bot):
     )
     from core.registry import registry
 
-    scoped_snapshot = _scope_capability_snapshot_for_bot(
-        load_capability_snapshot(agent_dependencies.bot_manager),
-        bot,
-    )
+    global_snapshot = load_capability_snapshot(agent_dependencies.bot_manager)
+    scoped_snapshot = _scope_capability_snapshot_for_bot(global_snapshot, bot)
+    data["global_capabilities"] = {
+        key: bool(global_snapshot.enabled(key, "agent"))
+        for key in _BOT_CAPABILITY_KEYS
+    }
     norm_scope = normalize_bot_service_scope(bot)
     allowed_svcs = bot_allowed_services(bot)
     is_lite = norm_scope == "none"
@@ -176,6 +197,13 @@ def _format_bot_response(bot):
         if is_lite
         else (registry.get_services_summary(allowed_services=allowed_svcs).get("services") or [])
     )
+    from core.agent.sandbox.settings import effective_browser_container_config
+
+    bcfg, _ = effective_browser_container_config(
+        getattr(agent_dependencies.bot_manager, "settings_store", None)
+    )
+    bot_caps = getattr(bot, "capabilities", None)
+    default_read_only = bool(getattr(bot_caps, "default_read_only", False)) if bot_caps is not None else False
     data["runtime_profile"] = {
         "mode": "lightweight" if is_lite else ("scoped" if allowed_svcs is not None else "full"),
         "service_scope": norm_scope,
@@ -183,6 +211,20 @@ def _format_bot_response(bot):
         "cloud_enabled": scoped_snapshot.enabled("cloud", "agent"),
         "delegation_enabled": scoped_snapshot.enabled("delegation", "agent"),
         "script_skills_enabled": scoped_snapshot.enabled("script_skills", "agent"),
+        "skill_packages_enabled": scoped_snapshot.enabled("skill_packages", "agent"),
+        "mcp_enabled": scoped_snapshot.enabled("mcp", "agent"),
+        "memory_enabled": scoped_snapshot.enabled("memory", "agent"),
+        "knowledge_enabled": scoped_snapshot.enabled("knowledge", "agent"),
+        "web_fetch_enabled": scoped_snapshot.enabled("web_fetch", "agent"),
+        "web_fetch_mode": str(scoped_snapshot.web_fetch.mode),
+        "web_search_enabled": scoped_snapshot.enabled("web_search", "agent"),
+        "sandbox_shell_enabled": scoped_snapshot.enabled("sandbox_shell", "agent"),
+        "browser_enabled": scoped_snapshot.enabled("browser", "agent"),
+        "browser_mode": str(scoped_snapshot.browser.mode),
+        "browser_allow_interactions": bool(scoped_snapshot.browser.allow_interactions),
+        "browser_allow_downloads": bool(scoped_snapshot.browser.allow_downloads),
+        "browser_live_desktop": bool(bcfg.enable_live_desktop),
+        "default_read_only": default_read_only,
         "visible_services": [
             {
                 "id": str(s.get("id") or ""),
@@ -385,7 +427,21 @@ def update_bot(
         if bot.readonly_definition and payload.service_scope != bot.service_scope:
             raise HTTPException(status_code=400, detail="内置智能体能力域受系统保护，不可修改")
         bot.service_scope = payload.service_scope
-    if payload.model_override is not None:
+    if payload.suggested_prompts is not None:
+        if bot.readonly_definition and payload.suggested_prompts != bot.suggested_prompts:
+            raise HTTPException(status_code=400, detail="内置智能体推荐指令受系统保护，不可修改")
+        bot.suggested_prompts = [str(item).strip() for item in payload.suggested_prompts if str(item).strip()][:8]
+    if "max_steps" in payload.model_fields_set:
+        bot.max_steps = payload.max_steps
+    if "context_budget" in payload.model_fields_set:
+        bot.context_budget = payload.context_budget
+    if "max_context_turns" in payload.model_fields_set:
+        bot.max_context_turns = payload.max_context_turns
+    if payload.capabilities is not None:
+        bot.capabilities = payload.capabilities
+    if payload.clear_model_override:
+        bot.model_override = None
+    elif payload.model_override is not None:
         override_to_validate = dict(payload.model_override)
         raw_ov_key = str(override_to_validate.get("api_key") or "").strip()
         if (not raw_ov_key or "..." in raw_ov_key or raw_ov_key == "***") and isinstance(
@@ -412,6 +468,15 @@ def delete_bot(bot_id: str):
     if bot and (bot.is_default or bot.readonly_definition):
         raise HTTPException(status_code=400, detail="默认智能体受系统内置保护，无法删除")
     agent_dependencies.agent_run_manager.stop_all_runs(bot_id)
+    from core.agent.browser.session import persistent_browser_sessions
+    from core.runtime_context import runtime_auth_scope
+
+    scope = runtime_auth_scope.get()
+    persistent_browser_sessions.close_for_bot(
+        bot_id,
+        issuer=scope.issuer,
+        tenant_id=scope.tenant_id,
+    )
     deleted = agent_dependencies.bot_manager.delete_bot(bot_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="智能体不存在")
@@ -459,6 +524,17 @@ def clear_bot_history(
             delete_files=delete_files,
             user_id=user.subject,
         )
+    try:
+        from core.agent.browser.session import persistent_browser_sessions
+
+        persistent_browser_sessions.close_for_bot(
+            bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except Exception:
+        pass
     return {"success": True}
 
 

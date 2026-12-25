@@ -12,7 +12,9 @@ from core.auth import CurrentUser, current_user, require_admin
 from . import agent_dependencies
 from .agent_automation_routes import router as automation_router
 from .agent_bot_routes import router as bot_router
+from .agent_browser_live import router as browser_live_router
 from .agent_chat_routes import router as chat_router
+from .agent_eval_routes import router as eval_router
 from .agent_dependencies import require_bot_access
 from .agent_files import MAX_AGENT_EXPORT_BYTES
 from .agent_files import router as files_router
@@ -501,7 +503,9 @@ def get_agent_delegation_tree(
 router.include_router(bot_router)
 router.include_router(chat_router)
 router.include_router(runtime_router)
+router.include_router(eval_router)
 router.include_router(lifecycle_router)
 router.include_router(knowledge_router)
 router.include_router(files_router)
 router.include_router(automation_router)
+router.include_router(browser_live_router)

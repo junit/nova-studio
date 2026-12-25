@@ -21,7 +21,9 @@ from core.agent.constants import (
 )
 from core.agent.questions import MAX_OTHER_CHARS, MAX_QUESTIONS, MAX_REPLY_CHARS
 from core.agent.tools import MAX_SKILL_CODE_BYTES
-from core.agent.web_policy import WebReadPolicy
+from core.agent.browser.policy import BrowserPolicy
+from core.agent.models import BotCapabilities
+from core.agent.web_policy import WebFetchPolicy
 from core.network_rules import WebsiteRules
 from core.network_settings import PrivateOrigins
 
@@ -75,6 +77,7 @@ def _validate_model_override(value: Optional[Dict[str, Any]]) -> Optional[Dict[s
 
 class BotModelOverrideSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    model_id: Optional[str] = Field(default=None, max_length=96, description="已注册模型 ID（v3 模型库）")
     provider: Optional[str] = Field(default=None, max_length=MAX_PROVIDER_NAME_CHARS)
     model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
     base_url: Optional[str] = Field(default=None, max_length=MAX_MODEL_URL_CHARS)
@@ -82,6 +85,14 @@ class BotModelOverrideSchema(BaseModel):
     api_key_masked: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
     has_api_key: Optional[bool] = None
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    reasoning_effort: Optional[Literal["default", "off", "low", "medium", "high"]] = Field(
+        default=None,
+        description="思考强度覆写：default / off / low / medium / high",
+    )
+    api_protocol: Optional[Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]] = Field(
+        default=None,
+        description="接口协议覆写",
+    )
     max_steps: Optional[int] = Field(
         default=None, ge=MIN_STREAM_MAX_STEPS, le=MAX_STREAM_MAX_STEPS
     )
@@ -93,12 +104,48 @@ class BotModelOverrideSchema(BaseModel):
     )
 
 
+class EmbeddingConfigPayload(BaseModel):
+    enabled: bool = Field(default=False)
+    provider: str = Field(default="", max_length=MAX_PROVIDER_NAME_CHARS)
+    model_name: str = Field(default="", max_length=MAX_MODEL_NAME_CHARS)
+    base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+
+
+class RerankConfigPayload(BaseModel):
+    enabled: bool = Field(default=False)
+    provider: str = Field(default="", max_length=MAX_PROVIDER_NAME_CHARS)
+    model_name: str = Field(default="", max_length=MAX_MODEL_NAME_CHARS)
+    base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    top_n: int = Field(default=4, ge=1, le=20)
+
+
+class VisionConfigPayload(BaseModel):
+    enabled: bool = Field(default=False, description="是否启用 VLM 旁路读图桥接")
+    provider: str = Field(default="", max_length=MAX_PROVIDER_NAME_CHARS)
+    model_name: str = Field(default="", max_length=MAX_MODEL_NAME_CHARS)
+    base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default="", max_length=MAX_MODEL_API_KEY_CHARS)
+    api_protocol: Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="auto",
+    )
+
+
 class LLMConfigPayload(BaseModel):
     provider: str = Field(..., max_length=MAX_PROVIDER_NAME_CHARS, description="模型提供商：deepseek, qwen, ollama, openai, custom")
     model_name: str = Field(..., max_length=MAX_MODEL_NAME_CHARS, description="模型名称")
     base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS, description="Base URL")
     api_key: Optional[str] = Field(default="", max_length=MAX_MODEL_API_KEY_CHARS, description="API Key")
     temperature: float = Field(default=0.2, ge=0, le=2, description="温度")
+    reasoning_effort: Optional[Literal["default", "off", "low", "medium", "high"]] = Field(
+        default=None,
+        description="思考强度：default / off / low / medium / high",
+    )
+    api_protocol: Optional[Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]] = Field(
+        default=None,
+        description="模型接口协议：auto / openai-completions / openai-responses / anthropic-messages / google-generative-ai",
+    )
     max_steps: Optional[int] = Field(
         default=DEFAULT_STREAM_MAX_STEPS,
         ge=MIN_STREAM_MAX_STEPS,
@@ -130,6 +177,18 @@ class LLMConfigPayload(BaseModel):
         default=True,
         description="是否设为全局默认厂商；False 时仅保存该厂商档案而不切换当前默认",
     )
+    embedding: Optional[EmbeddingConfigPayload] = Field(
+        default=None,
+        description="可选：知识库向量化（Embedding）模型配置",
+    )
+    rerank: Optional[RerankConfigPayload] = Field(
+        default=None,
+        description="可选：知识库重排（Rerank）模型配置",
+    )
+    vision: Optional[VisionConfigPayload] = Field(
+        default=None,
+        description="可选：视觉旁路读图（VLM）模型配置",
+    )
 
 
 class TestLLMConfigPayload(BaseModel):
@@ -137,12 +196,119 @@ class TestLLMConfigPayload(BaseModel):
     model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS, description="待测试的模型名称")
     base_url: Optional[str] = Field(default=None, max_length=MAX_MODEL_URL_CHARS, description="待测试的 Base URL")
     api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS, description="待测试的 API Key")
+    api_protocol: Optional[Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]] = Field(
+        default=None,
+        description="待测试的模型接口协议",
+    )
+
+
+class TestRagModelPayload(BaseModel):
+    kind: Literal["embedding", "rerank", "vision"]
+    provider: str = Field(default="", max_length=MAX_PROVIDER_NAME_CHARS)
+    model_name: str = Field(..., min_length=1, max_length=MAX_MODEL_NAME_CHARS)
+    base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    api_protocol: Optional[Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]] = Field(
+        default=None,
+    )
 
 
 class FetchModelsPayload(BaseModel):
     provider: Optional[str] = Field(default=None, max_length=MAX_PROVIDER_NAME_CHARS, description="模型提供商")
     base_url: Optional[str] = Field(default=None, max_length=MAX_MODEL_URL_CHARS, description="Base URL")
     api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS, description="API Key")
+    api_protocol: Optional[Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]] = Field(
+        default=None,
+        description="可选：接口协议提示",
+    )
+    rag_kind: Optional[Literal["embedding", "rerank", "vision"]] = Field(
+        default=None,
+        description="可选：用于知识库 Embedding / Rerank / VLM 视觉模型排序与预设回退",
+    )
+
+
+class ModelChannelPayload(BaseModel):
+    id: Optional[str] = Field(default=None, max_length=64, description="可选：内置厂商 ID 或自定义渠道 ID")
+    name: str = Field(..., min_length=1, max_length=128)
+    provider_type: str = Field(default="custom", max_length=MAX_PROVIDER_NAME_CHARS)
+    base_url: str = Field(default="", max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    clear_api_key: bool = Field(default=False)
+    api_protocol: Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="auto",
+    )
+
+
+class ChannelDiscoverPayload(BaseModel):
+    provider_type: str = Field(default="custom", max_length=MAX_PROVIDER_NAME_CHARS)
+    base_url: str = Field(..., min_length=1, max_length=MAX_MODEL_URL_CHARS)
+    api_key: Optional[str] = Field(default=None, max_length=MAX_MODEL_API_KEY_CHARS)
+    api_protocol: Literal["auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="auto",
+    )
+
+
+class ChannelTestPayload(BaseModel):
+    model_name: Optional[str] = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
+
+
+class RegisteredModelPayload(BaseModel):
+    channel_id: str = Field(..., min_length=1, max_length=64)
+    model_name: str = Field(..., min_length=1, max_length=MAX_MODEL_NAME_CHARS)
+    display_name: str = Field(default="", max_length=128)
+    kind: Literal["chat", "embedding", "rerank", "vision"] = Field(default="chat")
+    enabled: bool = Field(default=True)
+    context_window: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    supports_vision: bool = Field(default=False)
+    supports_reasoning: bool = Field(default=False)
+    api_protocol: Literal["", "auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="",
+    )
+    description: str = Field(default="", max_length=512)
+
+
+class BatchRegisterModelItem(BaseModel):
+    model_name: str = Field(..., min_length=1, max_length=MAX_MODEL_NAME_CHARS)
+    display_name: str = Field(default="", max_length=128)
+    kind: Literal["chat", "embedding", "rerank", "vision"] = Field(default="chat")
+    context_window: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    supports_vision: bool = Field(default=False)
+    supports_reasoning: bool = Field(default=False)
+    api_protocol: Literal["", "auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="",
+    )
+
+
+class BatchRegisterModelsPayload(BaseModel):
+    channel_id: str = Field(..., min_length=1, max_length=64)
+    items: List[BatchRegisterModelItem] = Field(..., min_length=1, max_length=200)
+
+
+class ModelDefaultsPayload(BaseModel):
+    chat_model_id: Optional[str] = Field(default=None, max_length=96)
+    summary_model_id: Optional[str] = Field(default=None, max_length=96)
+    fallback_model_ids: Optional[List[str]] = Field(default=None, max_length=5)
+    embedding_model_id: Optional[str] = Field(default=None, max_length=96)
+    embedding_enabled: Optional[bool] = None
+    rerank_model_id: Optional[str] = Field(default=None, max_length=96)
+    rerank_enabled: Optional[bool] = None
+    rerank_top_n: Optional[int] = Field(default=None, ge=1, le=20)
+    vision_model_id: Optional[str] = Field(default=None, max_length=96)
+    vision_enabled: Optional[bool] = None
+    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    reasoning_effort: Optional[Literal["default", "off", "low", "medium", "high"]] = None
+    max_steps: Optional[int] = Field(
+        default=None, ge=MIN_STREAM_MAX_STEPS, le=MAX_STREAM_MAX_STEPS
+    )
+    context_budget: Optional[int] = Field(
+        default=None, ge=MIN_WORKING_MEMORY_CHAR_BUDGET, le=MAX_WORKING_MEMORY_CHAR_BUDGET
+    )
+    max_context_turns: Optional[int] = Field(
+        default=None, ge=MIN_WORKING_MEMORY_TURNS, le=MAX_WORKING_MEMORY_TURNS
+    )
+    topic_idle_timeout_minutes: Optional[int] = Field(
+        default=None, ge=0, le=MAX_TOPIC_IDLE_TIMEOUT_MINUTES
+    )
 
 
 _VALID_SERVICE_SCOPE_RE = re.compile(r"^(?:auto|none|all|[a-z][a-z0-9_-]{0,31})$")
@@ -159,6 +325,34 @@ def _validate_service_scope(value: Optional[str]) -> Optional[str]:
     return normalized
 
 
+class ExperienceMemoryItemPayload(BaseModel):
+    key: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
+class ExperienceGuidelineItemPayload(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=2000)
+    reason: str = Field(default="", max_length=500)
+
+
+class ExperienceKnowledgeDocPayload(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=160)
+    content: str = Field(..., min_length=1, max_length=200000)
+    tags: list[str] = Field(default_factory=lambda: ["经验复盘"])
+
+
+class ExperienceDistillPayload(BaseModel):
+    user_prompt: str = Field(default="", max_length=20000)
+    assistant_content: str = Field(default="", max_length=50000)
+    code_blocks: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+
+
+class ExperienceCommitPayload(BaseModel):
+    memories: list[ExperienceMemoryItemPayload] = Field(default_factory=list, max_length=10)
+    guidelines: list[ExperienceGuidelineItemPayload] = Field(default_factory=list, max_length=10)
+    knowledge_doc: Optional[ExperienceKnowledgeDocPayload] = None
+
+
 class CreateBotPayload(BaseModel):
     name: str = Field(..., max_length=MAX_BOT_NAME_CHARS, description="智能体名称")
     goal: Optional[str] = Field(default="", max_length=MAX_BOT_GOAL_CHARS, description="职责与业务目标（希望智能体做什么）")
@@ -173,6 +367,10 @@ class CreateBotPayload(BaseModel):
     base_prompt: Optional[str] = Field(default=None, max_length=MAX_BOT_PROMPT_CHARS, description="基础人设提示词 (可选，留空由 AI 自动生成)")
     suggested_prompts: Optional[List[str]] = Field(default=None, max_length=8, description="个性化推荐快捷指令")
     model_override: Optional[Dict[str, Any]] = Field(default=None, description="专属模型配置")
+    max_steps: Optional[int] = Field(default=None, ge=MIN_STREAM_MAX_STEPS, le=MAX_STREAM_MAX_STEPS)
+    context_budget: Optional[int] = Field(default=None, ge=MIN_WORKING_MEMORY_CHAR_BUDGET, le=MAX_WORKING_MEMORY_CHAR_BUDGET)
+    max_context_turns: Optional[int] = Field(default=None, ge=MIN_WORKING_MEMORY_TURNS, le=MAX_WORKING_MEMORY_TURNS)
+    capabilities: Optional[BotCapabilities] = Field(default=None, description="单智能体能力开关覆写")
 
     @field_validator("suggested_prompts")
     @classmethod
@@ -231,7 +429,27 @@ class UpdateBotPayload(BaseModel):
     description: Optional[str] = Field(default=None, max_length=MAX_BOT_DESCRIPTION_CHARS)
     base_prompt: Optional[str] = Field(default=None, max_length=MAX_BOT_PROMPT_CHARS)
     service_scope: Optional[str] = Field(default=None, max_length=32)
+    suggested_prompts: Optional[List[str]] = Field(default=None, max_length=8)
     model_override: Optional[Dict[str, Any]] = None
+    clear_model_override: Optional[bool] = False
+    max_steps: Optional[int] = Field(default=None, ge=MIN_STREAM_MAX_STEPS, le=MAX_STREAM_MAX_STEPS)
+    context_budget: Optional[int] = Field(default=None, ge=MIN_WORKING_MEMORY_CHAR_BUDGET, le=MAX_WORKING_MEMORY_CHAR_BUDGET)
+    max_context_turns: Optional[int] = Field(default=None, ge=MIN_WORKING_MEMORY_TURNS, le=MAX_WORKING_MEMORY_TURNS)
+    capabilities: Optional[BotCapabilities] = None
+
+    @field_validator("suggested_prompts")
+    @classmethod
+    def bound_suggested_prompts(
+        cls,
+        value: Optional[List[str]],
+    ) -> Optional[List[str]]:
+        if value is None:
+            return None
+        if any(len(str(item)) > MAX_BOT_PROMPT_ITEM_CHARS for item in value):
+            raise ValueError(
+                f"每条推荐指令不能超过 {MAX_BOT_PROMPT_ITEM_CHARS} 个字符"
+            )
+        return value
 
     @field_validator("service_scope")
     @classmethod
@@ -298,6 +516,57 @@ class ChatPayload(BaseModel):
     attachments: Optional[List[AttachmentItem]] = Field(default=None, max_length=20, description="随消息发送的附件列表")
     command: Optional[CommandInvocation] = None
     question_followup: Optional[QuestionFollowupPayload] = None
+    read_only_mode: bool = False
+    pinned_mcp_ids: List[str] = Field(default_factory=list, max_length=8, description="本轮 @ 钉选的 MCP 连接 ID")
+    pinned_skill_ids: List[str] = Field(default_factory=list, max_length=8, description="本轮 @ 钉选的技能包 ID")
+    selected_shared_kb_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=32,
+        description="本会话动态选定的共享知识库 ID 列表；为 None 时沿用助手默认挂载",
+    )
+    include_private_kb: bool = Field(
+        default=True,
+        description="本会话是否包含当前智能体的私有知识库",
+    )
+    session_model_id: Optional[str] = Field(
+        default=None,
+        max_length=96,
+        description="本会话临时切换的已注册模型 ID（不改写智能体持久化配置）",
+    )
+    session_reasoning_effort: Optional[Literal["default", "off", "low", "medium", "high"]] = Field(
+        default=None,
+        description="本会话临时切换的思考强度（不改写智能体持久化配置）",
+    )
+
+    @field_validator("pinned_mcp_ids", "pinned_skill_ids")
+    @classmethod
+    def validate_pinned_ids(cls, value: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in value or []:
+            text = str(item or "").strip()
+            if not text or len(text) > 128 or any(ord(ch) < 32 for ch in text):
+                continue
+            if text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+        return cleaned
+
+    @field_validator("selected_shared_kb_ids")
+    @classmethod
+    def validate_selected_shared_kb_ids(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in value:
+            text = str(item or "").strip()
+            if not text or len(text) > 128 or any(ord(ch) < 32 for ch in text):
+                continue
+            if text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+        return cleaned
 
 
 class TruncateHistoryPayload(BaseModel):
@@ -381,12 +650,23 @@ class CapabilityPolicyPayload(BaseModel):
     catalog_version: str = Field(..., min_length=1, max_length=64)
     disabled_ids: list[str] = Field(..., max_length=128)
     enabled_ids: list[str] | None = Field(default=None, max_length=128)
-    web_read: WebReadPolicy | None = None
+    web_fetch: WebFetchPolicy | None = None
     extension_network: WebsiteRules | None = None
+    browser: BrowserPolicy | None = None
 
 
 class DeploymentNetworkPayload(PrivateOrigins):
     expected_version: int = Field(..., ge=0)
+
+
+class SandboxRuntimeSettingsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code_timeout_seconds: float = Field(..., ge=5.0, le=180.0)
+    skill_timeout_seconds: float = Field(..., ge=5.0, le=180.0)
+    timezone: str = Field(default="", max_length=64)
+    browser_display_mode: str = Field(default="auto", max_length=16)
+    browser_warm_pool_size: int = Field(default=-1, ge=-1, le=4)
+    browser_idle_ttl_seconds: int = Field(default=-1, ge=-1, le=1800)
 
 
 class HighRiskKeywordsPayload(BaseModel):
@@ -435,3 +715,53 @@ class DistillScriptSkillPayload(BaseModel):
     user_prompt: str = Field(default="", max_length=8_000)
     assistant_content: str = Field(default="", max_length=16_000)
     code_blocks: List[DistillCodeBlockItem] = Field(default_factory=list, max_length=30)
+
+
+class WebSearchConfigPayload(BaseModel):
+    provider: str = Field(default="tavily", max_length=32)
+    base_url: str = Field(default="", max_length=1024)
+    api_key: Optional[str] = Field(default=None, max_length=1024)
+    clear_api_key: bool = False
+    max_results: int = Field(default=5, ge=1, le=10)
+    timeout_seconds: int = Field(default=12, ge=3, le=30)
+
+
+class WebSearchTestPayload(BaseModel):
+    query: str = Field(default="Nova Studio", max_length=200)
+    provider: Optional[str] = Field(default=None, max_length=32)
+    base_url: Optional[str] = Field(default=None, max_length=1024)
+    api_key: Optional[str] = Field(default=None, max_length=1024)
+    max_results: Optional[int] = Field(default=None, ge=1, le=10)
+    timeout_seconds: Optional[int] = Field(default=None, ge=3, le=30)
+
+
+class TracingConfigPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    otlp_enabled: bool = False
+    otlp_endpoint: str = Field(default="", max_length=1024)
+    otlp_service_name: str = Field(default="nova-studio", max_length=128)
+    otlp_headers: Optional[str] = Field(default=None, max_length=2048)
+    clear_otlp_headers: bool = False
+    langfuse_enabled: bool = False
+    langfuse_host: str = Field(default="", max_length=1024)
+    langfuse_public_key: str = Field(default="", max_length=512)
+    langfuse_secret_key: Optional[str] = Field(default=None, max_length=512)
+    clear_langfuse_secret: bool = False
+
+
+class TracingTestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target: Literal["all", "otlp", "langfuse"] = "all"
+    otlp_enabled: bool = False
+    otlp_endpoint: str = Field(default="", max_length=1024)
+    otlp_service_name: str = Field(default="nova-studio", max_length=128)
+    otlp_headers: Optional[str] = Field(default=None, max_length=2048)
+    clear_otlp_headers: bool = False
+    langfuse_enabled: bool = False
+    langfuse_host: str = Field(default="", max_length=1024)
+    langfuse_public_key: str = Field(default="", max_length=512)
+    langfuse_secret_key: Optional[str] = Field(default=None, max_length=512)
+    clear_langfuse_secret: bool = False

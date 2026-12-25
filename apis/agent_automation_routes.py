@@ -15,6 +15,7 @@ from core.agent.automations import (
     trigger_automation,
 )
 from core.agent.im_notifier import send_im_notification
+from core.agent.mutation_receipts import MutationReceiptConflictError
 from core.auth import CurrentUser, current_user, require_operator
 
 from . import agent_dependencies
@@ -192,7 +193,7 @@ def run_automation_now(
 @router.post("/automations/{automation_id}/test-notify")
 def test_automation_notify(
     automation_id: str,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     store = _automation_store()
     record = _require_owned_automation(store, automation_id, user)
@@ -214,7 +215,7 @@ def test_automation_notify(
 @router.delete("/automations/{automation_id}")
 def delete_automation(
     automation_id: str,
-    user: CurrentUser = Depends(current_user),
+    user: CurrentUser = Depends(require_operator),
 ):
     store = _automation_store()
     _require_owned_automation(store, automation_id, user)
@@ -239,6 +240,8 @@ async def receive_automation_webhook(
     request: Request,
 ):
     """Public webhook trigger receiver authenticated via Bearer or X-Webhook-Secret."""
+    from starlette.concurrency import run_in_threadpool
+
     auth_header = str(request.headers.get("authorization") or "").strip()
     bearer_secret = ""
     if auth_header.lower().startswith("bearer "):
@@ -246,19 +249,18 @@ async def receive_automation_webhook(
     provided_secret = bearer_secret or str(request.headers.get("x-webhook-secret") or "").strip()
 
     store = _automation_store()
-    existing = store.get(automation_id)
-    if existing is None or existing["kind"] != "webhook":
-        raise HTTPException(status_code=404, detail="Webhook 触发器不存在")
-    if not existing["enabled"]:
+    verified = await run_in_threadpool(store.verify_webhook_secret, automation_id, provided_secret)
+    if verified is None:
+        raise HTTPException(status_code=401, detail="Webhook 触发器不存在或密钥校验失败")
+    if verified.get("kind") != "webhook" or not verified.get("enabled"):
         raise HTTPException(status_code=403, detail="Webhook 触发器已暂停")
 
-    verified = store.verify_webhook_secret(automation_id, provided_secret)
-    if verified is None:
-        raise HTTPException(status_code=401, detail="Webhook 密钥缺失或校验失败")
-
-    raw_body = await request.body()
-    if len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="Webhook 请求体超过 64 KiB 限制")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook 请求体超过 64 KiB 限制")
+        body.extend(chunk)
+    raw_body = bytes(body)
 
     parsed_payload: Any = None
     if raw_body:
@@ -269,18 +271,29 @@ async def receive_automation_webhook(
             except json.JSONDecodeError:
                 parsed_payload = text_body
 
-    outcome = trigger_automation(
-        automation_id,
-        store=store,
-        trigger_source="webhook",
-        webhook_payload=parsed_payload,
-        bot_manager=agent_dependencies.bot_manager,
-        engine=agent_dependencies.agent_engine,
-        run_manager=agent_dependencies.agent_run_manager,
+    idempotency_key = (
+        str(request.headers.get("idempotency-key") or request.headers.get("x-idempotency-key") or "")
+        .strip()[:128]
+        or None
     )
+    try:
+        outcome = await run_in_threadpool(
+            trigger_automation,
+            automation_id,
+            store=store,
+            trigger_source="webhook",
+            webhook_payload=parsed_payload,
+            bot_manager=agent_dependencies.bot_manager,
+            engine=agent_dependencies.agent_engine,
+            run_manager=agent_dependencies.agent_run_manager,
+            idempotency_key=idempotency_key,
+        )
+    except MutationReceiptConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     return {
         "accepted": bool(outcome.get("accepted")),
         "status": outcome.get("status", "unknown"),
         "exec_id": outcome.get("exec_id"),
         "run_id": outcome.get("run_id"),
+        **({"idempotent_replay": True} if outcome.get("idempotent_replay") else {}),
     }

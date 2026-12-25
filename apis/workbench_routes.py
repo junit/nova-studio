@@ -50,8 +50,10 @@ def _write_workbench_audit(
             tenant_id=user.tenant_id,
             metadata=metadata or {},
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("tim.workbench_routes").warning("Failed to record workbench audit: %s", exc)
 
 
 class AdhocInvokeRequest(BaseModel):

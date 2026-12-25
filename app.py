@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import openpyxl
 import anyio
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -320,6 +320,7 @@ async def lifespan(_app: FastAPI):
     from core.agent.bot_manager import bot_manager
     from core.agent.delegations import DelegationStore
     from core.agent.durable_approvals import SqliteDurableApprovalStore
+    from core.agent.run_manager import agent_run_manager
     from core.agent.run_state_store import AgentRunStateStore
     from core.db_pubsub import close_all_notification_hubs
     from core.persistence import SqliteSyncJobStore, SqliteTaskStore, cleanup_retention_records
@@ -337,9 +338,7 @@ async def lifespan(_app: FastAPI):
                 bot_manager.metadata_store.path
             ).reconcile_orphaned_on_startup(),
             bot_manager.metadata_store.reconcile_orphaned_rag_indexing(),
-            AgentRunStateStore(
-                bot_manager.metadata_store.path
-            ).reconcile_stale_runs(),
+            agent_run_manager.reconcile_stale_runs(bot_manager=bot_manager),
             AgentRunStateStore(
                 bot_manager.metadata_store.path
             ).prune_old_runs(),
@@ -363,17 +362,46 @@ async def lifespan(_app: FastAPI):
         gc_enabled = os.getenv("NOVA_STUDIO_EXTENSION_GC_ENABLED", "true").lower() == "true"
         observation_enabled = os.getenv("NOVA_STUDIO_EXTENSION_OBSERVATION_ENABLED", "true").lower() == "true"
         automation_scheduler_enabled = os.getenv("NOVA_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
+        auto_resume_enabled = os.getenv("NOVA_STUDIO_AUTO_RESUME_ENABLED", "true").lower() == "true"
+        patrol_scheduler_enabled = os.getenv("NOVA_STUDIO_PATROL_SCHEDULER_ENABLED", "true").lower() == "true"
+
+        def _run_retention_sweep(target_db_path: str) -> None:
+            cleanup_retention_records(target_db_path)
+            from core.agent.run_state_store import AgentRunStateStore
+
+            run_store = AgentRunStateStore(target_db_path)
+            for _ in range(50):
+                if run_store.prune_old_runs() <= 0:
+                    break
+
+            from core.agent.checkpoint_store import StepCheckpointStore
+            from core.agent.evolution.memory_sleep import MemoryConsolidationHistoryStore
+            from core.agent.mutation_receipts import MutationReceiptStore
+            from core.agent.proactive_patrol import ProactivePatrolStore
+
+            for label, store in (
+                ("mutation_receipts", MutationReceiptStore(target_db_path)),
+                ("step_checkpoints", StepCheckpointStore(target_db_path)),
+                ("proactive_suggestions", ProactivePatrolStore(target_db_path)),
+                ("memory_consolidation_history", MemoryConsolidationHistoryStore(target_db_path)),
+            ):
+                try:
+                    store.prune_old()
+                except Exception as prune_exc:
+                    print(f"[WARN] Retention sweep failed for {label}: {prune_exc}")
 
         async def _daily_retention_worker(db_path: str) -> None:
             while True:
                 await anyio.sleep(24 * 3600)
                 try:
-                    await run_in_threadpool(cleanup_retention_records, db_path)
+                    await run_in_threadpool(_run_retention_sweep, db_path)
                 except Exception as exc:
                     print(f"[WARN] Daily retention cleanup failed: {exc}")
 
-        if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled:
+        if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled or auto_resume_enabled or patrol_scheduler_enabled:
+            from core.agent.auto_resume_scheduler import auto_resume_worker
             from core.agent.automations import automation_scheduler_worker
+            from core.agent.proactive_patrol import patrol_scheduler_worker
             from core.extensions.bundles import BundleStore
             from core.extensions.maintenance import blob_janitor
             from core.extensions.stdio import container_janitor
@@ -389,6 +417,10 @@ async def lifespan(_app: FastAPI):
                 tasks.start_soon(_daily_retention_worker, bot_manager.metadata_store.path)
                 if automation_scheduler_enabled:
                     tasks.start_soon(automation_scheduler_worker, bot_manager.metadata_store.path)
+                if auto_resume_enabled:
+                    tasks.start_soon(auto_resume_worker, bot_manager.metadata_store.path)
+                if patrol_scheduler_enabled:
+                    tasks.start_soon(patrol_scheduler_worker, bot_manager.metadata_store.path)
                 if observation_enabled:
                     tasks.start_soon(observation_worker, store, vault)
                 if gc_enabled:
@@ -1572,13 +1604,58 @@ def _parse_batch_upload(filename: str, content: bytes) -> tuple[list[dict], str 
 
 
 # ---------------- 批处理任务 ----------------
-@app.post("/api/batch/upload", dependencies=[Depends(require_operator)])
-async def upload_batch_file(file: UploadFile = File(...)):
-    raw_filename = file.filename or ""
-    filename = raw_filename.lower()
-    if not filename:
-        raise HTTPException(status_code=400, detail="上传文件名不能为空")
-    raw_content = await file.read(MAX_BATCH_UPLOAD_BYTES + 1)
+@app.post(
+    "/api/batch/upload",
+    dependencies=[Depends(require_operator)],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
+)
+async def upload_batch_file(request: Request):
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    maximum = MAX_BATCH_UPLOAD_BYTES + 1024 * 1024
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > maximum:
+            raise HTTPException(
+                status_code=413,
+                detail=f"批处理文件超过 {MAX_BATCH_UPLOAD_BYTES // (1024 * 1024)} MiB 限制",
+            )
+        body.extend(chunk)
+
+    async def _stream():
+        yield bytes(body)
+
+    try:
+        form = await MultiPartParser(request.headers, _stream(), max_files=1, max_fields=0).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(status_code=400, detail="上传表单无效，请仅使用 file 字段上传") from None
+    finally:
+        del body
+    try:
+        items = form.multi_items()
+        if len(items) != 1 or items[0][0] != "file" or not hasattr(items[0][1], "read"):
+            raise HTTPException(status_code=400, detail="请使用 file 字段上传文件")
+        file_obj = items[0][1]
+        raw_filename = getattr(file_obj, "filename", "") or ""
+        filename = raw_filename.lower()
+        if not filename:
+            raise HTTPException(status_code=400, detail="上传文件名不能为空")
+        raw_content = await file_obj.read(MAX_BATCH_UPLOAD_BYTES + 1)
+    finally:
+        await form.close()
     if len(raw_content) > MAX_BATCH_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
@@ -2444,7 +2521,8 @@ def get_history_detail(
             status_code=409,
             detail="批处理结果文件与数据库索引不一致，请先执行恢复或人工核对",
         )
-    if results_path and os.path.isfile(results_path):
+    local_results_path = task_results_path(task_id)
+    if os.path.isfile(local_results_path):
         total = int(match.get("result_count") or count_task_results(task_id))
         page = list(iter_task_results(task_id, offset=offset, limit=limit))
         data["results"] = page

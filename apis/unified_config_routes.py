@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from core.auth import CurrentUser, require_admin, require_operator
 from core.cloud_client import UniversalCloudClient
+from core.env_vault import EnvVaultPermissionError
 from core.openapi_store import OpenApiServiceStore
 from core.persistence import SqliteAuditStore, database_path
 from core.protocols import UnifiedCredentialVault
@@ -20,7 +21,6 @@ from core.registry import registry
 router = APIRouter(prefix="/api/config", tags=["unified-config"])
 
 _BUILTIN_PROTOCOLS = frozenset({"tc_im_v4", "tc_api3"})
-_OPENAPI_LEGACY_AUTH_SCHEMES = frozenset({"none", "bearer", "api_key", "basic", "headers"})
 
 
 def _write_audit(
@@ -43,8 +43,10 @@ def _write_audit(
             tenant_id=user.auth_scope.tenant_id,
             metadata=metadata or {},
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("tim.unified_config_routes").warning("Failed to record unified config audit: %s", exc)
 
 
 def _resolve_service_record(service_id: str, user: CurrentUser) -> dict[str, Any]:
@@ -69,7 +71,7 @@ def _normalize_env_item(raw: dict[str, Any]) -> dict[str, Any]:
         "env_id": str(raw.get("env_id") or raw.get("id") or "default"),
         "name": str(raw.get("name") or "默认环境"),
         "tag": str(raw.get("tag") or "PROD"),
-        "visibility": str(safe_extra.get("visibility") or raw.get("visibility") or "tenant"),
+        "visibility": str(raw.get("visibility") or safe_extra.get("visibility") or "tenant"),
         "remark": str(safe_extra.get("remark") or raw.get("remark") or ""),
         "endpoint": str(raw.get("endpoint") or raw.get("base_url") or ""),
         "region": str(raw.get("region") or ""),
@@ -237,7 +239,7 @@ class UnifiedEnvSaveRequest(BaseModel):
     endpoint: str = ""
     region: str = ""
     provider_profile_id: str = ""
-    auth_scheme: str = "none"
+    auth_scheme: str = ""
     auth_config: dict[str, Any] = Field(default_factory=dict)
     auth_secrets: dict[str, Any] | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
@@ -471,6 +473,7 @@ def save_unified_service_environment(
             protocol_id=proto_id,
             name=req.name.strip() or req.tag.strip() or clean_eid,
             tag=req.tag.strip() or "PROD",
+            visibility=req.visibility,
             provider_profile_id=provider_profile_id,
             endpoint=endpoint,
             region=region,
@@ -481,26 +484,10 @@ def save_unified_service_environment(
             activate=bool(req.activate),
             scope=user.auth_scope,
         )
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    # Mirror OpenAPI store when auth scheme is supported by legacy store (keeps legacy routes consistent)
-    if proto_id == "openapi_http" and auth_scheme in _OPENAPI_LEGACY_AUTH_SCHEMES and endpoint:
-        try:
-            OpenApiServiceStore().upsert_environment(
-                sid,
-                env_id=clean_eid,
-                name=saved["name"],
-                tag=saved["tag"],
-                base_url=endpoint,
-                auth_type=auth_scheme,
-                auth_config=auth_config,
-                auth_secrets=auth_secrets,
-                activate=bool(req.activate),
-                scope=user.auth_scope,
-            )
-        except Exception:
-            pass
 
     _write_audit(
         user,
@@ -529,18 +516,10 @@ def activate_unified_service_environment(
             vault.sync_openapi_service_environments(sid, scope=user.auth_scope)
     try:
         saved = vault.activate_service_environment(sid, env_id, scope=user.auth_scope)
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    if proto_id == "openapi_http":
-        try:
-            OpenApiServiceStore().switch_environment(sid, env_id, scope=user.auth_scope)
-        except Exception as exc:
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "Failed to sync OpenAPI active env for %s -> %s: %s", sid, env_id, type(exc).__name__
-            )
 
     _write_audit(
         user,
@@ -565,12 +544,10 @@ def delete_unified_service_environment(
     envs = vault.list_service_environments(sid, scope=user.auth_scope, include_secrets=False)
     if len(envs) <= 1:
         raise HTTPException(status_code=400, detail="至少保留一个运行环境，无法删除最后一个环境")
-    deleted = vault.delete_service_environment(sid, env_id, scope=user.auth_scope)
-    if proto_id == "openapi_http":
-        try:
-            OpenApiServiceStore().delete_environment(sid, env_id, scope=user.auth_scope)
-        except Exception:
-            pass
+    try:
+        deleted = vault.delete_service_environment(sid, env_id, scope=user.auth_scope)
+    except EnvVaultPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail=f"未找到环境 '{env_id}'")
     _write_audit(
