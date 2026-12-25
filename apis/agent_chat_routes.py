@@ -756,6 +756,7 @@ def stop_bot_chat(
 
 class SteerChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
+    mode: str = Field(default="steer")
 
 
 @router.post(
@@ -767,7 +768,22 @@ def steer_bot_chat(
     req: SteerChatRequest,
     user: CurrentUser = Depends(current_user),
 ):
-    """向当前运行中的会话任务注入补充/纠偏指令。"""
+    """向当前运行中的会话任务注入补充/纠偏指令（mode=follow_up 时排队等待本轮完成后接续）。"""
+    mode = str(req.mode or "steer").strip().lower()
+    if mode == "follow_up":
+        queued = agent_dependencies.agent_run_manager.follow_up_run(
+            bot_id,
+            req.message,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        if not queued:
+            raise HTTPException(
+                status_code=409,
+                detail="当前无进行中的会话任务，无法排队后续指令",
+            )
+        return {"success": True, "queued": True, "mode": "follow_up"}
     queued = agent_dependencies.agent_run_manager.steer_run(
         bot_id,
         req.message,
@@ -780,7 +796,32 @@ def steer_bot_chat(
             status_code=409,
             detail="当前无进行中的会话任务，无法注入补充指令",
         )
-    return {"success": True, "queued": True}
+    return {"success": True, "queued": True, "mode": "steer"}
+
+
+@router.post(
+    "/bots/{bot_id}/follow-up",
+    dependencies=[Depends(require_bot_access)],
+)
+def follow_up_bot_chat(
+    bot_id: str,
+    req: SteerChatRequest,
+    user: CurrentUser = Depends(current_user),
+):
+    """向当前运行中的会话任务排队后续指令（等待本轮自然完成后按序执行）。"""
+    queued = agent_dependencies.agent_run_manager.follow_up_run(
+        bot_id,
+        req.message,
+        user.subject,
+        user.issuer,
+        user.tenant_id,
+    )
+    if not queued:
+        raise HTTPException(
+            status_code=409,
+            detail="当前无进行中的会话任务，无法排队后续指令",
+        )
+    return {"success": True, "queued": True, "mode": "follow_up"}
 
 
 @router.get(

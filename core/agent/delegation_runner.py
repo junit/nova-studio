@@ -58,6 +58,10 @@ def execute_subtask_batch(
         task_text = str(item.get("task") or "").strip()
         schema = item.get("output_schema") if isinstance(item.get("output_schema"), dict) else None
         use_gate = item.get("use_prefix_gate", True)
+        budget = int(item.get("token_budget") or 0)
+        extra_kwargs: dict[str, Any] = {}
+        if budget > 0:
+            extra_kwargs["token_budget"] = budget
         meta = engine.execute_subtask(
             caller_bot_id=caller_bot_id,
             target_bot_id=target_id,
@@ -70,6 +74,7 @@ def execute_subtask_batch(
             output_schema=schema,
             prefix_gate=shared_gate if use_gate else None,
             return_meta=True,
+            **extra_kwargs,
         )
         if isinstance(meta, dict):
             return {
@@ -160,6 +165,7 @@ def execute_subtask(
     prior_messages: list[dict[str, Any]] | None = None,
     output_schema: dict[str, Any] | None = None,
     prefix_gate: Any | None = None,
+    token_budget: int = 0,
     return_meta: bool = False,
 ) -> Any:
     """为协同调度执行子任务 (同步返回目标智能体的最终输出或结构化元信息)。"""
@@ -297,7 +303,8 @@ def execute_subtask(
             gate_route_key = (
                 f"{getattr(llm_cfg, 'provider', '')}:"
                 f"{getattr(llm_cfg, 'model_name', '')}:"
-                f"{getattr(llm_cfg, 'base_url', '')}"
+                f"{getattr(llm_cfg, 'base_url', '')}:"
+                f"{target_bot.id}"
             )
             if hasattr(prefix_gate, "acquire_role"):
                 is_leader_acquire, _ev = prefix_gate.acquire_role(gate_route_key)
@@ -313,7 +320,11 @@ def execute_subtask(
                         _ev.wait(timeout=min(0.05, rem))
             else:
                 prefix_gate.wait_if_follower(gate_route_key)
-        model = engine._invoke_create_model(llm_cfg, prompt_cache_key=f"nova:{target_bot.id}")
+        model = engine._invoke_create_model(
+            llm_cfg,
+            prompt_cache_key=f"nova:{target_bot.id}",
+            cache_retention="short",
+        )
         resources.callback(_engine_mod._close_model_client, model)
         if callable(getattr(model, "cancel", None)):
             resources.callback(model.cancel)
@@ -478,16 +489,28 @@ def execute_subtask(
             f"请充分发挥你的专业定位与专属工具，高效完成该需求并给出结构化结论与关键数据。"
         )
 
-        agent = _engine_mod.NativeToolCallingAgent(
-            tools=tools,
-            model=model,
-            instructions=system_prompt,
-            additional_authorized_imports=AUTHORIZED_IMPORTS if use_sandbox else [],
-            max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
-            max_steps=admission.allocated_steps if admission is not None else DEFAULT_SUBTASK_MAX_STEPS,
-            executor=executor,
-            spill_dir=getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
-        )
+        agent_ctor_kwargs: dict[str, Any] = {
+            "tools": tools,
+            "model": model,
+            "instructions": system_prompt,
+            "additional_authorized_imports": AUTHORIZED_IMPORTS if use_sandbox else [],
+            "max_print_outputs_length": DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
+            "max_steps": admission.allocated_steps if admission is not None else DEFAULT_SUBTASK_MAX_STEPS,
+            "executor": executor,
+            "spill_dir": getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
+        }
+        if int(token_budget or 0) > 0:
+            import inspect as _inspect
+
+            try:
+                _sig = _inspect.signature(_engine_mod.NativeToolCallingAgent)
+                if "max_total_tokens" in _sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                ):
+                    agent_ctor_kwargs["max_total_tokens"] = int(token_budget)
+            except (TypeError, ValueError):
+                pass
+        agent = _engine_mod.NativeToolCallingAgent(**agent_ctor_kwargs)
 
         if executor is not None:
             _engine_mod._executor_runtime._install_sandbox_scope(agent, capabilities.scope)
@@ -581,12 +604,38 @@ def execute_subtask(
 
         result_text = cleaned_ans or "协同任务已完成。"
         if return_meta:
+            raw_stop = str(getattr(agent, "last_stop_reason", "") or "")
+            stop_map = {
+                "repeated_action": "loop_capped",
+                "token_budget_exceeded": "budget_exceeded",
+                "max_steps_reached": "max_steps_reached",
+            }
+            child_status = stop_map.get(raw_stop, "completed")
+            usage_in = 0
+            usage_cached = 0
+            usage_out = 0
+            monitor = getattr(agent, "monitor", None)
+            if monitor is not None and callable(getattr(monitor, "get_total_token_counts", None)):
+                with suppress(Exception):
+                    counts = monitor.get_total_token_counts()
+                    usage_in = int(getattr(counts, "input_tokens", 0) or 0)
+                    usage_cached = int(getattr(counts, "cached_input_tokens", 0) or 0)
+                    usage_out = int(getattr(counts, "output_tokens", 0) or 0)
+            artifacts = list(getattr(capabilities, "files", None) or [])
             return {
                 "delegation_id": session_id,
+                "child_status": child_status,
                 "result": result_text,
                 "parsed_output": parsed_output,
                 "schema_valid": schema_valid,
                 "retried": schema_retried,
+                "token_usage": {
+                    "input_tokens": usage_in,
+                    "cached_input_tokens": usage_cached,
+                    "output_tokens": usage_out,
+                    "total_tokens": usage_in + usage_out,
+                },
+                "artifacts": artifacts,
                 **({"schema_errors": list(schema_errors)} if schema_errors else {}),
             }
         return result_text

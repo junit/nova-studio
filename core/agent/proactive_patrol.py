@@ -112,9 +112,34 @@ def _ensure_patrol_schema(db_path: str) -> Any:
         raise
 
 
+NEAR_DUPLICATE_TITLE_THRESHOLD = 0.72
+
+
 def _title_fingerprint(title: str) -> str:
     norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(title or "")).strip().lower())
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _title_tokens(title: str) -> set[str]:
+    norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(title or "")).strip().lower())
+    tokens: set[str] = {w for w in re.findall(r"[a-z0-9_.\-]{2,}", norm)}
+    for run in re.findall(r"[\u4e00-\u9fa5]+", norm):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            for idx in range(len(run) - 1):
+                tokens.add(run[idx : idx + 2])
+    return tokens
+
+
+def _title_jaccard(a: str, b: str) -> float:
+    ta, tb = _title_tokens(a), _title_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    if inter == 0:
+        return 0.0
+    return inter / float(len(ta | tb))
 
 
 def _default_config(bot_id: str) -> dict[str, Any]:
@@ -431,13 +456,14 @@ class ProactivePatrolStore:
         try:
             seen_rows = conn.execute(
                 """
-                SELECT fingerprint FROM agent_proactive_suggestions
+                SELECT fingerprint, title FROM agent_proactive_suggestions
                 WHERE issuer = ? AND tenant_id = ? AND owner_subject = ? AND bot_id = ?
                   AND status IN ('open', 'started', 'dismissed')
                 """,
                 (eff_iss, eff_tenant, eff_owner, eff_bot),
             ).fetchall()
             seen_fps = {str(r["fingerprint"]) for r in seen_rows}
+            seen_titles = [str(r["title"] or "") for r in seen_rows if str(r["title"] or "").strip()]
             saved: list[dict[str, Any]] = []
             for item in items:
                 if len(saved) >= MAX_SUGGESTIONS_PER_RUN:
@@ -448,7 +474,10 @@ class ProactivePatrolStore:
                 fp = _title_fingerprint(title)
                 if fp in seen_fps:
                     continue
+                if any(_title_jaccard(title, prev) >= NEAR_DUPLICATE_TITLE_THRESHOLD for prev in seen_titles):
+                    continue
                 seen_fps.add(fp)
+                seen_titles.append(title)
                 why = str(item.get("why") or "").strip()[:400]
                 ask = str(item.get("ask") or title).strip()[:1000]
                 raw_sev = str(item.get("severity") or "info").strip().lower()
@@ -618,9 +647,10 @@ def build_patrol_prompt(
     if dismissed_titles:
         parts.append("用户已忽略的建议（绝对不要再次提醒）：" + "；".join(dismissed_titles[:10]))
     parts.append(
-        f"最多输出 {MAX_SUGGESTIONS_PER_RUN} 条有明确下一步动作的建议，仅输出 JSON 数组：\n"
+        f"最多输出 {MAX_SUGGESTIONS_PER_RUN} 条有明确下一步动作的建议，输出 JSON 数组（或结构化信封 "
+        '{"notify":true,"suggestions":[...]}）：\n'
         '[{"title":"简短标题","why":"为什么现在需要关注","ask":"用户一键点击后直接发送给你的执行指令","severity":"info|warning|urgent"}]\n'
-        f"如果没有任何值得打扰用户的事项，仅回复 {NO_SUGGESTIONS_MARKER}。"
+        f"如果没有任何值得打扰用户的事项，仅回复 {{\"notify\":false}} 或 {NO_SUGGESTIONS_MARKER}。"
     )
     return "\n\n".join(parts)
 
@@ -632,6 +662,10 @@ def parse_patrol_suggestions(raw_text: str, *, max_items: int = MAX_SUGGESTIONS_
     candidates: list[str] = []
     for match in _FENCED_JSON_RE.finditer(text):
         candidates.append(match.group(1).strip())
+    obj_start = text.find("{")
+    obj_end = text.rfind("}")
+    if obj_start != -1 and obj_end > obj_start:
+        candidates.append(text[obj_start : obj_end + 1])
     start_idx = text.find("[")
     end_idx = text.rfind("]")
     if start_idx != -1 and end_idx > start_idx:
@@ -641,11 +675,17 @@ def parse_patrol_suggestions(raw_text: str, *, max_items: int = MAX_SUGGESTIONS_
     for cand in candidates:
         try:
             obj = json.loads(cand)
-            if isinstance(obj, list):
-                parsed_list = obj
-                break
         except ValueError:
             continue
+        if isinstance(obj, dict) and ("notify" in obj or "suggestions" in obj):
+            if obj.get("notify") is False:
+                return []
+            if isinstance(obj.get("suggestions"), list):
+                parsed_list = obj["suggestions"]
+                break
+        if isinstance(obj, list):
+            parsed_list = obj
+            break
     if not isinstance(parsed_list, list):
         return []
 
@@ -704,7 +744,8 @@ def run_bot_read_only_patrol(
     user_tok = runtime_user_id.set(eff_owner)
     admin_tok = runtime_is_admin.set(bool(is_admin))
     op_tok = runtime_is_operator.set(bool(is_operator))
-    collected: list[str] = []
+    chunk_parts: list[str] = []
+    final_message = ""
     try:
         bot = bot_manager.get_bot(bot_id)
         if bot is None:
@@ -723,12 +764,12 @@ def run_bot_read_only_patrol(
             ename = str(evt.get("event") or "")
             edata = evt.get("data") if isinstance(evt.get("data"), Mapping) else {}
             if ename == "chunk" and edata.get("delta"):
-                collected.append(str(edata["delta"]))
+                chunk_parts.append(str(edata["delta"]))
             elif ename == "message" and edata.get("content"):
-                collected.append(str(edata["content"]))
+                final_message = str(edata["content"])
             elif ename == "error":
                 raise RuntimeError(str(edata.get("error") or "巡检执行失败"))
-        raw_text = "".join(collected).strip()
+        raw_text = (final_message or "".join(chunk_parts)).strip()
         parsed = parse_patrol_suggestions(raw_text)
         created = store.save_suggestions(
             bot_id,

@@ -271,6 +271,49 @@ def update_approval_policy(
     return {"success": True, "policy": payload.model_dump(mode="json")}
 
 
+@router.get("/security/permission-policy")
+def get_permission_policy(user: CurrentUser = Depends(current_user)):
+    """获取跨工具声明式权限规则格配置（deny > ask > allow）。"""
+    from core.agent.permission_policy import load_permission_policy, serialize_permission_policy
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    ruleset, default_effect = load_permission_policy(
+        db_path, issuer=user.issuer, tenant_id=user.tenant_id
+    )
+    return {
+        "success": True,
+        "policy": serialize_permission_policy(ruleset, default_effect=default_effect),
+    }
+
+
+@router.put("/security/permission-policy")
+def update_permission_policy(
+    payload: dict[str, Any],
+    user: CurrentUser = Depends(require_admin),
+):
+    """更新跨工具声明式权限规则格配置。"""
+    from core.agent.permission_policy import save_permission_policy
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    saved = save_permission_policy(
+        payload,
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        db_path=db_path,
+    )
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.permission_policy.update",
+        bot_id="permission_policy",
+        metadata={
+            "default_effect": saved["default_effect"],
+            "rules_count": len(saved["rules"]),
+        },
+    )
+    return {"success": True, "policy": saved}
+
+
 @router.post("/config")
 def save_llm_config(
     payload: LLMConfigPayload,

@@ -72,12 +72,14 @@ from .context_runtime import (
 )
 from .delegations import DelegationStore, load_delegation_limits
 from .execution_guard import ApprovalDenialBreaker, RepeatedActionGuard
+from .secret_redaction import redact_structured
 from .models import BotConfig, LLMConfig
 from .multimodal import build_image_content_parts
 from .native_agent import (
     AnswerDelta,
     AnswerStart,
     FinalAnswerEvent,
+    FollowUpInjected,
     NativeToolCallingAgent,
     ReasoningDelta,
     SteerInjected,
@@ -330,6 +332,7 @@ class AgentEngine:
         llm_cfg: LLMConfig,
         *,
         prompt_cache_key: str | None = None,
+        cache_retention: str | None = None,
     ) -> Any:
         """根据配置实例化单个模型客户端（OpenAI 兼容或原生 Anthropic / Gemini / OpenAI Responses）。"""
         from core.agent.model_catalog import resolve_api_protocol
@@ -386,6 +389,7 @@ class AgentEngine:
                 provider=provider,
                 reasoning_effort=getattr(llm_cfg, "reasoning_effort", "default") or "default",
                 prompt_cache_key=prompt_cache_key or "",
+                cache_retention=cache_retention or "short",
                 http_client=http_client,
             )
             model._owns_client = True
@@ -399,6 +403,7 @@ class AgentEngine:
             provider=provider,
             reasoning_effort=getattr(llm_cfg, "reasoning_effort", "default") or "default",
             prompt_cache_key=prompt_cache_key or "",
+            cache_retention=cache_retention or "short",
             # A request whose response has not arrived cannot be closed yet.
             # Bound transport inactivity and leave retries to the cancellable
             # model wrapper instead of hidden SDK retries.
@@ -410,17 +415,28 @@ class AgentEngine:
         model._owns_client = True
         return model
 
-    def _invoke_create_model(self, llm_cfg: LLMConfig, *, prompt_cache_key: str | None = None) -> Any:
+    def _invoke_create_model(
+        self,
+        llm_cfg: LLMConfig,
+        *,
+        prompt_cache_key: str | None = None,
+        cache_retention: str | None = None,
+    ) -> Any:
         factory = self.create_model
-        if prompt_cache_key:
-            try:
-                sig = inspect.signature(factory)
-                if "prompt_cache_key" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    return factory(llm_cfg, prompt_cache_key=prompt_cache_key)
-            except (TypeError, ValueError):
-                pass
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(factory)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if prompt_cache_key and ("prompt_cache_key" in sig.parameters or accepts_var_kw):
+                kwargs["prompt_cache_key"] = prompt_cache_key
+            if cache_retention and ("cache_retention" in sig.parameters or accepts_var_kw):
+                kwargs["cache_retention"] = cache_retention
+        except (TypeError, ValueError):
+            pass
+        if kwargs:
+            return factory(llm_cfg, **kwargs)
         return factory(llm_cfg)
 
     def create_model(
@@ -428,9 +444,14 @@ class AgentEngine:
         llm_cfg: LLMConfig,
         *,
         prompt_cache_key: str | None = None,
+        cache_retention: str | None = None,
     ) -> Any:
         """根据配置构造主模型或带粘滞降级链的 FallbackModelProxy。"""
-        primary_model = self._create_single_model(llm_cfg, prompt_cache_key=prompt_cache_key)
+        primary_model = self._create_single_model(
+            llm_cfg,
+            prompt_cache_key=prompt_cache_key,
+            cache_retention=cache_retention,
+        )
         raw_fallbacks = getattr(llm_cfg, "fallback_models", None) or []
         cleaned_fallbacks: list[str] = []
         seen = {str(getattr(primary_model, "model_id", "") or llm_cfg.model_name or "").strip().lower()}
@@ -448,6 +469,7 @@ class AgentEngine:
                 lambda name=fb_name: self._create_single_model(
                     llm_cfg.model_copy(update={"model_name": name, "fallback_models": []}),
                     prompt_cache_key=prompt_cache_key,
+                    cache_retention=cache_retention,
                 ),
             )
             for fb_name in cleaned_fallbacks
@@ -464,7 +486,7 @@ class AgentEngine:
                 "reasoning_effort": "off",
             }
         )
-        return self.create_model(summary_cfg)
+        return self._invoke_create_model(summary_cfg, prompt_cache_key=None, cache_retention="none")
 
     def assemble_system_prompt(
         self,
@@ -1126,6 +1148,7 @@ class AgentEngine:
         commit_guard: Any | None = None,
         run_id: str | None = None,
         steer_drainer: Any | None = None,
+        follow_up_drainer: Any | None = None,
         llm_override: dict[str, Any] | None = None,
         read_only_mode: bool = False,
         pinned_mcp_ids: list[str] | None = None,
@@ -1165,6 +1188,7 @@ class AgentEngine:
                     commit_guard=commit_guard,
                     run_id=effective_run_id,
                     steer_drainer=steer_drainer,
+                    follow_up_drainer=follow_up_drainer,
                     llm_override=llm_override,
                     read_only_mode=bool(read_only_mode),
                     citations_collector=accumulated_citations,
@@ -1212,6 +1236,7 @@ class AgentEngine:
         commit_guard: Any | None = None,
         run_id: str | None = None,
         steer_drainer: Any | None = None,
+        follow_up_drainer: Any | None = None,
         llm_override: dict[str, Any] | None = None,
         read_only_mode: bool = False,
         citations_collector: list[dict[str, Any]] | None = None,
@@ -1313,9 +1338,17 @@ class AgentEngine:
                     bot_id, "user", user_message, metadata=user_meta
                 )
 
-        # 2. 实例化大模型客户端
+        # 2. 实例化大模型客户端（人类交互会话使用 long TTL，机器任务使用 short TTL）
         try:
-            model = self._invoke_create_model(llm_cfg, prompt_cache_key=f"nova:{bot.id}")
+            is_machine_paced = bool(skip_history_persist) or str(run_id or "").startswith(
+                ("patrol_", "auto_", "eval_", "delegate_")
+            )
+            run_cache_retention = "short" if is_machine_paced else "long"
+            model = self._invoke_create_model(
+                llm_cfg,
+                prompt_cache_key=f"nova:{bot.id}",
+                cache_retention=run_cache_retention,
+            )
         except Exception as e:
             err_msg = str(e)
             with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
@@ -1520,10 +1553,27 @@ class AgentEngine:
         agent_hooks: list[Any] = [skills_delta_hook]
         agent_holder: list[Any] = []
         ckpt_db_path = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+        ckpt_scope = runtime_auth_scope.get()
+        if ckpt_db_path:
+            from .permission_policy import PermissionRulesetHook, load_permission_policy
+
+            perm_ruleset, perm_default_effect = load_permission_policy(
+                ckpt_db_path,
+                issuer=ckpt_scope.issuer,
+                tenant_id=ckpt_scope.tenant_id,
+            )
+            if perm_ruleset.rules or perm_default_effect != "allow":
+                agent_hooks.insert(
+                    0,
+                    PermissionRulesetHook(
+                        ruleset=perm_ruleset,
+                        default_effect=perm_default_effect,
+                        approval_requester=tool_approval_requester,
+                    ),
+                )
         if ckpt_db_path and run_id:
             from .checkpoint_store import StepCheckpointHook, StepCheckpointStore
 
-            ckpt_scope = runtime_auth_scope.get()
             ckpt_user = runtime_user_id.get()
             agent_hooks.append(
                 StepCheckpointHook(
@@ -1536,6 +1586,31 @@ class AgentEngine:
                     owner_subject=ckpt_user,
                 )
             )
+
+        from ..runtime_context import is_untrusted_web_tainted as _is_web_tainted
+        from .compaction import PreCompactionMemoryFlusher
+
+        _memory_flusher = PreCompactionMemoryFlusher(topic_id="")
+        _memory_enabled_for_flush = bool(snapshot.enabled("memory", "agent"))
+
+        def _pre_compaction_flush_cb(
+            epoch: int,
+            compacted_slice: list[dict[str, Any]],
+            file_ops_xml: str,
+        ) -> None:
+            if not _memory_enabled_for_flush:
+                return
+            _memory_flusher.topic_id = str(active_topic_holder.get("topic_id") or "")
+            _memory_flusher.flush(
+                epoch,
+                compacted_slice,
+                file_ops_xml=file_ops_xml,
+                save_fn=lambda k, v: self.manager.save_memory(bot_id, k, v),
+                read_only=bool(read_only_mode),
+                tainted=_is_web_tainted(),
+                skip_persist=bool(skip_history_persist),
+            )
+
         agent = NativeToolCallingAgent(
             tools=tools,
             model=model,
@@ -1548,6 +1623,8 @@ class AgentEngine:
             final_answer_checks=[require_question_cards] if enforce_question_cards else [],
             spill_dir=getattr(getattr(getattr(capabilities, "context", None), "files", None), "work_dir", None),
             steer_drainer=steer_drainer,
+            follow_up_drainer=follow_up_drainer,
+            pre_compaction_flush=_pre_compaction_flush_cb,
             initial_token_scale=initial_token_scale,
             semantic_compactor=_mid_run_semantic_compactor,
             vision_bridge=vision_bridge_fn,
@@ -1815,7 +1892,15 @@ class AgentEngine:
         current_step = resumed_start_step
         thought_buffer = ""
         total_thought_chars = 0
-        progress_guard = RepeatedActionGuard()
+        progress_guard = (
+            None
+            if (
+                isinstance(NativeToolCallingAgent, type)
+                and isinstance(agent, NativeToolCallingAgent)
+                and int(getattr(agent, "_repeated_action_limit", 0) or 0) > 0
+            )
+            else RepeatedActionGuard()
+        )
         call_ui_steps: dict[str, int] = {}
         call_start_times: dict[str, float] = {}
         call_start_ns: dict[str, int] = {}
@@ -1896,6 +1981,9 @@ class AgentEngine:
                             "id": step.call_id,
                             "name": step.tool_name,
                             "step": ui_step,
+                            "args": redact_structured(dict(step.arguments or {})),
+                            "status": "running",
+                            "is_error": False,
                         }
                     )
                     yield {"event": "code_start", "data": code_item}
@@ -1935,6 +2023,13 @@ class AgentEngine:
                     ended_ns = time.time_ns()
                     duration_s = round(max(0.0, time.monotonic() - started_at), 2) if started_at is not None else None
                     status = "error" if step.is_error else "success"
+                    for tc_item in reversed(accumulated_tool_calls):
+                        if (step.call_id and tc_item.get("id") == step.call_id) or (
+                            not step.call_id and tc_item.get("step") == ui_step
+                        ):
+                            tc_item["status"] = status
+                            tc_item["is_error"] = bool(step.is_error)
+                            break
                     if len(accumulated_tool_spans) < 100:
                         accumulated_tool_spans.append(
                             {
@@ -2009,12 +2104,19 @@ class AgentEngine:
                             "data": browser_evt,
                         }
 
-                # 4.5 运行中用户补充指令已注入 (SteerInjected)
+                # 4.5 运行中用户补充指令已注入 (SteerInjected / FollowUpInjected)
                 elif isinstance(step, SteerInjected):
                     steer_md = f"#### 💬 步骤 {step.step} 运行中补充指令\n\n{step.message}"
                     accumulated_thoughts.append(steer_md)
                     yield {
                         "event": "steer_applied",
+                        "data": {"step": step.step, "message": step.message},
+                    }
+                elif isinstance(step, FollowUpInjected):
+                    fu_md = f"#### ⏭️ 步骤 {step.step} 排队后续指令\n\n{step.message}"
+                    accumulated_thoughts.append(fu_md)
+                    yield {
+                        "event": "follow_up_applied",
                         "data": {"step": step.step, "message": step.message},
                     }
 
@@ -2066,7 +2168,7 @@ class AgentEngine:
                         live_streamed_answer = False
                         break
 
-                    if progress_guard.observe(step):
+                    if progress_guard is not None and progress_guard.observe(step):
                         execution_guard = {"reason": "repeated_action", "step": step.step_number}
                         final_answer = (
                             "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
@@ -2081,6 +2183,8 @@ class AgentEngine:
                     final_answer = step.content or ""
                     is_max_steps_reached = bool(step.is_max_steps_reached)
                     live_streamed_answer = bool(step.streamed)
+                    if str(getattr(step, "stop_reason", "") or "") == "repeated_action":
+                        execution_guard = {"reason": "repeated_action", "step": current_step}
 
                 # 7. 备用文本块（兼容简化测试桩）
                 elif hasattr(step, "content"):

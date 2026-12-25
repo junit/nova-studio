@@ -311,6 +311,7 @@ class AgentRun:
         self._questions_closed = False
         self.question_count = 0
         self._steer_queue: List[str] = []
+        self._follow_up_queue: List[str] = []
         self._state_store: AgentRunStateStore | None = None
         self._persister = RunEventPersister(self.run_id)
         self._commit_lock = threading.Lock()
@@ -335,6 +336,29 @@ class AgentRun:
                 return []
             items = list(self._steer_queue)
             self._steer_queue.clear()
+            return items
+
+    def enqueue_follow_up(self, message: str) -> bool:
+        """Queue a follow-up instruction to run after the current turn completes naturally."""
+        text = str(message or "").strip()[:4000]
+        if not text:
+            return False
+        with self._lock:
+            if self.status != "running" or self._stop_requested:
+                return False
+            self._follow_up_queue.append(text)
+        self.dispatch_event("follow_up_queued", {"message": text, "timestamp": time.time()})
+        return True
+
+    def drain_follow_ups(self, *, one_at_a_time: bool = True) -> List[str]:
+        """Atomically drain queued follow-up instructions (FIFO, one per turn by default)."""
+        with self._lock:
+            if not self._follow_up_queue:
+                return []
+            if one_at_a_time:
+                return [self._follow_up_queue.pop(0)]
+            items = list(self._follow_up_queue)
+            self._follow_up_queue.clear()
             return items
 
     @contextmanager
@@ -1052,6 +1076,8 @@ class AgentRunManager:
                         run.request_stop()
                     elif ctype == "steer":
                         run.enqueue_steer(str(payload.get("message") or ""))
+                    elif ctype == "follow_up":
+                        run.enqueue_follow_up(str(payload.get("message") or ""))
                     elif ctype == "approval_decision":
                         run.resolve_approval(
                             str(cmd.get("target_id") or ""),
@@ -1531,6 +1557,47 @@ class AgentRunManager:
         )
         return True
 
+    def follow_up_run(
+        self,
+        bot_id: str,
+        message: str,
+        user_id: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> bool:
+        """向运行中的会话任务排队后续指令（本轮自然结束后执行，支持跨节点投递）。"""
+        text = str(message or "").strip()[:4000]
+        if not text:
+            return False
+        run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
+        if run:
+            return run.enqueue_follow_up(text)
+
+        store = self._state_store()
+        if store is None:
+            return False
+        active_scope = runtime_auth_scope.get()
+        effective_issuer = active_scope.issuer if issuer is None else str(issuer or "")
+        effective_tenant = active_scope.tenant_id if tenant_id is None else str(tenant_id or "")
+        run_key = self._run_key(bot_id, user_id, effective_issuer, effective_tenant)
+        row = store.get_active_run_row(
+            run_key,
+            issuer=effective_issuer,
+            tenant_id=effective_tenant,
+        )
+        if row is None:
+            return False
+        store.enqueue_command(
+            run_id=row["run_id"],
+            bot_id=bot_id,
+            issuer=row["issuer"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            command_type="follow_up",
+            payload={"message": text},
+        )
+        return True
+
     def stop_all_runs(self, bot_id: str) -> int:
         """Stop every active run for a BOT before its definition is deleted."""
         runs_to_stop: list[AgentRun] = []
@@ -1892,6 +1959,7 @@ class AgentRunManager:
                 commit_guard=run.commit_guard,
                 run_id=run.run_id,
                 steer_drainer=run.drain_steers,
+                follow_up_drainer=run.drain_follow_ups,
             )
             for event_obj in stream_gen:
                 if run.is_stopped:
@@ -1964,6 +2032,7 @@ class AgentRunManager:
                 commit_guard=run.commit_guard,
                 run_id=run.run_id,
                 steer_drainer=run.drain_steers,
+                follow_up_drainer=run.drain_follow_ups,
                 read_only_mode=bool(getattr(run, "read_only_mode", False)),
                 pinned_mcp_ids=list(getattr(run, "pinned_mcp_ids", None) or []),
                 pinned_skill_ids=list(getattr(run, "pinned_skill_ids", None) or []),

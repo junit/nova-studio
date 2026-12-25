@@ -58,6 +58,7 @@ from .context_runtime import (
     estimate_tools_tokens,
     fold_native_tool_rounds,
     is_context_overflow_error,
+    sanitize_dangling_tool_calls,
 )
 from .model_parsing import strip_think_content
 from .model_streaming import (
@@ -160,6 +161,12 @@ class ToolCallResult:
 
 @dataclass
 class SteerInjected:
+    step: int
+    message: str
+
+
+@dataclass
+class FollowUpInjected:
     step: int
     message: str
 
@@ -399,6 +406,7 @@ class RunPythonTool:
     """Expose the sandboxed Python executor as a native function-calling tool."""
 
     name = "run_python"
+    handles_own_read_only = True
     description = (
         "在隔离容器沙箱中执行批量接口查询、数据清洗、统计分析、图表/PDF/Excel/Word 产出等 Python 脚本。"
         "预装 pandas/numpy/openpyxl/pillow/pypdf/reportlab/python-docx/matplotlib，可读写 /work 临时目录，"
@@ -413,6 +421,10 @@ class RunPythonTool:
 
     def __init__(self, agent: NativeToolCallingAgent) -> None:
         self._agent = agent
+
+    def is_mutating_call(self, arguments: Mapping[str, Any] | None = None) -> bool:
+        del arguments
+        return not is_read_only_mode()
 
     def forward(self, code: str) -> str:
         clean_code = _strip_code_fences(code)
@@ -505,6 +517,10 @@ class SearchToolsTool:
     def __init__(self, agent: NativeToolCallingAgent) -> None:
         self._agent = agent
 
+    def is_mutating_call(self, arguments: Mapping[str, Any] | None = None) -> bool:
+        del arguments
+        return not is_read_only_mode()
+
     def forward(self, query: str | None = "") -> str:
         raw_q = (query or "").strip().lower()
         show_all = not raw_q or raw_q in {"all", "*"}
@@ -582,6 +598,10 @@ class NativeToolCallingAgent:
         context_window: int | None = None,
         steer_drainer: Callable[[], list[str]] | None = None,
         max_steer_overruns: int = 1,
+        follow_up_drainer: Callable[[], list[str]] | None = None,
+        max_follow_up_overruns: int = 3,
+        pre_compaction_flush: Callable[[int, list[dict[str, Any]], str], Any] | None = None,
+        max_total_tokens: int = 0,
         initial_token_scale: float = 1.0,
         semantic_compactor: Callable[[list[dict[str, Any]]], str] | None = None,
         repeated_action_limit: int = 3,
@@ -614,6 +634,12 @@ class NativeToolCallingAgent:
         self._token_calibrator = TokenCalibrator(scale=safe_scale)
         self._steer_drainer = steer_drainer
         self._max_steer_overruns = max(0, int(max_steer_overruns or 0))
+        self._follow_up_drainer = follow_up_drainer
+        self._max_follow_up_overruns = max(0, int(max_follow_up_overruns or 0))
+        self._pre_compaction_flush = pre_compaction_flush
+        self._compaction_epoch = 0
+        self._max_total_tokens = max(0, int(max_total_tokens or 0))
+        self.last_stop_reason: str = ""
         self._semantic_compactor = semantic_compactor
         self._repeated_action_limit = max(0, int(repeated_action_limit or 0))
         self._semantic_compacted_summary: str | None = None
@@ -804,6 +830,16 @@ class NativeToolCallingAgent:
                     )
                     if self._semantic_compacted_summary is None:
                         file_ops_block = render_file_ops_xml(self._file_ops_ledger)
+                        if callable(self._pre_compaction_flush):
+                            self._compaction_epoch += 1
+                            try:
+                                self._pre_compaction_flush(
+                                    self._compaction_epoch,
+                                    compacted_slice or list(raw_history[:-2]),
+                                    file_ops_block,
+                                )
+                            except Exception as flush_exc:
+                                logger.debug("Pre-compaction memory flush failed (ignored): %s", flush_exc)
                         degraded = False
                         summary_candidate = ""
                         if compacted_slice and callable(self._semantic_compactor):
@@ -911,7 +947,7 @@ class NativeToolCallingAgent:
                 }
             else:
                 messages.append({"role": "user", "content": notice_block})
-        return messages
+        return sanitize_dangling_tool_calls(messages)
 
     def _is_call_concurrent_safe(self, tc: NativeToolCall) -> bool:
         tool = self.tools.get(tc.name)
@@ -1064,6 +1100,16 @@ class NativeToolCallingAgent:
             return []
         return [str(item).strip() for item in raw if str(item or "").strip()]
 
+    def _drain_follow_ups(self) -> list[str]:
+        if not callable(self._follow_up_drainer):
+            return []
+        try:
+            raw = self._follow_up_drainer() or []
+        except Exception as exc:
+            logger.debug("Failed to drain follow-up messages: %s", exc)
+            return []
+        return [str(item).strip() for item in raw if str(item or "").strip()]
+
     def _run_stream(self, task: str) -> Iterator[Any]:
         turn_state = {"final_content": "", "stop_reason": ""}
         try:
@@ -1090,10 +1136,28 @@ class NativeToolCallingAgent:
 
         step_number = max(0, int(self._current_step_number or 0))
         steer_overruns = 0
-        while step_number < self.max_steps + steer_overruns:
+        follow_up_overruns = 0
+        while step_number < self.max_steps + steer_overruns + follow_up_overruns:
             step_number += 1
             self._current_step_number = step_number
             check_model_cancellation()
+            if self._max_total_tokens > 0 and step_number > 1:
+                total_used = int(self.monitor.input_tokens or 0) + int(self.monitor.output_tokens or 0)
+                if total_used >= self._max_total_tokens:
+                    msg = (
+                        f"本次执行已达到 Token 预算上限（已用 {total_used} / 上限 {self._max_total_tokens}），"
+                        "已停止继续迭代并输出当前阶段结论。"
+                    )
+                    turn_state["final_content"] = msg
+                    turn_state["stop_reason"] = "token_budget_exceeded"
+                    self.last_stop_reason = "token_budget_exceeded"
+                    yield FinalAnswerEvent(
+                        content=msg,
+                        streamed=False,
+                        is_max_steps_reached=True,
+                        stop_reason="token_budget_exceeded",
+                    )
+                    return
             round_ctx = LoopHookContext(step_number=step_number, task=task)
             round_notices = self._hook_runner.on_round_start(round_ctx)
             wire_messages = self.write_memory_to_messages(
@@ -1441,12 +1505,69 @@ class NativeToolCallingAgent:
                                 )
                                 continue
 
+                            mutates = (
+                                bool(tool.is_mutating_call(coerced))
+                                if callable(getattr(tool, "is_mutating_call", None))
+                                else bool(getattr(tool, "mutates_state", False))
+                            )
+                            guard_decision, guarded_args = self._hook_runner.run_tool_guards(
+                                round_ctx,
+                                tool_name=tc.name,
+                                call_id=tc.id,
+                                arguments=coerced,
+                                mutates_state=mutates,
+                            )
+                            if guard_decision.action in {"deny", "ask"}:
+                                block_reason = (
+                                    guard_decision.reason
+                                    or f"工具 '{tc.name}' 被安全守卫钩子拦截（{guard_decision.action}）"
+                                )
+                                blocked_payload = json.dumps(
+                                    {
+                                        "ok": False,
+                                        "blocked": True,
+                                        "guard_action": guard_decision.action,
+                                        "error": block_reason,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                prepared.append(
+                                    (
+                                        tc,
+                                        None,
+                                        None,
+                                        blocked_payload,
+                                        PermissionError(block_reason),
+                                    )
+                                )
+                                continue
+                            if guarded_args != coerced:
+                                try:
+                                    if hasattr(tool, "_validate_inputs"):
+                                        tool._validate_inputs(guarded_args)
+                                    coerced = _coerce_tool_arguments(tool, guarded_args)
+                                except Exception as exc:
+                                    prepared.append(
+                                        (
+                                            tc,
+                                            None,
+                                            None,
+                                            f"工具执行异常 ({type(exc).__name__}): 守卫钩子改写后的参数校验失败: {exc}",
+                                            exc,
+                                        )
+                                    )
+                                    continue
+                                mutates = (
+                                    bool(tool.is_mutating_call(coerced))
+                                    if callable(getattr(tool, "is_mutating_call", None))
+                                    else bool(getattr(tool, "mutates_state", False))
+                                )
                             runnable_indices.append(len(prepared))
                             self._hook_runner.on_before_tool(
                                 round_ctx,
                                 tool_name=tc.name,
                                 call_id=tc.id,
-                                mutates_state=bool(getattr(tool, "mutates_state", False)),
+                                mutates_state=mutates,
                             )
                             prepared.append((tc, tool, coerced, None, None))
 
@@ -1564,70 +1685,105 @@ class NativeToolCallingAgent:
                                     tool._validate_inputs(coerced)
                                 _call_id_token = runtime_tool_call_id.set(str(tc.id or ""))
                                 try:
-                                    mutates = bool(getattr(tool, "mutates_state", False))
-                                    if is_read_only_mode() and mutates:
+                                    mutates = (
+                                        bool(tool.is_mutating_call(coerced))
+                                        if callable(getattr(tool, "is_mutating_call", None))
+                                        else bool(getattr(tool, "mutates_state", False))
+                                    )
+                                    guard_decision, guarded_args = self._hook_runner.run_tool_guards(
+                                        round_ctx,
+                                        tool_name=tc.name,
+                                        call_id=tc.id,
+                                        arguments=coerced,
+                                        mutates_state=mutates,
+                                    )
+                                    if guard_decision.action in {"deny", "ask"}:
+                                        is_error = True
+                                        block_reason = (
+                                            guard_decision.reason
+                                            or f"工具 '{tc.name}' 被安全守卫钩子拦截（{guard_decision.action}）"
+                                        )
+                                        step_error = PermissionError(block_reason)
                                         raw_result = {
                                             "ok": False,
                                             "blocked": True,
-                                            "error": f"当前会话处于「只读安全模式」，已拦截写操作工具 '{tc.name}'。",
+                                            "guard_action": guard_decision.action,
+                                            "error": block_reason,
                                         }
-                                    elif (
-                                        tc.name == "run_python"
-                                        and self.stream_outputs
-                                        and hasattr(self.python_executor, "stream_stdout")
-                                    ):
-                                        self._hook_runner.on_before_tool(
-                                            round_ctx,
-                                            tool_name=tc.name,
-                                            call_id=tc.id,
-                                            mutates_state=mutates,
-                                        )
-                                        stdout_queue: queue.Queue[str | None] = queue.Queue()
-                                        result_holder: dict[str, Any] = {}
-                                        ctx = contextvars.copy_context()
-
-                                        def _run_python_worker() -> None:
-                                            try:
-                                                with self.python_executor.stream_stdout(stdout_queue.put):
-                                                    result_holder["value"] = tool.forward(**coerced)
-                                            except BaseException as worker_exc:
-                                                result_holder["error"] = worker_exc
-                                            finally:
-                                                stdout_queue.put(None)
-
-                                        runner = threading.Thread(
-                                            target=ctx.run, args=(_run_python_worker,), daemon=True
-                                        )
-                                        runner.start()
-                                        while True:
-                                            check_model_cancellation()
-                                            try:
-                                                chunk = stdout_queue.get(timeout=0.05)
-                                            except queue.Empty:
-                                                if not runner.is_alive() and stdout_queue.empty():
-                                                    break
-                                                continue
-                                            if chunk is None:
-                                                break
-                                            if chunk:
-                                                yield ToolCallOutputDelta(
-                                                    step=step_number,
-                                                    tool_name=tc.name,
-                                                    call_id=tc.id,
-                                                    delta=chunk,
-                                                )
-                                        runner.join(timeout=1.0)
-                                        if "error" in result_holder:
-                                            raise result_holder["error"]
-                                        raw_result = result_holder.get("value")
                                     else:
-                                        self._hook_runner.on_before_tool(
-                                            round_ctx,
-                                            tool_name=tc.name,
-                                            call_id=tc.id,
-                                            mutates_state=mutates,
-                                        )
-                                        raw_result = tool.forward(**coerced)
+                                        if guarded_args != coerced:
+                                            if hasattr(tool, "_validate_inputs"):
+                                                tool._validate_inputs(guarded_args)
+                                            coerced = _coerce_tool_arguments(tool, guarded_args)
+                                            mutates = (
+                                                bool(tool.is_mutating_call(coerced))
+                                                if callable(getattr(tool, "is_mutating_call", None))
+                                                else bool(getattr(tool, "mutates_state", False))
+                                            )
+                                        handles_own_ro = bool(getattr(tool, "handles_own_read_only", False))
+                                        if is_read_only_mode() and mutates and not handles_own_ro:
+                                            raw_result = {
+                                                "ok": False,
+                                                "blocked": True,
+                                                "error": f"当前会话处于「只读安全模式」，已拦截写操作工具 '{tc.name}'。",
+                                            }
+                                        elif (
+                                            tc.name == "run_python"
+                                            and self.stream_outputs
+                                            and hasattr(self.python_executor, "stream_stdout")
+                                        ):
+                                            self._hook_runner.on_before_tool(
+                                                round_ctx,
+                                                tool_name=tc.name,
+                                                call_id=tc.id,
+                                                mutates_state=mutates,
+                                            )
+                                            stdout_queue: queue.Queue[str | None] = queue.Queue()
+                                            result_holder: dict[str, Any] = {}
+                                            ctx = contextvars.copy_context()
+
+                                            def _run_python_worker() -> None:
+                                                try:
+                                                    with self.python_executor.stream_stdout(stdout_queue.put):
+                                                        result_holder["value"] = tool.forward(**coerced)
+                                                except BaseException as worker_exc:
+                                                    result_holder["error"] = worker_exc
+                                                finally:
+                                                    stdout_queue.put(None)
+
+                                            runner = threading.Thread(
+                                                target=ctx.run, args=(_run_python_worker,), daemon=True
+                                            )
+                                            runner.start()
+                                            while True:
+                                                check_model_cancellation()
+                                                try:
+                                                    chunk = stdout_queue.get(timeout=0.05)
+                                                except queue.Empty:
+                                                    if not runner.is_alive() and stdout_queue.empty():
+                                                        break
+                                                    continue
+                                                if chunk is None:
+                                                    break
+                                                if chunk:
+                                                    yield ToolCallOutputDelta(
+                                                        step=step_number,
+                                                        tool_name=tc.name,
+                                                        call_id=tc.id,
+                                                        delta=chunk,
+                                                    )
+                                            runner.join(timeout=1.0)
+                                            if "error" in result_holder:
+                                                raise result_holder["error"]
+                                            raw_result = result_holder.get("value")
+                                        else:
+                                            self._hook_runner.on_before_tool(
+                                                round_ctx,
+                                                tool_name=tc.name,
+                                                call_id=tc.id,
+                                                mutates_state=mutates,
+                                            )
+                                            raw_result = tool.forward(**coerced)
                                 finally:
                                     runtime_tool_call_id.reset(_call_id_token)
                                 if tc.name == "run_python" and isinstance(raw_result, str) and len(raw_result) <= self.max_print_outputs_length:
@@ -1715,6 +1871,7 @@ class NativeToolCallingAgent:
                         "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
                     )
                     turn_state["stop_reason"] = "repeated_action"
+                    self.last_stop_reason = "repeated_action"
                     yield FinalAnswerEvent(
                         content=turn_state["final_content"],
                         streamed=False,
@@ -1774,6 +1931,20 @@ class NativeToolCallingAgent:
                 round_ctx.step_event = check_step_event
                 self._hook_runner.on_step_completed(round_ctx)
                 yield check_step_event
+                if repeated_guard is not None and repeated_guard.observe(check_step_event):
+                    turn_state["final_content"] = (
+                        "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
+                        "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
+                    )
+                    turn_state["stop_reason"] = "repeated_action"
+                    self.last_stop_reason = "repeated_action"
+                    yield FinalAnswerEvent(
+                        content=turn_state["final_content"],
+                        streamed=False,
+                        is_max_steps_reached=False,
+                        stop_reason="repeated_action",
+                    )
+                    return
                 continue
 
             steers = self._drain_steers()
@@ -1820,6 +1991,52 @@ class NativeToolCallingAgent:
                 emitted_any_answer = True
                 continue
 
+            follow_ups = self._drain_follow_ups()
+            if follow_ups and (
+                step_number < self.max_steps or follow_up_overruns < self._max_follow_up_overruns
+            ):
+                if step_number >= self.max_steps:
+                    follow_up_overruns += 1
+                joined_fu = "\n".join(follow_ups)
+                self.memory.steps.append(
+                    {
+                        "step_number": step_number,
+                        "assistant_message": {
+                            "role": "assistant",
+                            "content": candidate or "(empty)",
+                        },
+                        "user_message": {
+                            "role": "user",
+                            "content": (
+                                f"【用户排队后续指令】\n{joined_fu}\n"
+                                "请基于上轮已完成的结论继续处理该后续指令。"
+                            ),
+                        },
+                    }
+                )
+                fu_step_event = StepCompleted(
+                    step_number=step_number,
+                    thought=step_reasoning,
+                    action_signature="",
+                    code_action=None,
+                    observations=candidate,
+                    error=None,
+                    is_final_answer=False,
+                    ttft_ms=step_ttft_ms,
+                    llm_ms=step_llm_ms,
+                    tool_ms=0,
+                    prompt_tokens=step_prompt_tokens,
+                    cached_input_tokens=step_cached_tokens,
+                    output_tokens=step_output_tokens,
+                    prefix_diverged_at=prefix_div.diverged_at,
+                )
+                round_ctx.step_event = fu_step_event
+                self._hook_runner.on_step_completed(round_ctx)
+                yield fu_step_event
+                yield FollowUpInjected(step=step_number, message=joined_fu)
+                emitted_any_answer = True
+                continue
+
             round_ctx.final_content = candidate
             revised_final = self._hook_runner.on_before_final(round_ctx)
             if revised_final is not None:
@@ -1846,6 +2063,7 @@ class NativeToolCallingAgent:
             self._hook_runner.on_step_completed(round_ctx)
             yield final_step_event
             turn_state["final_content"] = candidate
+            self.last_stop_reason = ""
             yield FinalAnswerEvent(
                 content=candidate,
                 streamed=streamed_this_step,
@@ -1911,10 +2129,12 @@ class NativeToolCallingAgent:
             summary_text = revised_summary
         turn_state["final_content"] = summary_text
         turn_state["stop_reason"] = "max_steps"
+        self.last_stop_reason = "max_steps_reached"
         yield FinalAnswerEvent(
             content=summary_text,
             streamed=streamed_summary,
             is_max_steps_reached=True,
+            stop_reason="max_steps_reached",
         )
 
     def run(
