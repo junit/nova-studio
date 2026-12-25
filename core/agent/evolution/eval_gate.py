@@ -7,9 +7,79 @@ rate does not regress and step count does not balloon before surfacing a proposa
 
 from __future__ import annotations
 
+import builtins as _builtins
+import io
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+_ISOLATED_HARNESS_SCRIPT = r"""
+import builtins, contextlib, io, json, sys
+
+ALLOWED_MODULES = {
+    "json", "math", "re", "datetime", "collections",
+    "itertools", "statistics", "functools", "string",
+    "decimal", "urllib", "urllib.parse",
+}
+ALLOWED_BUILTINS = {
+    "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
+    "frozenset", "getattr", "hasattr", "int", "isinstance", "len", "list",
+    "map", "max", "min", "pow", "print", "range", "reversed", "round",
+    "set", "sorted", "str", "sum", "tuple", "zip",
+    "Exception", "ValueError", "TypeError", "KeyError", "RuntimeError",
+    "IndexError", "ZeroDivisionError",
+}
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = str(name or "").split(".", 1)[0]
+    if level != 0 or (name not in ALLOWED_MODULES and root not in ALLOWED_MODULES):
+        raise ImportError(f"Sandbox replay blocked import: {name}")
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
+payload = json.loads(sys.stdin.read() or "{}")
+code = str(payload.get("code") or "")
+kwargs = payload.get("kwargs") or {}
+mocks = payload.get("mock_tool_outputs") or {}
+
+def _make_stub(prefix):
+    def _stub(action, data=None, **extra):
+        key_full = f"{prefix}:{action}"
+        if key_full in mocks:
+            return mocks[key_full]
+        if action in mocks:
+            return mocks[action]
+        return {"ok": True, "stub": prefix, "action": action, "mock": True}
+    return _stub
+
+safe_builtins = {k: getattr(builtins, k) for k in ALLOWED_BUILTINS if hasattr(builtins, k)}
+safe_builtins["__import__"] = _safe_import
+
+ns = {
+    "__builtins__": safe_builtins,
+    "__name__": "__sandbox_eval__",
+    "cloud_call": _make_stub("cloud_call"),
+    "im_call": _make_stub("im_call"),
+    "live_call": _make_stub("live_call"),
+}
+
+stdout_buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(stdout_buf):
+        exec(compile(code, "<skill_eval>", "exec"), ns, ns)
+        fn = ns.get("run")
+        if not callable(fn):
+            raise RuntimeError("Missing top-level callable run(**kwargs)")
+        res = fn(**kwargs)
+    out = {"ok": True, "result": res, "stdout": stdout_buf.getvalue()[:4000], "error": ""}
+except Exception as exc:
+    out = {"ok": False, "result": None, "stdout": stdout_buf.getvalue()[:4000], "error": f"{type(exc).__name__}: {exc}"}
+
+sys.stdout.write(json.dumps(out, ensure_ascii=False, default=str))
+"""
 
 
 @dataclass(frozen=True)
@@ -83,12 +153,15 @@ def evaluate_skill_proposal(
     base_steps_total = 0.0
     cand_steps_total = 0.0
     evaluated = 0
+    used_sandbox_replay = False
 
     for case in eval_cases:
         res = replay_fn(case, draft)
         if not isinstance(res, Mapping):
             continue
         evaluated += 1
+        if str(res.get("execution_mode") or "") == "sandbox_replay":
+            used_sandbox_replay = True
         baseline_metrics = case.get("baseline_metrics") if isinstance(case.get("baseline_metrics"), Mapping) else {}
         base_ok = bool(res.get("baseline_passed", baseline_metrics.get("passed", True)))
         cand_ok = bool(res.get("candidate_passed", res.get("passed", False)))
@@ -137,7 +210,7 @@ def evaluate_skill_proposal(
 
     return EvalGateDecision(
         passed=passed,
-        mode="static_and_eval",
+        mode="static_and_sandbox_eval" if used_sandbox_replay else "static_and_eval",
         ast_ok=True,
         security_risk_level=risk_level,
         baseline_pass_rate=base_rate,
@@ -222,8 +295,170 @@ def build_structural_eval_replay_fn(
     return _replay
 
 
+def run_skill_in_isolated_subprocess(
+    python_code: str,
+    *,
+    kwargs: Mapping[str, Any] | None = None,
+    mock_tool_outputs: Mapping[str, Any] | None = None,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Execute a candidate skill's ``run(**kwargs)`` inside an isolated ``python -I`` subprocess."""
+    timeout = max(0.5, min(30.0, float(timeout_seconds or 5.0)))
+    stdin_payload = json.dumps(
+        {
+            "code": str(python_code or ""),
+            "kwargs": dict(kwargs or {}),
+            "mock_tool_outputs": dict(mock_tool_outputs or {}),
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _ISOLATED_HARNESS_SCRIPT],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"TimeoutExpired: skill replay exceeded {timeout:g}s",
+            "timed_out": True,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"{type(exc).__name__}: {exc}",
+            "timed_out": False,
+        }
+
+    raw_out = (proc.stdout or "").strip()
+    try:
+        parsed = json.loads(raw_out)
+        if isinstance(parsed, dict):
+            parsed.setdefault("timed_out", False)
+            return parsed
+    except ValueError:
+        pass
+    err_detail = (proc.stderr or raw_out or f"exit={proc.returncode}").strip()[:500]
+    return {
+        "ok": False,
+        "result": None,
+        "stdout": raw_out[:1000],
+        "error": err_detail,
+        "timed_out": False,
+    }
+
+
+def build_sandbox_eval_replay_fn(
+    distilled_bundle: Mapping[str, Any],
+    *,
+    timeout_seconds: float = 5.0,
+    executor_runner: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    fallback_tool_calls: Sequence[Mapping[str, Any]] = (),
+    fallback_assistant_content: str = "",
+) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]]:
+    """Build a replay verifier that runs candidate skills in an isolated subprocess.
+
+    Falls back to ``build_structural_eval_replay_fn`` for cases that do not declare
+    ``replay_kwargs`` or ``sandbox_replay: True``. Refuses execution outright when
+    static AST or security checks failed.
+    """
+    ast_err = distilled_bundle.get("ast_error")
+    scan = distilled_bundle.get("security_scan") if isinstance(distilled_bundle.get("security_scan"), Mapping) else {}
+    risk_level = str(scan.get("verdict") or scan.get("risk_level") or "safe").strip().lower()
+    structural = build_structural_eval_replay_fn(
+        distilled_bundle,
+        tool_calls=fallback_tool_calls,
+        assistant_content=fallback_assistant_content,
+    )
+
+    def _replay(case: Mapping[str, Any], draft: Mapping[str, Any]) -> Mapping[str, Any]:
+        wants_sandbox = bool(case.get("sandbox_replay")) or isinstance(case.get("replay_kwargs"), Mapping)
+        if not wants_sandbox:
+            return structural(case, draft)
+
+        baseline_metrics = case.get("baseline_metrics") if isinstance(case.get("baseline_metrics"), Mapping) else {}
+        baseline_passed = bool(baseline_metrics.get("passed", True))
+        baseline_steps = max(1, int(baseline_metrics.get("steps") or 2))
+
+        if ast_err or risk_level in {"dangerous", "high", "critical", "blocked"}:
+            return {
+                "baseline_passed": baseline_passed,
+                "candidate_passed": False,
+                "baseline_steps": baseline_steps,
+                "candidate_steps": baseline_steps,
+                "execution_mode": "sandbox_replay",
+                "error": str(ast_err or f"blocked by static scan ({risk_level})"),
+            }
+
+        code = str(draft.get("python_code") or draft.get("code") or "").strip()
+        kwargs = dict(case.get("replay_kwargs") or {}) if isinstance(case.get("replay_kwargs"), Mapping) else {}
+        mocks = dict(case.get("mock_tool_outputs") or {}) if isinstance(case.get("mock_tool_outputs"), Mapping) else {}
+
+        if callable(executor_runner):
+            exec_res = dict(executor_runner(code, kwargs) or {})
+        else:
+            exec_res = run_skill_in_isolated_subprocess(
+                code,
+                kwargs=kwargs,
+                mock_tool_outputs=mocks,
+                timeout_seconds=timeout_seconds,
+            )
+
+        ok = bool(exec_res.get("ok")) and not bool(exec_res.get("timed_out"))
+        result_val = exec_res.get("result")
+        stdout_text = str(exec_res.get("stdout") or "")
+        combined = (json.dumps(result_val, ensure_ascii=False, default=str) + "\n" + stdout_text).lower()
+
+        required_keywords = [
+            str(k).strip().lower()
+            for k in (case.get("expected_output_contains") or case.get("expected_keywords") or ())
+            if str(k).strip()
+        ]
+        keywords_ok = all(kw in combined for kw in required_keywords)
+
+        required_keys = [
+            str(k).strip()
+            for k in (case.get("expected_json_keys") or ())
+            if str(k).strip()
+        ]
+        keys_ok = True
+        if required_keys:
+            keys_ok = isinstance(result_val, Mapping) and all(k in result_val for k in required_keys)
+
+        passed = ok and keywords_ok and keys_ok
+        return {
+            "baseline_passed": baseline_passed,
+            "candidate_passed": passed,
+            "baseline_steps": baseline_steps,
+            "candidate_steps": 1 if passed else baseline_steps,
+            "execution_mode": "sandbox_replay",
+            "error": str(exec_res.get("error") or ""),
+        }
+
+    return _replay
+
+
 __all__ = [
     "EvalGateDecision",
+    "build_sandbox_eval_replay_fn",
     "build_structural_eval_replay_fn",
     "evaluate_skill_proposal",
+    "run_skill_in_isolated_subprocess",
 ]

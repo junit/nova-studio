@@ -202,7 +202,7 @@ def test_proactive_patrol_structured_envelope_and_near_dedup(tmp_path):
 
 def test_offline_golden_eval_suite_v2_passes_all_48_cases():
     report = run_offline_evals()
-    assert report.version == "evals-v2"
-    assert report.total == 48
+    assert report.version in {"evals-v2", "evals-v3"}
+    assert report.total >= 48
     assert report.failed == 0, [r.to_dict() for r in report.results if not r.passed]
     assert report.overall_score == 1.0

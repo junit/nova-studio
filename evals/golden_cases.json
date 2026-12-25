@@ -1,6 +1,6 @@
 {
-  "version": "evals-v2",
-  "description": "Enterprise business regression benchmark across API routing, safety/redaction, skill guard, memory compaction, prompt/mode boundaries, and delegation/automation.",
+  "version": "evals-v3",
+  "description": "Enterprise business regression benchmark across API routing, safety/redaction, skill guard, memory compaction, prompt/mode boundaries, delegation/automation, recovery, branching/snapshots, subagents, lanes, IM gateway, and sandbox eval replay.",
   "cases": [
     {
       "id": "eval-api-01",
@@ -617,6 +617,114 @@
       "tags": ["receipt", "idempotency"],
       "input": {"error_kind": "timeout"},
       "expected": {"definite": false, "replay_disposition": "uncertain"}
+    },
+    {
+      "id": "eval-hh-17",
+      "category": "recovery_and_state",
+      "title": "REPAIR_THEN_CONTINUE 修复悬空 tool_call 并保留任务计划",
+      "kind": "checkpoint_repair_and_plan",
+      "tags": ["checkpoint", "plan"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-18",
+      "category": "security_redaction",
+      "title": "持久始终允许拒绝裸通配符且永不覆盖显式 deny",
+      "kind": "permission_always_allow_persist",
+      "tags": ["permission", "always"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-19",
+      "category": "recovery_and_state",
+      "title": "影子 Git 快照可恢复修改并清理新增文件",
+      "kind": "shadow_git_snapshot_revert",
+      "tags": ["snapshot", "git"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-20",
+      "category": "recovery_and_state",
+      "title": "非破坏性会话分支支持无损分叉并切回主分支",
+      "kind": "session_branch_fork_switch",
+      "tags": ["branch", "session"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-21",
+      "category": "delegation",
+      "title": "免注册临时子角色服务作用域只收窄不越权放大",
+      "kind": "ephemeral_subagent_scope",
+      "tags": ["subagent", "security"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-22",
+      "category": "delegation",
+      "title": "后台子智能体状态机完整流转至 completed",
+      "kind": "background_subagent_lifecycle",
+      "tags": ["subagent", "async"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-23",
+      "category": "harness_hardening",
+      "title": "双层并发车道隔离确保后台打满不阻塞交互车道",
+      "kind": "command_lane_isolation",
+      "tags": ["lanes", "concurrency"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-24",
+      "category": "skill_guard",
+      "title": "后台 LLM 技能蒸馏遇到危险代码安全回退确定性草稿",
+      "kind": "llm_skill_distill_fallback",
+      "tags": ["distill", "security"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-25",
+      "category": "memory_compaction",
+      "title": "定时记忆整理遵循数量阈值与最小间隔冷却",
+      "kind": "memory_sleep_scheduled_sweep",
+      "tags": ["memory", "sleep"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-26",
+      "category": "automation",
+      "title": "双向 IM 网关验签防重放与事件幂等去重",
+      "kind": "im_gateway_verify_and_dedup",
+      "tags": ["im", "security"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-27",
+      "category": "recovery_and_state",
+      "title": "统一 FailoverReason 分类器识别限流/超限/鉴权/熔断",
+      "kind": "failover_error_classifier",
+      "tags": ["errors", "failover"],
+      "input": {},
+      "expected": {}
+    },
+    {
+      "id": "eval-hh-28",
+      "category": "skill_guard",
+      "title": "eval_gate 支持隔离 subprocess 真实回放校验",
+      "kind": "sandbox_eval_gate_replay",
+      "tags": ["eval_gate", "sandbox"],
+      "input": {},
+      "expected": {}
     }
   ]
 }

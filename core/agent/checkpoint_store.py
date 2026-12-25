@@ -131,41 +131,48 @@ def classify_resume_action(
             reason="停在安全边界，可在重启后自动续跑。",
         )
 
-    if _BREAKER_RE.search(text):
+    from .error_classifier import FailoverReason, classify_error
+
+    classified = classify_error(error, retry_after_seconds=retry_after_seconds)
+    if classified.reason == FailoverReason.CIRCUIT_BREAKER:
         return ResumeDecision(
             action=ResumeAction.HANDOFF,
             safe_to_auto_resume=False,
             retry_after_seconds=0.0,
-            reason="触发安全熔断或不确定执行状态，已移交人工决策。",
+            reason=classified.summary,
         )
-    if _RATE_LIMIT_RE.search(text):
-        delay = max(1.0, min(300.0, float(retry_after_seconds or 15.0)))
+    if classified.reason in {FailoverReason.RATE_LIMIT, FailoverReason.OVERLOADED}:
         return ResumeDecision(
             action=ResumeAction.AUTO_AT,
             safe_to_auto_resume=True,
-            retry_after_seconds=delay,
-            reason=f"命中模型限流或过载，将在 {delay:g} 秒后从安全边界自动续跑。",
+            retry_after_seconds=classified.retry_after_seconds,
+            reason=classified.summary,
         )
-    if _AUTH_CONFIG_RE.search(text):
+    if classified.reason in {
+        FailoverReason.AUTH_INVALID,
+        FailoverReason.PERMISSION_DENIED,
+        FailoverReason.BILLING_QUOTA,
+        FailoverReason.MODEL_NOT_FOUND,
+    }:
         return ResumeDecision(
             action=ResumeAction.ON_FIX,
             safe_to_auto_resume=False,
             retry_after_seconds=0.0,
-            reason="认证凭据或模型配置异常，修复配置后可从当前检查点继续。",
+            reason=classified.summary,
         )
-    if _CONTEXT_REPAIR_RE.search(text):
+    if classified.reason in {FailoverReason.CONTEXT_OVERFLOW, FailoverReason.MALFORMED_MESSAGES}:
         return ResumeDecision(
             action=ResumeAction.REPAIR_THEN_CONTINUE,
             safe_to_auto_resume=True,
             retry_after_seconds=0.0,
-            reason="上下文超限或消息结构异常，压缩修复消息后可继续执行。",
+            reason=classified.summary,
         )
-    if _RESTART_RE.search(text):
+    if classified.reason in {FailoverReason.TIMEOUT, FailoverReason.NETWORK_TRANSIENT}:
         return ResumeDecision(
             action=ResumeAction.AUTO_ON_BOOT,
             safe_to_auto_resume=True,
             retry_after_seconds=0.0,
-            reason="遇到进程重启或网络中断，且停在安全边界，可自动恢复。",
+            reason=classified.summary,
         )
     return ResumeDecision(
         action=ResumeAction.HANDOFF,

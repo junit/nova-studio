@@ -11,8 +11,10 @@ from .after_turn import (
 )
 from .eval_gate import (
     EvalGateDecision,
+    build_sandbox_eval_replay_fn,
     build_structural_eval_replay_fn,
     evaluate_skill_proposal,
+    run_skill_in_isolated_subprocess,
 )
 from .memory_sleep import (
     DEFAULT_READD_GUARD_DAYS,
@@ -54,6 +56,7 @@ __all__ = [
     "after_turn_scheduler",
     "analyze_turn_for_evolution",
     "apply_sleep_consolidation",
+    "build_sandbox_eval_replay_fn",
     "build_structural_eval_replay_fn",
     "consolidate_bot_memories",
     "detect_skill_revision_target",
@@ -62,6 +65,7 @@ __all__ = [
     "memory_sleep_scheduler_worker",
     "reset_consolidation_history_schema_cache",
     "reset_evolution_schema_cache",
+    "run_skill_in_isolated_subprocess",
     "sleep_backoff_tracker",
     "sweep_due_memory_sleep",
     "undo_sleep_consolidation",
