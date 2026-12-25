@@ -38,18 +38,30 @@ from ..native_agent import tool_to_openai_schema
 
 logger = logging.getLogger("tim.agent.protocols")
 
+VALID_CACHE_RETENTIONS = frozenset({"none", "short", "long"})
+
+
+def normalize_cache_retention(value: str | None) -> str:
+    """Normalize cache retention mode to ``none`` / ``short`` / ``long``."""
+    raw = str(value or "").strip().lower()
+    if raw in VALID_CACHE_RETENTIONS:
+        return raw
+    return "short"
+
+
 _TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504, 529})
 _THINKING_REJECTION_RE = re.compile(
     r"\bthinking\b|\breasoning\b|budget_tokens|thinkingconfig|thinking_config|output_config|\beffort\b|interleaved-thinking",
     re.IGNORECASE,
 )
 _CACHE_CONTROL_REJECTION_RE = re.compile(
-    r"cache_control|prompt.?cache|ephemeral|extra inputs are not permitted.*cache|unknown (?:field|parameter).*cache",
+    r"cache_control|prompt.?cache|prompt_cache_retention|ephemeral|\bttl\b.*cache|cache.*\bttl\b|invalid.*ttl|extra inputs are not permitted.*cache|unknown (?:field|parameter).*cache",
     re.IGNORECASE,
 )
 _MAX_CACHE_FALLBACK_ENTRIES = 256
 _CACHE_FALLBACK_LOCK = threading.Lock()
 _CACHE_CONTROL_UNSUPPORTED_ENDPOINTS: dict[tuple[str, str], float] = {}
+_EXTENDED_TTL_UNSUPPORTED_ENDPOINTS: dict[tuple[str, str], float] = {}
 
 
 def _is_thinking_param_rejection(status_code: int, body: str) -> bool:
@@ -85,9 +97,61 @@ def mark_cache_control_unsupported(api_base: str, model_id: str) -> None:
         _CACHE_CONTROL_UNSUPPORTED_ENDPOINTS[key] = time.time()
 
 
+def clear_extended_ttl_fallback_cache() -> None:
+    with _CACHE_FALLBACK_LOCK:
+        _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS.clear()
+
+
+def is_extended_ttl_unsupported(api_base: str, model_id: str) -> bool:
+    key = _endpoint_cache_key(api_base, model_id)
+    if not key[0] and not key[1]:
+        return False
+    with _CACHE_FALLBACK_LOCK:
+        return key in _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS
+
+
+def mark_extended_ttl_unsupported(api_base: str, model_id: str) -> None:
+    key = _endpoint_cache_key(api_base, model_id)
+    if not key[0] and not key[1]:
+        return
+    with _CACHE_FALLBACK_LOCK:
+        if (
+            key not in _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS
+            and len(_EXTENDED_TTL_UNSUPPORTED_ENDPOINTS) >= _MAX_CACHE_FALLBACK_ENTRIES
+        ):
+            oldest = min(_EXTENDED_TTL_UNSUPPORTED_ENDPOINTS, key=_EXTENDED_TTL_UNSUPPORTED_ENDPOINTS.get)
+            _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS.pop(oldest, None)
+        _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS[key] = time.time()
+
+
 def clear_cache_control_fallback_cache() -> None:
     with _CACHE_FALLBACK_LOCK:
         _CACHE_CONTROL_UNSUPPORTED_ENDPOINTS.clear()
+        _EXTENDED_TTL_UNSUPPORTED_ENDPOINTS.clear()
+
+
+def strip_extended_cache_ttl_inplace(obj: Any) -> bool:
+    """Remove extended cache TTL fields (``cache_control.ttl`` & ``prompt_cache_retention``)."""
+    removed = False
+
+    def _walk(node: Any, *, is_root: bool = False) -> None:
+        nonlocal removed
+        if isinstance(node, dict):
+            if is_root and "prompt_cache_retention" in node:
+                node.pop("prompt_cache_retention", None)
+                removed = True
+            cc = node.get("cache_control")
+            if isinstance(cc, dict) and "ttl" in cc:
+                cc.pop("ttl", None)
+                removed = True
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(obj, is_root=True)
+    return removed
 
 
 def strip_cache_control_inplace(obj: Any) -> bool:
@@ -208,6 +272,7 @@ class BaseNativeProtocolModel(ABC):
         provider: str | None = None,
         reasoning_effort: str = "default",
         prompt_cache_key: str = "",
+        cache_retention: str = "short",
         http_client: httpx2.Client | None = None,
         stream_stall_timeout_seconds: float | None = None,
         max_stream_duration_seconds: float = DEFAULT_MAX_STREAM_DURATION_SECONDS,
@@ -224,6 +289,7 @@ class BaseNativeProtocolModel(ABC):
         self._provider = str(provider or "").strip().lower() or None
         self._reasoning_effort = normalize_reasoning_effort(reasoning_effort)
         self._prompt_cache_key = str(prompt_cache_key or "").strip()[:64]
+        self._cache_retention = normalize_cache_retention(cache_retention)
         self._stream_stall_timeout_seconds = (
             _resolve_default_stall_timeout()
             if stream_stall_timeout_seconds is None
@@ -236,6 +302,7 @@ class BaseNativeProtocolModel(ABC):
         self._max_stream_retries = max(0, int(max_stream_retries))
         self._thinking_params_disabled = False
         self._cache_control_disabled = False
+        self._extended_ttl_disabled = False
         self.requests_per_minute = requests_per_minute
         self.client: httpx2.Client = http_client or httpx2.Client(timeout=60.0)
         self._owns_client = http_client is None
@@ -376,12 +443,16 @@ class BaseNativeProtocolModel(ABC):
         last_exc: Exception | None = None
         thinking_stripped = False
         cache_control_stripped = False
+        extended_ttl_stripped = False
         transient_attempt = 0
         req_headers = dict(headers)
         req_payload = deepcopy(payload)
         if self._cache_control_disabled or is_cache_control_unsupported(self.api_base, self.model_id):
             if strip_cache_control_inplace(req_payload):
                 cache_control_stripped = True
+        elif self._extended_ttl_disabled or is_extended_ttl_unsupported(self.api_base, self.model_id):
+            if strip_extended_cache_ttl_inplace(req_payload):
+                extended_ttl_stripped = True
         while True:
             self._check_cancelled()
             try:
@@ -400,6 +471,20 @@ class BaseNativeProtocolModel(ABC):
                     response.status_code,
                     f"HTTP {response.status_code}: {detail or 'request failed'}",
                 )
+                if (
+                    not extended_ttl_stripped
+                    and _is_cache_control_rejection(response.status_code, detail)
+                    and strip_extended_cache_ttl_inplace(req_payload)
+                ):
+                    extended_ttl_stripped = True
+                    self._extended_ttl_disabled = True
+                    mark_extended_ttl_unsupported(self.api_base, self.model_id)
+                    logger.warning(
+                        "Model '%s' rejected extended cache TTL (%s); retrying with standard cache TTL",
+                        self.model_id,
+                        detail[:200],
+                    )
+                    continue
                 if (
                     not cache_control_stripped
                     and _is_cache_control_rejection(response.status_code, detail)
@@ -495,9 +580,13 @@ class BaseNativeProtocolModel(ABC):
         transient_attempt = 0
         thinking_stripped = False
         cache_control_stripped = False
+        extended_ttl_stripped = False
         if self._cache_control_disabled or is_cache_control_unsupported(self.api_base, self.model_id):
             if strip_cache_control_inplace(req_payload):
                 cache_control_stripped = True
+        elif self._extended_ttl_disabled or is_extended_ttl_unsupported(self.api_base, self.model_id):
+            if strip_extended_cache_ttl_inplace(req_payload):
+                extended_ttl_stripped = True
 
         while True:
             self._check_cancelled()
@@ -519,6 +608,20 @@ class BaseNativeProtocolModel(ABC):
                     if response.status_code >= 400:
                         detail = _extract_error_body(response)
                         if (
+                            not extended_ttl_stripped
+                            and _is_cache_control_rejection(response.status_code, detail)
+                            and strip_extended_cache_ttl_inplace(req_payload)
+                        ):
+                            extended_ttl_stripped = True
+                            self._extended_ttl_disabled = True
+                            mark_extended_ttl_unsupported(self.api_base, self.model_id)
+                            retry_without_cache_control = True
+                            logger.warning(
+                                "Model '%s' rejected extended cache TTL on stream (%s); retrying with standard cache TTL",
+                                self.model_id,
+                                detail[:200],
+                            )
+                        elif (
                             not cache_control_stripped
                             and _is_cache_control_rejection(response.status_code, detail)
                             and strip_cache_control_inplace(req_payload)
@@ -596,6 +699,20 @@ class BaseNativeProtocolModel(ABC):
                                 if not yielded_any:
                                     err_text = str(exc)
                                     if (
+                                        not extended_ttl_stripped
+                                        and _is_cache_control_rejection(200, err_text)
+                                        and strip_extended_cache_ttl_inplace(req_payload)
+                                    ):
+                                        extended_ttl_stripped = True
+                                        self._extended_ttl_disabled = True
+                                        mark_extended_ttl_unsupported(self.api_base, self.model_id)
+                                        retry_without_cache_control = True
+                                        logger.warning(
+                                            "Model '%s' rejected extended cache TTL in HTTP 200 SSE (%s); retrying with standard cache TTL",
+                                            self.model_id,
+                                            err_text[:200],
+                                        )
+                                    elif (
                                         not cache_control_stripped
                                         and _is_cache_control_rejection(200, err_text)
                                         and strip_cache_control_inplace(req_payload)
@@ -711,9 +828,15 @@ __all__ = [
     "BaseNativeProtocolModel",
     "NativeProtocolHTTPError",
     "StreamEarlyError",
+    "VALID_CACHE_RETENTIONS",
     "clear_cache_control_fallback_cache",
+    "clear_extended_ttl_fallback_cache",
     "is_cache_control_unsupported",
+    "is_extended_ttl_unsupported",
     "iter_sse_events",
     "mark_cache_control_unsupported",
+    "mark_extended_ttl_unsupported",
+    "normalize_cache_retention",
     "strip_cache_control_inplace",
+    "strip_extended_cache_ttl_inplace",
 ]

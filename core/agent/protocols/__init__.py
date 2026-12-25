@@ -22,6 +22,7 @@ def create_native_protocol_model(
     provider: str | None = None,
     reasoning_effort: str = "default",
     prompt_cache_key: str = "",
+    cache_retention: str = "short",
     http_client: httpx2.Client | None = None,
     **kwargs: Any,
 ) -> BaseNativeProtocolModel:
@@ -35,6 +36,7 @@ def create_native_protocol_model(
         provider=provider,
         reasoning_effort=reasoning_effort,
         prompt_cache_key=prompt_cache_key,
+        cache_retention=cache_retention,
         http_client=http_client,
         **kwargs,
     )

@@ -861,6 +861,8 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
         self._reasoning_params_disabled = False
         self._reasoning_replay_disabled = False
         self._prompt_cache_key: str = str(kwargs.pop("prompt_cache_key", "") or "").strip()[:64]
+        raw_retention = str(kwargs.pop("cache_retention", "short") or "").strip().lower()
+        self._cache_retention: str = raw_retention if raw_retention in {"none", "short", "long"} else "short"
         self._prompt_cache_key_disabled = False
         self._temperature_disabled = False
         self._max_completion_tokens_fallback = False
@@ -890,6 +892,8 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
         return completion_kwargs
 
     def _apply_prompt_cache_key(self, completion_kwargs: dict[str, Any]) -> dict[str, Any]:
+        if self._cache_retention == "none":
+            return completion_kwargs
         if (
             self._prompt_cache_key
             and not self._prompt_cache_key_disabled

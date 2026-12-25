@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..context_runtime import estimate_text_tokens
+
 KEEP_LAST_TOOL_RESULTS = 3
 MIN_CLEARABLE_CHARS = 600
 MIN_SAVED_TOKENS = 8_000
@@ -46,9 +48,7 @@ def _is_media_content(content: Any) -> bool:
 
 
 def _estimate_tokens(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, len(text) // 4)
+    return estimate_text_tokens(text)
 
 
 def clear_old_tool_outputs(

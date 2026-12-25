@@ -12,6 +12,7 @@ from .base import (
     BaseNativeProtocolModel,
     StreamEarlyError,
     is_cache_control_unsupported,
+    is_extended_ttl_unsupported,
 )
 
 _ANTHROPIC_VERSION = "2023-06-01"
@@ -244,10 +245,20 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
                 wire_messages.append({"role": "user", "content": user_blocks})
 
         # 3-point Prompt Cache breakpoints: system end, tools end, last user message end.
-        use_cache_control = not self._cache_control_disabled and not is_cache_control_unsupported(
-            self.api_base, self.model_id
+        use_cache_control = (
+            self._cache_retention != "none"
+            and not self._cache_control_disabled
+            and not is_cache_control_unsupported(self.api_base, self.model_id)
         )
-        cache_marker = {"type": "ephemeral"}
+        if (
+            self._cache_retention == "long"
+            and not self._extended_ttl_disabled
+            and not is_extended_ttl_unsupported(self.api_base, self.model_id)
+            and "claude" in self.model_id.lower()
+        ):
+            cache_marker: dict[str, Any] = {"type": "ephemeral", "ttl": "1h"}
+        else:
+            cache_marker = {"type": "ephemeral"}
         if use_cache_control and system_blocks:
             system_blocks[-1]["cache_control"] = dict(cache_marker)
 

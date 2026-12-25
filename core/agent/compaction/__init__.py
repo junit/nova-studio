@@ -26,6 +26,12 @@ from .gap_check import (
     extract_critical_identifiers,
     repair_summary_with_gaps,
 )
+from .memory_flush import (
+    DEFAULT_MAX_FLUSH_CHARS,
+    MemoryFlushResult,
+    PreCompactionMemoryFlusher,
+    build_pre_compaction_snapshot,
+)
 from .tool_clear import (
     CLEARED_PLACEHOLDER,
     KEEP_LAST_TOOL_RESULTS,
@@ -40,6 +46,7 @@ __all__ = [
     "CLEARED_PLACEHOLDER",
     "CompactionGapReport",
     "CutPointDecision",
+    "DEFAULT_MAX_FLUSH_CHARS",
     "FileOpsLedger",
     "KEEP_LAST_TOOL_RESULTS",
     "MAX_IDENTIFIERS",
@@ -48,8 +55,11 @@ __all__ = [
     "MIN_CLEARABLE_CHARS",
     "MIN_KEEP_ALIVE_CACHED_TOKENS",
     "MIN_SAVED_TOKENS",
+    "MemoryFlushResult",
+    "PreCompactionMemoryFlusher",
     "ToolClearResult",
     "build_degraded_archive",
+    "build_pre_compaction_snapshot",
     "check_summary_gaps",
     "clear_old_tool_outputs",
     "extract_critical_identifiers",

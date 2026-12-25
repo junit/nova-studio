@@ -10,7 +10,7 @@ from typing import Any
 from ..llm_types import TokenUsage
 from ..model_catalog import resolve_model_capabilities
 from ..model_streaming import NativeModelResponse, NativeStreamDelta, NativeToolCall, NativeToolCallDelta
-from .base import BaseNativeProtocolModel
+from .base import BaseNativeProtocolModel, is_extended_ttl_unsupported
 
 _METADATA_REASONING_ITEMS = "openai_responses_reasoning"
 _METADATA_ITEM_ID = "openai_responses_item_id"
@@ -142,8 +142,14 @@ class OpenAIResponsesModel(BaseNativeProtocolModel):
         }
         if instructions:
             payload["instructions"] = "\n\n".join(instructions)
-        if self._prompt_cache_key:
+        if self._prompt_cache_key and self._cache_retention != "none":
             payload["prompt_cache_key"] = self._prompt_cache_key
+            if (
+                self._cache_retention == "long"
+                and not self._extended_ttl_disabled
+                and not is_extended_ttl_unsupported(self.api_base, self.model_id)
+            ):
+                payload["prompt_cache_retention"] = "24h"
 
         is_o_series = bool(_O_SERIES_RE.search(self.model_id))
         is_gpt5 = "gpt-5" in self.model_id.lower()

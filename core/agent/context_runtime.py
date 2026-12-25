@@ -543,3 +543,98 @@ def prune_sandbox_state(
         running_bytes += est
     kept_rev.reverse()
     return dict(kept_rev)
+
+
+_SYNTHETIC_TOOL_ERROR_CONTENT = (
+    "[系统修复] 该工具调用未产生有效返回结果（可能因中断或恢复丢失），请核查状态后再决定是否重试。"
+)
+
+
+def _extract_assistant_tool_call_ids(msg: Mapping[str, Any]) -> list[str]:
+    if str(msg.get("role") or "").strip().lower() != "assistant":
+        return []
+    tool_calls = msg.get("tool_calls")
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return []
+    ids: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, Mapping):
+            continue
+        tc_id = str(tc.get("id") or "").strip()
+        if tc_id:
+            ids.append(tc_id)
+    return ids
+
+
+def sanitize_dangling_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Repair unpaired ``assistant.tool_calls`` and drop orphan ``tool`` messages.
+
+    Returns the exact original ``messages`` list unchanged (zero mutation, cache-prefix safe)
+    when all tool call/result pairs are already valid.
+    """
+    if not messages:
+        return messages
+
+    needs_repair = False
+    pending_ids: set[str] = set()
+    for msg in messages:
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "").strip()
+            if not tc_id or tc_id not in pending_ids:
+                needs_repair = True
+                break
+            pending_ids.discard(tc_id)
+            continue
+        if pending_ids:
+            needs_repair = True
+            break
+        tc_ids = _extract_assistant_tool_call_ids(msg)
+        if tc_ids:
+            pending_ids = set(tc_ids)
+    if pending_ids:
+        needs_repair = True
+    if not needs_repair:
+        return messages
+
+    repaired: list[dict[str, Any]] = []
+    pending_order: list[str] = []
+    pending_set: set[str] = set()
+
+    def _flush_pending() -> None:
+        nonlocal pending_order, pending_set
+        for cid in pending_order:
+            if cid in pending_set:
+                repaired.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": _SYNTHETIC_TOOL_ERROR_CONTENT,
+                        "is_error": True,
+                    }
+                )
+        pending_order = []
+        pending_set = set()
+
+    for msg in messages:
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "").strip()
+            if not tc_id or tc_id not in pending_set:
+                continue
+            pending_set.discard(tc_id)
+            repaired.append(msg)
+            continue
+        if pending_set:
+            _flush_pending()
+        else:
+            pending_order = []
+        repaired.append(msg)
+        tc_ids = _extract_assistant_tool_call_ids(msg)
+        if tc_ids:
+            pending_order = list(tc_ids)
+            pending_set = set(tc_ids)
+
+    if pending_set:
+        _flush_pending()
+    return repaired

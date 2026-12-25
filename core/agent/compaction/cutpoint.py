@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..context_runtime import estimate_message_tokens
+
 
 @dataclass(frozen=True)
 class CutPointDecision:
@@ -23,24 +25,7 @@ class CutPointDecision:
 
 
 def _default_estimate_msg_tokens(msg: Mapping[str, Any]) -> int:
-    total_chars = 0
-    content = msg.get("content")
-    if isinstance(content, str):
-        total_chars += len(content)
-    elif isinstance(content, list):
-        for part in content:
-            if isinstance(part, Mapping):
-                if isinstance(part.get("text"), str):
-                    total_chars += len(part["text"])
-                elif part.get("type") in {"image", "image_url", "input_image"}:
-                    total_chars += 1024
-    reasoning = msg.get("reasoning_content")
-    if isinstance(reasoning, str):
-        total_chars += len(reasoning)
-    tcs = msg.get("tool_calls")
-    if isinstance(tcs, list):
-        total_chars += len(str(tcs))
-    return max(4, total_chars // 4 + 4)
+    return max(4, estimate_message_tokens(msg))
 
 
 def is_safe_cut_point(messages: Sequence[Mapping[str, Any]], idx: int) -> bool:
