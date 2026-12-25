@@ -786,6 +786,112 @@ def undo_sleep_consolidation(
     }
 
 
+def sweep_due_memory_sleep(
+    bot_manager: Any,
+    *,
+    min_memories: int = 12,
+    min_interval_seconds: float = SECONDS_PER_DAY,
+    max_bots_per_tick: int = 10,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Run L1/L2 memory sleep consolidation for bots due for periodic maintenance."""
+    import logging
+
+    from core.runtime_context import AuthScope, runtime_auth_scope, runtime_user_id
+
+    from ..command_lanes import LANE_BACKGROUND, command_lane_scheduler
+
+    logger = logging.getLogger("tim.agent.evolution.memory_sleep")
+    meta_store = getattr(bot_manager, "metadata_store", None)
+    db_path = getattr(meta_store, "path", None)
+    if not (isinstance(db_path, str) and db_path.strip()) or not hasattr(meta_store, "list_bots"):
+        return []
+
+    now_ts = float(now if now is not None else time.time())
+    hist_store = MemoryConsolidationHistoryStore(db_path)
+    reports: list[dict[str, Any]] = []
+    evaluated = 0
+    cap = max(1, int(max_bots_per_tick or 10))
+
+    for row in meta_store.list_bots() or []:
+        if evaluated >= cap:
+            break
+        if not isinstance(row, Mapping):
+            continue
+        bot_id = str(row.get("id") or row.get("bot_id") or "").strip()
+        if not bot_id:
+            continue
+        issuer = str(row.get("issuer") or "")
+        tenant_id = str(row.get("tenant_id") or "")
+        owner_subject = str(row.get("owner_id") or row.get("owner_subject") or "local")
+
+        recent = hist_store.list_history(
+            bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            limit=1,
+        )
+        if recent and (now_ts - float(recent[0].get("created_at") or 0.0)) < float(min_interval_seconds):
+            continue
+
+        scope_tok = runtime_auth_scope.set(AuthScope(issuer=issuer, tenant_id=tenant_id))
+        user_tok = runtime_user_id.set(owner_subject)
+        try:
+            memories = bot_manager.list_memories(bot_id)
+            if len(memories or []) < max(1, int(min_memories)):
+                continue
+            evaluated += 1
+            with command_lane_scheduler.acquire(
+                LANE_BACKGROUND,
+                session_key=f"sleep:{bot_id}:{owner_subject}",
+                timeout_seconds=30.0,
+            ):
+                report = apply_sleep_consolidation(
+                    bot_manager,
+                    bot_id,
+                    dry_run=False,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    now=now_ts,
+                )
+            report["bot_id"] = bot_id
+            reports.append(report)
+        except Exception as exc:
+            logger.warning("Scheduled memory sleep failed for bot %s: %s", bot_id, exc)
+        finally:
+            runtime_user_id.reset(user_tok)
+            runtime_auth_scope.reset(scope_tok)
+    return reports
+
+
+async def memory_sleep_scheduler_worker(
+    db_path: str | None = None,
+    *,
+    poll_interval_seconds: float = 3600.0,
+) -> None:
+    """Background worker periodically consolidating stale/duplicate bot memories."""
+    import logging
+
+    import anyio
+
+    del db_path
+    logger = logging.getLogger("tim.agent.evolution.memory_sleep")
+    interval = max(60.0, float(poll_interval_seconds or 3600.0))
+    await anyio.sleep(min(300.0, interval))
+    while True:
+        try:
+            from ..bot_manager import bot_manager
+
+            await anyio.to_thread.run_sync(lambda: sweep_due_memory_sleep(bot_manager))
+        except anyio.get_cancelled_exc_class():
+            raise
+        except Exception as exc:
+            logger.warning("Memory sleep scheduler tick failed: %s", exc)
+        await anyio.sleep(interval)
+
+
 __all__ = [
     "DEFAULT_READD_GUARD_DAYS",
     "DEFAULT_READD_SIMILARITY_THRESHOLD",
@@ -797,7 +903,9 @@ __all__ = [
     "apply_sleep_consolidation",
     "consolidate_bot_memories",
     "find_recently_removed_match",
+    "memory_sleep_scheduler_worker",
     "reset_consolidation_history_schema_cache",
     "sleep_backoff_tracker",
+    "sweep_due_memory_sleep",
     "undo_sleep_consolidation",
 ]

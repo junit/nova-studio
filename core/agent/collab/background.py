@@ -24,6 +24,7 @@ from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_neede
 from core.persistence import database_path, open_database
 from core.runtime_context import capability_cancellation
 
+from ..command_lanes import LANE_SUBAGENT, command_lane_scheduler
 from ..model_streaming import check_model_cancellation
 from ..secret_redaction import redact_structured
 from .runtime import _GLOBAL_LIMITER
@@ -469,45 +470,49 @@ class BackgroundSubagentManager:
             guard_token = _engine_mod._active_commit_guard_var.set(None)
             try:
                 with capability_cancellation(live.cancel_event.is_set):
-                    with _GLOBAL_LIMITER.acquire():
-                        if live.cancel_event.is_set():
-                            store.mark_cancelled(job_id)
-                            return
-                        store.mark_running(job_id)
-                        meta = engine.execute_subtask(
-                            caller_bot_id=caller_bot_id,
-                            target_bot_id=stored_target,
-                            task=task,
-                            call_chain=chain_copy,
-                            approval_requester=None,
-                            capability_snapshot=capability_snapshot,
-                            isolated_session=True,
-                            output_schema=output_schema,
-                            token_budget=token_budget,
-                            ephemeral_spec=spec_copy,
-                            return_meta=True,
-                        )
-                        if live.cancel_event.is_set():
-                            store.mark_cancelled(job_id)
-                            return
-                        if isinstance(meta, Mapping):
-                            result_text = str(meta.get("result") or "")
-                            store.mark_completed(
-                                job_id,
-                                result_text=result_text,
-                                child_status=str(meta.get("child_status") or "completed"),
-                                delegation_id=str(meta.get("delegation_id") or ""),
-                                parsed_output=meta.get("parsed_output"),
-                                artifacts=list(meta.get("artifacts") or []),
-                                token_usage=dict(meta.get("token_usage") or {}),
+                    with command_lane_scheduler.acquire(
+                        LANE_SUBAGENT,
+                        cancel_checker=live.cancel_event.is_set,
+                    ):
+                        with _GLOBAL_LIMITER.acquire():
+                            if live.cancel_event.is_set():
+                                store.mark_cancelled(job_id)
+                                return
+                            store.mark_running(job_id)
+                            meta = engine.execute_subtask(
+                                caller_bot_id=caller_bot_id,
+                                target_bot_id=stored_target,
+                                task=task,
+                                call_chain=chain_copy,
+                                approval_requester=None,
+                                capability_snapshot=capability_snapshot,
+                                isolated_session=True,
+                                output_schema=output_schema,
+                                token_budget=token_budget,
+                                ephemeral_spec=spec_copy,
+                                return_meta=True,
                             )
-                        else:
-                            result_text = str(meta or "")
-                            store.mark_completed(job_id, result_text=result_text)
-                        preview = result_text.strip().replace("\n", " ")[:240]
-                        _notify_parent(
-                            f"【后台子任务完成】{role_name}（job_id={job_id}）：{preview or '已完成'}"
-                        )
+                            if live.cancel_event.is_set():
+                                store.mark_cancelled(job_id)
+                                return
+                            if isinstance(meta, Mapping):
+                                result_text = str(meta.get("result") or "")
+                                store.mark_completed(
+                                    job_id,
+                                    result_text=result_text,
+                                    child_status=str(meta.get("child_status") or "completed"),
+                                    delegation_id=str(meta.get("delegation_id") or ""),
+                                    parsed_output=meta.get("parsed_output"),
+                                    artifacts=list(meta.get("artifacts") or []),
+                                    token_usage=dict(meta.get("token_usage") or {}),
+                                )
+                            else:
+                                result_text = str(meta or "")
+                                store.mark_completed(job_id, result_text=result_text)
+                            preview = result_text.strip().replace("\n", " ")[:240]
+                            _notify_parent(
+                                f"【后台子任务完成】{role_name}（job_id={job_id}）：{preview or '已完成'}"
+                            )
             except Exception as exc:
                 if live.cancel_event.is_set() or "已取消" in str(exc):
                     store.mark_cancelled(job_id)

@@ -23,8 +23,10 @@ from .memory_sleep import (
     apply_sleep_consolidation,
     consolidate_bot_memories,
     find_recently_removed_match,
+    memory_sleep_scheduler_worker,
     reset_consolidation_history_schema_cache,
     sleep_backoff_tracker,
+    sweep_due_memory_sleep,
     undo_sleep_consolidation,
 )
 from .skill_quiet import (
@@ -57,8 +59,10 @@ __all__ = [
     "detect_skill_revision_target",
     "evaluate_skill_proposal",
     "find_recently_removed_match",
+    "memory_sleep_scheduler_worker",
     "reset_consolidation_history_schema_cache",
     "reset_evolution_schema_cache",
     "sleep_backoff_tracker",
+    "sweep_due_memory_sleep",
     "undo_sleep_consolidation",
 ]

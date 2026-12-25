@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ..command_lanes import LANE_BACKGROUND, command_lane_scheduler
 from ..skill_distill import distill_script_skill_draft
 from .eval_gate import evaluate_skill_proposal
 from .skill_quiet import EvolutionStore
@@ -86,6 +87,7 @@ def analyze_turn_for_evolution(
     high_risk_keywords: Sequence[str] | None = None,
     eval_cases: Sequence[Mapping[str, Any]] = (),
     replay_fn: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    llm_refiner: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
     incognito: bool = False,
     issuer: str = "",
     tenant_id: str = "",
@@ -119,6 +121,13 @@ def analyze_turn_for_evolution(
         existing_names=existing_names,
         high_risk_keywords=high_risk_keywords,
     )
+    if callable(llm_refiner):
+        try:
+            refined = llm_refiner(distilled)
+            if isinstance(refined, Mapping) and isinstance(refined.get("draft"), Mapping):
+                distilled = dict(refined)
+        except Exception as refine_exc:
+            logger.debug("LLM skill draft refinement skipped: %s", refine_exc)
     draft = dict(distilled.get("draft") or {})
     if revision_target:
         proposal_kind = "revise"
@@ -192,7 +201,12 @@ class AsyncAfterTurnScheduler:
                     self._active.discard(key)
                     return
             try:
-                ctx.run(fn)
+                with command_lane_scheduler.acquire(
+                    LANE_BACKGROUND,
+                    session_key=f"evo:{':'.join(key)}",
+                    timeout_seconds=30.0,
+                ):
+                    ctx.run(fn)
             except Exception as exc:
                 logger.warning("Async after-turn evolution failed for %s: %s", key, exc)
 

@@ -364,6 +364,7 @@ async def lifespan(_app: FastAPI):
         automation_scheduler_enabled = os.getenv("NOVA_STUDIO_AUTOMATION_SCHEDULER_ENABLED", "true").lower() == "true"
         auto_resume_enabled = os.getenv("NOVA_STUDIO_AUTO_RESUME_ENABLED", "true").lower() == "true"
         patrol_scheduler_enabled = os.getenv("NOVA_STUDIO_PATROL_SCHEDULER_ENABLED", "true").lower() == "true"
+        memory_sleep_scheduler_enabled = os.getenv("NOVA_STUDIO_MEMORY_SLEEP_SCHEDULER_ENABLED", "true").lower() == "true"
 
         def _run_retention_sweep(target_db_path: str) -> None:
             cleanup_retention_records(target_db_path)
@@ -402,9 +403,10 @@ async def lifespan(_app: FastAPI):
                 except Exception as exc:
                     print(f"[WARN] Daily retention cleanup failed: {exc}")
 
-        if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled or auto_resume_enabled or patrol_scheduler_enabled:
+        if docker_enabled or gc_enabled or observation_enabled or automation_scheduler_enabled or auto_resume_enabled or patrol_scheduler_enabled or memory_sleep_scheduler_enabled:
             from core.agent.auto_resume_scheduler import auto_resume_worker
             from core.agent.automations import automation_scheduler_worker
+            from core.agent.evolution import memory_sleep_scheduler_worker
             from core.agent.proactive_patrol import patrol_scheduler_worker
             from core.extensions.bundles import BundleStore
             from core.extensions.maintenance import blob_janitor
@@ -425,6 +427,8 @@ async def lifespan(_app: FastAPI):
                     tasks.start_soon(auto_resume_worker, bot_manager.metadata_store.path)
                 if patrol_scheduler_enabled:
                     tasks.start_soon(patrol_scheduler_worker, bot_manager.metadata_store.path)
+                if memory_sleep_scheduler_enabled:
+                    tasks.start_soon(memory_sleep_scheduler_worker, bot_manager.metadata_store.path)
                 if observation_enabled:
                     tasks.start_soon(observation_worker, store, vault)
                 if gc_enabled:

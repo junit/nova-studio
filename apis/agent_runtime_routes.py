@@ -362,6 +362,15 @@ def revoke_permission_always_allow(
     return {"success": True, "rule_id": rule_id}
 
 
+@router.get("/runtime/lanes")
+def get_runtime_command_lanes(user: CurrentUser = Depends(current_user)):
+    """查询双层并发车道实时占用与排队指标。"""
+    del user
+    from core.agent.command_lanes import command_lane_scheduler
+
+    return {"success": True, "lanes": command_lane_scheduler.snapshot_stats()}
+
+
 @router.post("/config")
 def save_llm_config(
     payload: LLMConfigPayload,

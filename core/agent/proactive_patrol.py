@@ -836,17 +836,25 @@ async def patrol_scheduler_worker(
                     if agent_run_manager.get_active_run(bid, owner, iss, ten) is not None:
                         continue
                     try:
-                        await anyio.to_thread.run_sync(
-                            lambda b=bid, o=owner, i=iss, t=ten: run_bot_read_only_patrol(
-                                b,
-                                store=store,
-                                bot_manager=bot_manager,
-                                engine=agent_engine,
-                                issuer=i,
-                                tenant_id=t,
-                                owner_subject=o,
-                            )
-                        )
+                        from .command_lanes import LANE_BACKGROUND, command_lane_scheduler
+
+                        def _run_patrol_in_lane(b=bid, o=owner, i=iss, t=ten):
+                            with command_lane_scheduler.acquire(
+                                LANE_BACKGROUND,
+                                session_key=f"patrol:{b}:{o}",
+                                timeout_seconds=60.0,
+                            ):
+                                return run_bot_read_only_patrol(
+                                    b,
+                                    store=store,
+                                    bot_manager=bot_manager,
+                                    engine=agent_engine,
+                                    issuer=i,
+                                    tenant_id=t,
+                                    owner_subject=o,
+                                )
+
+                        await anyio.to_thread.run_sync(_run_patrol_in_lane)
                     except Exception as exc:
                         logger.warning("Read-only patrol failed for bot %s: %s", bid, exc)
         except anyio.get_cancelled_exc_class():

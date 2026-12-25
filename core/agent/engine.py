@@ -2637,10 +2637,13 @@ class AgentEngine:
                     evo_blocks = list(accumulated_code_blocks)
                     evo_prompt = user_message
                     evo_answer = final_answer
+                    evo_llm_cfg = llm_cfg
+                    evo_high_risk = self.manager.get_high_risk_keywords()
                     evo_key = (evo_scope.issuer, evo_scope.tenant_id, evo_user, bot_id, str(evo_topic or ""))
 
                     def _run_after_turn_evo() -> None:
                         from .evolution import build_structural_eval_replay_fn
+                        from .skill_distill import refine_skill_draft_with_llm
 
                         bot_eval_cases: list[dict[str, Any]] = []
                         try:
@@ -2669,6 +2672,38 @@ class AgentEngine:
                             if bot_eval_cases
                             else None
                         )
+
+                        llm_refiner_cb = None
+                        if (
+                            getattr(evo_llm_cfg, "api_key", "")
+                            and os.getenv("NOVA_STUDIO_SKILL_LLM_DISTILL_ENABLED", "true").lower() == "true"
+                        ):
+                            def _llm_refine(bundle: Mapping[str, Any]) -> dict[str, Any]:
+                                summary_model = self.create_summary_model(evo_llm_cfg)
+                                try:
+                                    def _call_summary(prompt_text: str) -> str:
+                                        msg = [{"role": "user", "content": prompt_text}]
+                                        if hasattr(summary_model, "generate"):
+                                            resp = summary_model.generate(msg)
+                                        elif callable(summary_model):
+                                            resp = summary_model(msg)
+                                        else:
+                                            return ""
+                                        content = getattr(resp, "content", resp)
+                                        return str(content or "")
+
+                                    return refine_skill_draft_with_llm(
+                                        bundle,
+                                        llm_call=_call_summary,
+                                        user_prompt=evo_prompt,
+                                        assistant_content=evo_answer,
+                                        high_risk_keywords=evo_high_risk,
+                                    )
+                                finally:
+                                    _close_model_client(summary_model)
+
+                            llm_refiner_cb = _llm_refine
+
                         analyze_turn_for_evolution(
                             store=EvolutionStore(db_path_evo),
                             bot_id=bot_id,
@@ -2678,9 +2713,10 @@ class AgentEngine:
                             tool_calls=evo_calls,
                             code_blocks=evo_blocks,
                             existing_skills=self.manager.list_script_skills(bot_id),
-                            high_risk_keywords=self.manager.get_high_risk_keywords(),
+                            high_risk_keywords=evo_high_risk,
                             eval_cases=bot_eval_cases,
                             replay_fn=replay_fn,
+                            llm_refiner=llm_refiner_cb,
                             issuer=evo_scope.issuer,
                             tenant_id=evo_scope.tenant_id,
                             owner_subject=evo_user,

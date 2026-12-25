@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .secret_redaction import redact_secrets
@@ -210,4 +211,129 @@ def distill_script_skill_draft(
     }
 
 
-__all__ = ["distill_script_skill_draft"]
+_VALID_SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    fenced = _CODE_FENCE_RE.search(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def refine_skill_draft_with_llm(
+    distilled_bundle: Mapping[str, Any],
+    *,
+    llm_call: Callable[[str], str],
+    user_prompt: str = "",
+    assistant_content: str = "",
+    high_risk_keywords: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Optionally refactor a deterministic skill draft with an LLM, failing safe to original.
+
+    The LLM output is accepted only if it parses as valid JSON, contains valid
+    Python with a top-level ``def run(...)`` function, fits within 64 KiB, and
+    does not trigger a ``dangerous`` verdict from ``scan_script_skill``.
+    """
+    base = dict(distilled_bundle or {})
+    draft = base.get("draft")
+    if not isinstance(draft, Mapping):
+        return base
+    orig_code = str(draft.get("python_code") or "").strip()
+    if not orig_code or not callable(llm_call):
+        return base
+
+    prompt = (
+        "请把下面自动蒸馏的 Python 排障脚本草稿重构为更清晰、可复用的技能代码。\n"
+        "硬性要求：\n"
+        "1. 必须保留顶层函数 `def run(**kwargs):` 作为唯一入口，把硬编码参数提取到 kwargs 和 input_schema。\n"
+        "2. 严禁包含任何密钥、token、密码、eval/exec/os.system/subprocess 等危险调用。\n"
+        "3. 仅输出一个严格 JSON 对象，不要附加额外解释：\n"
+        '{"name": "snake_case_name", "description": "简短中文描述", '
+        '"input_schema": {"param": "说明"}, "python_code": "完整 Python 代码"}\n\n'
+        f"原始用户需求：{redact_secrets(str(user_prompt or ''))[:600]}\n"
+        f"原始结论摘要：{redact_secrets(str(assistant_content or ''))[:600]}\n"
+        f"当前草案名称：{draft.get('name', '')}\n"
+        f"当前草案代码：\n```python\n{redact_secrets(orig_code)[:8000]}\n```"
+    )
+    try:
+        raw_reply = str(llm_call(prompt) or "")
+    except Exception:
+        return base
+
+    parsed = _extract_json_object(raw_reply)
+    if parsed is None:
+        return base
+
+    candidate_code = redact_secrets(str(parsed.get("python_code") or "").strip())
+    if not candidate_code or len(candidate_code.encode("utf-8")) > 64_000:
+        return base
+
+    try:
+        tree = ast.parse(candidate_code)
+    except SyntaxError:
+        return base
+    if not any(isinstance(node, ast.FunctionDef) and node.name == "run" for node in tree.body):
+        return base
+
+    try:
+        from .tools import _validate_skill_ast
+
+        _validate_skill_ast(candidate_code)
+    except (SyntaxError, ValueError):
+        return base
+
+    scan_report = scan_script_skill(candidate_code, high_risk_keywords=high_risk_keywords)
+    if scan_report.verdict == "dangerous":
+        return base
+
+    raw_name = str(parsed.get("name") or "").strip().lower()
+    next_name = raw_name if _VALID_SKILL_NAME_RE.match(raw_name) else str(draft.get("name") or "skill_workflow")
+    raw_desc = redact_secrets(str(parsed.get("description") or "").strip())
+    next_desc = raw_desc[:240] if raw_desc else str(draft.get("description") or "")
+    raw_schema = parsed.get("input_schema")
+    next_schema: dict[str, str] = {}
+    if isinstance(raw_schema, Mapping):
+        for k, v in list(raw_schema.items())[:20]:
+            ck = str(k or "").strip()[:64]
+            if ck:
+                next_schema[ck] = redact_secrets(str(v or "").strip())[:160]
+    else:
+        next_schema = dict(draft.get("input_schema") or {})
+
+    next_draft = dict(draft)
+    next_draft.update(
+        {
+            "name": next_name,
+            "description": next_desc,
+            "python_code": candidate_code,
+            "input_schema": next_schema,
+            "refined_by_llm": True,
+        }
+    )
+    return {
+        **base,
+        "draft": next_draft,
+        "ast_error": None,
+        "security_scan": scan_report.to_dict(),
+    }
+
+
+__all__ = ["distill_script_skill_draft", "refine_skill_draft_with_llm"]
