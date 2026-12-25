@@ -1,0 +1,332 @@
+"""Phase 2 harness tests: deterministic tool-output clearing watermark, safe cut points,
+mechanical file-ops ledger, identifier gap checks & degraded fallback, cache economics,
+and persisted context checkpoints.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+from core.agent.bot_manager import BotManager
+from core.agent.compaction import (
+    CLEARED_PLACEHOLDER,
+    FileOpsLedger,
+    build_degraded_archive,
+    check_summary_gaps,
+    clear_old_tool_outputs,
+    extract_critical_identifiers,
+    extract_file_ops_from_rounds,
+    is_safe_cut_point,
+    render_file_ops_xml,
+    repair_summary_with_gaps,
+    select_cut_point,
+    should_keep_cache_warm,
+    summarize_run_cache_economics,
+)
+from core.agent.memory import memory_manager
+from core.agent.memory_compactor import compact_deterministic
+from core.agent.native_agent import NativeToolCallingAgent
+from core.agent.tracing import RunTracePayload, build_langfuse_batch_payload, build_otlp_payload
+
+
+def _round(step: int, call_id: str, content: str, *, tool_name: str = "read_file", args: dict | None = None):
+    return {
+        "step_number": step,
+        "assistant_message": {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": json.dumps(args or {}, ensure_ascii=False),
+                    },
+                }
+            ],
+        },
+        "tool_messages": [
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": content,
+            }
+        ],
+    }
+
+
+def test_tool_clear_watermark_protects_recent_skips_media_and_is_deterministic():
+    big_a = "A" * 20_000
+    big_b = "B" * 20_000
+    big_c = "C" * 20_000
+    img_round = {
+        "step_number": 2,
+        "assistant_message": {"role": "assistant", "content": None, "tool_calls": []},
+        "tool_messages": [
+            {
+                "role": "tool",
+                "tool_call_id": "call_img",
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}],
+            }
+        ],
+    }
+    small_round = _round(3, "call_small", "short ok")
+    rounds = [
+        _round(1, "call_1", big_a),
+        img_round,
+        small_round,
+        _round(4, "call_2", big_b),
+        _round(5, "call_3", big_c),
+        _round(6, "call_4", "recent-1-" + "x" * 1200),
+        _round(7, "call_5", "recent-2-" + "y" * 1200),
+        _round(8, "call_6", "recent-3-" + "z" * 1200),
+    ]
+
+    # With huge target window and small candidates, threshold not met -> no clearing.
+    noop = clear_old_tool_outputs(rounds[:3], target_context_tokens=128_000)
+    assert noop.cleared_count == 0
+    assert noop.watermark_tool_call_id is None
+
+    # Crossing >= 8k saved tokens advances watermark deterministically.
+    # target_context_tokens=32_000 -> protected budget = 8_000 tokens; trailing 3 (~900 tok)
+    # + big_c (~5_000 tok) stay protected, while call_1 & call_2 (~10_000 tok) are cleared.
+    first = clear_old_tool_outputs(rounds, target_context_tokens=32_000, min_saved_tokens=8_000)
+    assert first.watermark_advanced is True
+    assert first.watermark_tool_call_id == "call_2"
+    assert first.rounds[0]["tool_messages"][0]["content"] == CLEARED_PLACEHOLDER
+    assert first.rounds[1]["tool_messages"][0]["content"][0]["type"] == "image_url"
+    assert first.rounds[2]["tool_messages"][0]["content"] == "short ok"
+    assert first.rounds[3]["tool_messages"][0]["content"] == CLEARED_PLACEHOLDER
+    # call_3 stays protected by the token budget and trailing 3 results remain untouched.
+    assert first.rounds[4]["tool_messages"][0]["content"] == big_c
+    assert first.rounds[-1]["tool_messages"][0]["content"].startswith("recent-3-")
+
+    # Subsequent call appending a new round with the existing watermark keeps the exact same cleared prefix.
+    extended = [*rounds, _round(9, "call_7", "new tail")]
+    second = clear_old_tool_outputs(
+        extended,
+        existing_watermark=first.watermark_tool_call_id,
+        target_context_tokens=128_000,
+        min_saved_tokens=50_000,
+    )
+    assert second.watermark_advanced is False
+    assert second.watermark_tool_call_id == "call_2"
+    assert second.cleared_call_ids == first.cleared_call_ids
+    assert second.rounds[0]["tool_messages"][0]["content"] == CLEARED_PLACEHOLDER
+    # Original input rounds were never mutated.
+    assert rounds[0]["tool_messages"][0]["content"] == big_a
+
+
+def test_cutpoint_never_splits_tool_group_and_handles_nothing_to_compact():
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u1 " + "x" * 800},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "result " + "y" * 800},
+        {"role": "assistant", "content": "done turn 1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    assert is_safe_cut_point(msgs, 3) is False  # tool message
+    assert is_safe_cut_point(msgs, 0) is True
+    assert is_safe_cut_point(msgs, 2) is True  # assistant(tool_calls) starts atomic group
+
+    decision = select_cut_point(msgs, keep_recent_tokens=100)
+    assert not decision.nothing_to_compact
+    assert is_safe_cut_point(msgs, decision.cut_index)
+    assert msgs[decision.cut_index]["role"] != "tool"
+
+    # Single atomic group cannot be compacted.
+    tiny = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "big"},
+    ]
+    tiny_decision = select_cut_point(tiny, keep_recent_tokens=10)
+    assert tiny_decision.nothing_to_compact is True
+    assert tiny_decision.cut_index == 0
+
+    # Cutting on assistant message marks split_turn=True.
+    mid_msgs = [
+        {"role": "user", "content": "u1 " + "a" * 600},
+        {"role": "assistant", "content": "a1 " + "b" * 600},
+        {"role": "assistant", "content": "a2 " + "c" * 600},
+    ]
+    split_dec = select_cut_point(mid_msgs, keep_recent_tokens=200)
+    assert split_dec.split_turn is True
+
+
+def test_file_ops_ledger_extracts_and_caps():
+    rounds = [
+        _round(1, "c1", "ok", tool_name="read_file", args={"file_path": "core/agent/engine.py"}),
+        _round(2, "c2", "ok", tool_name="save_file", args={"filename": "report.csv"}),
+        _round(
+            3,
+            "c3",
+            "ok",
+            tool_name="run_python",
+            args={"code": "df.to_excel('summary.xlsx')\nwith open('notes.txt', 'r') as f: pass\nsave_file('chart.png', b'')"},
+        ),
+        _round(4, "c4", "ok", tool_name="read_file", args={"file_path": "core/agent/engine.py"}),
+    ]
+    ledger = extract_file_ops_from_rounds(rounds, max_files=50)
+    assert ledger.read_files == ["core/agent/engine.py", "notes.txt"]
+    assert ledger.modified_files == ["report.csv", "summary.xlsx", "chart.png"]
+
+    xml = render_file_ops_xml(ledger)
+    assert "<read-files>" in xml and "core/agent/engine.py" in xml
+    assert "<modified-files>" in xml and "summary.xlsx" in xml
+
+    # Round-trip & cap at 50 entries.
+    many_reads = [f"file_{i}.py" for i in range(60)]
+    capped = FileOpsLedger.from_dict({"read_files": many_reads, "modified_files": []})
+    assert len(capped.read_files) == 50
+    assert capped.read_files[-1] == "file_59.py"
+
+
+def test_gap_check_repair_and_degraded_archive():
+    source_msgs = [
+        {"role": "user", "content": "请修复 `core/agent/engine.py` 和 run_abc123456 里的 TimeoutError，并确认 api_key=sk-SecretValue1234567890 不泄露。"},
+        {"role": "assistant", "content": "先检查 ~/...foo.py 与 web/src/lib/threadLedger.ts"},
+    ]
+    ids = extract_critical_identifiers(source_msgs)
+    assert "core/agent/engine.py" in ids
+    assert "run_abc123456" in ids
+    assert not any("sk-SecretValue" in x for x in ids)
+
+    report = check_summary_gaps(
+        "已检查 ~/...foo.py 并准备修复。",
+        ids,
+        prior_open_items=["补齐 OTLP 导出单测验证"],
+    )
+    assert report.has_gaps is True
+    assert "core/agent/engine.py" in report.missing_identifiers
+    assert "~/...foo.py" in report.abbreviated_paths
+    assert "补齐 OTLP 导出单测验证" in report.dropped_open_items
+
+    repaired = repair_summary_with_gaps(
+        "已检查 ~/...foo.py 并准备修复。",
+        report,
+        file_ops_block="<read-files>\ncore/agent/engine.py\n</read-files>",
+    )
+    assert "<identifiers>" in repaired
+    assert "补齐 OTLP 导出单测验证" in repaired
+    assert "<read-files>" in repaired
+
+    degraded = build_degraded_archive(source_msgs)
+    assert degraded["degraded"] is True
+    assert "sk-SecretValue" not in degraded["summary"]
+    assert "<identifiers>" in degraded["summary"]
+
+    det = compact_deterministic(source_msgs)
+    assert det["degraded"] is False
+    assert "gap_report" in det
+
+
+def test_cache_economics_keep_alive_and_summary():
+    # Below 1024 cached tokens -> never warm.
+    assert should_keep_cache_warm(cached_tokens=512, uncached_tokens=50, warm_calls_so_far=0, had_cache_miss=False) is False
+    # After any cache miss -> stop warming.
+    assert should_keep_cache_warm(cached_tokens=10_000, uncached_tokens=50, warm_calls_so_far=0, had_cache_miss=True) is False
+    # Profitable warm call.
+    assert should_keep_cache_warm(cached_tokens=10_000, uncached_tokens=200, warm_calls_so_far=0, had_cache_miss=False) is True
+    # Cumulative warm spend exceeding single miss cost -> stop.
+    assert should_keep_cache_warm(cached_tokens=10_000, uncached_tokens=200, warm_calls_so_far=20, had_cache_miss=False) is False
+
+    econ = summarize_run_cache_economics(
+        [
+            {"step": 1, "prompt_tokens": 10_000, "cached_input_tokens": 0},
+            {"step": 2, "prompt_tokens": 10_500, "cached_input_tokens": 10_000},
+            {"step": 3, "prompt_tokens": 11_000, "cached_input_tokens": 2_000, "prefix_diverged_at": "tools"},
+        ]
+    )
+    assert econ["total_input_tokens"] == 31_500
+    assert econ["total_cached_tokens"] == 12_000
+    assert econ["divergence_count"] == 1
+    assert econ["divergence_events"] == [{"step": 3, "diverged_at": "tools"}]
+    assert econ["keep_alive_worthwhile"] is False
+
+    trace = RunTracePayload(
+        run_id="run-econ-1",
+        bot_id="b1",
+        bot_name="Bot",
+        user_id="u1",
+        provider="anthropic",
+        model="claude",
+        status="done",
+        started_at_ns=1_000_000_000,
+        ended_at_ns=2_000_000_000,
+        metrics={"cache_economics": econ, "steps": []},
+    )
+    otlp = build_otlp_payload(trace)
+    root_attrs = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+    assert {"key": "nova.cache.divergence_count", "value": {"intValue": "1"}} in root_attrs
+
+    lf = build_langfuse_batch_payload(trace)
+    assert lf["batch"][0]["body"]["metadata"]["cache_economics"]["divergence_count"] == 1
+
+
+def test_context_checkpoint_persistence_topic_isolation_and_mid_run_save(tmp_path):
+    manager = BotManager(data_dir=str(tmp_path / "bot_data"))
+    bot = manager.create_bot("ckpt_bot", name="CkptBot", service_scope="none")
+    bot_dir = manager._runtime_dir(bot.id)
+
+    saved = memory_manager.save_context_checkpoint(
+        bot.id,
+        bot_dir,
+        {
+            "summary": "mid-run summary",
+            "file_ops": {"read_files": ["a.py"], "modified_files": ["b.py"]},
+            "tool_clear_watermark": "call_1",
+            "degraded": False,
+        },
+        manager=manager,
+        topic_id="topic-A",
+    )
+    assert saved is True
+    loaded = memory_manager.get_context_checkpoint(bot_dir, bot_id=bot.id, manager=manager, topic_id="topic-A")
+    assert loaded is not None and loaded["tool_clear_watermark"] == "call_1"
+    assert memory_manager.get_context_checkpoint(bot_dir, bot_id=bot.id, manager=manager, topic_id="topic-B") is None
+
+    # Regular deterministic summary update preserves existing checkpoint & appends file ops XML.
+    hist = [{"id": "m1", "role": "user", "content": "请继续分析 a.py"}]
+    summary = memory_manager.build_or_update_session_summary(
+        bot.id, bot_dir, hist, manager=manager, topic_id="topic-A"
+    )
+    assert "<read-files>" in summary and "a.py" in summary
+    assert memory_manager.get_context_checkpoint(bot_dir, bot_id=bot.id, manager=manager, topic_id="topic-A") is not None
+
+    # NativeToolCallingAgent saves mid-run checkpoint when level 2 compaction runs.
+    captured: list[dict] = []
+    agent = NativeToolCallingAgent(
+        tools=[],
+        model=SimpleNamespace(model_id="m"),
+        instructions="sys",
+        context_window=4000,
+        semantic_compactor=lambda _msgs: "compacted overview",
+        checkpoint_saver=captured.append,
+        initial_checkpoint={"file_ops": {"read_files": ["seed.py"], "modified_files": []}, "tool_clear_watermark": "w0"},
+    )
+    agent.memory.steps.append(
+        SimpleNamespace(
+            background_summary="",
+            messages=[
+                {"role": "user", "content": "u1 " + "x" * 6000},
+                {"role": "assistant", "content": "a1 " + "y" * 6000},
+                {"role": "user", "content": "u2 " + "z" * 2000},
+                {"role": "assistant", "content": "a2"},
+            ],
+        )
+    )
+    agent._overflow_compaction_level = 2
+    msgs = agent.write_memory_to_messages("continue")
+    assert len(captured) == 1
+    assert captured[0]["degraded"] is False
+    assert "seed.py" in captured[0]["summary"]
+    assert captured[0]["tool_clear_watermark"] == "w0"
+    assert any("compacted overview" in str(m.get("content") or "") for m in msgs)

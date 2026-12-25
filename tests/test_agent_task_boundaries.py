@@ -16,7 +16,8 @@ def runtime(tmp_path, monkeypatch):
     from core.extensions.service import ExtensionService
     from core.extensions.store import ExtensionStore
     from core.runtime_context import runtime_auth_scope
-    from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
+    from core.agent.llm_types import ChatMessage, ChatMessageStreamDelta, MessageRole, TokenUsage
+    from core.agent.model_streaming import OpenAICompatModel as Model
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     monkeypatch.delenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", raising=False)
@@ -329,15 +330,15 @@ def test_stop_blocks_cloud_calls_at_execution_boundaries(runtime, monkeypatch, b
         else NativeModelResponse(content="查询完成", token_usage=TokenUsage(input_tokens=1, output_tokens=1))
     )
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    method = "__call__" if boundary == "executor_entry" else "_dispatch_child_tool_request"
-    original_call = getattr(module.KillablePythonExecutor, method)
+    method = "__call__" if boundary == "executor_entry" else "_dispatch_capability"
+    original_call = getattr(module.DockerSandboxExecutor, method)
 
     def pause(self, *args, **kwargs):
         entered.set()
         assert release.wait(5)
         return original_call(self, *args, **kwargs)
 
-    monkeypatch.setattr(module.KillablePythonExecutor, method, pause)
+    monkeypatch.setattr(module.DockerSandboxExecutor, method, pause)
     original_stream = engine.run_agent_stream
 
     def stream(*args, **kwargs):
@@ -369,7 +370,6 @@ def test_stop_blocks_cloud_calls_at_execution_boundaries(runtime, monkeypatch, b
 
 
 def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkeypatch):
-    import multiprocessing.process
     import threading
     import core.agent.executor_runtime as module
     from core.agent.run_manager import AgentRunManager
@@ -386,34 +386,32 @@ def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkey
     )
     restarting, starting, release = threading.Event(), threading.Event(), threading.Event()
     cancelling, finished = threading.Event(), threading.Event()
-    processes = []
-    original_start = multiprocessing.process.BaseProcess.start
+    executors = []
+    original_start = module.DockerSandboxExecutor._start_backend
 
-    def pause_start(process):
-        original_start(process)
-        processes.append(process)
+    def pause_start(self):
+        executors.append(self)
+        original_start(self)
         if restarting.is_set():
             starting.set()
             assert release.wait(5)
 
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, "start", pause_start)
-    original_call = module.KillablePythonExecutor.__call__
+    monkeypatch.setattr(module.DockerSandboxExecutor, "_start_backend", pause_start)
+    original_call = module.DockerSandboxExecutor.__call__
 
     def restart_then_execute(self, code):
-        # A normal step timeout/lifetime expiry requires a fresh worker. Pause
-        # the real OS process start before the executor publishes its handle.
-        self._terminate_process()
+        self._terminate_backend()
         restarting.set()
         return original_call(self, code)
 
-    monkeypatch.setattr(module.KillablePythonExecutor, "__call__", restart_then_execute)
-    original_terminate = module.KillablePythonExecutor.terminate
+    monkeypatch.setattr(module.DockerSandboxExecutor, "__call__", restart_then_execute)
+    original_terminate = module.DockerSandboxExecutor.terminate
 
     def observe_cancel(self):
         cancelling.set()
         original_terminate(self)
 
-    monkeypatch.setattr(module.KillablePythonExecutor, "terminate", observe_cancel)
+    monkeypatch.setattr(module.DockerSandboxExecutor, "terminate", observe_cancel)
     original_stream = engine.run_agent_stream
 
     def stream(*args, **kwargs):
@@ -436,7 +434,7 @@ def test_stop_during_worker_restart_cannot_publish_a_live_worker(runtime, monkey
         assert not stopper.is_alive() and result == {"stopped": True}
         assert finished.wait(10), run.to_dict()
         assert calls == []
-        assert all(not process.is_alive() for process in processes)
+        assert executors and all(not ex._is_backend_alive() for ex in executors)
         assert run.to_dict()["status"] == "stopped"
     finally:
         release.set()

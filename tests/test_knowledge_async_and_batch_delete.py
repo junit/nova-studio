@@ -309,3 +309,109 @@ def test_public_bot_async_isolation_and_batch_delete_across_panels(tmp_path, mon
     assert h_body["deleted_ids"] == [t_done_id]
     assert h_body["skipped_active_ids"] == [t_running_id]
     assert h_body["not_found_ids"] == ["task_nonexistent"]
+
+
+def test_bot_private_kb_full_parity_routes(tmp_path: Path, monkeypatch):
+    app_module, manager, _rag = _setup_app(monkeypatch, tmp_path)
+    bot = manager.create_bot("kb-parity-bot", "KB Parity Bot")
+    client = TestClient(app_module.app)
+
+    # 1. Upload with relative_path -> folder tree -> rename -> move
+    up = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/upload",
+        data={"relative_path": "ops/runbooks/latency.md"},
+        files={"file": ("latency.md", "# 延迟排查\n\n检查网关 P99 与连接池水位。\n".encode("utf-8"), "text/markdown")},
+    )
+    assert up.status_code == 200, up.text
+    doc1 = up.json()["doc"]
+    assert doc1["folder_path"] == "ops/runbooks"
+    assert doc1["name"] == "latency.md"
+
+    tree = client.get(f"/api/agent/bots/{bot.id}/knowledge/folders")
+    assert tree.status_code == 200
+    assert tree.json()["folders"][0]["path"] == "ops"
+    assert tree.json()["folders"][0]["children"][0]["path"] == "ops/runbooks"
+
+    ren = client.put(
+        f"/api/agent/bots/{bot.id}/knowledge/folders/rename",
+        json={"old_path": "ops/runbooks", "new_path": "sre/playbooks"},
+    )
+    assert ren.status_code == 200
+    assert ren.json()["updated_count"] == 1
+    assert ren.json()["tree"]["folders"][0]["path"] == "sre"
+
+    mov = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/move-folder",
+        json={"doc_ids": [doc1["id"]], "folder_path": ""},
+    )
+    assert mov.status_code == 200
+    assert mov.json()["updated_count"] == 1
+    assert mov.json()["tree"]["root_count"] == 1
+
+    # 2. Manual doc -> detail -> content edit -> chunk disable -> search excludes -> reparse -> batch-toggle
+    man = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/manual",
+        json={"title": "幂等键规范", "content": "# 幂等键规范\n\nUNIQUEXYZTOKEN 必须携带 Idempotency-Key。", "tags": ["规范"]},
+    )
+    assert man.status_code == 200, man.text
+    doc2_id = man.json()["doc"]["id"]
+
+    detail = client.get(f"/api/agent/bots/{bot.id}/knowledge/docs/{doc2_id}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["editable"] is True
+    assert "UNIQUEXYZTOKEN" in body["content"]
+    assert len(body["chunks"]) >= 1
+
+    upd = client.put(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/{doc2_id}/content",
+        json={"title": "幂等键规范v2", "content": "# 幂等键规范v2\n\nUPDATEDMAGICKEY 防止并发重放。"},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["doc"]["name"] == "幂等键规范v2.md"
+
+    # Search finds UPDATEDMAGICKEY before disabling chunk 0
+    s1 = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/search",
+        json={"query": "UPDATEDMAGICKEY", "top_k": 3},
+    )
+    assert s1.status_code == 200 and s1.json()["count"] >= 1
+
+    # Disable chunk 0 -> search excludes it
+    c_off = client.put(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/{doc2_id}/chunks/0",
+        json={"enabled": False},
+    )
+    assert c_off.status_code == 200
+    assert c_off.json()["chunk"]["enabled"] is False
+
+    s2 = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/search",
+        json={"query": "UPDATEDMAGICKEY", "top_k": 3},
+    )
+    assert s2.status_code == 200 and s2.json()["count"] == 0
+
+    # Reparse restores enabled chunks from disk
+    rep = client.post(f"/api/agent/bots/{bot.id}/knowledge/docs/{doc2_id}/reparse")
+    assert rep.status_code == 200
+    assert rep.json()["doc"]["chunks_count"] >= 1
+
+    s3 = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/search",
+        json={"query": "UPDATEDMAGICKEY", "top_k": 3},
+    )
+    assert s3.status_code == 200 and s3.json()["count"] >= 1
+
+    # FAQ import + batch toggle
+    faq = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/faq",
+        json={"question": "如何构建浏览器镜像", "answer": "docker build -f Dockerfile.browser -t nova-studio-browser:latest ."},
+    )
+    assert faq.status_code == 200 and faq.json()["count"] == 1
+
+    bt = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/docs/batch-toggle",
+        json={"doc_ids": [doc1["id"], doc2_id], "enabled": False},
+    )
+    assert bt.status_code == 200
+    assert bt.json()["updated_count"] == 2

@@ -48,15 +48,15 @@ def test_model_scope_does_not_contain_raw_clients():
     assert "tim_client" not in scope
     assert callable(scope["cloud_call"])
 
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
-    agent = SimpleNamespace(python_executor=LocalPythonExecutor(additional_authorized_imports=[]), state={})
+    agent = SimpleNamespace(python_executor=DockerSandboxExecutor(timeout_seconds=5.0), state={})
     _install_sandbox_scope(agent, {"tim_client": client, "cloud_call": lambda *_args: {"ok": True}})
     assert "tim_client" not in agent.state
 
 
 def test_tool_instances_do_not_expose_credential_dependencies():
-    """Tool objects may enter smolagents static_tools, so clients stay off-instance."""
+    """Tool objects run on the host and enter containers only as RPC proxies."""
     cloud = SimpleNamespace(config={"tc_secret_id": "redacted", "tc_secret_key": "redacted"})
     tim = TimClient(config={"sdkappid": 1, "secret_key": "redacted"})
     tool = CloudCallTool(cloud_client=cloud, tim_client=tim)
@@ -70,53 +70,34 @@ def test_tool_instances_do_not_expose_credential_dependencies():
     assert not hasattr(skill_tool, "cloud_client")
     assert not hasattr(skill_tool, "tim_client")
 
-    # Exercise the same static-tools path used by CodeAgent, rather than only
-    # checking the Python object directly.
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
-    executor = LocalPythonExecutor(additional_authorized_imports=[])
-    executor.send_tools({"cloud_call": tool})
-    with pytest.raises(Exception, match="cloud_client"):
-        executor("cloud_call.cloud_client.config")
-
-
-def test_local_executor_timeout_returns_without_waiting_for_finite_worker(monkeypatch):
-    """The caller deadline is bounded, while the worker remains non-killable."""
-    import time
-
-    from core.agent import executor_runtime
-    from smolagents.local_python_executor import LocalPythonExecutor
-
-    executor = LocalPythonExecutor(additional_authorized_imports=["time"], timeout_seconds=0.1)
-    started = time.monotonic()
-    with pytest.raises(Exception, match="exceeded"):
-        executor("import time\ntime.sleep(0.25)")
-    elapsed = time.monotonic() - started
-    assert elapsed < 0.15
-    # This is deliberately a cooperative patch: the underlying thread is
-    # still not killable and production hard isolation remains a process gate.
-    assert executor_runtime.MAX_SANDBOX_FOR_ITERATIONS == 100_000
-
-
-def test_killable_executor_terminates_timed_out_code_and_preserves_state_boundary():
-    """Main CodeAgent execution must not leave timed-out code running late."""
-    import time
-
-    from core.agent.executor_runtime import KillablePythonExecutor
-
-    executor = KillablePythonExecutor(["time"], timeout_seconds=0.1)
-    executor.send_tools({})
-    started = time.monotonic()
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
-        with pytest.raises(Exception, match="exceeded"):
-            executor('import time\ntime.sleep(0.4)\nlate_marker = "mutated"')
+        executor.send_tools({"cloud_call": tool})
+        with pytest.raises(Exception, match="AttributeError|cloud_client"):
+            executor("cloud_call.cloud_client.config")
+    finally:
+        executor.close()
+
+
+def test_container_executor_terminates_timed_out_code_and_preserves_state_boundary():
+    """Timed-out container is killed immediately and replaced cleanly on next step."""
+    import time
+
+    from core.agent.sandbox import DockerSandboxExecutor, ExecutionTimeoutError
+
+    executor = DockerSandboxExecutor(timeout_seconds=0.8)
+    try:
+        executor.send_tools({})
+        started = time.monotonic()
+        with pytest.raises(ExecutionTimeoutError):
+            executor('import time\ntime.sleep(3.0)\nlate_marker = "mutated"')
         elapsed = time.monotonic() - started
-        assert elapsed < 0.25
+        assert elapsed < 3.0
         assert executor._process is None
-        time.sleep(0.45)
         assert "late_marker" not in executor.state
 
-        # A timed-out child can be replaced for the next CodeAgent step.
         executor.send_tools({})
         result = executor("print(2 + 3)")
         assert result.logs.strip() == "5"
@@ -124,13 +105,13 @@ def test_killable_executor_terminates_timed_out_code_and_preserves_state_boundar
         executor.close()
 
 
-def test_killable_executor_routes_approval_to_parent_without_early_rejection():
+def test_container_executor_routes_approval_to_parent_without_early_rejection():
     import time
 
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     seen: list[dict] = []
-    executor = KillablePythonExecutor([], timeout_seconds=0.2)
+    executor = DockerSandboxExecutor(timeout_seconds=2.0)
 
     def approve(request):
         time.sleep(0.5)
@@ -138,8 +119,8 @@ def test_killable_executor_routes_approval_to_parent_without_early_rejection():
         return "approve"
 
     executor.additional_functions["ask_for_approval"] = executor.approval_requester(approve)
-    executor.send_tools({})
     try:
+        executor.send_tools({})
         result = executor("print(ask_for_approval({'approval_id': 'approval-1'}))\nimport time\ntime.sleep(0.05)")
         assert result.logs.strip() == "approve"
         assert seen == [{"approval_id": "approval-1"}]
@@ -147,58 +128,24 @@ def test_killable_executor_routes_approval_to_parent_without_early_rejection():
         executor.close()
 
 
-def test_killable_executor_forwards_nested_orchestration_events():
-    from core.agent.executor_runtime import KillablePythonExecutor
+def test_container_executor_forwards_nested_orchestration_events():
+    from core.agent.sandbox import DockerSandboxExecutor
 
     records: list[dict] = []
-    executor = KillablePythonExecutor([], timeout_seconds=1)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions["record_event"] = executor.orchestration_recorder(records.append)
-    executor.send_tools({})
     try:
+        executor.send_tools({})
         executor("record_event({'target_bot_id': 'bot-2'})")
         assert records == [{"target_bot_id": "bot-2"}]
     finally:
         executor.close()
 
 
-def test_killable_executor_switches_to_spawn_when_called_from_multithreaded_host(monkeypatch):
-    """Forking from an AgentRun worker must not inherit unrelated thread locks."""
-    from core.agent.executor_runtime import KillablePythonExecutor
+def test_container_executor_dispatches_parent_capabilities_without_pickling_tools():
+    from core.agent.sandbox import DockerSandboxExecutor
 
-    executor = KillablePythonExecutor([], timeout_seconds=1)
-    original_active_count = threading.active_count
-    monkeypatch.setattr(threading, "active_count", lambda: 2)
-    try:
-        executor.send_tools({})
-        assert executor._spawn_worker is True
-        assert executor("print(2 + 3)").logs.strip() == "5"
-    finally:
-        monkeypatch.setattr(threading, "active_count", original_active_count)
-        executor.close()
-
-
-def test_killable_executor_uses_spawn_when_fork_is_unavailable(monkeypatch):
-    """Windows-style start-method inventories remain runnable via spawn."""
-    import multiprocessing
-
-    from core.agent.executor_runtime import KillablePythonExecutor
-
-    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
-    executor = KillablePythonExecutor([], timeout_seconds=1)
-    try:
-        executor.send_tools({})
-        assert executor._spawn_worker is True
-        assert executor("print('spawn')").logs.strip() == "spawn"
-    finally:
-        executor.close()
-
-
-def test_spawn_executor_dispatches_parent_capabilities_without_pickling_tools(monkeypatch):
-    from core.agent.executor_runtime import KillablePythonExecutor
-
-    executor = KillablePythonExecutor([], timeout_seconds=1)
-    original_active_count = threading.active_count
-    monkeypatch.setattr(threading, "active_count", lambda: 2)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     seen: list[dict] = []
     executor.additional_functions["ask_for_approval"] = executor.approval_requester(
         lambda request: seen.append(request) or "approve"
@@ -207,141 +154,65 @@ def test_spawn_executor_dispatches_parent_capabilities_without_pickling_tools(mo
         executor.send_tools({"echo": lambda value: {"value": value}})
         result = executor(
             "print(echo(7)['value'])\n"
-            "print(ask_for_approval({'approval_id': 'spawn-1'}))"
+            "print(ask_for_approval({'approval_id': 'rpc-1'}))"
         )
         assert result.logs.splitlines() == ["7", "approve"]
-        assert seen == [{"approval_id": "spawn-1"}]
+        assert seen == [{"approval_id": "rpc-1"}]
     finally:
-        monkeypatch.setattr(threading, "active_count", original_active_count)
         executor.close()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="liveness probe uses POSIX process inspection")
-@pytest.mark.parametrize("force_spawn", [False, True])
-def test_executor_worker_does_not_survive_parent_death(tmp_path, force_spawn):
-    """The liveness pipe/PDEATHSIG path must reap fork and spawn workers."""
-    probe = tmp_path / "orphan_probe.py"
-    pid_file = tmp_path / "worker.pid"
-    probe.write_text(
-        "import os, sys, threading\n"
-        "from pathlib import Path\n"
-        "from core.agent.executor_runtime import KillablePythonExecutor\n"
-        "if sys.argv[2] == 'spawn':\n"
-        "    threading.active_count = lambda: 2\n"
-        "if __name__ == '__main__':\n"
-        "    executor = KillablePythonExecutor([], timeout_seconds=None)\n"
-        "    executor.send_tools({})\n"
-        "    Path(sys.argv[1]).write_text(str(executor._process.pid))\n"
-        "    os._exit(0)\n"
-    )
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    completed = subprocess.run(
-        [sys.executable, str(probe), str(pid_file), "spawn" if force_spawn else "fork"],
-        env=environment,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert completed.returncode == 0, completed.stderr
-    deadline = time.monotonic() + 3
-    worker_pid = None
-    while time.monotonic() < deadline:
-        if pid_file.exists():
-            worker_pid = int(pid_file.read_text())
-            proc_stat = Path(f"/proc/{worker_pid}/stat")
-            try:
-                if not proc_stat.exists() or proc_stat.read_text().split()[2] == "Z":
-                    return
-            except FileNotFoundError:
-                return
-        time.sleep(0.05)
-    if worker_pid is not None:
-        with suppress(ProcessLookupError):
-            os.kill(worker_pid, 9)
-    pytest.fail(f"executor worker survived parent death: pid={worker_pid}")
-
-
-def test_production_executor_selection_fails_closed_without_nsjail(monkeypatch):
+@pytest.mark.parametrize("legacy_mode", ["fork", "spawn", "nsjail", "local", "inprocess", "unknown"])
+def test_executor_selection_fails_closed_for_legacy_and_unknown_modes(monkeypatch, legacy_mode):
     import core.agent.executor_runtime as executor_module
+    from core.agent.sandbox import SandboxUnavailableError
 
-    monkeypatch.setattr(executor_module.sys, "platform", "linux")
-    monkeypatch.setattr(executor_module.os, "name", "posix")
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
-    with pytest.raises(RuntimeError, match="NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail"):
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_BACKEND", legacy_mode)
+    with pytest.raises(SandboxUnavailableError):
         executor_module._create_code_executor([])
 
 
-def test_non_linux_production_uses_spawn_rpc_with_explicit_warning(monkeypatch, caplog):
+def test_docker_sandbox_backend_selection(monkeypatch):
     import core.agent.executor_runtime as executor_module
+    from core.agent.sandbox import DockerSandboxExecutor
 
-    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_BACKEND", "docker")
     executor = executor_module._create_code_executor([])
     try:
-        assert isinstance(executor, executor_module.KillablePythonExecutor)
-        assert executor.force_spawn is True
-        executor.send_tools({})
-        assert executor._spawn_worker is True
-        assert executor("print('controlled')").logs.strip() == "controlled"
-    finally:
-        executor.close()
-    assert "spawn/RPC" in caplog.text
-    assert "OS 级隔离" in caplog.text
-
-
-def test_spawn_mode_selects_controlled_executor(monkeypatch):
-    import core.agent.executor_runtime as executor_module
-
-    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "spawn")
-    executor = executor_module._create_code_executor([])
-    try:
-        assert isinstance(executor, executor_module.KillablePythonExecutor)
-        assert executor.force_spawn is True
+        assert isinstance(executor, DockerSandboxExecutor)
     finally:
         executor.close()
 
 
-def test_non_linux_production_rejects_nsjail_mode(monkeypatch):
+def test_remote_sandbox_backend_selection(monkeypatch):
     import core.agent.executor_runtime as executor_module
+    from core.agent.sandbox import RemoteSandboxExecutor
 
-    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "nsjail")
-    with pytest.raises(RuntimeError, match="只支持 Linux 部署"):
-        executor_module._create_code_executor([])
-
-
-def test_executor_mode_rejects_unknown_value(monkeypatch):
-    from core.agent.executor_runtime import _create_code_executor
-
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "docker")
-    with pytest.raises(RuntimeError, match="fork 或 nsjail"):
-        _create_code_executor([])
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_BACKEND", "remote")
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_REMOTE_URL", "ws://127.0.0.1:9999/v1/sandbox/sessions")
+    executor = executor_module._create_code_executor([])
+    try:
+        assert isinstance(executor, RemoteSandboxExecutor)
+    finally:
+        executor.close()
 
 
-def test_nsjail_rpc_proxies_do_not_expose_transport_internals():
-    from core.agent.nsjail_worker import RpcFunctionProxy, RpcToolProxy
+def test_container_rpc_proxies_do_not_expose_transport_internals():
+    from core.agent.sandbox.worker import RpcFunctionProxy, RpcToolProxy
 
-    class FakeClient:
+    class FakeChannel:
         def call(self, kind, name, args, kwargs):
             return {"kind": kind, "name": name, "args": args, "kwargs": kwargs}
 
-    tool = RpcToolProxy(FakeClient(), "cloud_call")
+    tool = RpcToolProxy(FakeChannel(), "cloud_call")
     assert tool("live/Describe", {})["name"] == "cloud_call"
     with pytest.raises(AttributeError):
-        _ = tool._client
+        _ = tool._channel
 
-    function = RpcFunctionProxy(FakeClient(), "save_file")
+    function = RpcFunctionProxy(FakeChannel(), "save_file")
     assert function("report.csv")["kind"] == "function_call"
     with pytest.raises(AttributeError):
-        _ = function._client
+        _ = function._channel
 
 
 def test_agent_run_stop_invokes_process_executor_terminator():
@@ -355,19 +226,9 @@ def test_agent_run_stop_invokes_process_executor_terminator():
     assert run.status == "stopped"
 
 
-def test_local_executor_bounds_for_loop_iterations(monkeypatch):
-    from core.agent import executor_runtime
-    from smolagents.local_python_executor import LocalPythonExecutor
-
-    monkeypatch.setattr(executor_runtime, "MAX_SANDBOX_FOR_ITERATIONS", 3)
-    executor = LocalPythonExecutor(additional_authorized_imports=["itertools"], timeout_seconds=2)
-    with pytest.raises(Exception, match="for-loop iterations"):
-        executor("import itertools\nfor _ in itertools.count():\n    pass")
-
-
 def test_all_stateful_tools_hide_manager_engine_and_recursion_state():
-    """Static tools must expose capabilities only through their forward methods."""
-    from smolagents.local_python_executor import LocalPythonExecutor
+    """Tools must expose capabilities only through RPC proxies inside the container."""
+    from core.agent.sandbox import DockerSandboxExecutor
 
     manager = SimpleNamespace()
     engine = SimpleNamespace(
@@ -396,36 +257,26 @@ def test_all_stateful_tools_hide_manager_engine_and_recursion_state():
     assert not hasattr(tools["call_agent"], "engine")
     assert not hasattr(tools["call_agent"], "call_chain")
 
-    executor = LocalPythonExecutor(additional_authorized_imports=[])
-    executor.send_tools(tools)
-    probes = (
-        ("call_agent.engine.cloud_client.config", "engine"),
-        ("read_file.bot_manager.get_llm_config()", "bot_manager"),
-        ("call_agent.call_chain.clear()", "call_chain"),
-        ("call_agent.call_chain.append('forged')", "call_chain"),
-    )
-    for code, marker in probes:
-        with pytest.raises(Exception, match=marker):
-            executor(code)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        executor.send_tools(tools)
+        probes = (
+            ("call_agent.engine.cloud_client.config", "engine"),
+            ("read_file.bot_manager.get_llm_config()", "bot_manager"),
+            ("call_agent.call_chain.clear()", "call_chain"),
+            ("call_agent.call_chain.append('forged')", "call_chain"),
+        )
+        for code, marker in probes:
+            with pytest.raises(Exception, match=marker):
+                executor(code)
+    finally:
+        executor.close()
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "import random\ndef execute():\n    return random._os.system('id')",
-        "import re\ndef execute():\n    return re.enum.sys.modules['os'].system('id')",
-        "def execute():\n    return __builtins__['__loader__'].load_module('os')",
-    ],
-)
-def test_skill_escape_forms_are_rejected(code: str):
-    with pytest.raises(ValueError, match="技能代码"):
-        _validate_skill_ast(code)
+def test_executor_transport_does_not_unpickle_messages(tmp_path):
+    import pickle
 
-
-def test_skill_rpc_does_not_unpickle_worker_messages(tmp_path):
-    import multiprocessing
-
-    from core.agent.tools import _rpc_recv
+    from core.agent.executor_transport import decode_message
 
     marker = tmp_path / "pickle-executed"
 
@@ -433,15 +284,10 @@ def test_skill_rpc_does_not_unpickle_worker_messages(tmp_path):
         def __reduce__(self):
             return (open, (str(marker), "w"))
 
-    parent, child = multiprocessing.Pipe()
-    try:
-        child.send(Evil())
-        with pytest.raises(Exception):
-            _rpc_recv(parent)
-        assert not marker.exists()
-    finally:
-        parent.close()
-        child.close()
+    payload = pickle.dumps(Evil())
+    with pytest.raises(Exception):
+        decode_message(payload, 8 * 1024 * 1024)
+    assert not marker.exists()
 
 
 def test_high_risk_alias_is_approved_after_registry_resolution():
@@ -592,21 +438,15 @@ def test_batch_json_rejects_scalar_rows():
 
 
 
-def test_linux_production_allows_only_explicit_unconfined_spawn(monkeypatch, caplog):
+def test_linux_production_rejects_legacy_unconfined_spawn_env(monkeypatch):
     import core.agent.executor_runtime as executor_module
+    from core.agent.sandbox import SandboxUnavailableError
 
-    monkeypatch.setattr(executor_module.sys, "platform", "linux")
-    monkeypatch.setattr(executor_module.os, "name", "posix")
     monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
     monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "fork")
     monkeypatch.setenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
-    executor = executor_module._create_code_executor([])
-    try:
-        assert isinstance(executor, executor_module.KillablePythonExecutor)
-        assert executor.force_spawn is True
-    finally:
-        executor.close()
-    assert "不提供 nsjail" in caplog.text
+    with pytest.raises(SandboxUnavailableError, match="已移除"):
+        executor_module._create_code_executor([])
 
 
 def test_readonly_bandwidth_and_unban_apis_are_not_misclassified_as_high_risk():

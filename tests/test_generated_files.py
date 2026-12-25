@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.agent.bot_manager import BotManager
-from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.file_workspace import _confined_open, _save_generated_file
 from core.agent.generated_files import GeneratedFileSession
 from core.auth import CurrentUser
@@ -140,7 +140,7 @@ def test_common_file_helpers_roundtrip_through_real_executor_rpc(file_session):
     from docx import Document
 
     session, _ = file_session
-    executor = KillablePythonExecutor([], timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions.update({"save_file": session.save_file, "publish_file": session.publish_file})
     executor.send_tools({})
     try:
@@ -155,7 +155,7 @@ def test_common_file_helpers_roundtrip_through_real_executor_rpc(file_session):
 
 def test_scratch_open_roundtrip_through_real_executor_rpc(file_session):
     session, _ = file_session
-    executor = KillablePythonExecutor([], timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions.update({"open": session.open, "publish_file": session.publish_file})
     executor.send_tools({})
     try:

@@ -460,16 +460,16 @@ def test_http_catalog_requires_authentication(setup, api, monkeypatch):
 
 
 def test_host_side_command_authorization_uses_parent_approval_callback():
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
-    executor = KillablePythonExecutor([])
+    executor = DockerSandboxExecutor()
     seen = []
     try:
         approve = executor.approval_requester(lambda request: seen.append(request) or "approve")
         request = {"kind": "mcp_oauth", "connection_id": "synthetic-command"}
         assert approve(request) == "approve"
         assert seen == [request]
-        assert executor._conn is None  # No evaluator IPC is needed before inference.
+        assert executor._process is None  # No container is launched before inference.
     finally:
         executor.close()
 
@@ -481,7 +481,8 @@ def test_explicit_skill_reaches_real_agent_and_ask_user_round_trip(tmp_path, mon
     from core.agent.bot_manager import BotManager
     from core.agent.memory import memory_manager
     from core.agent.run_manager import AgentRunManager
-    from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
+    from core.agent.llm_types import ChatMessage, ChatMessageStreamDelta, MessageRole, TokenUsage
+    from core.agent.model_streaming import OpenAICompatModel as Model
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     service = ExtensionService(ExtensionStore(str(tmp_path / "commands.db")), BundleStore(tmp_path / "blobs"), None)
@@ -577,7 +578,8 @@ def test_timeout_late_answer_and_markdown_retry_reach_real_question_cards(tmp_pa
     from core.agent.memory import memory_manager
     from core.agent.questions import resolve_question_followup
     from core.agent.run_manager import AgentRun, AgentRunManager
-    from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
+    from core.agent.llm_types import ChatMessage, ChatMessageStreamDelta, MessageRole, TokenUsage
+    from core.agent.model_streaming import OpenAICompatModel as Model
 
     manager = BotManager(data_dir=str(tmp_path / "data"))
     service = ExtensionService(ExtensionStore(str(tmp_path / "commands.db")), BundleStore(tmp_path / "blobs"), None)

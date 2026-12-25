@@ -196,7 +196,7 @@ def test_new_skill_with_expected_version_returns_conflict_before_download(client
 @pytest.mark.parametrize("operation", ["prompts", "profile"])
 def test_bot_generation_exercises_model_path_under_pytest(client, monkeypatch, operation):
     import json
-    import smolagents
+    import core.agent.model_streaming as model_streaming
     _http, _actor, manager, _service = client
     calls = []
     monkeypatch.setattr(manager, "get_llm_config", lambda: SimpleNamespace(
@@ -213,7 +213,7 @@ def test_bot_generation_exercises_model_path_under_pytest(client, monkeypatch, o
             value = reply if operation == "prompts" else {"base_prompt": "已验证模型生成的完整职责说明" * 8, "suggested_prompts": reply}
             return SimpleNamespace(content=json.dumps(value))
 
-    monkeypatch.setattr(smolagents, "OpenAIServerModel", Model)
+    monkeypatch.setattr(model_streaming, "OpenAICompatModel", Model)
     if operation == "prompts":
         bot = manager.get_bot("default_assistant")
         assert manager.generate_bot_suggested_prompts(bot.id, force_refresh=True) == reply

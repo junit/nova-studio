@@ -16,7 +16,7 @@ from core.agent.executor_transport import encode_message
 from core.agent.pdf_reports import render_pdf_report
 from core.agent.questions import missing_interview_context, normalize_questions, QuestionValidationError
 from core.agent.run_manager import AgentRun, AgentRunManager
-from core.agent.sandbox_policy import create_local_evaluator, reject_blocked_introspection
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.tools import CloudCallTool, _validate_skill_ast
 from core.auth import AuthSettings, CurrentUser, _extract_roles
 from core.extensions.builds import PackageBuilds
@@ -32,30 +32,48 @@ from core.tc3_client import TencentCloudApi3Client
 from core.tim_client import clean_tim_domain, validate_tim_path
 
 
-def test_sandbox_blocks_non_dunder_introspection_attributes():
-    for attr in ("gi_frame", "cr_frame", "ag_frame", "tb_frame", "f_back", "f_locals", "f_globals", "f_builtins"):
-        code = f"def execute():\n    return obj.{attr}\n"
-        with pytest.raises(ValueError):
-            _validate_skill_ast(code)
-        with pytest.raises(ValueError):
-            reject_blocked_introspection(code)
+def test_sandbox_container_enforces_os_isolation_with_full_python(monkeypatch):
+    monkeypatch.setenv("NOVA_STUDIO_HOST_TEST_SECRET", "HOST_SECRET_SHOULD_NOT_LEAK")
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        executor.send_tools({})
+        out = executor(
+            "import collections, json, os\n"
+            "Point = collections.namedtuple('Point', ['x', 'y'])\n"
+            "g = (x for x in [1])\n"
+            "has_frame = g.gi_frame is not None\n"
+            "try:\n"
+            "    open('/ro-check', 'w').write('x')\n"
+            "    wrote_root = True\n"
+            "except OSError:\n"
+            "    wrote_root = False\n"
+            "json.dumps({\n"
+            "    'ok': True,\n"
+            "    'point': list(Point(1, 2)),\n"
+            "    'has_frame': has_frame,\n"
+            "    'uid': os.getuid(),\n"
+            "    'wrote_root': wrote_root,\n"
+            "    'secret': os.environ.get('NOVA_STUDIO_HOST_TEST_SECRET'),\n"
+            "})"
+        )
+        assert json.loads(out.output) == {
+            "ok": True,
+            "point": [1, 2],
+            "has_frame": True,
+            "uid": 65534,
+            "wrote_root": False,
+            "secret": None,
+        }
+    finally:
+        executor.close()
 
-    evaluator = create_local_evaluator(["json"])
-    evaluator.send_tools({})
-    with pytest.raises(Exception, match="安全拦截"):
-        evaluator("g = (x for x in [1])\nres = g.gi_frame\n")
 
-    # Normal authorized code still runs cleanly.
-    out = evaluator("import json\njson.dumps({'ok': True})")
-    assert out.output == '{"ok": true}'
-
-
-def test_skill_ast_validates_import_from_attribute_allowlist():
+def test_skill_ast_validates_syntax():
     _validate_skill_ast("from json import loads, dumps\n")
     with pytest.raises(ValueError):
-        _validate_skill_ast("from json import decoder\n")
-    with pytest.raises(ValueError):
-        _validate_skill_ast("from json import *\n")
+        _validate_skill_ast("   ")
+    with pytest.raises(SyntaxError):
+        _validate_skill_ast("def broken(:\n    pass")
 
 
 def test_cloud_call_blocks_live_prefix_splice_and_url_encoded_path():
@@ -501,7 +519,7 @@ def test_build_require_runtime_survives_candidate_discard_when_another_asset_use
 
 def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
     from types import SimpleNamespace
-    from smolagents.utils import AgentParsingError
+    from core.agent.llm_types import AgentParsingError
     from core.agent.engine import AgentEngine
     from core.agent.response_formatting import format_execution_observation
 
@@ -526,32 +544,14 @@ def test_code_parsing_error_prompt_and_friendly_observation(tmp_path):
     snapshot = run.to_dict()
     assert snapshot["execution_logs"][0]["kind"] == "format_retry"
     assert snapshot["execution_logs"][0]["status"] == "error"
-    assert "严禁导入 `os`" in prompt
+    assert "隔离容器" in prompt
 
 
-def test_sandbox_preloads_authorized_safe_modules_without_widening_or_leaking_state():
-    from core.agent.constants import AUTHORIZED_IMPORTS
-    from core.agent.executor_runtime import KillablePythonExecutor
-
-    # Authorized evaluator preloads json and still blocks os and allows variable rebinding.
-    ev = create_local_evaluator(AUTHORIZED_IMPORTS)
-    ev.send_tools({})
-    assert ev('json.dumps({"ok": True})').output == '{"ok": true}'
-    assert ev('time = "10:00"\ntime').output == "10:00"
-    with pytest.raises(Exception, match="not allowed"):
-        ev("import os")
-
-    # Low-level evaluator without json authorization does not preload json.
-    restricted = create_local_evaluator([])
-    restricted.send_tools({})
-    with pytest.raises(Exception, match="not defined"):
-        restricted('json.dumps({"ok": True})')
-
-    # KillablePythonExecutor works across steps and never serializes modules as strings into state.
-    executor = KillablePythonExecutor(AUTHORIZED_IMPORTS, force_spawn=True, timeout_seconds=5)
+def test_sandbox_runs_full_json_and_persists_state_without_leaking_modules():
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         executor.send_tools({})
-        out1 = executor('res = {"k": "中文"}\njson.dumps(res, ensure_ascii=False)')
+        out1 = executor('import json\nres = {"k": "中文"}\njson.dumps(res, ensure_ascii=False)')
         assert out1.output == '{"k": "中文"}'
         assert "json" not in executor.state
         assert executor.state["res"] == {"k": "中文"}
@@ -573,50 +573,53 @@ def test_sandbox_coding_rules_respect_capability_toggles(tmp_path):
     manager.settings_store.set(
         POLICY_KEY,
         {
-            "schema_version": 4,
+            "schema_version": 6,
             "disabled_ids": ["files", "pdf", "cloud", "live_urls", "mcp"],
             "enabled_ids": [],
-            "web_read": {},
+            "web_fetch": {},
             "extension_network": {"mode": "all_public"},
+            "browser": {},
         },
     )
     snap_none = load_capability_snapshot(manager)
     prompt_none = engine.assemble_system_prompt(bot, capability_snapshot=snap_none)
     assert "run_python" in prompt_none and "自然语言" in prompt_none
-    assert "严禁导入 `os`" in prompt_none
-    for forbidden in ("read_file", "save_file", "publish_file", "cloud_call", "im_call", "live_call", "read_web_page", "use_mcp_connection"):
+    assert "隔离容器" in prompt_none
+    for forbidden in ("read_file", "save_file", "publish_file", "cloud_call", "im_call", "live_call", "web_fetch", "use_mcp_connection"):
         assert forbidden not in prompt_none
 
     # Enable files only: file tools appear, cloud/web/mcp tools stay absent.
     manager.settings_store.set(
         POLICY_KEY,
         {
-            "schema_version": 4,
+            "schema_version": 6,
             "disabled_ids": ["pdf", "cloud", "live_urls", "mcp"],
             "enabled_ids": [],
-            "web_read": {},
+            "web_fetch": {},
             "extension_network": {"mode": "all_public"},
+            "browser": {},
         },
     )
     snap_files = load_capability_snapshot(manager)
     prompt_files = engine.assemble_system_prompt(bot, capability_snapshot=snap_files)
     assert "read_file" in prompt_files and "save_file" in prompt_files and "publish_file" in prompt_files
-    for forbidden in ("cloud_call", "im_call", "live_call", "read_web_page", "use_mcp_connection"):
+    for forbidden in ("cloud_call", "im_call", "live_call", "web_fetch", "use_mcp_connection"):
         assert forbidden not in prompt_files
 
     # Enable cloud only: cloud tools appear, file/web/mcp tools stay absent.
     manager.settings_store.set(
         POLICY_KEY,
         {
-            "schema_version": 4,
+            "schema_version": 6,
             "disabled_ids": ["files", "pdf", "live_urls", "mcp"],
             "enabled_ids": [],
-            "web_read": {},
+            "web_fetch": {},
             "extension_network": {"mode": "all_public"},
+            "browser": {},
         },
     )
     snap_cloud = load_capability_snapshot(manager)
     prompt_cloud = engine.assemble_system_prompt(bot, capability_snapshot=snap_cloud)
     assert "cloud_call" in prompt_cloud and "im_call" in prompt_cloud and "live_call" in prompt_cloud
-    for forbidden in ("read_file", "save_file", "publish_file", "read_web_page", "use_mcp_connection"):
+    for forbidden in ("read_file", "save_file", "publish_file", "web_fetch", "use_mcp_connection"):
         assert forbidden not in prompt_cloud

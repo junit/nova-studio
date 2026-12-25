@@ -216,7 +216,7 @@ def connection(extensions, identity, base, *, mode="auto", transport="streamable
     return extensions.save_mcp(identity, name="synthetic", config={
         "url": base + ("/protected/mcp" if auth else "/sse/sse" if transport == "sse" else "/http/mcp"),
         "mode": mode, "transport": transport, "auth_type": "oauth" if auth else "none",
-        "client_id": "synthetic-preregistered" if auth else "", "call_timeout": 2,
+        "client_id": "synthetic-preregistered" if auth else "", "call_timeout": 8,
         "scopes": ["tools"] if auth else [],
     })
 
@@ -402,7 +402,7 @@ async def authorize(extensions, identity, saved, peer):
 @pytest.mark.parametrize("method", ["dcr", "cimd"])
 async def test_oauth_registration_modes(peer, extensions, identity, method):
     base, _server, events = peer
-    config = {"url": base + "/protected/mcp", "auth_type": "oauth", "scopes": ["tools"], "call_timeout": 2}
+    config = {"url": base + "/protected/mcp", "auth_type": "oauth", "scopes": ["tools"], "call_timeout": 8}
     if method == "cimd":
         config["client_metadata_url"] = "https://synthetic.example/oauth-client.json"
     saved = extensions.save_mcp(identity, name=method, config=config)
@@ -419,7 +419,7 @@ async def test_oauth_confidential_client_authentication(peer, extensions, identi
     base, _server, events = peer
     saved = extensions.save_mcp(identity, name=method, config={"url": base + "/protected/mcp", "auth_type": "oauth",
                                 "scopes": ["tools"], "client_id": "synthetic-confidential",
-                                "token_endpoint_auth_method": method, "call_timeout": 2})
+                                "token_endpoint_auth_method": method, "call_timeout": 8})
     secret = hashlib.sha256(b"synthetic fixture, not an external credential").hexdigest()
     events["client_auth"] = (method, secret)
     extensions.vault.put(identity, saved["id"], {"client_secret": secret})

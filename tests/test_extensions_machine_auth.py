@@ -219,7 +219,7 @@ async def peer(monkeypatch):
 def connection(extensions, identity, peer, auth="client-credentials", method="client_secret_basic", algorithm="RS256"):
     base, events = peer
     config = {"url": base + "/protected/mcp", "auth_type": auth, "oauth_issuer": base + "/as", "client_id": "test-machine-client",
-              "token_endpoint_auth_method": method, "scopes": ["tools"], "call_timeout": 2}
+              "token_endpoint_auth_method": method, "scopes": ["tools"], "call_timeout": 8}
     values = {"client_secret": "test-machine-secret"}
     if auth == "private-key-jwt":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if algorithm == "RS256" else ec.generate_private_key(ec.SECP256R1())

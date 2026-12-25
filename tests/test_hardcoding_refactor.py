@@ -60,7 +60,7 @@ def test_provider_ssot_consistency_and_custom_default_url():
     assert normalize_model_base_url("ollama", "http://localhost:8080") == "http://localhost:8080/v1"
     urls = model_discovery_urls("custom", "http://localhost:11434/v1")
     assert "http://localhost:11434/v1/api/tags" in urls
-    assert any(spec.id == "anthropic" and not spec.ui_visible for spec in PROVIDER_SPECS)
+    assert any(spec.id == "anthropic" and spec.ui_visible for spec in PROVIDER_SPECS)
 
 
 def test_risk_retires_opaque_ids_supports_metadata_and_tokenizes_custom_keywords():

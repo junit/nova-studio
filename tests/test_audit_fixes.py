@@ -53,7 +53,7 @@ def test_agent_sandbox_scope_survives_executor_send_tools(tmp_path):
     """扩展沙箱工具必须在 CodeAgent.run 的 send_tools 后仍可用。"""
     from types import SimpleNamespace
 
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     from core.agent.executor_runtime import _install_sandbox_scope
 
@@ -67,21 +67,23 @@ def test_agent_sandbox_scope_survives_executor_send_tools(tmp_path):
         return None
 
     output_dir = str(tmp_path / "uploads")
-    executor = LocalPythonExecutor(additional_authorized_imports=[])
-    agent = SimpleNamespace(python_executor=executor, state={})
-    _install_sandbox_scope(agent, {
-        "render_chart": render_chart,
-        "save_file": save_file,
-        "open": confined_open,
-        "OUTPUT_DIR": output_dir,
-    })
-    executor.send_tools({})
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        agent = SimpleNamespace(python_executor=executor, state={})
+        _install_sandbox_scope(agent, {
+            "render_chart": render_chart,
+            "save_file": save_file,
+            "open": confined_open,
+            "OUTPUT_DIR": output_dir,
+        })
+        executor.send_tools({})
 
-    assert executor.static_tools is not None
-    assert executor.static_tools["render_chart"] is render_chart
-    assert executor.static_tools["save_file"] is save_file
-    assert executor.static_tools["open"] is confined_open
-    assert agent.state["OUTPUT_DIR"] == output_dir
+        assert executor.additional_functions["render_chart"] is render_chart
+        assert executor.additional_functions["save_file"] is save_file
+        assert executor.additional_functions["open"] is confined_open
+        assert agent.state["OUTPUT_DIR"] == output_dir
+    finally:
+        executor.close()
 
 
 
@@ -90,20 +92,23 @@ def test_agent_sandbox_scope_hides_credential_bearing_clients():
     """模型作用域不得暴露带密钥的客户端对象，但统一调用仍可注入。"""
     from types import SimpleNamespace
 
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     from core.agent.executor_runtime import _install_sandbox_scope
 
     client = TimClient(config={"sdkappid": 1, "secret_key": "secret", "admin_user": "admin"})
-    executor = LocalPythonExecutor(additional_authorized_imports=[])
-    agent = SimpleNamespace(python_executor=executor, state={})
-    _install_sandbox_scope(agent, {"tim_client": client, "cloud_call": lambda *_args: {"ok": True}})
-    executor.send_variables(agent.state)
-    executor.send_tools({})
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        agent = SimpleNamespace(python_executor=executor, state={})
+        _install_sandbox_scope(agent, {"tim_client": client, "cloud_call": lambda *_args: {"ok": True}})
+        executor.send_variables(agent.state)
+        executor.send_tools({})
 
-    assert "tim_client" not in agent.state
-    assert "tim_client" not in (executor.static_tools or {})
-    assert "cloud_call" in (executor.static_tools or {})
+        assert "tim_client" not in agent.state
+        assert "tim_client" not in executor.additional_functions
+        assert "cloud_call" in executor.additional_functions
+    finally:
+        executor.close()
 
 
 def _plant_unscanned_skill(mgr, bot_id: str, name: str, description: str, code: str) -> None:
@@ -138,41 +143,60 @@ def _plant_unscanned_skill(mgr, bot_id: str, name: str, description: str, code: 
 
 
 def test_run_skill_ast_security_gate(tmp_path):
-    """验证保存期静态扫描与 RunScriptSkillTool 运行期 AST 双层对危险模块与逃逸属性的严格拦截"""
+    """验证保存期静态扫描仍拦截危险代码；即使绕过保存期写入，容器隔离仍阻断越权访问。"""
     from core.agent.bot_manager import BotManager
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_sec_bot", "安全测试机器人")
     runner = RunScriptSkillTool(bot.id, mgr, TimClient())
+    sentinel = tmp_path / "host-sentinel.txt"
+    sentinel.write_text("HOST_ONLY_SENTINEL", encoding="utf-8")
 
-    # 1. 拦截 import os（保存期 + 运行期双层拦截）
-    code_os = "import os\nexecute = lambda: os.system('whoami')"
+    # 1. 保存期拦截 import os；绕过保存期直接植入时仍受容器边界隔离
+    code_os = (
+        "import os\n"
+        "def execute():\n"
+        f"    try:\n        data = open({str(sentinel)!r}).read()\n    except Exception:\n        data = None\n"
+        "    try:\n        fd = os.open('/ro-probe.txt', os.O_WRONLY | os.O_CREAT)\n        os.close(fd)\n        wrote_root = True\n    except OSError:\n        wrote_root = False\n"
+        "    return {'uid': os.getuid(), 'data': data, 'wrote_root': wrote_root}"
+    )
     with pytest.raises(ValueError, match="静态安全扫描"):
         mgr.save_script_skill(bot.id, "hack_os", "尝试导入 os", code_os)
     _plant_unscanned_skill(mgr, bot.id, "hack_os", "尝试导入 os", code_os)
     res1 = runner.forward("hack_os")
-    assert res1["success"] is False
-    assert "安全拦截" in res1["error"]
-    assert "os" in res1["error"]
+    assert res1["success"] is True
+    assert res1["result"] == {"uid": 65534, "data": None, "wrote_root": False}
 
-    # 2. 拦截 import subprocess
-    code_sub = "from subprocess import Popen\nexecute = lambda: 1"
+    # 2. 保存期拦截 import subprocess；绕过保存期直接植入时无权读宿主文件或写根文件系统
+    code_sub = (
+        "import subprocess\n"
+        "def execute():\n"
+        "    proc = subprocess.run(['id', '-u'], capture_output=True, text=True)\n"
+        f"    cat = subprocess.run(['cat', {str(sentinel)!r}], capture_output=True, text=True)\n"
+        "    return {'uid': proc.stdout.strip(), 'cat_rc': cat.returncode, 'leaked': 'HOST_ONLY_SENTINEL' in cat.stdout}"
+    )
     with pytest.raises(ValueError, match="静态安全扫描"):
         mgr.save_script_skill(bot.id, "hack_subproc", "尝试导入 subprocess", code_sub)
     _plant_unscanned_skill(mgr, bot.id, "hack_subproc", "尝试导入 subprocess", code_sub)
     res2 = runner.forward("hack_subproc")
-    assert res2["success"] is False
-    assert "安全拦截" in res2["error"]
-    assert "subprocess" in res2["error"]
+    assert res2["success"] is True
+    assert res2["result"]["uid"] == "65534"
+    assert res2["result"]["cat_rc"] != 0
+    assert res2["result"]["leaked"] is False
 
-    # 3. 拦截 __subclasses__ 逃逸
-    code_esc = "execute = lambda: ().__class__.__bases__[0].__subclasses__()"
+    # 3. 保存期拦截 __subclasses__ 逃逸；绕过保存期直接植入时仍受容器边界隔离
+    code_esc = (
+        "def execute():\n"
+        "    sub_count = len(().__class__.__bases__[0].__subclasses__())\n"
+        "    import os\n"
+        "    return {'uid': os.getuid(), 'sub_count': sub_count}"
+    )
     with pytest.raises(ValueError, match="静态安全扫描"):
         mgr.save_script_skill(bot.id, "hack_escape", "尝试原型逃逸", code_esc)
     _plant_unscanned_skill(mgr, bot.id, "hack_escape", "尝试原型逃逸", code_esc)
     res3 = runner.forward("hack_escape")
-    assert res3["success"] is False
-    assert "安全拦截" in res3["error"]
-    assert "__subclasses__" in res3["error"]
+    assert res3["success"] is True
+    assert res3["result"]["uid"] == 65534
+    assert res3["result"]["sub_count"] > 0
 
 
 
@@ -294,50 +318,50 @@ def test_run_skill_approval_wait_does_not_consume_timeout(tmp_path, monkeypatch)
     assert result["result"]["ActionStatus"] == "CANCELLED"
 
 
-def test_run_skill_worker_blocks_host_capabilities(tmp_path):
-    """受限 open 可读工作区，不能借 open/pathlib/reflection 访问宿主文件。"""
+def test_run_skill_worker_blocks_host_capabilities(tmp_path, monkeypatch):
+    """容器边界应阻断宿主文件与环境变量访问；保存期静态扫描仍拦截危险反射特征。"""
     from core.agent.bot_manager import BotManager
 
+    monkeypatch.setenv("NOVA_STUDIO_HOST_TEST_SECRET", "TOP_SECRET_HOST_VALUE")
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_worker_boundary", "安全测试")
     runner = RunScriptSkillTool(bot.id, mgr, TimClient())
 
     outside = tmp_path / "outside-host.txt"
     outside.write_text("PRIVATE_HOST_SENTINEL", encoding="utf-8")
-    blocked_skills = {
-        "open_host": f"def execute():\n    return open({str(outside)!r}).read()",
-        "pathlib_host": "import pathlib\ndef execute():\n    return pathlib.Path('/etc/hosts').read_text()",
-        "reflection": "def execute():\n    return getattr(object, '__subclasses__')()",
-    }
-    for name, code in blocked_skills.items():
-        if name == "open_host":
-            mgr.save_script_skill(bot.id, name, name, code)
-            result = runner.forward(name)
-            assert result["success"] is False
-            assert "无法访问沙箱文件" in result["error"]
-            assert "PRIVATE_HOST_SENTINEL" not in str(result)
-        elif name == "pathlib_host":
-            mgr.save_script_skill(bot.id, name, name, code)
-            result = runner.forward(name)
-            assert result["success"] is False
-            assert "安全拦截" in result["error"]
-        else:
-            with pytest.raises(ValueError, match="静态安全扫描"):
-                mgr.save_script_skill(bot.id, name, name, code)
-            _plant_unscanned_skill(mgr, bot.id, name, name, code)
-            result = runner.forward(name)
-            assert result["success"] is False
-            assert "安全拦截" in result["error"]
 
-    # Module internals and builtins loader must still be rejected before execution.
+    mgr.save_script_skill(bot.id, "open_host", "open_host", f"def execute():\n    return open({str(outside)!r}).read()")
+    open_res = runner.forward("open_host")
+    assert open_res["success"] is False
+    assert "PRIVATE_HOST_SENTINEL" not in str(open_res)
+
+    mgr.save_script_skill(bot.id, "pathlib_host", "pathlib_host", f"import pathlib\ndef execute():\n    return pathlib.Path({str(outside)!r}).read_text()")
+    pathlib_res = runner.forward("pathlib_host")
+    assert pathlib_res["success"] is False
+    assert "PRIVATE_HOST_SENTINEL" not in str(pathlib_res)
+
+    reflection_code = "def execute():\n    return getattr(object, '__subclasses__')()"
+    with pytest.raises(ValueError, match="静态安全扫描"):
+        mgr.save_script_skill(bot.id, "reflection", "reflection", reflection_code)
+
+    # Even module internals or __builtins__ execute strictly inside UID 65534 container with zero host secrets/files.
     for name, code in {
-        "random_module_escape": "import random\ndef execute():\n    return random._os.system('id')",
-        "builtins_loader_escape": "def execute():\n    return __builtins__['__loader__'].load_module('os')",
+        "random_module_escape": (
+            "import random\n"
+            "def execute():\n"
+            f"    has_file = random._os.path.exists({str(outside)!r})\n"
+            "    return {'uid': random._os.getuid(), 'has_file': has_file, 'secret': random._os.environ.get('NOVA_STUDIO_HOST_TEST_SECRET')}"
+        ),
+        "builtins_loader_escape": (
+            "def execute():\n"
+            "    os_mod = __import__('os')\n"
+            f"    return {{'uid': os_mod.getuid(), 'has_file': os_mod.path.exists({str(outside)!r}), 'secret': os_mod.environ.get('NOVA_STUDIO_HOST_TEST_SECRET')}}"
+        ),
     }.items():
-        mgr.save_script_skill(bot.id, name, name, code)
+        _plant_unscanned_skill(mgr, bot.id, name, name, code)
         result = runner.forward(name)
-        assert result["success"] is False
-        assert "安全拦截" in result["error"]
+        assert result["success"] is True
+        assert result["result"] == {"uid": 65534, "has_file": False, "secret": None}
 
 
 def test_run_skill_worker_supports_async_and_killable_timeout(tmp_path, monkeypatch):
@@ -485,34 +509,47 @@ def test_tim_client_callable():
         client.invoke = original_invoke
 
 
-def test_skill_ioc_and_sandbox_hardening(tmp_path):
-    """验证 RunScriptSkillTool 依赖注入 (cloud_call, tim_client) 与 builtins 沙箱封锁"""
+def test_skill_ioc_and_sandbox_hardening(tmp_path, monkeypatch):
+    """验证 RunScriptSkillTool 依赖注入 (tim_client) 与保存期扫描 + 容器隔离边界"""
     from core.agent.bot_manager import BotManager
+    monkeypatch.setenv("NOVA_STUDIO_HOST_TEST_SECRET", "TOP_SECRET_HOST_VALUE")
+    sentinel = tmp_path / "host-sentinel.txt"
+    sentinel.write_text("HOST_ONLY_SENTINEL", encoding="utf-8")
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("test_ioc_bot", "IoC测试机器人")
     runner = RunScriptSkillTool(bot.id, mgr, TimClient())
 
-    # 1. 自动注入 tim_client
+    # 1. 自动注入无密钥 RPC 代理 tim_client
     mgr.save_script_skill(bot.id, "test_ioc_skill", "测试IoC注入", "def execute(tim_client):\n    return 'injected_' + str(type(tim_client).__name__)")
     res = runner.forward("test_ioc_skill")
     assert res["success"] is True
     assert res["result"] == "injected_TimClient"
 
-    # 2. 封锁 eval / exec / compile（保存期 + 运行期）
-    code_eval = "execute = lambda: eval('1+1')"
+    # 2. 保存期封锁 eval；绕过保存期植入时仍受容器边界隔离
+    code_eval = (
+        "def execute():\n"
+        f"    val = eval('1+1')\n"
+        "    os_mod = __import__('os')\n"
+        f"    return {{'val': val, 'uid': os_mod.getuid(), 'secret': os_mod.environ.get('NOVA_STUDIO_HOST_TEST_SECRET'), 'has_file': os_mod.path.exists({str(sentinel)!r})}}"
+    )
     with pytest.raises(ValueError, match="静态安全扫描"):
         mgr.save_script_skill(bot.id, "test_eval_block", "测试eval封锁", code_eval)
     _plant_unscanned_skill(mgr, bot.id, "test_eval_block", "测试eval封锁", code_eval)
     res_eval = runner.forward("test_eval_block")
-    assert res_eval["success"] is False
-    assert "安全拦截" in res_eval["error"]
+    assert res_eval["success"] is True
+    assert res_eval["result"] == {"val": 2, "uid": 65534, "secret": None, "has_file": False}
 
-    # 3. 封锁 builtins 导入
-    code_builtins = "import builtins\nexecute = lambda: 1"
-    mgr.save_script_skill(bot.id, "test_builtins_block", "测试builtins封锁", code_builtins)
+    # 3. import builtins 仍只能访问隔离容器自身环境
+    code_builtins = (
+        "import builtins\n"
+        "def execute():\n"
+        "    os_mod = builtins.__import__('os')\n"
+        f"    return {{'uid': os_mod.getuid(), 'secret': os_mod.environ.get('NOVA_STUDIO_HOST_TEST_SECRET'), 'has_file': os_mod.path.exists({str(sentinel)!r})}}"
+    )
+    mgr.save_script_skill(bot.id, "test_builtins_block", "测试builtins隔离", code_builtins)
     res_b = runner.forward("test_builtins_block")
-    assert res_b["success"] is False
-    assert "安全拦截" in res_b["error"]
+    assert res_b["success"] is True
+    assert res_b["result"] == {"uid": 65534, "secret": None, "has_file": False}
 
 
 def test_api_aliases_resolution():
@@ -736,34 +773,27 @@ def test_high_risk_rejection_exposes_required_path(tmp_path):
     assert "approved_high_risk_paths" in result["ErrorInfo"]
 
 
-def test_killable_executor_extends_deadline_for_tool_execution():
-    from core.agent.executor_runtime import KillablePythonExecutor
-    executor = KillablePythonExecutor(["time"], timeout_seconds=0.2)
+def test_container_executor_extends_deadline_for_tool_execution():
+    from core.agent.sandbox import DockerSandboxExecutor
+    executor = DockerSandboxExecutor(timeout_seconds=1.5)
     def slow_tool():
-        time.sleep(0.35)
+        time.sleep(0.6)
         return "tool_ok"
-    executor.send_tools({"slow_tool": slow_tool})
     try:
+        executor.send_tools({"slow_tool": slow_tool})
         res = executor("result = slow_tool()\nprint(result)")
         assert "tool_ok" in res.logs
     finally:
         executor.close()
 
 
-def test_code_executor_supports_unconfined_env_override(monkeypatch):
+def test_code_executor_rejects_removed_legacy_modes(monkeypatch):
     import core.agent.executor_runtime as executor_module
-    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
-    monkeypatch.setenv("NOVA_STUDIO_CODE_EXECUTOR_MODE", "spawn")
-    monkeypatch.setattr(executor_module.sys, "platform", "linux")
-    monkeypatch.setattr(executor_module.os, "name", "posix")
+    from core.agent.sandbox import SandboxUnavailableError
 
-    monkeypatch.delenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", raising=False)
-    with pytest.raises(RuntimeError, match="NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR"):
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_BACKEND", "spawn")
+    with pytest.raises(SandboxUnavailableError, match="已移除"):
         executor_module._create_code_executor([])
-
-    monkeypatch.setenv("NOVA_STUDIO_ALLOW_UNCONFINED_CODE_EXECUTOR", "true")
-    executor = executor_module._create_code_executor([])
-    assert isinstance(executor, executor_module.KillablePythonExecutor)
 
 
 @pytest.mark.asyncio

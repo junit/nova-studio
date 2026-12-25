@@ -17,10 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 from PIL import Image
-from smolagents import Tool
+from core.agent.tool_base import BaseTool as Tool
 
 from core.agent.context_runtime import AUTO_COMPACT_TOKEN_RATIO, estimate_model_context_window
-from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.memory import HierarchicalMemoryManager
 from core.agent.model_streaming import NativeStreamDelta, NativeToolCallDelta, TokenUsage
 from core.agent.multimodal import MAX_IMAGES_PER_TURN, build_image_content_parts, is_vision_unsupported_error
@@ -49,7 +49,7 @@ def _make_tool(name: str, desc: str = ""):
 
 
 def test_live_python_stdout_streaming_and_run_manager_accumulation():
-    executor = KillablePythonExecutor(["time"], force_spawn=True, timeout_seconds=10)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         class StreamingPyModel:
             def __init__(self):

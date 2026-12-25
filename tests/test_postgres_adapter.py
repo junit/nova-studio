@@ -415,6 +415,7 @@ def test_migration_script_topological_order_dry_run_and_fake_pg_copy(tmp_path, m
                 marker in upper
                 for marker in (
                     "PG_GET_SERIAL_SEQUENCE",
+                    "PG_ADVISORY_XACT_LOCK",
                     "CREATE OR REPLACE FUNCTION",
                     "EXECUTE FUNCTION",
                     "DROP TRIGGER IF EXISTS",

@@ -18,13 +18,13 @@
   window.__auditSettingsWrites = []
   const capabilityCatalog = {
     version: 0, catalog_version: 'synthetic-catalog', disabled_ids: [], enabled_ids: [],
-    web_read: { allowed_domains: [], allowed_ports: [443], connect_timeout_seconds: 3, total_timeout_seconds: 10,
+    web_fetch: { allowed_domains: [], allowed_ports: [443], connect_timeout_seconds: 3, total_timeout_seconds: 10,
       max_response_bytes: 524288, max_text_chars: 40000, max_concurrent_requests: 2, requests_per_minute: 20 },
     capabilities: [
       { id: 'files', title: '文件读写与发布', description: '读取当前用户文件，保存并发布任务产出物。', contexts: ['agent', 'delegate', 'skill'], requires: [], enabled: {} },
       { id: 'pdf', title: 'PDF 报告', description: '生成支持中文排版的 PDF 报告，依赖文件读写能力。', contexts: ['agent', 'delegate', 'skill'], requires: ['files'], enabled: {} },
       { id: 'cloud', title: '云 API', description: '检索接口文档并调用已注册的云服务；仍受权限与审批控制。', contexts: ['agent', 'delegate', 'skill'], requires: [], enabled: {} },
-      { id: 'web_read', title: '网页读取', description: '读取批准域名的网页文本，默认关闭。', contexts: ['agent', 'delegate', 'skill'], requires: [], enabled: {}, default_enabled: false },
+      { id: 'web_fetch', title: '网页抓取', description: '抓取批准域名的网页文本，默认关闭。', contexts: ['agent', 'delegate', 'skill'], requires: [], enabled: {}, default_enabled: false },
     ],
   }
   window.__auditStreamFinished = false
@@ -78,7 +78,7 @@
         if (window.__auditCapabilityConflict) return new Response(JSON.stringify({ detail: 'SYNTHETIC_VERSION_CONFLICT' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
         capabilityCatalog.disabled_ids = window.__auditCapabilityPayload.disabled_ids
         capabilityCatalog.enabled_ids = window.__auditCapabilityPayload.enabled_ids
-        capabilityCatalog.web_read = window.__auditCapabilityPayload.web_read
+        capabilityCatalog.web_fetch = window.__auditCapabilityPayload.web_fetch
         capabilityCatalog.version += 1
       } else if (window.__auditCapabilityLoadError) throw new Error('SYNTHETIC_LOAD_NETWORK_ERROR')
       return response(capabilityCatalog)

@@ -24,6 +24,7 @@ from core.agent.bot_manager import BotManager
 from core.agent.delegations import (
     DelegationLimits,
     DelegationStore,
+    load_delegation_limits,
 )
 from core.agent.engine import AgentEngine
 from core.agent.models import LLMConfig
@@ -535,3 +536,35 @@ def test_offline_eval_harness_comparison_and_cli(tmp_path):
     )
     assert proc_improve.returncode == 0
     assert "improvements=1" in proc_improve.stdout
+
+
+def test_parallel_fanout_six_children_admitted_under_default_limits(tmp_path):
+    """Concurrent fan-out of 6 sub-agents must not hit pessimistic 45-step upfront exhaustion."""
+    db_path = str(tmp_path / "parallel_fanout.db")
+    store = DelegationStore(db_path, worker_id="worker-fanout")
+    limits = load_delegation_limits()
+    assert limits.max_tree_steps >= 6 * limits.default_child_steps
+
+    admissions = []
+    for idx in range(6):
+        adm = store.admit_delegation(
+            root_run_id="run_fanout_6",
+            caller_bot_id="root",
+            target_bot_id=f"bot_{idx}",
+            chain=("root",),
+            task="你好",
+            issuer="iss-1",
+            tenant_id="t-1",
+            owner_subject="alice",
+            limits=limits,
+        )
+        assert adm.admitted is True, f"child {idx} refused: {adm.outcome} {adm.message}"
+        admissions.append(adm)
+
+    for adm in admissions:
+        store.settle_delegation(adm.delegation_id, status="completed", steps_used=1, result_preview="你好！")
+
+    tree = store.get_tree("run_fanout_6", issuer="iss-1", tenant_id="t-1", owner_subject="alice")
+    assert tree is not None
+    assert tree["summary"]["completed_nodes"] == 6
+    assert tree["summary"]["total_steps_used"] == 6

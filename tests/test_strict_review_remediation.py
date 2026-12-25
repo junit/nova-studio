@@ -11,13 +11,8 @@ import pytest
 
 from core.agent.automations import AutomationStore, trigger_automation
 from core.agent.bot_manager import BotManager
-from core.agent.sandbox_policy import (
-    BLOCKED_INTROSPECTION_ATTRIBUTES,
-    SAFE_EXTRA_BUILTINS,
-    scrub_worker_environment,
-)
+from core.agent.sandbox.docker_backend import safe_docker_env
 from core.agent.secret_redaction import redact_secrets
-from core.agent.tools import _SKILL_SAFE_BUILTIN_NAMES
 from core.blob_store import SharedBlobStore
 from core.extensions.bundles import BundleStore
 from core.extensions.retention import RetentionPolicy, collect_records
@@ -34,11 +29,7 @@ from core.task_runner import (
 )
 
 
-def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env():
-    assert "format" in BLOCKED_INTROSPECTION_ATTRIBUTES
-    assert "format_map" in BLOCKED_INTROSPECTION_ATTRIBUTES
-    assert "format" in SAFE_EXTRA_BUILTINS
-
+def test_p0_1_docker_sandbox_env_excludes_host_secrets():
     with patch.dict(
         os.environ,
         {
@@ -48,22 +39,13 @@ def test_p0_1_sandbox_blocks_format_attrs_keeps_builtin_and_scrubs_env():
         },
         clear=False,
     ):
-        with patch("core.agent.sandbox_policy.multiprocessing.current_process") as mock_proc:
-            mock_proc.return_value.name = "SpawnProcess-1"
-            scrub_worker_environment()
-        assert "OPENAI_API_KEY" not in os.environ
-        assert "NOVA_STUDIO_CREDENTIAL_MASTER_KEY" not in os.environ
-        assert "NOVA_STUDIO_DATABASE_URL" not in os.environ
+        filtered = safe_docker_env()
+        assert "OPENAI_API_KEY" not in filtered
+        assert "NOVA_STUDIO_CREDENTIAL_MASTER_KEY" not in filtered
+        assert "NOVA_STUDIO_DATABASE_URL" not in filtered
 
 
-def test_p0_4_script_skill_allowlist_and_data_url_redaction():
-    assert "eval" not in _SKILL_SAFE_BUILTIN_NAMES
-    assert "exec" not in _SKILL_SAFE_BUILTIN_NAMES
-    assert "__import__" not in _SKILL_SAFE_BUILTIN_NAMES
-    assert "open" not in _SKILL_SAFE_BUILTIN_NAMES
-    assert "len" in _SKILL_SAFE_BUILTIN_NAMES
-    assert "dict" in _SKILL_SAFE_BUILTIN_NAMES
-
+def test_p0_4_data_url_redaction():
     # Non-image data URL containing a secret must still be redacted.
     text_data_url = "data:text/plain;base64,sk-abcdefghijklmnop12345678"
     assert "sk-abcdefghijklmnop12345678" not in redact_secrets(text_data_url)

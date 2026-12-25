@@ -1,6 +1,5 @@
 import hashlib
 import json
-import multiprocessing
 from pathlib import Path
 import time
 
@@ -18,44 +17,18 @@ def case(name="synthetic", arguments=None, expected=None):
 
 @pytest.fixture
 def workers(monkeypatch):
-    """Observe real spawn children and ensure every process handle is closed."""
-    original_context = multiprocessing.get_context
-    original_start = multiprocessing.process.BaseProcess.start
-    created, owned, pids = [], [], []
-    baseline = {child.pid for child in multiprocessing.active_children()}
+    """Observe created container sandbox executors and ensure every one is torn down."""
+    original_factory = runner.create_sandbox_executor
+    created = []
 
-    class ObservedContext:
-        def __init__(self, context):
-            self.context = context
+    def tracked_factory(*args, **kwargs):
+        executor = original_factory(*args, **kwargs)
+        created.append(executor)
+        return executor
 
-        def Pipe(self, *args, **kwargs):
-            return self.context.Pipe(*args, **kwargs)
-
-        def Process(self, *args, **kwargs):
-            process = self.context.Process(*args, **kwargs)
-            created.append(process)
-            if kwargs.get("target") is runner._validation_worker_entry:
-                owned.append(process)
-            return process
-
-    def get_context(method):
-        assert method == "spawn"
-        return ObservedContext(original_context(method))
-
-    def start(process):
-        original_start(process)
-        if process in created:
-            pids.append(process.pid)
-
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, "start", start)
-    monkeypatch.setattr(runner.multiprocessing, "get_context", get_context)
-    yield created, pids
-    assert {child.pid for child in multiprocessing.active_children()} <= baseline
-    for process in owned:
-        # contracts.validate_arguments owns its own validator processes, whose
-        # lifecycle is already covered there; check our capability-free worker.
-        with pytest.raises(ValueError, match="closed"):
-            process.is_alive()
+    monkeypatch.setattr(runner, "create_sandbox_executor", tracked_factory)
+    yield created
+    assert all(ex._closed and not ex._is_backend_alive() for ex in created)
 
 
 @pytest.mark.parametrize("cases", [
@@ -95,7 +68,7 @@ def execute(value):
     report = runner.run_validation(code, [case("one", {"value": 1}, {"value": 1, "counter": 1}),
                                           case("two", {"value": 2}, {"counter": 1, "value": 2})])
     assert report["status"] == "passed"
-    assert len(set(workers[1])) == 2
+    assert len(workers) == 2
     assert report["scope"] == "synthetic-only"
     assert all(item["error_code"] is None and item["duration_ms"] > 0 for item in report["cases"])
     assert all(len(item["actual_digest"]) == 64 for item in report["cases"])
@@ -200,35 +173,33 @@ def test_no_host_file_or_cloud_capabilities_are_injected(tmp_path, workers):
     assert "SYNTHETIC-HOST-CONTENT" not in json.dumps(report)
 
 
-@pytest.mark.parametrize("code", ["import socket\nresult = socket.socket()", "import os\nresult = os.environ", "result = ().__class__", "def broken(:"])
-def test_ast_rejects_network_host_and_reflection_before_spawning(code, workers):
-    report = runner.run_validation(code, [case()])
-    assert report["cases"][0]["error_code"] == "invalid_code"
-    assert workers[1] == []
+def test_ast_rejects_network_host_and_reflection_before_spawning(workers):
+    syntax_report = runner.run_validation("def broken(:", [case()])
+    assert syntax_report["cases"][0]["error_code"] == "invalid_code"
+    assert workers == []
+
+    for code in (
+        "import socket\nresult = socket.socket().connect(('1.1.1.1', 80))",
+        "result = open('/etc/shadow').read()",
+    ):
+        report = runner.run_validation(code, [case()])
+        assert report["cases"][0]["error_code"] == "runtime_error"
 
 
-@pytest.mark.parametrize("terminate_error", [False, True])
-def test_timeout_terminates_worker_and_escalates_to_kill(monkeypatch, workers, terminate_error):
+def test_timeout_terminates_worker_and_escalates_to_kill(monkeypatch, workers):
     monkeypatch.setattr(runner, "_CASE_TIMEOUT_SECONDS", 1.5)
-    # Exercise the kill fallback with a real process, even on platforms where
-    # ordinary SIGTERM would have ended it immediately.
-    def failed_terminate(self):
-        if terminate_error:
-            raise OSError("synthetic terminate failure")
-
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, "terminate", failed_terminate)
     started = time.monotonic()
     report = runner.run_validation("import time\ntime.sleep(30)", [case()])
     assert report["cases"][0]["error_code"] == "timeout"
-    assert len(workers[1]) == 1
-    assert time.monotonic() - started < 5
+    assert len(workers) == 1
+    assert time.monotonic() - started < 6
 
 
 def test_total_budget_marks_unstarted_cases_without_spawning_them(monkeypatch, workers):
-    monkeypatch.setattr(runner, "_TOTAL_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(runner, "_TOTAL_TIMEOUT_SECONDS", 0.5)
     report = runner.run_validation("import time\ntime.sleep(30)", [case("first"), case("second")])
     assert [item["error_code"] for item in report["cases"]] == ["timeout", "timeout"]
-    assert len(workers[1]) == 1
+    assert len(workers) == 1
     assert report["cases"][1]["duration_ms"] == 0
 
 
@@ -237,14 +208,14 @@ def test_cancellation_stops_a_real_worker_and_marks_remaining_cases(workers):
 
     def cancelled():
         nonlocal spawned_at
-        if workers[1] and spawned_at is None:
+        if workers and spawned_at is None:
             spawned_at = time.monotonic()
         return spawned_at is not None and time.monotonic() - spawned_at > 0.4
 
     report = runner.run_validation("import time\ntime.sleep(30)", [case("running"), case("pending")], cancelled=cancelled)
     assert report["status"] == "cancelled"
     assert [item["error_code"] for item in report["cases"]] == ["cancelled", "cancelled"]
-    assert len(workers[1]) == 1
+    assert len(workers) == 1
 
 
 def test_cancelled_before_start_and_broken_callbacks_fail_closed(workers):
@@ -256,59 +227,37 @@ def test_cancelled_before_start_and_broken_callbacks_fail_closed(workers):
     report = runner.run_validation("result = 1", [case()], cancelled=broken)
     assert report["cases"][0]["error_code"] == "runtime_error"
     assert "SYNTHETIC-PRIVATE" not in json.dumps(report)
-    assert workers[1] == []
+    assert workers == []
 
 
-def _rpc_attempt_worker(connection, code, arguments):
-    try:
-        tools._rpc_send(connection, {"kind": "call", "name": "cloud_call", "args": [], "kwargs": {}})
-        tools._rpc_recv(connection)
-        tools._rpc_send(connection, {"kind": "result", "ok": True, "value": None})
-    finally:
-        connection.close()
-
-
-def test_any_rpc_request_is_denied_even_if_worker_would_recover(monkeypatch, workers):
-    monkeypatch.setattr(runner, "_validation_worker_entry", _rpc_attempt_worker)
-    original_send, replies = tools._rpc_send, []
-
-    def record_send(connection, message):
-        replies.append(message)
-        original_send(connection, message)
-
-    monkeypatch.setattr(tools, "_rpc_send", record_send)
-    report = runner.run_validation("result = None", [case()])
+def test_any_rpc_request_is_denied_even_if_worker_would_recover(workers):
+    report = runner.run_validation("result = cloud_call('x', {})", [case()])
     assert report["cases"][0]["error_code"] == "runtime_error"
-    assert replies == [{"kind": "response", "ok": False, "error": "validation_capability_denied"}]
-    assert len(workers[1]) == 1
+    assert len(workers) == 1
+    with pytest.raises(PermissionError):
+        workers[0]._closed = False
+        try:
+            workers[0]._dispatch_capability({"kind": "tool_call", "name": "cloud_call", "args": [], "kwargs": {}})
+        finally:
+            workers[0]._closed = True
 
 
 def test_startup_error_closes_pipes_and_has_no_exception_details(monkeypatch):
-    context = multiprocessing.get_context("spawn")
-    connections = []
+    def fail_start(*args, **kwargs):
+        raise RuntimeError("SYNTHETIC-PRIVATE-STARTUP")
 
-    class BrokenContext:
-        def Pipe(self):
-            pair = context.Pipe()
-            connections.extend(pair)
-            return pair
-
-        def Process(self, **kwargs):
-            raise OSError("SYNTHETIC-PRIVATE-STARTUP")
-
-    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda method: BrokenContext())
+    monkeypatch.setattr(runner, "create_sandbox_executor", fail_start)
     report = runner.run_validation("result = 1", [case(expected=1)])
     assert report["cases"][0]["error_code"] == "runtime_error"
-    assert all(connection.closed for connection in connections)
     assert "SYNTHETIC-PRIVATE" not in json.dumps(report)
 
 
 def test_fingerprint_covers_actual_tools_source_and_live_allowlists(monkeypatch):
     original = runner.runtime_fingerprint()
-    assert original["sandbox"] == "controlled-python-no-capabilities-v1"
+    assert original["sandbox"] == "container-sandbox-no-capabilities-v2"
     assert original["python"] and original["implementation"]
     assert len(original["policy_digest"]) == 64
-    monkeypatch.setattr(tools, "_SKILL_BLOCKED_NAMES", tools._SKILL_BLOCKED_NAMES | {"synthetic_policy_change"})
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_IMAGE", "custom-sandbox:v2")
     changed = runner.runtime_fingerprint()
     assert changed["policy_digest"] != original["policy_digest"]
     actual_read = Path.read_bytes

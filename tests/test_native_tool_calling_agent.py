@@ -4,20 +4,17 @@ from __future__ import annotations
 
 import json
 import threading
-from types import SimpleNamespace
 
 import httpx
 import pytest
 from openai import OpenAI
-from smolagents import Tool
+from core.agent.tool_base import BaseTool as Tool
 
 from core.agent.engine import AgentEngine
 from core.agent.execution_guard import RepeatedActionGuard
-from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.model_streaming import (
-    NativeModelResponse,
     NativeStreamDelta,
-    NativeToolCall,
     NativeToolCallDelta,
     RobustStreamingOpenAIServerModel,
     TokenUsage,
@@ -165,7 +162,7 @@ def test_native_agent_direct_tool_call_skips_sandbox_worker_and_streams_answer()
 
 
 def test_native_agent_run_python_executes_real_sandbox_and_persists_state():
-    executor = KillablePythonExecutor(["json"], timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         class MockModel:
             def __init__(self):
@@ -242,7 +239,8 @@ def test_native_agent_resets_preamble_and_recovers_malformed_json_args():
     agent = NativeToolCallingAgent(tools=[EchoTool()], model=MockModel(), stream_outputs=True)
     events = list(agent.run("健康检查", stream=True))
     starts = [e for e in events if isinstance(e, AnswerStart)]
-    assert [s.reset for s in starts] == [False, True]
+    assert [s.reset for s in starts] == [False]
+    assert "我先调用工具检查。" in "".join(e.delta for e in events if isinstance(e, ReasoningDelta))
     results = [e for e in events if isinstance(e, ToolCallResult)]
     assert results[0].is_error is True
     assert results[1].is_error is False and results[1].output == "pong:im"
@@ -392,14 +390,14 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
     bot = manager.get_bot("default_assistant")
     assert bot is not None
     prompt = engine.assemble_system_prompt(bot)
-    assert "dir()" in prompt and "globals()" in prompt and "禁止内省" in prompt
+    assert "隔离容器" in prompt and "run_python" in prompt
 
     many_vars = {f"var_{i}": i for i in range(60)}
     inspect_block, _ = memory_manager.inspect_sandbox_variables(many_vars)
-    assert "globals()" in inspect_block
-    assert "禁用 globals()/dir()" in inspect_block
+    assert "较早活跃变量未全量展开" in inspect_block
+    assert "禁用 globals()/dir()" not in inspect_block
 
-    executor = KillablePythonExecutor(["json"], timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions["live_call"] = lambda *a, **k: {"ok": True}
     try:
         seen_descriptions: list[str] = []
@@ -422,7 +420,7 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
                     )
                 else:
                     tool_msg = messages[-1]["content"]
-                    assert "当前沙箱可用函数" in tool_msg and "live_call" in tool_msg and "cached_rows" in tool_msg
+                    assert "live_call" in tool_msg and "cached_rows" in tool_msg
                     yield NativeStreamDelta(content="已直接识别可用符号。")
 
         agent = NativeToolCallingAgent(
@@ -436,7 +434,7 @@ def test_sandbox_introspection_guide_and_live_symbol_schema(tmp_path):
         events = list(agent.run("检查可用工具", stream=True))
         assert "live_call" in seen_descriptions[0] and "cached_rows" not in seen_descriptions[0]
         assert "cached_rows" in seen_user_prompts[0]
-        assert any(isinstance(e, ToolCallResult) and e.is_error and "live_call" in e.output for e in events)
+        assert any(isinstance(e, ToolCallResult) and not e.is_error and "live_call" in e.output for e in events)
         assert next(e for e in events if isinstance(e, FinalAnswerEvent)).content == "已直接识别可用符号。"
     finally:
         executor.close()
@@ -459,3 +457,522 @@ def test_agent_run_reset_and_dict_tool_arguments_serialization():
     )
     assert len(extracted) == 1
     assert json.loads(extracted[0].arguments) == {"DomainName": "中文.test", "Count": 2}
+
+
+def test_sandbox_signatures_include_memory_and_files_and_preamble_avoids_flicker():
+    from core.agent.native_agent import AnswerDelta, AnswerStart, _format_sandbox_signature_hints
+
+    hints = _format_sandbox_signature_hints(
+        ["save_memory", "recall_memory", "read_file", "render_chart", "list_files", "web_fetch"]
+    )
+    assert "save_memory(key, content)" in hints
+    assert "recall_memory(keyword='')" in hints
+    assert "read_file(file_path)" in hints
+    assert "render_chart(chart_type, title, labels, data)" in hints
+    assert "list_files()" in hints
+    assert "web_fetch(url)" in hints
+
+    class PreambleModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(content="先查一下当前状态，稍等：")
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id="tc_1", name="echo_tool", arguments='{"text": "ok"}')
+                    ]
+                )
+            else:
+                yield NativeStreamDelta(content="最终结论：一切正常。")
+
+    class EchoTool:
+        name = "echo_tool"
+        description = "echo"
+        inputs = {"text": {"type": "string", "description": "text"}}
+
+        def forward(self, text: str) -> str:
+            return f"echo:{text}"
+
+    agent = NativeToolCallingAgent(
+        tools=[EchoTool()],
+        model=PreambleModel(),
+        instructions="base",
+        stream_outputs=True,
+    )
+    events = list(agent.run("检查状态", stream=True))
+    answer_starts = [e for e in events if isinstance(e, AnswerStart)]
+    answer_deltas = "".join(e.delta for e in events if isinstance(e, AnswerDelta))
+    reasoning_deltas = "".join(e.delta for e in events if isinstance(e, ReasoningDelta))
+    assert len(answer_starts) == 1
+    assert answer_starts[0].reset is False
+    assert answer_deltas == "最终结论：一切正常。"
+    assert "先查一下当前状态，稍等：" in reasoning_deltas
+    assert next(e for e in events if isinstance(e, FinalAnswerEvent)).streamed is True
+
+
+def test_reasoning_content_replay_excludes_preamble_and_summary_disables_thinking():
+    from copy import deepcopy
+
+    captured_calls: list[dict] = []
+
+    class ReplayModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(
+            self,
+            messages,
+            tools=None,
+            tool_choice="auto",
+            reasoning_effort_override=None,
+        ):
+            captured_calls.append(
+                {
+                    "messages": deepcopy(messages),
+                    "tools": tools,
+                    "reasoning_effort_override": reasoning_effort_override,
+                }
+            )
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(reasoning="step1 plan")
+                yield NativeStreamDelta(content="ui preamble")
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id="tc_1", name="echo_tool", arguments='{"text": "hi"}')
+                    ]
+                )
+            elif self.turns == 2:
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id="tc_2", name="echo_tool", arguments='{"text": "again"}')
+                    ]
+                )
+            else:
+                yield NativeStreamDelta(content="max steps summary")
+
+    class EchoTool(Tool):
+        name = "echo_tool"
+        description = "echo"
+        inputs = {"text": {"type": "string", "description": "text"}}
+
+        def forward(self, text: str) -> str:
+            return f"echo:{text}"
+
+    agent = NativeToolCallingAgent(
+        tools=[EchoTool()],
+        model=ReplayModel(),
+        instructions="base",
+        max_steps=2,
+        stream_outputs=True,
+    )
+    events = list(agent.run("check", stream=True))
+    final = next(e for e in events if isinstance(e, FinalAnswerEvent))
+    assert final.is_max_steps_reached is True
+    assert final.content == "max steps summary"
+
+    # Step 2 sees only genuine model reasoning_content, NOT ui preamble text.
+    step2_assistant = next(m for m in captured_calls[1]["messages"] if m.get("role") == "assistant")
+    assert step2_assistant["reasoning_content"] == "step1 plan"
+    assert "ui preamble" not in step2_assistant["reasoning_content"]
+
+    # Max-steps tool-free summary explicitly disables thinking.
+    assert captured_calls[0]["reasoning_effort_override"] is None
+    assert captured_calls[1]["reasoning_effort_override"] is None
+    assert captured_calls[2]["tools"] is None
+    assert captured_calls[2]["reasoning_effort_override"] == "off"
+
+
+def test_parallel_read_only_tool_execution_order_context_and_barriers():
+    import threading
+    import time
+    from core.runtime_context import runtime_user_id
+
+    timeline: list[str] = []
+    timeline_lock = threading.Lock()
+
+    class SlowReadTool(Tool):
+        name = "slow_read"
+        description = "read-only"
+        concurrent_safe = True
+        inputs = {"label": {"type": "string", "description": "label"}}
+
+        def forward(self, label: str) -> str:
+            user = runtime_user_id.get()
+            with timeline_lock:
+                timeline.append(f"start:{label}:{user}")
+            time.sleep(0.15)
+            with timeline_lock:
+                timeline.append(f"end:{label}")
+            return f"read:{label}:{user}"
+
+    class BarrierWriteTool(Tool):
+        name = "seq_write"
+        description = "sequential barrier"
+        concurrent_safe = False
+        inputs = {"label": {"type": "string", "description": "label"}}
+
+        def forward(self, label: str) -> str:
+            with timeline_lock:
+                timeline.append(f"write:{label}")
+            return f"wrote:{label}"
+
+    class ParallelModel:
+        def __init__(self):
+            self.turns = 0
+            self.step2_messages = []
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id="c1", name="slow_read", arguments='{"label": "a"}'),
+                        NativeToolCallDelta(index=1, id="c2", name="slow_read", arguments='{"label": "b"}'),
+                        NativeToolCallDelta(index=2, id="c3", name="slow_read", arguments='{"label": "c"}'),
+                        NativeToolCallDelta(index=3, id="c4", name="seq_write", arguments='{"label": "w"}'),
+                        NativeToolCallDelta(index=4, id="c5", name="slow_read", arguments='{"label": "d"}'),
+                    ]
+                )
+            else:
+                self.step2_messages = list(messages)
+                yield NativeStreamDelta(content="done")
+
+    model = ParallelModel()
+    agent = NativeToolCallingAgent(
+        tools=[SlowReadTool(), BarrierWriteTool()],
+        model=model,
+        instructions="base",
+        stream_outputs=True,
+    )
+    token = runtime_user_id.set("alice")
+    try:
+        t0 = time.monotonic()
+        events = list(agent.run("go", stream=True))
+        elapsed = time.monotonic() - t0
+    finally:
+        runtime_user_id.reset(token)
+
+    # 3x 0.15s parallel reads + 1x 0.15s post-barrier read must run far faster than 0.60s sequential.
+    assert elapsed < 0.50, f"expected parallel speedup, got {elapsed:.3f}s"
+
+    # Exact result order preserved & ContextVar propagated into worker threads.
+    tool_results = [e for e in events if isinstance(e, ToolCallResult)]
+    assert [(r.call_id, r.output) for r in tool_results] == [
+        ("c1", "read:a:alice"),
+        ("c2", "read:b:alice"),
+        ("c3", "read:c:alice"),
+        ("c4", "wrote:w"),
+        ("c5", "read:d:alice"),
+    ]
+
+    # Barrier preserved: a/b/c finished before write:w, and read:d started after write:w.
+    write_pos = timeline.index("write:w")
+    assert timeline.index("end:a") < write_pos
+    assert timeline.index("end:b") < write_pos
+    assert timeline.index("end:c") < write_pos
+    assert timeline.index("start:d:alice") > write_pos
+
+
+def test_fold_native_tool_rounds_keeps_recent_reasoning_only():
+    from core.agent.context_runtime import fold_native_tool_rounds
+
+    rounds = [
+        {
+            "step_number": idx,
+            "assistant_message": {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": f"reason-{idx}-" + ("r" * 40),
+                "_provider_metadata": {"sig": f"sig-{idx}"},
+                "tool_calls": [{"id": f"c{idx}", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+            },
+            "tool_messages": [{"role": "tool", "tool_call_id": f"c{idx}", "content": f"obs-{idx}-" + ("x" * 60)}],
+        }
+        for idx in range(1, 6)
+    ]
+
+    # 1. Under budget: prefix stays byte-stable for Prompt Cache hits.
+    wire_5 = fold_native_tool_rounds(rounds)
+    round_6 = {
+        "step_number": 6,
+        "assistant_message": {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "reason-6",
+            "tool_calls": [{"id": "c6", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+        },
+        "tool_messages": [{"role": "tool", "tool_call_id": "c6", "content": "obs-6"}],
+    }
+    wire_6 = fold_native_tool_rounds([*rounds, round_6])
+    assert wire_6[: len(wire_5)] == wire_5
+    assert wire_5[0]["reasoning_content"].startswith("reason-1-")
+
+    # 2. Over budget or aggressive: older rounds strip reasoning/metadata and preserve recent tail.
+    wire_over = fold_native_tool_rounds(rounds, max_total_chars=200)
+    assistants_over = [m for m in wire_over if m.get("role") == "assistant"]
+    assert "reasoning_content" not in assistants_over[0]
+    assert "_provider_metadata" not in assistants_over[0]
+    assert assistants_over[-1]["reasoning_content"].startswith("reason-5-")
+
+    wire_aggr = fold_native_tool_rounds(rounds, aggressive=True)
+    assistants_aggr = [m for m in wire_aggr if m.get("role") == "assistant"]
+    assert "reasoning_content" not in assistants_aggr[0]
+    assert "_provider_metadata" not in assistants_aggr[0]
+    assert "reasoning_content" not in assistants_aggr[-1]
+
+
+def test_token_calibrator_learns_ratio_and_ignores_invalid_samples():
+    from core.agent.context_runtime import TokenCalibrator, estimate_messages_tokens
+
+    cal = TokenCalibrator()
+    base = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello world"}]
+    # First call only sets baseline.
+    assert cal.observe(base, tool_tokens=50, prompt_tokens=100, rewrites=0) == 1.0
+
+    # Append a chunk estimated at > 256 tokens; provider counts ~2x our heuristic.
+    added_msg = {"role": "tool", "tool_call_id": "t1", "content": "x" * 1600}
+    step2 = [*base, added_msg]
+    est_added = estimate_messages_tokens([added_msg])
+    assert est_added >= 256
+    scale = cal.observe(step2, tool_tokens=50, prompt_tokens=100 + est_added * 2, rewrites=0)
+    assert 1.9 <= scale <= 2.1
+
+    # Image turn is ignored.
+    img_msg = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look" * 100},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }
+    step3 = [*step2, img_msg]
+    scale_after_img = cal.observe(step3, tool_tokens=50, prompt_tokens=5000, rewrites=0)
+    assert scale_after_img == scale
+
+    # Context rewrite resets comparability cleanly.
+    step4 = [*step3, {"role": "assistant", "content": "a" * 1600}]
+    assert cal.observe(step4, tool_tokens=50, prompt_tokens=5100, rewrites=1) == scale
+
+
+def test_is_context_overflow_error_classification():
+    from core.agent.context_runtime import is_context_overflow_error
+
+    assert is_context_overflow_error(RuntimeError("This model's maximum context length is 128000 tokens"))
+    assert is_context_overflow_error(RuntimeError("error code: context_length_exceeded"))
+    assert is_context_overflow_error(RuntimeError("Range of input length should be [1, 131072]"))
+    assert is_context_overflow_error(RuntimeError("输入上下文超长，请缩减内容"))
+
+    class _StatusErr(Exception):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.status_code = code
+
+    assert is_context_overflow_error(_StatusErr(413, "payload too large")) is True
+    assert is_context_overflow_error(_StatusErr(429, "rate limit token limit exceeded")) is False
+    assert is_context_overflow_error(_StatusErr(401, "invalid api key")) is False
+
+
+def test_native_agent_overflow_auto_compacts_retries_and_preserves_prefix():
+    from copy import deepcopy
+
+    seen_calls: list[list[dict]] = []
+    attempts = {"step2": 0}
+
+    class OverflowModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            seen_calls.append(deepcopy(messages))
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(
+                    tool_calls=[
+                        NativeToolCallDelta(index=0, id="c1", name="big_tool", arguments="{}")
+                    ]
+                )
+            elif self.turns == 2:
+                attempts["step2"] += 1
+                raise RuntimeError("This model's maximum context length is 4096 tokens")
+            else:
+                yield NativeStreamDelta(content="recovered ok")
+
+    class BigTool(Tool):
+        name = "big_tool"
+        description = "returns big output"
+        inputs = {}
+
+        def forward(self) -> str:
+            return "DATA-" * 1200
+
+    agent = NativeToolCallingAgent(
+        tools=[BigTool()],
+        model=OverflowModel(),
+        instructions="STABLE-SYSTEM-PROMPT",
+        max_steps=4,
+        stream_outputs=True,
+    )
+    events = list(agent.run("analyze", stream=True))
+    final = next(e for e in events if isinstance(e, FinalAnswerEvent))
+    assert final.content == "recovered ok"
+    assert attempts["step2"] == 1
+
+    # System and initial user prefix stay byte-for-byte identical across all turns.
+    assert seen_calls[0][0] == seen_calls[1][0] == seen_calls[2][0]
+    assert seen_calls[0][1] == seen_calls[1][1] == seen_calls[2][1]
+
+    # Retry turn aggressively compacted the large tool observation and appended a trailing notice.
+    raw_len = len(seen_calls[1][3]["content"])
+    compacted_len = len(seen_calls[2][3]["content"])
+    assert compacted_len < raw_len
+    assert "运行时系统提示" in seen_calls[2][-1]["content"]
+
+
+def test_mid_run_steering_boundaries_and_overrun():
+    from copy import deepcopy
+    from core.agent.native_agent import SteerInjected
+
+    # Case 1: Steer arrives during Step 1 tool call -> injected before Step 2.
+    queue_1 = []
+    seen_1 = []
+
+    class ToolSteerModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            seen_1.append(deepcopy(messages))
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(
+                    tool_calls=[NativeToolCallDelta(index=0, id="c1", name="t1", arguments="{}")]
+                )
+            else:
+                yield NativeStreamDelta(content="adjusted after steer")
+
+    class SteerTriggerTool(Tool):
+        name = "t1"
+        description = "enqueues steer"
+        inputs = {}
+
+        def forward(self) -> str:
+            queue_1.append("改查生产环境 ap-shanghai")
+            return "ok"
+
+    def drain_1():
+        items = list(queue_1)
+        queue_1.clear()
+        return items
+
+    agent1 = NativeToolCallingAgent(
+        tools=[SteerTriggerTool()],
+        model=ToolSteerModel(),
+        instructions="sys",
+        max_steps=3,
+        stream_outputs=True,
+        steer_drainer=drain_1,
+    )
+    events1 = list(agent1.run("check", stream=True))
+    injected1 = [e for e in events1 if isinstance(e, SteerInjected)]
+    assert len(injected1) == 1
+    assert "ap-shanghai" in injected1[0].message
+    assert any("【用户运行中补充指令】" in str(m.get("content", "")) for m in seen_1[1])
+    assert next(e for e in events1 if isinstance(e, FinalAnswerEvent)).content == "adjusted after steer"
+
+    # Case 2: Steer arrives right as max_steps=1 returns a final answer -> allows 1 overrun revision.
+    queue_2 = ["补充一句风险提示"]
+    seen_2 = []
+
+    class AnswerSteerModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            seen_2.append(deepcopy(messages))
+            self.turns += 1
+            if self.turns == 1:
+                yield NativeStreamDelta(content="初版结论")
+            else:
+                yield NativeStreamDelta(content="修订版结论（含风险提示）")
+
+    def drain_2():
+        items = list(queue_2)
+        queue_2.clear()
+        return items
+
+    agent2 = NativeToolCallingAgent(
+        tools=[],
+        model=AnswerSteerModel(),
+        instructions="sys",
+        max_steps=1,
+        stream_outputs=True,
+        steer_drainer=drain_2,
+        max_steer_overruns=1,
+    )
+    events2 = list(agent2.run("report", stream=True))
+    assert any(isinstance(e, SteerInjected) for e in events2)
+    final2 = next(e for e in events2 if isinstance(e, FinalAnswerEvent))
+    assert final2.content == "修订版结论（含风险提示）"
+    assert len(seen_2) == 2
+
+
+def test_step_telemetry_and_semantic_compactor_on_level2_overflow():
+    from core.agent.context_runtime import ConversationHistoryStep
+    from core.agent.llm_types import TokenUsage
+
+    compactor_calls = []
+
+    def fake_compactor(history_slice):
+        compactor_calls.append(history_slice)
+        return "【语义压缩摘要】之前讨论了生产环境域名 prod.example.com"
+
+    class TelemetryOverflowModel:
+        def __init__(self):
+            self.turns = 0
+
+        def generate_native_stream(self, messages, tools=None, **_kwargs):
+            self.turns += 1
+            if self.turns == 1:
+                raise RuntimeError("context_length_exceeded")
+            if self.turns == 2:
+                raise RuntimeError("context_length_exceeded")
+            yield NativeStreamDelta(
+                token_usage=TokenUsage(input_tokens=1000, output_tokens=50, cached_input_tokens=750)
+            )
+            yield NativeStreamDelta(content="done")
+
+    agent = NativeToolCallingAgent(
+        tools=[],
+        model=TelemetryOverflowModel(),
+        instructions="sys",
+        max_steps=2,
+        stream_outputs=True,
+        semantic_compactor=fake_compactor,
+    )
+    agent.memory.steps.append(
+        ConversationHistoryStep(
+            background_summary="",
+            messages=[
+                {"role": "user", "content": "msg1"},
+                {"role": "assistant", "content": "ans1"},
+                {"role": "user", "content": "msg2"},
+                {"role": "assistant", "content": "ans2"},
+                {"role": "user", "content": "msg3"},
+                {"role": "assistant", "content": "ans3"},
+            ],
+        )
+    )
+    events = list(agent.run("final?", stream=True, reset=False))
+    assert len(compactor_calls) == 1
+    assert len(compactor_calls[0]) == 4
+    completed = next(e for e in events if isinstance(e, StepCompleted))
+    assert completed.prompt_tokens == 1000
+    assert completed.cached_input_tokens == 750
+    assert completed.output_tokens == 50
+    assert completed.ttft_ms is not None and completed.llm_ms >= 0
+    totals = agent.monitor.get_total_token_counts()
+    assert totals.cached_input_tokens == 750

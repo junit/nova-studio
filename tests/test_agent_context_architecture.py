@@ -14,13 +14,13 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from smolagents.memory import ActionStep, ChatMessage, MessageRole, SystemPromptStep, TaskStep
+from core.agent.llm_types import ChatMessage, MessageRole
 
 
 def test_wire_protocol_keeps_static_system_prefix_and_native_dialogue_turns():
     from core.agent.context_runtime import ConversationHistoryStep
     from core.agent.native_agent import NativeToolCallingAgent
-    from smolagents import Tool
+    from core.agent.tool_base import BaseTool as Tool
 
     class EchoTool(Tool):
         name = "echo"
@@ -86,8 +86,10 @@ def test_pruning_code_agent_folds_stale_step_observations_on_wire_only():
         max_steps=8,
     )
 
-    long_obs_1 = "HEADER_ONE_" + ("A" * 1500) + "_TAIL_ONE"
-    long_obs_4 = "RECENT_FOUR_" + ("B" * 1500) + "_TAIL_FOUR"
+    # Exceed MAX_INTRA_RUN_OBSERVATION_CHARS (36_000) so wire-level folding activates
+    # instead of taking the cache-preserving append-only fast path.
+    long_obs_1 = "HEADER_ONE_" + ("A" * 8000) + "_TAIL_ONE"
+    long_obs_4 = "RECENT_FOUR_" + ("B" * 8000) + "_TAIL_FOUR"
     rounds = []
     for idx in range(1, 6):
         rnd = {
@@ -122,9 +124,9 @@ def test_pruning_code_agent_folds_stale_step_observations_on_wire_only():
     assert "HEADER_ONE_" in obs_texts[0] and "_TAIL_ONE" in obs_texts[0]
     assert len(obs_texts[0]) < len(long_obs_1)
     assert "已折叠早期第 2 步输出" in obs_texts[1]
-    assert "B" * 1500 in obs_texts[2]
-    assert "B" * 1500 in obs_texts[3]
-    assert "B" * 1500 in obs_texts[4]
+    assert "B" * 8000 in obs_texts[2]
+    assert "B" * 8000 in obs_texts[3]
+    assert "B" * 8000 in obs_texts[4]
     # Raw memory rounds remain untouched for audit/UI.
     assert rounds[0]["tool_messages"][0]["content"] == long_obs_1
 
@@ -355,3 +357,46 @@ def test_sandbox_pruning_drops_loop_vars_oversized_objects_and_bounds_inspect():
     assert len(summaries) <= 20
     assert len(block) <= 2800
     assert "较早活跃变量未全量展开" in block
+
+
+def test_calibrated_token_scale_persistence_and_run_steer(tmp_path):
+    from core.agent.bot_manager import BotManager
+    from core.agent.memory import HierarchicalMemoryManager
+    from core.agent.run_manager import AgentRun, AgentRunManager
+
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    mem = HierarchicalMemoryManager()
+    bot_dir = mgr._runtime_dir("default_assistant")
+
+    assert mem.get_calibrated_token_scale(bot_dir, bot_id="default_assistant", manager=mgr) == 1.0
+    assert mem.save_calibrated_token_scale(
+        "default_assistant", bot_dir, 1.42, manager=mgr, topic_id="topic-1"
+    )
+    assert mem.get_calibrated_token_scale(bot_dir, bot_id="default_assistant", manager=mgr) == 1.42
+
+    # Out-of-bounds scale is ignored.
+    assert mem.save_calibrated_token_scale(
+        "default_assistant", bot_dir, 9.9, manager=mgr, topic_id="topic-1"
+    ) is False
+    assert mem.get_calibrated_token_scale(bot_dir, bot_id="default_assistant", manager=mgr) == 1.42
+
+    # Updating deterministic summary preserves calibrated token scale.
+    mem.build_or_update_session_summary(
+        "default_assistant",
+        bot_dir,
+        [{"id": "u1", "role": "user", "content": "请检查 prod 直播域名 live.prod.com 状态"}],
+        manager=mgr,
+        topic_id="topic-1",
+    )
+    assert mem.get_calibrated_token_scale(bot_dir, bot_id="default_assistant", manager=mgr) == 1.42
+
+    # AgentRunManager.steer_run queues into active run and drains cleanly.
+    runs = AgentRunManager(mgr)
+    assert runs.steer_run("default_assistant", "no active run") is False
+    run = AgentRun("run_steer_1", "default_assistant", "initial", user_id="local")
+    runs.runs[run.run_id] = run
+    runs.active_bot_runs[runs._run_key("default_assistant", "local", "", "")] = run.run_id
+    assert runs.steer_run("default_assistant", "补充：只查异常流", user_id="local") is True
+    assert any(ev["event"] == "steer_queued" for ev in run.events)
+    assert run.drain_steers() == ["补充：只查异常流"]
+    assert run.drain_steers() == []

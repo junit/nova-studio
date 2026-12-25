@@ -8,50 +8,24 @@ import pytest
 from core.agent.file_capabilities import FileCapabilityBroker, RemoteFile
 
 
-def test_nsjail_file_proxy_uses_bounded_socket_rpc_without_host_objects(tmp_path):
-    from core.agent.nsjail_worker import _RpcClient, RpcFunctionProxy, _recv, _send
-    from core.agent.executor_runtime import NsJailPythonExecutor
+def test_container_file_proxy_uses_bounded_rpc_without_host_objects(tmp_path):
+    from core.agent.sandbox import DockerSandboxExecutor
     from core.agent.file_workspace import _confined_open
 
-    left, right = socket.socketpair()
-    owner = NsJailPythonExecutor.__new__(NsJailPythonExecutor)
-    # This socket-only protocol probe bypasses the platform-specific constructor.
-    # Model an open executor without weakening its production cancellation checks.
-    owner._closed = False
-    owner._process = SimpleNamespace(is_alive=lambda: True)
-    owner.additional_functions = {"open": lambda *args, **kwargs: _confined_open(str(tmp_path), *args, **kwargs)}
-    owner._file_broker = FileCapabilityBroker()
-    owner._tools = {}
-    errors = []
-
-    def serve():
-        try:
-            for _ in range(6):  # open/write/close/open/read/close
-                request = _recv(right)
-                try:
-                    value = owner._dispatch_capability(request)
-                    _send(right, {"kind": "response", "ok": True, "value": value})
-                except Exception as exc:
-                    _send(right, {"kind": "response", "ok": False, "error": str(exc)})
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    executor.additional_functions = {"open": lambda *args, **kwargs: _confined_open(str(tmp_path), *args, **kwargs)}
     try:
-        proxy = RpcFunctionProxy(_RpcClient(left), "open")
-        with proxy("report.bin", "wb") as stream:
-            assert isinstance(stream, RemoteFile)
-            assert stream.write(b"\x00\xffbinary") == 8
-        with proxy("report.bin", "rb") as stream:
-            assert stream.read() == b"\x00\xffbinary"
+        executor.send_tools({})
+        result = executor(
+            "with open('report.bin', 'wb') as stream:\n"
+            "    n = stream.write(b'\\x00\\xffbinary')\n"
+            "with open('report.bin', 'rb') as stream:\n"
+            "    data = stream.read()\n"
+            "(n, data == b'\\x00\\xffbinary')"
+        )
+        assert result.output == [8, True]
     finally:
-        left.close()
-        right.close()
-        thread.join(timeout=3)
-        owner._file_broker.close_all()
-    assert not thread.is_alive()
-    assert errors == []
+        executor.close()
 
 
 def test_file_proxy_exposes_no_host_attributes_and_closes_handles(tmp_path):
@@ -103,7 +77,7 @@ def test_file_broker_rejects_raw_operations_and_resource_overflow(tmp_path, monk
 
 
 def test_real_executor_closes_unclosed_files_and_releases_quota_cache(tmp_path):
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
     from core.agent.file_workspace import _SANDBOX_QUOTA_TOTALS, _confined_open
 
     streams = []
@@ -113,7 +87,7 @@ def test_real_executor_closes_unclosed_files_and_releases_quota_cache(tmp_path):
         streams.append(stream)
         return stream
 
-    executor = KillablePythonExecutor([], timeout_seconds=3)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions["open"] = open_scratch
     executor.send_tools({})
     try:

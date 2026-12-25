@@ -24,12 +24,19 @@ def test_non_admin_can_probe_allowed_local_ollama_without_key():
     fake_client.__enter__.return_value = fake_client
     fake_client.get.return_value = response
     with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=fake_client):
-        result = fetch_available_models(
+        non_admin_res = fetch_available_models(
             FetchModelsPayload(provider="ollama", base_url="http://localhost:11434"),
             CurrentUser("user-1"),
         )
-    assert result["source"] == "remote"
-    assert result["models"] == ["llama3"]
+        assert non_admin_res["source"] == "preset"
+        fake_client.get.assert_not_called()
+
+        admin_res = fetch_available_models(
+            FetchModelsPayload(provider="ollama", base_url="http://localhost:11434"),
+            CurrentUser("admin-1", frozenset({"admin"})),
+        )
+    assert admin_res["source"] == "remote"
+    assert admin_res["models"] == ["llama3"]
 
 
 def test_official_model_probe_does_not_bypass_dns_ssrf_guard(monkeypatch):
@@ -311,13 +318,29 @@ def test_non_admin_cannot_forward_global_api_key_via_models_probe_or_bot_overrid
     fake_client = MagicMock()
     fake_client.__enter__.return_value = fake_client
     fake_client.get.side_effect = fake_get
+    monkeypatch.setattr(
+        "core.agent.model_url_guard.socket.getaddrinfo",
+        lambda host, port=None, **_: [(2, 1, 6, "", ("93.184.216.34", port or 443))],
+    )
     with patch("core.agent.model_url_guard.create_guarded_httpx_client", return_value=fake_client):
-        fetch_available_models(
+        local_probe = fetch_available_models(
             FetchModelsPayload(provider="deepseek", base_url="http://127.0.0.1:8080/v1"),
             CurrentUser("user-1", frozenset({"operator"})),
         )
+        assert local_probe["source"] == "preset"
+        assert captured_headers == {}
+
+        fetch_available_models(
+            FetchModelsPayload(
+                provider="deepseek",
+                base_url="https://custom.example.com/v1",
+                api_key="sk-user-own-key",
+            ),
+            CurrentUser("user-1", frozenset({"operator"})),
+        )
     assert captured_headers
-    assert all("Authorization" not in hdrs for hdrs in captured_headers.values())
+    assert all(hdrs.get("Authorization") == "Bearer sk-user-own-key" for hdrs in captured_headers.values())
+    assert all("sk-global-admin-secret-key" not in str(hdrs) for hdrs in captured_headers.values())
 
     engine = AgentEngine(manager=manager)
     bot = manager.create_bot(

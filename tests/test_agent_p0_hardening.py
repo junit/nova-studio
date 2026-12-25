@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-from smolagents import Tool
+from core.agent.tool_base import BaseTool as Tool
 
 from core.agent.bot_manager import BotManager
 from core.agent.engine import AgentEngine, _close_model_client
 from core.agent.execution_guard import ApprovalDenialBreaker
-from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.memory import HierarchicalMemoryManager
 from core.agent.memory_compactor import (
     CompactionFailureCooldown,
@@ -214,11 +214,11 @@ def test_oversized_tool_output_spills_sanitized_and_reads_with_offset(tmp_path):
 def test_run_python_failure_hints_and_single_spill(tmp_path):
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    executor = KillablePythonExecutor(additional_authorized_imports=["json", "re"])
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     agent = NativeToolCallingAgent(
         tools=[],
         model=SimpleNamespace(),
-        additional_authorized_imports=["json", "re"],
+        additional_authorized_imports=[],
         max_print_outputs_length=400,
         executor=executor,
         spill_dir=str(work_dir),
@@ -226,7 +226,7 @@ def test_run_python_failure_hints_and_single_spill(tmp_path):
     py_tool = RunPythonTool(agent)
     try:
         with pytest.raises(Exception) as exc_import:
-            py_tool.forward("import os\nprint(os.getcwd())")
+            py_tool.forward("import nonexistent_pkg_xyz_123")
         assert "【纠错提示】" in str(exc_import.value)
 
         with pytest.raises(Exception) as exc_type:

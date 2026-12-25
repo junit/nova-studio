@@ -187,8 +187,8 @@ def test_reviewed_extension_binds_all_contexts_without_executor_changes(manager)
             assert session.scope["render_sample"]("hi") == {"sample": "hi"}
             if kind != "script_skill":
                 from core.agent.executor_runtime import _install_sandbox_scope
-                from core.agent.executor_runtime import KillablePythonExecutor
-                executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=3)
+                from core.agent.sandbox import DockerSandboxExecutor
+                executor = DockerSandboxExecutor(timeout_seconds=10.0)
                 try:
                     _install_sandbox_scope(SimpleNamespace(python_executor=executor, state={}), session.scope)
                     executor.send_tools({})
@@ -301,16 +301,25 @@ def test_policy_http_admin_only_strict_validation_conflict_and_tenant_isolation(
     assert load_capability_snapshot(manager).disabled_ids == frozenset()
 
 
-def test_dependency_upgrade_cannot_silently_widen_imports(monkeypatch):
-    import smolagents.local_python_executor as local
-    from core.agent.sandbox_policy import AGENT_IMPORTS, create_local_evaluator
-    monkeypatch.setattr(local, "BASE_BUILTIN_MODULES", [*local.BASE_BUILTIN_MODULES, "os"])
-    evaluator = create_local_evaluator(AGENT_IMPORTS)
-    assert set(evaluator.authorized_imports) == set(AGENT_IMPORTS)
-    with pytest.raises(Exception, match="not allowed"):
-        evaluator("import os")
-    baseline = create_local_evaluator([])
-    assert "time" in baseline.authorized_imports and "os" not in baseline.authorized_imports
+def test_container_sandbox_has_no_host_secrets_or_network():
+    from core.agent.sandbox import DockerSandboxExecutor
+
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        executor.send_tools({})
+        result = executor(
+            "import os, socket\n"
+            "assert os.getuid() == 65534\n"
+            "try:\n"
+            "    socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+            "    raise AssertionError('network allowed')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "'ok'"
+        )
+        assert result.output == "ok"
+    finally:
+        executor.close()
 
 
 def test_registry_rejects_live_dependency_objects_in_constant_scope(manager):

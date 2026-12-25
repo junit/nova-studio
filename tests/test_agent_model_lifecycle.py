@@ -149,7 +149,7 @@ def test_stop_before_model_dispatch_sends_no_request(runtime, monkeypatch, provi
 
 @pytest.mark.parametrize("outcome", ["exhausted", "model_close", "agent_close", "cancelled"])
 def test_openai_response_closes_without_garbage_collection(runtime, monkeypatch, provider, outcome):
-    from smolagents.models import ChatMessage, MessageRole
+    from core.agent.llm_types import ChatMessage, MessageRole
 
     engine, manager, _ = runtime
     monkeypatch.setattr(engine, "create_model", lambda _: provider.model)
@@ -311,7 +311,7 @@ def test_stop_closes_registered_response_without_waiting_for_provider(runtime, m
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "normal"])
 def test_nonstream_fallback_rechecks_cancellation_at_dispatch(provider, cancel):
-    from smolagents.models import ChatMessage, MessageRole
+    from core.agent.llm_types import ChatMessage, MessageRole
 
     stopped = threading.Event()
 
@@ -479,7 +479,9 @@ def test_delegated_nonstream_request_checks_parent_cancellation(runtime, monkeyp
 @pytest.mark.parametrize("boundary", ["before_commit", "inside_commit"])
 def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provider, boundary):
     import json as _json
+    import sqlite3
     import core.agent.response_formatting as module
+    from core.agent.collab.runtime import DelegationSessionStore
     from core.agent.model_streaming import NativeModelResponse, NativeToolCall, TokenUsage
     from core.runtime_context import runtime_agent_invocation
 
@@ -497,7 +499,8 @@ def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provid
                         if runtime_agent_invocation.get()[1] == "css_live_operator" else main_model)
     entered, release, stop_entered, stop_finished = (threading.Event() for _ in range(4))
     writes_after_acknowledgement = []
-    original_clean, original_append = module.clean_final_answer, manager.append_history
+    original_clean = module.clean_final_answer
+    original_append_turn = DelegationSessionStore.append_turn
 
     def clean(answer):
         result = original_clean(answer)
@@ -506,16 +509,37 @@ def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provid
             _wait(release)
         return result
 
-    def append(bot_id, role, *args, **kwargs):
-        if bot_id == "css_live_operator" and role == "assistant":
+    def append_turn(self, **kwargs):
+        if kwargs.get("target_bot_id") == "css_live_operator":
             if boundary == "inside_commit":
                 entered.set()
                 _wait(release)
             writes_after_acknowledgement.append(stop_finished.is_set())
-        return original_append(bot_id, role, *args, **kwargs)
+        return original_append_turn(self, **kwargs)
+
+    def _persisted_assistant_messages():
+        conn = sqlite3.connect(manager.metadata_store.path)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_delegation_sessions'"
+            ).fetchone()
+            if not exists:
+                return []
+            rows = conn.execute(
+                "SELECT messages_json FROM agent_delegation_sessions WHERE target_bot_id = ?",
+                ("css_live_operator",),
+            ).fetchall()
+        finally:
+            conn.close()
+        out = []
+        for (raw,) in rows:
+            for msg in _json.loads(raw or "[]"):
+                if msg.get("role") == "assistant":
+                    out.append(msg.get("content"))
+        return out
 
     monkeypatch.setattr(module, "clean_final_answer", clean)
-    monkeypatch.setattr(manager, "append_history", append)
+    monkeypatch.setattr(DelegationSessionStore, "append_turn", append_turn)
     with _running(runtime, monkeypatch) as (_run, runs, finished):
         def stop():
             stop_entered.set()
@@ -534,12 +558,12 @@ def test_delegated_history_commit_obeys_parent_stop(runtime, monkeypatch, provid
             assert not stopper.is_alive()
             assert len(provider.requests) == 1
             assert not any(writes_after_acknowledgement), "Delegated history was written after parent stop acknowledged"
-            assistants = [message for message in manager.get_history("css_live_operator") if message["role"] == "assistant"]
+            assistants = _persisted_assistant_messages()
             if boundary == "before_commit":
                 assert acknowledged_before_release and not assistants
             else:
                 assert not acknowledged_before_release
-                assert [message["content"] for message in assistants] == ["offline child result"]
+                assert assistants == ["offline child result"]
         finally:
             release.set()
             if stopper.ident is not None:

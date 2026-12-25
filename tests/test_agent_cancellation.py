@@ -311,14 +311,13 @@ def test_subscriber_receives_required_before_a_concurrent_stop(monkeypatch):
 
 
 def test_step_timeout_can_recover_but_explicit_cancellation_cannot():
-    from core.agent.executor_runtime import KillablePythonExecutor
-    from smolagents.local_python_executor import ExecutionTimeoutError
+    from core.agent.sandbox import DockerSandboxExecutor, ExecutionTimeoutError
 
-    executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=0.1)
+    executor = DockerSandboxExecutor(timeout_seconds=0.8)
     try:
         executor.send_tools({})
         with pytest.raises(ExecutionTimeoutError):
-            executor("while True:\n    pass")
+            executor("import time\nwhile True:\n    time.sleep(0.05)")
         assert "recovered" in executor('print("recovered")').logs
         executor.terminate()
         with pytest.raises(RuntimeError, match="已关闭|已取消"):
@@ -328,7 +327,7 @@ def test_step_timeout_can_recover_but_explicit_cancellation_cannot():
 
 
 def test_worker_rpc_keeps_parent_cancellation_when_cloud_tool_starts():
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     cancelled = threading.Event()
     calls = []
@@ -338,12 +337,12 @@ def test_worker_rpc_keeps_parent_cancellation_when_cloud_tool_starts():
     )
 
     def cancel_before_cloud_call():
-        # This runs inside the real worker RPC cancellation context. The
+        # This runs inside the host RPC cancellation context. The
         # inherited parent stop must remain visible to the final cloud tool.
         cancelled.set()
         return tool.forward("DropLiveStream", {"StreamName": "synthetic-stream"})
 
-    executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         with capability_cancellation(cancelled.is_set):
             executor.send_tools({"cancel_before_cloud_call": cancel_before_cloud_call})

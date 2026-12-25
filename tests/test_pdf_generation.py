@@ -12,9 +12,9 @@ from core.agent.bot_manager import BotManager
 from core.agent import executor_runtime
 
 
-def test_binary_capability_payload_survives_spawn_rpc():
+def test_binary_capability_payload_survives_container_rpc():
     received = []
-    executor = executor_runtime.KillablePythonExecutor([], timeout_seconds=3)
+    executor = executor_runtime.DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions["save_file"] = lambda name, data: received.append((name, data))
     executor.send_tools({})
     try:
@@ -24,19 +24,12 @@ def test_binary_capability_payload_survives_spawn_rpc():
         executor.close()
 
 
-def test_binary_nsjail_transport_roundtrip_and_literal_envelope():
-    from core.agent.nsjail_worker import _recv, _send
+def test_binary_frame_transport_roundtrip_and_literal_envelope():
+    from core.agent.sandbox.protocol import pack_frame, unpack_payload
 
     value = {"kind": "response", "value": [b"\x00\xff", {"$nova_studio_wire": "bytes", "data": "literal"}]}
-    left, right = socket.socketpair()
-    try:
-        executor_runtime._nsjail_send(left, value)
-        assert _recv(right) == value
-        _send(right, value)
-        assert executor_runtime._nsjail_recv(left) == value
-    finally:
-        left.close()
-        right.close()
+    frame = pack_frame(value)
+    assert unpack_payload(frame[4:]) == value
 
 
 def test_capability_transport_rejects_overflow_without_silently_truncating():
@@ -338,7 +331,7 @@ def test_pdf_report_capability_through_real_executor_with_polluted_globals(tmp_p
         path.write_bytes(render_pdf_report(title, content))
         return {"filename": filename, "size": path.stat().st_size}
 
-    executor = executor_runtime.KillablePythonExecutor([], timeout_seconds=3)
+    executor = executor_runtime.DockerSandboxExecutor(timeout_seconds=10.0)
     executor.additional_functions["create_pdf_report"] = create_pdf_report
     executor.send_tools({})
     try:

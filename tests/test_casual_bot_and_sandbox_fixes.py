@@ -15,20 +15,20 @@ from core.agent.capabilities import (
     load_capability_snapshot,
 )
 from core.agent.engine import AgentEngine
-from core.agent.executor_runtime import KillablePythonExecutor
 from core.agent.memory import HierarchicalMemoryManager
 from core.agent.native_agent import NativeToolCallingAgent, RunPythonTool
-from core.agent.sandbox_policy import AGENT_IMPORTS, create_local_evaluator
+from core.agent.sandbox import DockerSandboxExecutor, InterpreterError
 from core.agent.tool_cloud import CloudCallTool, CloudSearchApisTool
 from core.tc3_client import TencentCloudApi3Client
 from core.tim_client import TimClient
 
 
 def test_sandbox_try_break_continue_and_finally():
-    evaluator = create_local_evaluator(AGENT_IMPORTS)
-    evaluator.send_tools({})
-    res = evaluator(
-        """
+    evaluator = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        evaluator.send_tools({})
+        res = evaluator(
+            """
 logs = []
 for i in range(5):
     try:
@@ -43,49 +43,21 @@ for i in range(5):
         logs.append(("fin", i))
 logs
 """
-    )
-    assert res.output == [
-        ("ok", 0),
-        ("fin", 0),
-        ("fin", 1),
-        ("ok", 2),
-        ("fin", 2),
-        ("fin", 3),
-    ]
+        )
+        assert res.output == [
+            ["ok", 0],
+            ["fin", 0],
+            ["fin", 1],
+            ["ok", 2],
+            ["fin", 2],
+            ["fin", 3],
+        ]
+    finally:
+        evaluator.close()
 
 
 def test_sandbox_shadowable_math_and_builtins_allow_assignment(tmp_path):
-    evaluator = create_local_evaluator(AGENT_IMPORTS)
-    evaluator.send_tools({})
-    # Math and shadowable builtins work before assignment and can be shadowed afterwards.
-    res = evaluator(
-        """
-before_sqrt = sqrt(9)
-before_fmt = format(255, 'x')
-before_min = min(3, 1, 2)
-exp = sorted([3, 1, 2])
-log = ["entry"]
-format = "markdown"
-filter = {"status": "ok"}
-type = "daily"
-min = 10
-max = 99
-(before_sqrt, before_fmt, before_min, exp, log, format, filter, type, min, max)
-"""
-    )
-    assert res.output == (3.0, "ff", 1, [1, 2, 3], ["entry"], "markdown", {"status": "ok"}, "daily", 10, 99)
-
-    # Protected security functions and injected tools remain immutable.
-    import pytest
-    from smolagents.local_python_executor import InterpreterError
-
-    evaluator.send_tools({"cloud_call": lambda *_a, **_kw: None})
-    for forbidden_target in ("getattr", "setattr", "cloud_call"):
-        with pytest.raises(InterpreterError, match="Cannot assign to name"):
-            evaluator(f"{forbidden_target} = 1")
-
-    # Also verify spawn worker path allows `exp`/`log` assignment + `break` inside `try`.
-    executor = KillablePythonExecutor(AGENT_IMPORTS, timeout_seconds=10, force_spawn=True)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         executor.send_tools({"cloud_call": lambda *_a, **_kw: {"ActionStatus": "OK"}})
         spawn_res = executor(
@@ -126,7 +98,7 @@ def test_create_pdf_report_two_and_three_args_and_run_python_output(tmp_path):
     class _DummyModel:
         pass
 
-    evaluator = create_local_evaluator(AGENT_IMPORTS)
+    evaluator = DockerSandboxExecutor(timeout_seconds=10.0)
     agent = NativeToolCallingAgent(
         tools=[],
         model=_DummyModel(),
@@ -137,13 +109,15 @@ def test_create_pdf_report_two_and_three_args_and_run_python_output(tmp_path):
         "search_apis": lambda *a, **kw: [],
     }
     tool = RunPythonTool(agent)
+    try:
+        loop_out = tool.forward("for item in [{'a': 1}, {'a': 2}]:\n    print(item['a'])")
+        assert loop_out == "1\n2"
+        assert "返回值:" not in loop_out
 
-    loop_out = tool.forward("for item in [{'a': 1}, {'a': 2}]:\n    print(item['a'])")
-    assert loop_out == "1\n2"
-    assert "返回值:" not in loop_out
-
-    expr_out = tool.forward("x = 2 + 3\nx")
-    assert "返回值:\n5" in expr_out
+        expr_out = tool.forward("x = 2 + 3\nx")
+        assert "返回值:\n5" in expr_out
+    finally:
+        evaluator.close()
 
     schemas = agent._build_tool_schemas()
     run_py_desc = next(s["function"]["description"] for s in schemas if s["function"]["name"] == "run_python")
@@ -294,18 +268,14 @@ def test_casual_bot_profile_lightweight_scope_and_routes(tmp_path):
     assert deleted.status_code == 200
 
 
-def test_sandbox_supports_dict_and_sequence_unpacking_with_limits():
+def test_sandbox_supports_dict_and_sequence_unpacking_and_python_semantics():
     import pytest
-    from smolagents.local_python_executor import InterpreterError
 
-    from core.agent.sandbox_policy import create_local_evaluator
-
-    evaluator = create_local_evaluator(["json"])
-    evaluator.send_tools({"range": range})
-
-    # Exact failing pattern from production trace: dict unpacking inside a for-loop.
-    code_out = evaluator(
-        """
+    evaluator = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        evaluator.send_tools({})
+        code_out = evaluator(
+            """
 streams = [
     {"AppName": "GLH_BACKEND", "StreamName": "P_LCC_2999"},
     {"AppName": "LIVE", "StreamName": "S_2", "DomainName": "override.example"},
@@ -317,120 +287,44 @@ merged = {**{"a": 1, "b": 2}, "b": 20, **{"c": 3}}
 seq_list = [0, *[1, 2], 3]
 seq_tuple = (0, *(1, 2), 3)
 seq_set = {1, *{2, 3}}
-(result, merged, seq_list, seq_tuple, seq_set)
-"""
-    )
-    res_list, merged, seq_list, seq_tuple, seq_set = code_out.output
-    assert res_list == [
-        {"DomainName": "push-live.example", "AppName": "GLH_BACKEND", "StreamName": "P_LCC_2999"},
-        {"DomainName": "override.example", "AppName": "LIVE", "StreamName": "S_2"},
-    ]
-    assert merged == {"a": 1, "b": 20, "c": 3}
-    assert seq_list == [0, 1, 2, 3]
-    assert seq_tuple == (0, 1, 2, 3)
-    assert seq_set == {1, 2, 3}
-
-    # Non-mapping dict unpack raises TypeError / InterpreterError.
-    with pytest.raises((TypeError, InterpreterError)):
-        evaluator("{**123}")
-
-    # Safety cap prevents memory blowup on huge starred unpacks.
-    with pytest.raises(InterpreterError, match="超出沙箱限制"):
-        evaluator("[*range(200000)]")
-
-    # Introspection blocking still applies inside unpacked expressions.
-    with pytest.raises(InterpreterError, match="安全拦截"):
-        evaluator("{'a': (lambda x: x.f_globals)}")
-
-
-def test_sandbox_smolagents_semantic_fixes():
-    import pytest
-    from smolagents.local_python_executor import InterpreterError
-
-    from core.agent.sandbox_policy import create_local_evaluator
-
-    evaluator = create_local_evaluator(["json"])
-    evaluator.send_tools({"len": len, "sum": sum, "any": any, "print": print, "ValueError": ValueError})
-
-    # 1. Strict evaluate_name: never silently substitute a similar variable.
-    evaluator("env_dev = 'dev-secret'")
-    with pytest.raises(InterpreterError, match=r"not defined.*env_dev"):
-        evaluator("env_prod")
-
-    # 2. Walrus operator := (including inside comprehension filter); cannot overwrite static tool.
-    walrus = evaluator(
-        """
 if (n := len([1, 2, 3])) > 2:
     ans = n
 items = [y for x in [{'k': 1}, {}, {'k': 2}] if (y := x.get('k'))]
-(ans, items)
-"""
-    )
-    assert walrus.output == (3, [1, 2])
-    with pytest.raises(InterpreterError, match="Cannot assign to name 'len'"):
-        evaluator("(len := 1)")
-
-    # 3. Starred & list target unpacking + blocked attribute assignment guard.
-    unpacked = evaluator(
-        """
 first, *mid, last = [1, 2, 3, 4]
-[a, b] = [10, 20]
 head, *tail = [42]
-(first, mid, last, a, b, head, tail)
-"""
-    )
-    assert unpacked.output == (1, [2, 3], 4, 10, 20, 42, [])
-    with pytest.raises(InterpreterError, match="安全拦截"):
-        evaluator("obj = {}\nobj.f_globals = 1")
-
-    # 4. Multi-generator expression.
-    gen_out = evaluator(
-        """
 matrix = [[1, 2], [3, 4]]
-(sum(x for row in matrix for x in row), any(x > 3 for row in matrix for x in row))
+print('a', 'b', sep=', ', end='!')
+print('c')
+fmt = f"{'hi'!r} {123!s} {'中'!a}"
+(result, merged, seq_list, seq_tuple, seq_set, ans, items, first, mid, last, head, tail, sum(x for row in matrix for x in row), fmt)
 """
-    )
-    assert gen_out.output == (10, True)
+        )
+        res_list, merged, seq_list, seq_tuple, seq_set, ans, items, first, mid, last, head, tail, total, fmt = code_out.output
+        assert res_list == [
+            {"DomainName": "push-live.example", "AppName": "GLH_BACKEND", "StreamName": "P_LCC_2999"},
+            {"DomainName": "override.example", "AppName": "LIVE", "StreamName": "S_2"},
+        ]
+        assert merged == {"a": 1, "b": 20, "c": 3}
+        assert seq_list == [0, 1, 2, 3]
+        assert seq_tuple == [0, 1, 2, 3]
+        assert set(seq_set) == {1, 2, 3}
+        assert ans == 3 and items == [1, 2]
+        assert (first, mid, last, head, tail, total) == (1, [2, 3], 4, 42, [], 10)
+        assert fmt == "'hi' 123 '\\u4e2d'"
+        assert code_out.logs == "a, b!c\n"
 
-    # 5. print(..., sep=..., end=...).
-    printed = evaluator("print('a', 'b', sep=', ', end='!')\nprint('c')")
-    assert printed.logs == "a, b!c\n"
+        with pytest.raises(InterpreterError, match="TypeError"):
+            evaluator("{**123}")
 
-    # 6. for ... else branch runs only when loop completes without break.
-    for_else = evaluator(
-        """
-found_a = None
-for x in [1, 2, 3]:
-    if x == 9:
-        found_a = x
-        break
-else:
-    found_a = 'miss'
-
-found_b = None
-for x in [1, 2, 3]:
-    if x == 2:
-        found_b = x
-        break
-else:
-    found_b = 'miss'
-(found_a, found_b)
-"""
-    )
-    assert for_else.output == ("miss", 2)
-
-    # 7. Bare raise inside except propagates the active exception.
-    with pytest.raises(InterpreterError, match="ValueError: boom"):
-        evaluator(
-            """
+        with pytest.raises(InterpreterError, match="ValueError: boom"):
+            evaluator(
+                """
 try:
     raise ValueError('boom')
 except ValueError:
     print('caught')
     raise
 """
-        )
-
-    # 8. f-string conversions !r / !s / !a.
-    fmt_out = evaluator("""f"{'hi'!r} {123!s} {'中'!a}" """)
-    assert fmt_out.output == "'hi' 123 '\\u4e2d'"
+            )
+    finally:
+        evaluator.close()

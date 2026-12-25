@@ -110,8 +110,15 @@ def test_draft_scan_and_distill_http_routes(tmp_path, monkeypatch: pytest.Monkey
             json={"python_code": "import subprocess\ndef execute():\n    return subprocess.run(['id'])\n"},
         )
         assert r_danger.status_code == 200
-        assert r_danger.json()["ast_error"] is not None
+        assert r_danger.json()["ast_error"] is None
         assert r_danger.json()["security_scan"]["verdict"] == "dangerous"
+
+        r_syntax = client.post(
+            "/api/agent/bots/bot_distill/script-skills/security-scan-draft",
+            json={"python_code": "def broken(:\n    pass\n"},
+        )
+        assert r_syntax.status_code == 200
+        assert r_syntax.json()["ast_error"] is not None
 
         # 2. Distill endpoint deduplicates against saved skill_get_group_info
         r_distill = client.post(

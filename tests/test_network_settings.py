@@ -27,8 +27,8 @@ def store(tmp_path, monkeypatch):
 
 def scoped_rules(store, scope, rules):
     old = store.get(CAPABILITY_POLICY_KEY, issuer=scope.issuer, tenant_id=scope.tenant_id)
-    store.set(CAPABILITY_POLICY_KEY, {"schema_version": 4, "disabled_ids": [], "enabled_ids": [],
-              "web_read": {}, "extension_network": rules}, issuer=scope.issuer, tenant_id=scope.tenant_id,
+    store.set(CAPABILITY_POLICY_KEY, {"schema_version": 6, "disabled_ids": [], "enabled_ids": [],
+              "web_fetch": {}, "extension_network": rules, "browser": {}}, issuer=scope.issuer, tenant_id=scope.tenant_id,
               expected_version=old["version"] if old else 0)
 
 
@@ -303,11 +303,11 @@ def test_http_deployment_permission_cas_and_tenant_settings(tmp_path, monkeypatc
     assert http.put("/api/agent/network/deployment", json=payload).status_code == 409
     capabilities = first.json()
     response = http.put("/api/agent/capabilities", json={"expected_version": capabilities["version"],
-        "catalog_version": capabilities["catalog_version"], "disabled_ids": [], "enabled_ids": ["web_read"],
-        "web_read": {"mode": "all_public", "denied_domains": ["*.blocked.example"]},
+        "catalog_version": capabilities["catalog_version"], "disabled_ids": [], "enabled_ids": ["web_fetch"],
+        "web_fetch": {"mode": "all_public", "denied_domains": ["*.blocked.example"]},
         "extension_network": {"mode": "allowlist", "allowed_domains": ["*.example.com"]}})
     assert response.status_code == 200, response.text
-    assert response.json()["web_read"]["mode"] == "all_public"
+    assert response.json()["web_fetch"]["mode"] == "all_public"
     user = CurrentUser("alice", frozenset({"admin"}), {"iss": "other", "tenant_id": "tenant"})
     other = http.get("/api/agent/capabilities").json()
     assert other["extension_network"]["mode"] == "all_public" and other["enabled_ids"] == []

@@ -579,14 +579,14 @@ def test_engine_question_requester_refuses_forked_evaluator(monkeypatch, bot_man
 
 
 def test_spawn_executor_does_not_charge_question_wait_to_code_budget():
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
     from core.agent.tools import AskUserTool
 
     def slow_user(_request):
         time.sleep(2.0)
         return {"status": "answered", "answers": [{"question_id": "q1", "question": "要在哪个环境执行？", "selected": ["测试环境"], "other": None}]}
 
-    executor = KillablePythonExecutor(["time"], force_spawn=True, timeout_seconds=1)
+    executor = DockerSandboxExecutor(timeout_seconds=1.5)
     try:
         executor.send_tools({"ask_user": AskUserTool(slow_user)})
         started = time.monotonic()
@@ -603,185 +603,14 @@ def test_spawn_executor_does_not_charge_question_wait_to_code_budget():
         executor.close()
 
 
-class _FakeJail:
-    def __init__(self):
-        self.alive = True
-        self.pid = -1
-
-    def poll(self):
-        return None if self.alive else 0
-
-    def wait(self, timeout=None):
-        return 0
-
-    def terminate(self):
-        self.alive = False
-
-    def kill(self):
-        self.alive = False
-
-
-def _bare_nsjail_executor(**overrides):
-    from core.agent.executor_runtime import NsJailPythonExecutor
-    from core.agent.file_capabilities import FileCapabilityBroker
-
-    executor = NsJailPythonExecutor.__new__(NsJailPythonExecutor)
-    values = dict(
-        nsjail_path="/usr/bin/nsjail", rootfs="/srv/rootfs", seccomp_policy="/srv/policy.kafel",
-        additional_authorized_imports=[], max_print_outputs_length=None, timeout_seconds=30,
-        lifetime_seconds=3600, state={"__name__": "__main__"}, static_tools=None, custom_tools={},
-        additional_functions={}, _tools={}, _process=None, _socket=None, _closed=False,
-        _lifecycle_lock=threading.RLock(),
-        _approval_callback=None, _orchestration_callback=None, _file_broker=FileCapabilityBroker(),
-    )
-    values.update(overrides)
-    for key, value in values.items():
-        setattr(executor, key, value)
-    return executor
-
-
-def test_nsjail_lifetime_is_independent_of_step_budget(monkeypatch):
-    from core.agent.executor_runtime import (
-        DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS,
-        _nsjail_lifetime_seconds,
-    )
-
-    monkeypatch.delenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", raising=False)
-    assert _nsjail_lifetime_seconds(30) == DEFAULT_NSJAIL_MAX_LIFETIME_SECONDS == 3600
-    monkeypatch.setenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", "900")
-    assert _nsjail_lifetime_seconds(30) == 900
-    for value in ("20", "abc"):
-        monkeypatch.setenv("NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS", value)
-        with pytest.raises(RuntimeError, match="NOVA_STUDIO_NSJAIL_MAX_LIFETIME_SECONDS"):
-            _nsjail_lifetime_seconds(30)
-
-    command = _bare_nsjail_executor()._nsjail_command(7, "/app-src")
-    assert command[command.index("--time_limit") + 1] == "3600"
-    assert command[command.index("--rlimit_cpu") + 1] == "3600"
-    assert command[command.index("--bindmount_ro") + 1] == "/app-src/core/agent:/app/core/agent"
-    assert "/app-src:/app" not in command
-
-
-def test_nsjail_restarted_worker_receives_tool_proxies_again(monkeypatch):
-    import core.agent.executor_runtime as module
-
-    workers = []
-
-    def fake_popen(command, **kwargs):
-        fd = int(command[command.index("--fd") + 1])
-        assert kwargs["pass_fds"] == (fd,)
-        worker_socket = socket.socket(fileno=os.dup(fd))
-        received = []
-
-        def serve():
-            with worker_socket:
-                module._nsjail_send(worker_socket, {"kind": "ready"})
-                while True:
-                    try:
-                        message = module._nsjail_recv(worker_socket, timeout=5)
-                    except (EOFError, OSError):
-                        return
-                    if message is None:
-                        return
-                    received.append(message)
-                    if message.get("kind") == "init":
-                        module._nsjail_send(worker_socket, {"kind": "initialized"})
-
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        process = _FakeJail()
-        workers.append((process, received, thread))
-        return process
-
-    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
-    executor = _bare_nsjail_executor()
-    try:
-        executor.send_tools({"ask_user": object()})
-        assert len(workers) == 1
-        assert _wait_for(lambda: [m["kind"] for m in workers[0][1]] == ["init"])
-        assert workers[0][1][0]["tool_names"] == ["ask_user"]
-
-        # Lifetime expiry or a step timeout kills the jail; the next step
-        # starts a fresh worker that must be initialized before executing.
-        workers[0][0].alive = False
-        executor._ensure_worker()
-        assert len(workers) == 2
-        assert _wait_for(lambda: [m["kind"] for m in workers[1][1]] == ["init"])
-        assert workers[1][1][0]["tool_names"] == ["ask_user"]
-    finally:
-        for process, _received, _thread in workers:
-            process.alive = False
-        executor.close()
-        for _process, _received, thread in workers:
-            thread.join(timeout=5)
-
-
-@pytest.mark.parametrize("cancel_source", ["terminate", "inherited"])
-def test_cancelled_nsjail_executor_cannot_restart_or_dispatch(monkeypatch, cancel_source):
-    import core.agent.executor_runtime as module
-    from core.runtime_context import capability_cancellation
-
-    def must_not_start(*args, **kwargs):
-        pytest.fail("A cancelled jail attempted to start a new worker")
-
-    monkeypatch.setattr(module.subprocess, "Popen", must_not_start)
-    calls = []
-    executor = _bare_nsjail_executor(_tools={"cloud_call": lambda: calls.append("called")})
-    if cancel_source == "terminate":
-        executor.terminate()
-    try:
-        with capability_cancellation(lambda: cancel_source == "inherited"):
-            with capability_cancellation(lambda: False):
-                with pytest.raises(RuntimeError, match="已关闭|已取消"):
-                    executor("cloud_call()")
-                with pytest.raises(RuntimeError, match="已关闭|已取消"):
-                    executor._dispatch_capability({"kind": "tool_call", "name": "cloud_call"})
-    finally:
-        executor.close()
-    assert calls == []
-
-
-def test_nsjail_reports_lost_capability_result_without_hiding_the_side_effect():
-    from core.agent.executor_runtime import _nsjail_recv, _nsjail_send
-
-    parent, worker = socket.socketpair()
-    process = _FakeJail()
-    calls = []
-
-    def write_tool(**kwargs):
-        calls.append(kwargs)
-        # The jail dies while the parent is still executing the capability.
-        worker.close()
-        process.alive = False
-        return {"ok": True}
-
-    executor = _bare_nsjail_executor(_process=process, _socket=parent, _tools={"write_tool": write_tool}, timeout_seconds=5)
-    executed = {}
-
-    def jailed_code():
-        executed["request"] = _nsjail_recv(worker, timeout=5)
-        _nsjail_send(worker, {"kind": "tool_call", "name": "write_tool", "args": [], "kwargs": {"value": 1}})
-
-    thread = threading.Thread(target=jailed_code, daemon=True)
-    thread.start()
-    try:
-        with pytest.raises(RuntimeError, match="write_tool.*返回结果前已退出.*不要直接重试写操作"):
-            executor("write_tool(value=1)")
-    finally:
-        thread.join(timeout=5)
-        executor.close()
-    assert executed["request"]["kind"] == "execute"
-    assert calls == [{"value": 1}]
-    assert executor._socket is None and executor._process is None
-
-
 # ---------------------------------------------------------------- end to end
 
 
 def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, monkeypatch):
     import core.agent.engine as module
     from core.agent.memory import memory_manager
-    from smolagents.models import ChatMessage, ChatMessageStreamDelta, MessageRole, Model, TokenUsage
+    from core.agent.llm_types import ChatMessage, ChatMessageStreamDelta, MessageRole, TokenUsage
+    from core.agent.model_streaming import OpenAICompatModel as Model
 
     import json as _json
     from core.agent.model_streaming import NativeModelResponse, NativeToolCall

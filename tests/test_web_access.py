@@ -29,9 +29,9 @@ from core.agent.capabilities import (
     CapabilityDefinition, CapabilityPolicyError, CapabilitySession, describe_capabilities,
     load_capability_snapshot, update_capability_policy,
 )
-from core.agent.executor_runtime import KillablePythonExecutor
+from core.agent.sandbox import DockerSandboxExecutor
 from core.agent.tools import CloudCallTool, RunScriptSkillTool
-from core.agent.web_policy import WebAccessError, WebReadPolicy, canonical_domain, public_address, validate_web_url
+from core.agent.web_policy import WebAccessError, WebFetchPolicy, canonical_domain, public_address, validate_web_url
 from core.auth import CurrentUser
 from core.persistence import SqliteWebRequestLimiter, WebRequestLimitError, open_database
 from core.runtime_context import AuthScope, capability_cancellation, runtime_auth_scope, runtime_is_operator, runtime_user_id
@@ -58,26 +58,26 @@ def enable_web(manager, **policy):
     old = load_capability_snapshot(manager)
     return update_capability_policy(
         manager, [], expected_version=old.version, catalog_version=old.catalog_version,
-        enabled_ids=["web_read"], web_read={"allowed_domains": ["pages.example.test"], **policy},
+        enabled_ids=["web_fetch"], web_fetch={"allowed_domains": ["pages.example.test"], **policy},
     )
 
 
 def test_default_off_in_fresh_policy_and_explicit_enable_required(manager):
-    assert not load_capability_snapshot(manager).enabled("web_read")
+    assert not load_capability_snapshot(manager).enabled("web_fetch")
     old = load_capability_snapshot(manager)
-    assert not old.enabled("web_read")
+    assert not old.enabled("web_fetch")
     updated = update_capability_policy(manager, [], expected_version=old.version, catalog_version=old.catalog_version)
-    assert not updated.enabled("web_read")
+    assert not updated.enabled("web_fetch")
     with pytest.raises(CapabilityPolicyError, match="域名"):
         update_capability_policy(manager, [], expected_version=updated.version,
-                                 catalog_version=updated.catalog_version, enabled_ids=["web_read"])
+                                 catalog_version=updated.catalog_version, enabled_ids=["web_fetch"])
     enabled = enable_web(manager)
-    assert enabled.enabled("web_read")
-    assert not old.enabled("web_read")
+    assert enabled.enabled("web_fetch")
+    assert not old.enabled("web_fetch")
     # Legacy callers can still disable a newly enabled capability explicitly.
-    disabled = update_capability_policy(manager, ["web_read"], expected_version=enabled.version,
+    disabled = update_capability_policy(manager, ["web_fetch"], expected_version=enabled.version,
                                        catalog_version=enabled.catalog_version)
-    assert not disabled.enabled("web_read") and "web_read" not in disabled.enabled_ids
+    assert not disabled.enabled("web_fetch") and "web_fetch" not in disabled.enabled_ids
 
 
 def test_generic_default_off_registration_and_fingerprint():
@@ -100,12 +100,12 @@ def test_generic_default_off_registration_and_fingerprint():
 ])
 def test_policy_rejects_unsafe_or_malformed_settings(data):
     with pytest.raises(ValidationError):
-        WebReadPolicy.model_validate(data)
+        WebFetchPolicy.model_validate(data)
 
 
 def test_domain_canonicalization_and_frozen_policy():
     assert canonical_domain("Docs.Example.test.") == "docs.example.test"
-    policy = WebReadPolicy(allowed_domains=["例子.测试"])
+    policy = WebFetchPolicy(allowed_domains=["例子.测试"])
     assert policy.allowed_domains == ("xn--fsqu00a.xn--0zwm56d",)
     with pytest.raises(ValidationError):
         policy.max_text_chars = 123
@@ -121,11 +121,11 @@ def test_domain_canonicalization_and_frozen_policy():
 ])
 def test_url_bypasses_rejected(url):
     with pytest.raises(WebAccessError):
-        validate_web_url(url, WebReadPolicy(allowed_domains=["pages.example.test"]))
+        validate_web_url(url, WebFetchPolicy(allowed_domains=["pages.example.test"]))
 
 
 def test_url_is_normalized_once_and_keeps_origin_form_target():
-    policy = WebReadPolicy(allowed_domains=["pages.example.test"])
+    policy = WebFetchPolicy(allowed_domains=["pages.example.test"])
     assert validate_web_url("https://PAGES.example.test.:443/a?q=1", policy) == (
         "https://pages.example.test/a?q=1", "pages.example.test", "/a?q=1",
     )
@@ -151,14 +151,14 @@ def test_every_dns_answer_is_validated_and_no_connection_precedes_validation(mon
     assert web_access._resolve_public_addresses("pages.example.test", 443) == [(socket.AF_INET, ("8.8.8.8", 443))]
 
 
-def test_private_model_exceptions_do_not_apply_to_web_reads(monkeypatch):
+def test_private_model_exceptions_do_not_apply_to_web_fetchs(monkeypatch):
     monkeypatch.setenv("NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS", "pages.example.test")
     monkeypatch.setattr(web_access.socket, "getaddrinfo", lambda *a, **k: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
     ])
     monkeypatch.setattr(web_access.socket, "socket", lambda *a, **k: pytest.fail("connection before DNS approval"))
     with pytest.raises(WebAccessError, match="禁止"):
-        web_access._fetch_page("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]))
+        web_access._fetch_page("https://pages.example.test/ok", WebFetchPolicy(allowed_domains=["pages.example.test"]))
 
 
 class PageHandler(BaseHTTPRequestHandler):
@@ -263,30 +263,41 @@ def local_reader(tls_server, monkeypatch):
 
 def test_real_tls_pins_address_keeps_host_and_strips_active_html(local_reader, tls_server, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-    result = local_reader("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
+    result = local_reader("https://pages.example.test/ok", WebFetchPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
     assert result["title"] == "测试页面" and "你好，Nova Studio" in result["text"]
     assert "evil" not in result["text"] and "hidden" not in result["text"]
     assert result["untrusted"] is True
     headers = tls_server[0].requests[-1][1]
-    assert headers["Host"] == "pages.example.test" and headers["Accept-Encoding"] == "identity"
+    assert headers["Host"] == "pages.example.test" and headers["Accept-Encoding"] == "gzip, deflate"
     assert not {"Authorization", "Cookie", "Proxy-Authorization"} & headers.keys()
+    # Explicit allow_compression=False keeps identity encoding
+    local_reader("https://pages.example.test/ok", WebFetchPolicy(allowed_domains=["pages.example.test"], allow_compression=False), time.monotonic() + 5)
+    assert tls_server[0].requests[-1][1]["Accept-Encoding"] == "identity"
 
 
 @pytest.mark.parametrize("path,message", [
-    ("redirect", "302"), ("compressed", "压缩"), ("download", "下载"), ("binary", "HTML"),
+    ("redirect", "302"), ("compressed", "压缩"), ("download", "下载"), ("binary", "PDF"),
     ("large", "字节上限"), ("large-stream", "字节上限"), ("truncate", "提前断开"),
     ("headers", "响应头"), ("charset", "字符编码"), ("missing-type", "HTML"),
     ("chunked-conflict", "冲突"), ("chunked-metadata", "元数据"),
 ])
 def test_actual_tls_response_guards(local_reader, path, message):
     with pytest.raises(WebAccessError, match=message):
-        local_reader(f"https://pages.example.test/{path}",
-                     WebReadPolicy(allowed_domains=["pages.example.test"], max_response_bytes=1024), time.monotonic() + 5)
+        local_reader(
+            f"https://pages.example.test/{path}",
+            WebFetchPolicy(
+                allowed_domains=["pages.example.test"],
+                max_response_bytes=1024,
+                max_redirects=0,
+                allow_compression=False,
+            ),
+            time.monotonic() + 5,
+        )
 
 
 def test_bad_tls_hostname_is_not_ignored(local_reader):
     with pytest.raises(WebAccessError, match="TLS"):
-        local_reader("https://wrong.example.test/ok", WebReadPolicy(allowed_domains=["wrong.example.test"]), time.monotonic() + 5)
+        local_reader("https://wrong.example.test/ok", WebFetchPolicy(allowed_domains=["wrong.example.test"]), time.monotonic() + 5)
 
 
 def _untrusted_tls_worker(conn, liveness, url, policy_data):
@@ -299,17 +310,17 @@ def _untrusted_tls_worker(conn, liveness, url, policy_data):
 def test_untrusted_tls_certificate_is_rejected(tls_server, monkeypatch):
     monkeypatch.setenv("NOVA_STUDIO_TEST_TLS_PORT", str(tls_server[0].server_port))
     with pytest.raises(WebAccessError, match="TLS"):
-        web_access._read_in_worker("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]),
+        web_access._read_in_worker("https://pages.example.test/ok", WebFetchPolicy(allowed_domains=["pages.example.test"]),
                                    time.monotonic() + 5, _worker=_untrusted_tls_worker)
 
 
 def test_chunked_html_uses_the_same_bounded_text_path(local_reader):
-    result = local_reader("https://pages.example.test/chunked", WebReadPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
+    result = local_reader("https://pages.example.test/chunked", WebFetchPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
     assert "你好" in result["text"] and result["untrusted"]
 
 
 def test_plain_text_truncation_is_explicit(local_reader):
-    result = local_reader("https://pages.example.test/text", WebReadPolicy(allowed_domains=["pages.example.test"], max_text_chars=100), time.monotonic() + 5)
+    result = local_reader("https://pages.example.test/text", WebFetchPolicy(allowed_domains=["pages.example.test"], max_text_chars=100), time.monotonic() + 5)
     assert result["text"] == "a" * 100 and result["truncated"] is True and result["bytes_read"] == 200
 
 
@@ -317,7 +328,7 @@ def test_total_deadline_kills_and_reaps_slow_network_worker(local_reader):
     before = {p.pid for p in multiprocessing.active_children()}
     started = time.monotonic()
     with pytest.raises(WebAccessError, match="超时"):
-        local_reader("https://pages.example.test/slow", WebReadPolicy(allowed_domains=["pages.example.test"]), started + 1)
+        local_reader("https://pages.example.test/slow", WebFetchPolicy(allowed_domains=["pages.example.test"]), started + 1)
     assert time.monotonic() - started < 2.5
     assert {p.pid for p in multiprocessing.active_children()} == before
 
@@ -335,7 +346,7 @@ def test_dns_resolution_is_inside_the_killable_deadline():
     before = {p.pid for p in multiprocessing.active_children()}
     started = time.monotonic()
     with pytest.raises(WebAccessError, match="超时"):
-        web_access._read_in_worker("https://pages.example.test/ok", WebReadPolicy(allowed_domains=["pages.example.test"]),
+        web_access._read_in_worker("https://pages.example.test/ok", WebFetchPolicy(allowed_domains=["pages.example.test"]),
                                    started + 0.8, _worker=_blocked_dns_worker)
     assert time.monotonic() - started < 2
     assert {p.pid for p in multiprocessing.active_children()} == before
@@ -355,7 +366,7 @@ def test_private_origin_revocation_kills_idle_worker_without_waiting_for_dns(man
     timer.start()
     try:
         with pytest.raises(WebAccessError, match="私网例外已撤销"):
-            web_access._read_in_worker("https://pages.example.test/ok", snapshot.web_read,
+            web_access._read_in_worker("https://pages.example.test/ok", snapshot.web_fetch,
                                       started + 5, _worker=_blocked_dns_worker)
     finally:
         timer.cancel()
@@ -370,7 +381,7 @@ def test_worker_exits_when_parent_liveness_pipe_is_lost():
     parent, child = context.Pipe(duplex=False)
     alive_read, alive_write = context.Pipe(duplex=False)
     process = context.Process(target=_blocked_dns_worker, args=(child, alive_read, "https://pages.example.test/ok",
-                                                               WebReadPolicy(allowed_domains=["pages.example.test"]).model_dump(mode="json")))
+                                                               WebFetchPolicy(allowed_domains=["pages.example.test"]).model_dump(mode="json")))
     process.start()
     child.close()
     alive_read.close()
@@ -393,7 +404,7 @@ def test_cancellation_kills_and_reaps_network_worker(local_reader):
     timer.start()
     try:
         with capability_cancellation(stopped.is_set), pytest.raises(WebAccessError, match="取消"):
-            local_reader("https://pages.example.test/slow", WebReadPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
+            local_reader("https://pages.example.test/slow", WebFetchPolicy(allowed_domains=["pages.example.test"]), time.monotonic() + 5)
     finally:
         timer.cancel()
     assert {p.pid for p in multiprocessing.active_children()} == before
@@ -404,12 +415,12 @@ def test_real_agent_stop_terminates_pending_host_network_call(manager, local_rea
     errors = []
     before = {process.pid for process in multiprocessing.active_children()}
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient())) as session:
-        executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=3)
-        executor.additional_functions = {"read_web_page": session.scope["read_web_page"]}
+        executor = DockerSandboxExecutor(timeout_seconds=10.0)
+        executor.additional_functions = {"web_fetch": session.scope["web_fetch"]}
         executor.send_tools({})
         def execute():
             try:
-                executor("read_web_page('https://pages.example.test/slow?real-stop-probe')")
+                executor("web_fetch('https://pages.example.test/slow?real-stop-probe')")
             except Exception as exc:
                 errors.append(type(exc).__name__)
         thread = threading.Thread(target=execute, daemon=True)
@@ -436,14 +447,18 @@ def test_actual_rpc_binding_for_every_context(manager, local_reader, kind):
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient(), kind=kind)) as session:
         if kind == "script_skill":
             runner = RunScriptSkillTool("default_assistant", manager, TimClient(), capability_snapshot=session.snapshot)
-            result = runner._run_isolated("result = read_web_page('https://pages.example.test/ok')", {}, CloudCallTool(), session.snapshot)
+            result = runner._run_isolated("result = web_fetch('https://pages.example.test/ok')", {}, CloudCallTool(), session.snapshot)
             assert result["success"] and "你好" in result["result"]["text"]
         else:
-            executor = KillablePythonExecutor([], force_spawn=True, timeout_seconds=3)
-            executor.additional_functions = {"read_web_page": session.scope["read_web_page"]}
+            assert "web_fetch" in session.scope
+            assert "read_web_page" not in session.scope
+            executor = DockerSandboxExecutor(timeout_seconds=10.0)
+            executor.additional_functions = {
+                "web_fetch": session.scope["web_fetch"],
+            }
             try:
                 executor.send_tools({})
-                result = executor("read_web_page('https://pages.example.test/ok')['text']")
+                result = executor("web_fetch('https://pages.example.test/ok')['text']")
                 assert "你好" in result.output
             finally:
                 executor.close()
@@ -453,7 +468,7 @@ def test_bound_reader_rejects_identity_and_operator_change(manager):
     with identity("issuer-a", "tenant-a", "alice"):
         enable_web(manager)
         with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient())) as session:
-            read = session.scope["read_web_page"]
+            read = session.scope["web_fetch"]
             with identity("issuer-a", "tenant-a", "bob"), pytest.raises(WebAccessError, match="当前用户"):
                 read("https://pages.example.test/ok")
             token = runtime_is_operator.set(False)
@@ -463,7 +478,7 @@ def test_bound_reader_rejects_identity_and_operator_change(manager):
             finally:
                 runtime_is_operator.reset(token)
     with identity("issuer-b", "tenant-a", "alice"):
-        assert not load_capability_snapshot(manager).enabled("web_read")
+        assert not load_capability_snapshot(manager).enabled("web_fetch")
 
 
 def test_network_snapshot_updates_are_immutable_and_audit_omits_query(manager, local_reader):
@@ -472,11 +487,11 @@ def test_network_snapshot_updates_are_immutable_and_audit_omits_query(manager, l
         old = session.snapshot
         enable_web(manager, allowed_domains=["new.example.test"])
         with pytest.raises(WebAccessError, match="批准"):
-            session.scope["read_web_page"]("https://pages.example.test/ok?secret=synthetic-sensitive-query")
-        assert old.web_read.allowed_domains == ("pages.example.test",)
-        assert load_capability_snapshot(manager).web_read.allowed_domains == ("new.example.test",)
+            session.scope["web_fetch"]("https://pages.example.test/ok?secret=synthetic-sensitive-query")
+        assert old.web_fetch.allowed_domains == ("pages.example.test",)
+        assert load_capability_snapshot(manager).web_fetch.allowed_domains == ("new.example.test",)
     audits = manager.audit_store.list_recent()
-    event = next(item for item in audits if item["action"] == "agent.web_read")
+    event = next(item for item in audits if item["action"] == "agent.web_fetch")
     assert event["actor_subject"] == "local" and event["outcome"] == "ERROR"
     assert "synthetic-sensitive-query" not in json.dumps(event)
     connection = open_database(manager.database_path)
@@ -490,8 +505,8 @@ def test_failed_network_request_releases_lease_and_records_bounded_audit(manager
     enable_web(manager)
     with CapabilitySession(CapabilityContext("default_assistant", manager, TimClient())) as session:
         with pytest.raises(WebAccessError, match="302"):
-            session.scope["read_web_page"]("https://pages.example.test/redirect?sensitive=do-not-log")
-    event = next(item for item in manager.audit_store.list_recent() if item["action"] == "agent.web_read")
+            session.scope["web_fetch"]("https://pages.example.test/redirect?sensitive=do-not-log")
+    event = next(item for item in manager.audit_store.list_recent() if item["action"] == "agent.web_fetch")
     assert event["outcome"] == "ERROR" and "do-not-log" not in json.dumps(event)
     connection = open_database(manager.database_path)
     try:
@@ -508,7 +523,7 @@ def _reload_network_policy(path, conn):
     conn.send(describe_capabilities(old))
     conn.recv()
     fresh = describe_capabilities(load_capability_snapshot(manager))
-    conn.send((fresh, old.enabled("web_read")))
+    conn.send((fresh, old.enabled("web_fetch")))
     conn.close()
 
 
@@ -524,8 +539,8 @@ def test_another_running_process_reads_web_policy_without_restart(manager):
         parent.send("reload")
         assert parent.poll(10)
         fresh, old_enabled = parent.recv()
-        assert fresh["enabled_ids"] == ["web_read"] and not old_enabled
-        assert fresh["web_read"]["allowed_domains"] == ["pages.example.test"]
+        assert fresh["enabled_ids"] == ["web_fetch"] and not old_enabled
+        assert fresh["web_fetch"]["allowed_domains"] == ["pages.example.test"]
     finally:
         process.join(3)
         if process.is_alive():
@@ -546,19 +561,19 @@ def test_http_requires_admin_validates_policy_and_isolates_issuer(manager, monke
     assert client.get("/api/agent/capabilities").status_code == 403
     user = CurrentUser("admin", frozenset({"admin"}), claims={"iss": "issuer-a", "tenant_id": "tenant-a"})
     first = client.get("/api/agent/capabilities").json()
-    web = next(item for item in first["capabilities"] if item["id"] == "web_read")
+    web = next(item for item in first["capabilities"] if item["id"] == "web_fetch")
     assert web["default_enabled"] is False and not any(web["enabled"].values())
     payload = {"expected_version": first["version"], "catalog_version": first["catalog_version"],
-               "disabled_ids": [], "enabled_ids": ["web_read"], "web_read": {"allowed_domains": ["pages.example.test"]}}
-    assert client.put("/api/agent/capabilities", json={**payload, "web_read": {"allowed_ports": [80]}}).status_code == 422
-    assert client.put("/api/agent/capabilities", json={**payload, "web_read": {"proxy": "http://localhost"}}).status_code == 422
-    assert client.put("/api/agent/capabilities", json={**payload, "web_read": {}}).status_code == 422
+               "disabled_ids": [], "enabled_ids": ["web_fetch"], "web_fetch": {"allowed_domains": ["pages.example.test"]}}
+    assert client.put("/api/agent/capabilities", json={**payload, "web_fetch": {"allowed_ports": [80]}}).status_code == 422
+    assert client.put("/api/agent/capabilities", json={**payload, "web_fetch": {"proxy": "http://localhost"}}).status_code == 422
+    assert client.put("/api/agent/capabilities", json={**payload, "web_fetch": {}}).status_code == 422
     response = client.put("/api/agent/capabilities", json=payload)
-    assert response.status_code == 200 and response.json()["enabled_ids"] == ["web_read"]
+    assert response.status_code == 200 and response.json()["enabled_ids"] == ["web_fetch"]
     assert client.put("/api/agent/capabilities", json=payload).status_code == 409
     user = CurrentUser("admin", frozenset({"admin"}), claims={"iss": "issuer-b", "tenant_id": "tenant-a"})
     other = client.get("/api/agent/capabilities").json()
-    assert other["enabled_ids"] == [] and other["web_read"]["allowed_domains"] == []
+    assert other["enabled_ids"] == [] and other["web_fetch"]["allowed_domains"] == []
 
 
 def _limiter_contender(path, start, release, conn):
@@ -632,7 +647,7 @@ def test_rate_quota_failure_cleanup_expiry_and_global_hard_ceiling(manager):
 
 
 def test_malformed_persisted_web_policy_fails_closed(manager):
-    manager.settings_store.set(POLICY_KEY, {"schema_version": 2, "disabled_ids": [], "enabled_ids": ["web_read"],
-                                           "web_read": {"allowed_domains": ["pages.example.test"], "follow_redirects": True}})
+    manager.settings_store.set(POLICY_KEY, {"schema_version": 2, "disabled_ids": [], "enabled_ids": ["web_fetch"],
+                                           "web_fetch": {"allowed_domains": ["pages.example.test"], "follow_redirects": True}})
     with pytest.raises(CapabilityPolicyError, match="持久化"):
         load_capability_snapshot(manager)

@@ -408,11 +408,11 @@ def test_public_prompt_roster_and_delegation_cannot_reach_another_users_private_
 
 
 def test_preference_and_skill_tools_keep_identity_through_real_worker_rpc(resources):
-    from core.agent.executor_runtime import KillablePythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     manager, engine, _, _, state = resources
     with acting_as(state.user):
-        executor = KillablePythonExecutor([], timeout_seconds=5)
+        executor = DockerSandboxExecutor(timeout_seconds=10.0)
         executor.send_tools({
             'enhance_self_prompt': EnhancePromptTool('default_assistant', manager),
             'save_script_skill': SaveScriptSkillTool('default_assistant', manager),

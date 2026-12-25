@@ -154,7 +154,7 @@ def test_lightweight_mode_prompt_tools_and_dormant_sandbox(tmp_path, monkeypatch
         for forbidden_export in ("OUTPUT_DIR", "save_file", "publish_file", "create_pdf_report"):
             assert forbidden_export not in desc
 
-    # Verify runtime skips KillablePythonExecutor creation in lightweight mode and preserves dormant sandbox vars
+    # Verify runtime skips DockerSandboxExecutor creation in lightweight mode and preserves dormant sandbox vars
     sandbox_key = engine._sandbox_key(bot.id)
     engine._remember_sandbox(sandbox_key, {"cached_report": [1, 2, 3]})
 

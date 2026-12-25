@@ -60,7 +60,14 @@ def test_new_read_tools_are_built_by_their_capability_factories(tmp_path):
     assert {"read_script_skill", "delete_script_skill"} <= {
         tool.name for tool in _skill_tools(context)
     }
-    assert {"read_file", "list_files"} == {
+    assert {
+        "read_file",
+        "list_files",
+        "grep_files",
+        "read_file_lines",
+        "inspect_image",
+        "query_table",
+    } == {
         tool.name for tool in _read_tools(context)
     }
 

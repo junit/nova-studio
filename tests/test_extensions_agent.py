@@ -70,21 +70,23 @@ def test_template_generation_and_definition_are_enforced(setup):
 
 
 def test_agent_sandbox_cannot_inspect_host_extension_clients_or_credentials(setup):
-    from smolagents.local_python_executor import LocalPythonExecutor
+    from core.agent.sandbox import DockerSandboxExecutor
 
     run = SkillPackageRun(setup[2])
     tools = {tool.name: tool for tool in (ListSkillPackagesTool(run), UseSkillPackageTool(run))}
-    executor = LocalPythonExecutor(additional_authorized_imports=[])
-    executor.send_tools(tools)
-    for name, tool in tools.items():
-        assert not hasattr(tool, "extension_run") and not hasattr(tool, "service")
-        with pytest.raises(Exception, match="extension_run"):
-            executor(name + ".extension_run.service.vault")
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        executor.send_tools(tools)
+        for name, tool in tools.items():
+            assert not hasattr(tool, "extension_run") and not hasattr(tool, "service")
+            with pytest.raises(Exception, match="AttributeError|extension_run"):
+                executor(name + ".extension_run.service.vault")
+    finally:
+        executor.close()
 
 
-def test_standard_skill_uses_real_spawned_agent_rpc_without_host_objects(setup):
-    from core.agent.constants import AUTHORIZED_IMPORTS
-    from core.agent.executor_runtime import KillablePythonExecutor
+def test_standard_skill_uses_real_container_agent_rpc_without_host_objects(setup):
+    from core.agent.sandbox import DockerSandboxExecutor
 
     scope, service, context = setup
     created = service.create_skill_package(scope, "---\nname: synthetic\ndescription: RPC fixture\n---\nSynthetic instructions\n")
@@ -93,14 +95,14 @@ def test_standard_skill_uses_real_spawned_agent_rpc_without_host_objects(setup):
     service.store.replace_bindings(scope, context.bot_id, [asset_id])
     run = SkillPackageRun(context)
     tools = {tool.name: tool for tool in (ListSkillPackagesTool(run), UseSkillPackageTool(run))}
-    executor = KillablePythonExecutor(AUTHORIZED_IMPORTS, force_spawn=True, timeout_seconds=5)
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
     try:
         executor.send_tools(tools)
         result = executor("items = list_skill_packages()\nprint(items['skill_packages'][0]['name'])\n"
                           f"result = use_skill_package(action='activate', package_id='{asset_id}', resource=None, arguments=None)\n"
                           "print(result['text'])")
         assert "synthetic" in result.logs and "Synthetic instructions" in result.logs
-        with pytest.raises(Exception, match="extension_run|attribute|属性"):
+        with pytest.raises(Exception, match="extension_run|attribute|AttributeError"):
             executor("use_skill_package.extension_run.service.vault")
     finally:
         executor.close()

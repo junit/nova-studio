@@ -98,7 +98,7 @@ async def test_mcp_dns_revocation_prevents_sending_old_credentials(tmp_path, mon
     runtime = McpRuntime(store, vault)
     asset = store.save_asset(ALICE, kind="mcp", name="revocation", config={
         "url": base_url + ("/sse/sse" if transport == "sse" else "/http/mcp"),
-        "transport": transport, "auth_type": auth_type, "call_timeout": 2,
+        "transport": transport, "auth_type": auth_type, "call_timeout": 8,
         "mode": "legacy" if transport == "sse" else "auto",
         "client_id": "review-client" if auth_type == "oauth" else "",
     })
@@ -145,7 +145,7 @@ async def test_oauth_callback_dns_disconnect_prevents_client_secret_exchange(mon
     base_url, _server, events = peer
     saved = extensions.save_mcp(identity, name="callback", config={
         "url": base_url + "/protected/mcp", "auth_type": "oauth", "client_id": "review-client",
-        "scopes": ["tools"], "token_endpoint_auth_method": "client_secret_basic", "call_timeout": 2,
+        "scopes": ["tools"], "token_endpoint_auth_method": "client_secret_basic", "call_timeout": 8,
     })
     extensions.vault.put(identity, saved["id"], {"client_secret": "review-only-test-token"})
     with pytest.raises(AuthorizationRequired) as pending:

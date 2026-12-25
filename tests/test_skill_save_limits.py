@@ -34,6 +34,17 @@ def test_skill_endpoint_runs_ast_preflight_before_persisting(tmp_path, monkeypat
     bot = manager.create_bot("skill_preflight", "Skill preflight")
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
 
+    bad_syntax = agent_schemas.SaveScriptSkillPayload(
+        name="broken",
+        description="must be rejected",
+        python_code="def broken(:",
+    )
+    with pytest.raises(HTTPException) as syntax_exc:
+        agent_lifecycle.create_or_save_script_skill(bot.id, bad_syntax)
+    assert syntax_exc.value.status_code == 400
+    assert "预检" in str(syntax_exc.value.detail)
+    assert manager.get_script_skill(bot.id, "broken") is None
+
     payload = agent_schemas.SaveScriptSkillPayload(
         name="unsafe",
         description="must be rejected",
@@ -42,8 +53,8 @@ def test_skill_endpoint_runs_ast_preflight_before_persisting(tmp_path, monkeypat
     with pytest.raises(HTTPException) as exc_info:
         agent_lifecycle.create_or_save_script_skill(bot.id, payload)
 
-    assert exc_info.value.status_code == 400
-    assert "预检" in str(exc_info.value.detail)
+    assert exc_info.value.status_code == 422
+    assert "静态安全扫描" in str(exc_info.value.detail)
     assert manager.get_script_skill(bot.id, "unsafe") is None
 
 
@@ -52,11 +63,15 @@ def test_save_skill_tool_runs_same_preflight(tmp_path):
     bot = manager.create_bot("tool_preflight", "Skill tool preflight")
     tool = SaveScriptSkillTool(bot.id, manager)
 
+    syntax_result = tool.forward("broken", "must be rejected", "def broken(:")
+    assert "预检" in syntax_result
+    assert manager.get_script_skill(bot.id, "broken") is None
+
     result = tool.forward(
         "unsafe",
         "must be rejected",
         "import subprocess\ndef execute():\n    return 1",
     )
 
-    assert "预检" in result
+    assert "静态安全扫描" in result
     assert manager.get_script_skill(bot.id, "unsafe") is None

@@ -162,11 +162,13 @@ def test_package_python_is_independent_reads_only_pinned_files_and_observes_revo
         for var, token in reversed(tokens): var.reset(token)
 
 
-def test_skill_safe_type_allows_typename_and_blocks_dynamic_class_creation(tmp_path):
+def test_skill_safe_type_allows_typename_and_blocks_dynamic_class_creation(tmp_path, monkeypatch):
     from core.agent.bot_manager import BotManager
+    from core.agent.sandbox import DockerSandboxExecutor
     from core.agent.tools import RunScriptSkillTool
     from core.tim_client import TimClient
 
+    monkeypatch.setenv("NOVA_STUDIO_HOST_TEST_SECRET", "HOST_ONLY_SECRET")
     mgr = BotManager(data_dir=str(tmp_path / "data"))
     bot = mgr.create_bot("safe_type_bot", "Safe type test bot")
     runner = RunScriptSkillTool(bot.id, mgr, TimClient())
@@ -184,18 +186,25 @@ def test_skill_safe_type_allows_typename_and_blocks_dynamic_class_creation(tmp_p
     mgr.save_script_skill(
         bot.id,
         "type_dynamic_cls",
-        "Reject 3-arg type()",
-        "def execute():\n    return type('Evil', (), {})",
+        "Native 3-arg type() runs isolated inside container",
+        "def execute():\n    cls = type('Dyn', (), {'ok': True})\n    return cls.ok",
     )
-    blocked = runner.forward("type_dynamic_cls")
-    assert blocked["success"] is False
-    assert "多参数 type()" in blocked["error"]
+    dyn = runner.forward("type_dynamic_cls")
+    assert dyn == {"success": True, "result": True}
 
     mgr.save_script_skill(
         bot.id,
-        "type_no_mro",
-        "Ensure type(1) does not expose mro()",
-        "def execute():\n    return type(1).mro()",
+        "type_mro_isolated",
+        "Native type(1).mro() runs isolated inside container",
+        "def execute():\n    return [c.__name__ for c in type(1).mro()]",
     )
-    no_mro = runner.forward("type_no_mro")
-    assert no_mro["success"] is False
+    mro = runner.forward("type_mro_isolated")
+    assert mro == {"success": True, "result": ["int", "object"]}
+
+    executor = DockerSandboxExecutor(timeout_seconds=10.0)
+    try:
+        executor.send_tools({})
+        out = executor("import json, os; json.dumps({'uid': os.getuid(), 'secret': os.environ.get('NOVA_STUDIO_HOST_TEST_SECRET')})")
+        assert out.output == '{"uid": 65534, "secret": null}'
+    finally:
+        executor.close()

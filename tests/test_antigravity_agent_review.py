@@ -217,13 +217,13 @@ def test_private_owner_and_admin_run_share_conversation_slot(manager, monkeypatc
 
 
 @pytest.mark.parametrize("change", [
-    {"enabled_ids": "web_read"},
+    {"enabled_ids": "web_fetch"},
     {"disabled_ids": ""},
-    {"enabled_ids": ["web_read"], "disabled_ids": ["web_read"]},
+    {"enabled_ids": ["web_fetch"], "disabled_ids": ["web_fetch"]},
     {"extra_field": True},
     {"schema_version": 2.0},
-    {"web_read": {}},
-    {"enabled_ids": ["web_read", "web_read"]},
+    {"web_fetch": {}},
+    {"enabled_ids": ["web_fetch", "web_fetch"]},
     {"disabled_ids": ["unknown_capability"]},
 ])
 def test_persisted_policy_readers_reject_the_same_malformed_record(manager, change):
@@ -231,8 +231,8 @@ def test_persisted_policy_readers_reject_the_same_malformed_record(manager, chan
     from core.agent.web_policy import WebAccessError
     from core.network_settings import NetworkConfigurationError, extension_rules, web_request_policy
 
-    policy = {"schema_version": 2, "enabled_ids": ["web_read"], "disabled_ids": [],
-              "web_read": {"allowed_domains": ["pages.example.test"]}, **change}
+    policy = {"schema_version": 2, "enabled_ids": ["web_fetch"], "disabled_ids": [],
+              "web_fetch": {"allowed_domains": ["pages.example.test"]}, **change}
     manager.settings_store.set(POLICY_KEY, policy)
     with pytest.raises(CapabilityPolicyError):
         load_capability_snapshot(manager)
@@ -244,7 +244,7 @@ def test_persisted_policy_readers_reject_the_same_malformed_record(manager, chan
 
 def test_web_worker_keeps_network_configuration_error(monkeypatch):
     import core.agent.web_access as web
-    from core.agent.web_policy import WebReadPolicy
+    from core.agent.web_policy import WebFetchPolicy
     from core.network_settings import NetworkConfigurationError
 
     def invalid_network(*args):
@@ -254,7 +254,7 @@ def test_web_worker_keeps_network_configuration_error(monkeypatch):
     token = web._web_network_context.set(("synthetic.sqlite3", "", ""))
     try:
         with pytest.raises(NetworkConfigurationError, match="synthetic invalid deployment"):
-            web._read_in_worker("https://pages.example.test", WebReadPolicy(), time.monotonic() + 3)
+            web._read_in_worker("https://pages.example.test", WebFetchPolicy(), time.monotonic() + 3)
     finally:
         web._web_network_context.reset(token)
 
@@ -336,14 +336,14 @@ def test_approved_web_origin_cannot_reach_link_local_metadata(monkeypatch, addre
         web._resolve_public_addresses("pages.example.test", 443, approved=True)
 
 
-def test_web_read_final_check_observes_private_origin_revocation(manager, monkeypatch):
+def test_web_fetch_final_check_observes_private_origin_revocation(manager, monkeypatch):
     import core.agent.web_access as web
     from core.agent.capabilities import CapabilityContext, load_capability_snapshot, update_capability_policy
     from core.agent.web_policy import WebAccessError
 
     initial = load_capability_snapshot(manager)
     snapshot = update_capability_policy(manager, [], expected_version=0, catalog_version=initial.catalog_version,
-                                        enabled_ids=["web_read"], web_read={"allowed_domains": ["pages.example.test"]})
+                                        enabled_ids=["web_fetch"], web_fetch={"allowed_domains": ["pages.example.test"]})
     approved = [True]
 
     def finish_read(*args):
@@ -359,9 +359,9 @@ def test_web_read_final_check_observes_private_origin_revocation(manager, monkey
 
 def disabled_snapshot(manager):
     from core.agent.capabilities import POLICY_KEY, load_capability_snapshot
-    manager.settings_store.set(POLICY_KEY, {"schema_version": 4, "disabled_ids": [
+    manager.settings_store.set(POLICY_KEY, {"schema_version": 6, "disabled_ids": [
         "knowledge", "script_skills", "memory", "prompt", "bot_creation", "delegation", "pdf", "files", "cloud", "charts", "live_urls",
-    ], "enabled_ids": [], "web_read": {}, "extension_network": {"mode": "all_public"}})
+    ], "enabled_ids": [], "web_fetch": {}, "extension_network": {"mode": "all_public"}, "browser": {}})
     return load_capability_snapshot(manager)
 
 

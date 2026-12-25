@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 import httpx
-import smolagents.agents as saa
-from smolagents import CodeAgent
-from smolagents.models import ChatMessageStreamDelta, TokenUsage
+from core.agent.llm_types import ChatMessageStreamDelta, TokenUsage
 
 from core.agent import model_parsing
 from core.agent.model_parsing import (
@@ -193,41 +191,6 @@ def test_client_stop_sequences_split_across_chunks_and_max_reasoning_chars():
     assert len(text) <= 140
 
 
-def test_stream_optimizations_avoid_per_token_agglomeration_in_code_agent(monkeypatch):
-    install_code_parser()
-    install_stream_optimizations()
-
-    agglomerate_calls = 0
-    real_agglomerate = model_parsing._original_agglomerate_stream_deltas
-
-    def counting_agglomerate(deltas, *args, **kwargs):
-        nonlocal agglomerate_calls
-        agglomerate_calls += 1
-        return real_agglomerate(deltas, *args, **kwargs)
-
-    monkeypatch.setattr(model_parsing, "_original_agglomerate_stream_deltas", counting_agglomerate)
-
-    class ManyDeltaModel:
-        def generate_stream(self, _messages, **_kwargs):
-            for _ in range(500):
-                yield ChatMessageStreamDelta(content=" ")
-            yield ChatMessageStreamDelta(
-                content='<code>\nfinal_answer("ok")\n</code>',
-                token_usage=TokenUsage(input_tokens=10, output_tokens=20),
-            )
-
-    agent = CodeAgent(
-        tools=[],
-        model=ManyDeltaModel(),
-        stream_outputs=True,
-        max_steps=2,
-    )
-    events = list(agent.run("say ok", stream=True))
-    assert agglomerate_calls == 1
-    assert any(getattr(ev, "is_final_answer", False) and ev.output == "ok" for ev in events)
-    assert saa.Live is model_parsing._NoopLive
-
-
 def test_robust_parse_code_blobs_prefers_outside_think_and_bounds_errors():
     install_code_parser()
     text = (
@@ -392,3 +355,206 @@ def test_robust_parse_code_blobs_recovers_nested_markdown_and_code_tags():
     parsed_multi = robust_parse_code_blobs(multi_blocks, ("<code>", "</code>"))
     assert "x = 1" in parsed_multi
     assert "final_answer(str(x + 1))" in parsed_multi
+
+
+def test_native_stream_aborts_on_tool_args_repetition_and_length_cap():
+    repeat_arg = '{"cmd": "echo repeat_unit_12345"}' * 2
+
+    def repeat_handler(_request):
+        chunks = [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1" if i == 0 else None,
+                                    "function": {
+                                        "name": "run_python" if i == 0 else "",
+                                        "arguments": repeat_arg,
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+            for i in range(40)
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse_body(chunks),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(repeat_handler)) as client:
+        model = RobustStreamingOpenAIServerModel(
+            model_id="glm-flash",
+            api_base="https://model-runtime.invalid/v1",
+            api_key="synthetic-key",
+            client_kwargs={"http_client": client, "max_retries": 0},
+        )
+        deltas = list(model.generate_native_stream([{"role": "user", "content": "run"}]))
+    assert len(deltas) < 20
+
+    def length_handler(_request):
+        chunks = [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_2" if i == 0 else None,
+                                    "function": {
+                                        "name": "run_python" if i == 0 else "",
+                                        "arguments": f"segment_{i:04d}_abcdefghij_",
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+            for i in range(30)
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse_body(chunks),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(length_handler)) as client:
+        model = RobustStreamingOpenAIServerModel(
+            model_id="glm-flash",
+            api_base="https://model-runtime.invalid/v1",
+            api_key="synthetic-key",
+            max_tool_args_chars=120,
+            client_kwargs={"http_client": client, "max_retries": 0},
+        )
+        deltas = list(model.generate_native_stream([{"role": "user", "content": "run"}]))
+    total_chars = sum(
+        len(tc.arguments or "")
+        for d in deltas
+        for tc in (d.tool_calls or [])
+    )
+    assert total_chars <= 120
+
+
+def test_native_stream_aborts_on_max_stream_duration(monkeypatch):
+    import core.agent.model_streaming as ms
+
+    fake_now = {"t": 100.0}
+
+    def fake_monotonic():
+        fake_now["t"] += 1.0
+        return fake_now["t"]
+
+    monkeypatch.setattr(ms.time, "monotonic", fake_monotonic)
+
+    def slow_handler(_request):
+        chunks = [
+            {"choices": [{"index": 0, "delta": {"content": f"tok{i}"}}]}
+            for i in range(10)
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse_body(chunks),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(slow_handler)) as client:
+        model = RobustStreamingOpenAIServerModel(
+            model_id="glm-flash",
+            api_base="https://model-runtime.invalid/v1",
+            api_key="synthetic-key",
+            max_stream_duration_seconds=2.5,
+            client_kwargs={"http_client": client, "max_retries": 0},
+        )
+        with pytest.raises(TimeoutError, match="超过总时长上限"):
+            list(model.generate_native_stream([{"role": "user", "content": "slow"}]))
+
+
+def test_reconcile_stale_runs_persists_interrupted_history_idempotently(tmp_path):
+    import time
+    from core.agent.bot_manager import BotManager
+    from core.agent.run_manager import AgentRunManager, persist_interrupted_run_to_history
+    from core.agent.run_state_store import AgentRunStateStore
+    from core.persistence import open_database
+
+    db_path = str(tmp_path / "studio.sqlite3")
+    manager = BotManager(data_dir=str(tmp_path / "bots"), database_url=db_path)
+    store = AgentRunStateStore(db_path)
+    run_mgr = AgentRunManager(db_path=db_path)
+
+    run_id = "run_stale_persist_test"
+    snapshot = {
+        "run_id": run_id,
+        "bot_id": "default_assistant",
+        "status": "running",
+        "stream_status": "thinking",
+        "thought": "已分析前两步结果",
+        "code_blocks": [
+            {"step": 1, "code": "print(1)", "status": "success"},
+            {"step": 2, "code": "print(2)", "status": "running"},
+        ],
+        "execution_logs": [
+            {"step": 1, "output": "1", "status": "success"},
+            {"step": 2, "output": "running...", "status": "running"},
+        ],
+        "content": "初步结论片段",
+        "start_time": time.time() - 180.0,
+    }
+    store.register_run(
+        run_id=run_id,
+        bot_id="default_assistant",
+        run_key="default_assistant:local",
+        issuer="",
+        tenant_id="",
+        user_id="local",
+        worker_id="node-dead-1",
+        user_message="检查直播质量",
+        snapshot=snapshot,
+        start_time=snapshot["start_time"],
+    )
+    conn = open_database(db_path)
+    try:
+        conn.execute(
+            "UPDATE agent_runs SET heartbeat_at = ? WHERE run_id = ?",
+            (time.time() - 120.0, run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert run_mgr.reconcile_stale_runs(bot_manager=manager) == 1
+    history = manager.get_history("default_assistant", user_id="local")
+    assistants = [m for m in history if m["role"] == "assistant"]
+    assert len(assistants) == 1
+    msg = assistants[0]
+    assert msg["metadata"]["interrupted"] is True
+    assert msg["metadata"]["run_id"] == run_id
+    assert msg["metadata"]["thought"] == "已分析前两步结果"
+    assert [b["status"] for b in msg["metadata"]["code_blocks"]] == ["success", "error"]
+    assert [l["status"] for l in msg["metadata"]["execution_logs"]] == ["success", "error"]
+    assert "初步结论片段" in msg["content"]
+    assert "任务执行中断" in msg["content"]
+
+    # Idempotent: calling again must not duplicate the message.
+    assert (
+        persist_interrupted_run_to_history(
+            manager,
+            {
+                "run_id": run_id,
+                "bot_id": "default_assistant",
+                "user_id": "local",
+                "snapshot": snapshot,
+            },
+        )
+        is False
+    )
+    assert len([m for m in manager.get_history("default_assistant", user_id="local") if m["role"] == "assistant"]) == 1
