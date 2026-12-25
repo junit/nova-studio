@@ -3,34 +3,70 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import contextvars
-import hashlib
 import inspect
 import json
 import logging
-import os
 import queue
 import re
 import threading
+import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
-from smolagents.models import TokenUsage
+from ..runtime_context import is_read_only_mode, runtime_tool_call_id
+from .compaction import (
+    FileOpsLedger,
+    build_degraded_archive,
+    check_summary_gaps,
+    clear_old_tool_outputs,
+    extract_critical_identifiers,
+    extract_file_ops_from_rounds,
+    render_file_ops_xml,
+    repair_summary_with_gaps,
+    select_cut_point,
+)
+from .execution_guard import RepeatedActionGuard
+from .llm_types import TokenUsage
+from .loop_hooks import AgentLoopHook, LoopHookContext, LoopHookRunner
+from .prefix_divergence import PrefixDivergenceTracker
+from .tool_dispatch import (
+    MAX_SPILLED_TOOL_OUTPUT_CHARS,
+    _balance_json_brackets,
+    _canonical_action_signature,
+    _coerce_tool_arguments,
+    _format_tool_display_code,
+    _run_tool_call_in_worker,
+    _serialize_tool_output,
+    _spill_and_truncate_output,
+    _spill_to_work_dir,
+    _strip_code_fences,
+    _try_parse_json_value,
+    partition_tool_call_batches,
+    repair_tool_arguments_json,
+)
 
-from .context_runtime import build_native_history_messages, fold_native_tool_rounds
+from .context_runtime import (
+    TokenCalibrator,
+    build_native_history_messages,
+    estimate_model_context_window,
+    estimate_tools_tokens,
+    fold_native_tool_rounds,
+    is_context_overflow_error,
+)
 from .model_parsing import strip_think_content
 from .model_streaming import (
-    NativeModelResponse,
     NativeStreamDelta,
     NativeToolCall,
     _InlineThinkSplitter,
     check_model_cancellation,
 )
 from .multimodal import is_vision_unsupported_error
-from .secret_redaction import redact_secrets
 
 DEFAULT_DEFERRED_TOOL_THRESHOLD = 15
 _CORE_TOOL_NAMES = frozenset(
@@ -43,7 +79,21 @@ _CORE_TOOL_NAMES = frozenset(
         "ask_user",
         "list_files",
         "read_file",
+        "grep_files",
+        "read_file_lines",
+        "sandbox_shell",
+        "inspect_image",
+        "query_table",
         "search_knowledge",
+        "update_plan",
+        "web_search",
+        "web_fetch",
+        "browser_open",
+        "browser_snapshot",
+        "browser_screenshot",
+        "browser_request_help",
+        "browser_console",
+        "browser_network",
     }
 )
 
@@ -76,6 +126,13 @@ class AnswerDelta:
 
 
 @dataclass
+class ToolCallPreparing:
+    step: int
+    tool_name: str
+    arg_chars: int = 0
+
+
+@dataclass
 class ToolCallStart:
     step: int
     tool_name: str
@@ -102,6 +159,12 @@ class ToolCallResult:
 
 
 @dataclass
+class SteerInjected:
+    step: int
+    message: str
+
+
+@dataclass
 class StepCompleted:
     step_number: int
     thought: str
@@ -110,6 +173,13 @@ class StepCompleted:
     observations: str
     error: Exception | None = None
     is_final_answer: bool = False
+    ttft_ms: int | None = None
+    llm_ms: int = 0
+    tool_ms: int = 0
+    prompt_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    prefix_diverged_at: str | None = None
 
 
 @dataclass
@@ -117,6 +187,7 @@ class FinalAnswerEvent:
     content: str
     streamed: bool = False
     is_max_steps_reached: bool = False
+    stop_reason: str = ""
 
 
 class _SimpleMonitor:
@@ -125,11 +196,13 @@ class _SimpleMonitor:
     def __init__(self) -> None:
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_input_tokens = 0
         self.last_prompt_tokens = 0
 
     def reset(self) -> None:
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_input_tokens = 0
         self.last_prompt_tokens = 0
 
     def record(self, usage: TokenUsage | None) -> None:
@@ -137,15 +210,18 @@ class _SimpleMonitor:
             return
         raw_in = getattr(usage, "input_tokens", 0) or 0
         raw_out = getattr(usage, "output_tokens", 0) or 0
+        raw_cached = getattr(usage, "cached_input_tokens", 0) or 0
         if raw_in:
             self.last_prompt_tokens = int(raw_in)
         self.input_tokens += int(raw_in)
         self.output_tokens += int(raw_out)
+        self.cached_input_tokens += int(raw_cached)
 
     def get_total_token_counts(self) -> TokenUsage:
         return TokenUsage(
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
+            cached_input_tokens=self.cached_input_tokens,
         )
 
 
@@ -157,19 +233,6 @@ class _SimpleMemory:
 
     def reset(self) -> None:
         self.steps.clear()
-
-
-def _strip_code_fences(code: str) -> str:
-    text = (code or "").strip()
-    if text.startswith("```python"):
-        text = text[9:]
-    elif text.startswith("```py"):
-        text = text[5:]
-    elif text.startswith("```"):
-        text = text[3:]
-    if text.endswith("```"):
-        text = text[:-3]
-    return text.strip()
 
 
 def _normalize_schema_property(name: str, raw_spec: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -206,6 +269,24 @@ def _normalize_schema_property(name: str, raw_spec: dict[str, Any]) -> tuple[dic
 
 def tool_to_openai_schema(tool: Any) -> dict[str, Any]:
     """Convert a Tool instance into strict OpenAI function-calling schema."""
+    raw_json = getattr(tool, "raw_json_schema", None)
+    if isinstance(raw_json, dict) and raw_json.get("type") == "object" and isinstance(raw_json.get("properties"), dict):
+        params: dict[str, Any] = {
+            "type": "object",
+            "properties": raw_json["properties"],
+        }
+        if isinstance(raw_json.get("required"), list):
+            params["required"] = [
+                str(item) for item in raw_json["required"] if item in raw_json["properties"]
+            ]
+        return {
+            "type": "function",
+            "function": {
+                "name": str(getattr(tool, "name", "")),
+                "description": str(getattr(tool, "description", "") or getattr(tool, "name", "")),
+                "parameters": params,
+            },
+        }
     raw_inputs = getattr(tool, "inputs", None) or {}
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -229,198 +310,10 @@ def tool_to_openai_schema(tool: Any) -> dict[str, Any]:
     }
 
 
-MAX_SPILLED_TOOL_OUTPUT_CHARS = 2_000_000
-
-
-def _truncate_text(text: str, limit: int | None) -> str:
-    return _spill_and_truncate_output(
-        text,
-        limit=limit,
-        spill_dir=None,
-        step=0,
-        tool_name="output",
-    )
-
-
-def _spill_to_work_dir(
-    text: str,
-    *,
-    spill_dir: str,
-    step: int,
-    tool_name: str,
-) -> str | None:
-    """Write sanitized full tool output to session scratch directory with 0600 permissions."""
-    try:
-        if not os.path.isdir(spill_dir):
-            return None
-        redacted = redact_secrets(text)
-        if len(redacted) > MAX_SPILLED_TOOL_OUTPUT_CHARS:
-            redacted = (
-                redacted[:MAX_SPILLED_TOOL_OUTPUT_CHARS]
-                + f"\n\n[... 已截断超出单文件上限 {MAX_SPILLED_TOOL_OUTPUT_CHARS:,} 字符的内容 ...]"
-            )
-        digest = hashlib.sha256(redacted.encode("utf-8", errors="replace")).hexdigest()[:8]
-        safe_tool = re.sub(r"[^a-zA-Z0-9_-]", "_", (tool_name or "tool").strip())[:24] or "tool"
-        filename = f"tool_output_s{max(1, int(step or 1))}_{safe_tool}_{digest}.txt"
-        dest = os.path.join(spill_dir, filename)
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(redacted)
-        except Exception:
-            raise
-        return filename
-    except Exception as exc:
-        logger.debug("Failed to spill tool output: %s", exc)
-        return None
-
-
-def _spill_and_truncate_output(
-    text: str,
-    *,
-    limit: int | None,
-    spill_dir: str | None,
-    step: int,
-    tool_name: str,
-) -> str:
-    """Truncate oversized outputs (40% head / 60% tail) and optionally spill sanitized full text."""
-    if not limit or limit <= 0 or len(text) <= limit:
-        return text
-    total = len(text)
-    reserved = 260 if spill_dir else 120
-    avail = max(200, limit - reserved)
-    head_len = max(80, int(avail * 0.4))
-    tail_len = max(120, avail - head_len)
-    if head_len + tail_len >= total:
-        return text
-
-    spilled_name = (
-        _spill_to_work_dir(text, spill_dir=spill_dir, step=step, tool_name=tool_name)
-        if spill_dir
-        else None
-    )
-    omitted = total - (head_len + tail_len)
-    if spilled_name:
-        notice = (
-            f"\n\n... [已省略中间 {omitted} 字符，完整输出共 {total} 字符；"
-            f'完整输出已脱敏暂存至临时文件 "{spilled_name}"，'
-            f'可用 read_file(file_path="{spilled_name}", offset={head_len}, max_chars=8000) '
-            f"分页查看省略部分，无需重复调用工具] ...\n\n"
-        )
-    else:
-        notice = f"\n\n... [已截断中间 {omitted} 字符，完整总长 {total} 字符] ...\n\n"
-    return f"{text[:head_len]}{notice}{text[-tail_len:]}"
-
-
-def _format_tool_display_code(tool_name: str, arguments: dict[str, Any]) -> str:
-    if tool_name == "run_python":
-        return _strip_code_fences(str(arguments.get("code") or ""))
-    rendered_args: list[str] = []
-    for key, val in arguments.items():
-        raw = repr(val)
-        if len(raw) > 120:
-            raw = raw[:117] + "..."
-        rendered_args.append(f"{key}={raw}")
-    return f"# 调用工具: {tool_name}\n{tool_name}({', '.join(rendered_args)})"
-
-
-def _coerce_tool_arguments(tool: Any, raw_args: dict[str, Any]) -> dict[str, Any]:
-    declared = getattr(tool, "inputs", None) or {}
-    coerced: dict[str, Any] = {}
-    forward = getattr(tool, "forward", None)
-    accepts_var_kw = False
-    sig_params: set[str] | None = None
-    if callable(forward):
-        try:
-            sig = inspect.signature(forward)
-            accepts_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            sig_params = set(sig.parameters.keys())
-        except (TypeError, ValueError):
-            pass
-
-    for key, val in raw_args.items():
-        if not accepts_var_kw and key not in declared and (sig_params is None or key not in sig_params):
-            continue
-        spec = declared.get(key) or {}
-        declared_type = str(spec.get("type") or "")
-        if isinstance(val, str) and declared_type in {"object", "array", "dict", "list"}:
-            stripped = val.strip()
-            if stripped and stripped[0] in {"{", "["}:
-                try:
-                    val = json.loads(stripped)
-                except ValueError:
-                    pass
-        coerced[key] = val
-    return coerced
-
-
-def _serialize_tool_output(
-    result: Any,
-    max_chars: int | None,
-    *,
-    spill_dir: str | None = None,
-    step: int = 1,
-    tool_name: str = "tool",
-) -> str:
-    if result is None:
-        return "(执行完成，无返回值)"
-    if isinstance(result, str):
-        text = result
-    elif isinstance(result, (dict, list, tuple)):
-        try:
-            text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
-        except Exception:
-            text = str(result)
-    else:
-        text = str(result)
-    return _spill_and_truncate_output(
-        text,
-        limit=max_chars,
-        spill_dir=spill_dir,
-        step=step,
-        tool_name=tool_name,
-    )
-
-
-def _canonical_action_signature(tool_calls: list[NativeToolCall]) -> str:
-    parts: list[tuple[str, str]] = []
-    for tc in tool_calls:
-        if tc.name == "run_python":
-            try:
-                args = json.loads(tc.arguments) if tc.arguments else {}
-            except ValueError:
-                args = {}
-            code = _strip_code_fences(str(args.get("code") or tc.arguments or ""))
-            try:
-                norm = ast.dump(ast.parse(code), include_attributes=False)
-            except SyntaxError:
-                norm = code
-            parts.append(("run_python", norm))
-        else:
-            try:
-                parsed = json.loads(tc.arguments) if tc.arguments else {}
-                norm_args = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
-            except ValueError:
-                norm_args = (tc.arguments or "").strip()
-            parts.append((tc.name, norm_args))
-    return json.dumps(parts, ensure_ascii=False)
-
-
-_BLOCKED_INTROSPECTION_CALL_RE = re.compile(
-    r"Forbidden function evaluation:\s*['\"](dir|globals|locals|vars)['\"]"
-)
-_BLOCKED_IMPORT_RE = re.compile(
-    r"(?:Import of|not allowed to import|Forbidden import|module named)\s*['\"]?"
-    r"(os|sys|subprocess|pathlib|shutil|requests|urllib|socket|http\.client|ctypes)['\"]?",
-    re.IGNORECASE,
-)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([\w.]+)['\"]")
 _STR_NOT_DICT_RE = re.compile(
     r"TypeError:\s*string indices must be integers"
     r"|AttributeError:\s*'str' object has no attribute '(?:get|items|keys|values)'"
-    r"|InterpreterError:\s*Object\b.*\bhas no attribute (?:get|items|keys|values)\b"
 )
 
 
@@ -432,17 +325,12 @@ def _sandbox_failure_hint(
     authorized_imports: list[str],
 ) -> str | None:
     msg = str(exc or "")
-    if _BLOCKED_IMPORT_RE.search(msg):
-        return (
-            "沙箱禁用系统/网络底层模块，请直接调用已注入工具函数"
-            f"（当前可用：{', '.join(funcs[:12]) or 'cloud_call / read_file / save_file'}）。"
-        )
     mod_match = _MISSING_MODULE_RE.search(msg)
     if mod_match:
         mod_name = mod_match.group(1)
-        allowed_preview = ", ".join(authorized_imports[:12]) or "json, re, math, datetime, csv"
+        preinstalled = ", ".join(authorized_imports[:12]) or "pandas, numpy, openpyxl, pillow, pypdf, reportlab, python-docx, matplotlib"
         return (
-            f"沙箱未安装第三方库 '{mod_name}'，请仅使用 Python 标准库白名单（{allowed_preview}），"
+            f"沙箱镜像未安装第三方库 '{mod_name}'，请使用 Python 标准库或镜像预装包（{preinstalled}），"
             "或改用内置 save_file / create_pdf_report / render_chart。"
         )
     if _STR_NOT_DICT_RE.search(msg):
@@ -464,6 +352,12 @@ _CORE_SANDBOX_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("save_file", "save_file(filename, data, publish=False)"),
     ("publish_file", "publish_file(filename)"),
     ("create_pdf_report", "create_pdf_report(filename, title, content)  # 也兼容 (filename, content)"),
+    ("list_files", "list_files() -> [{name, size, ...}]"),
+    ("read_file", "read_file(file_path)"),
+    ("render_chart", "render_chart(chart_type, title, labels, data)"),
+    ("save_memory", "save_memory(key, content)"),
+    ("recall_memory", "recall_memory(keyword='')"),
+    ("web_fetch", "web_fetch(url)"),
 )
 
 
@@ -506,8 +400,9 @@ class RunPythonTool:
 
     name = "run_python"
     description = (
-        "在安全隔离的 Python 沙箱中执行批量循环、数据清洗、统计分析、图表/PDF 产出等脚本。"
-        "沙箱内已预置当前会话已授权的快捷工具和跨轮保留的变量；请用 print(...) 输出核心数据供后续总结。"
+        "在隔离容器沙箱中执行批量接口查询、数据清洗、统计分析、图表/PDF/Excel/Word 产出等 Python 脚本。"
+        "预装 pandas/numpy/openpyxl/pillow/pypdf/reportlab/python-docx/matplotlib，可读写 /work 临时目录，"
+        "并已注入当前会话已授权的宿主工具和跨轮变量；请用 print(...) 输出核心数据供后续总结。"
     )
     inputs = {
         "code": {
@@ -532,13 +427,6 @@ class RunPythonTool:
         try:
             code_output = executor(clean_code)
         except Exception as exc:
-            if _BLOCKED_INTROSPECTION_CALL_RE.search(str(exc)):
-                funcs, vars_ = self._agent._describe_sandbox_symbols()
-                raise RuntimeError(
-                    "沙箱禁用内省函数（dir/globals/locals/vars），请不要探测命名空间，直接调用已注入符号。\n"
-                    f"当前沙箱可用函数: {', '.join(funcs) or '(无)'}\n"
-                    f"当前沙箱已存变量: {', '.join(vars_) or '(无)'}"
-                ) from exc
             funcs, _ = self._agent._describe_sandbox_symbols()
             hint = _sandbox_failure_hint(
                 exc,
@@ -579,12 +467,31 @@ class RunPythonTool:
         )
 
 
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """Return True when ``fn`` accepts keyword argument ``name`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class SearchToolsTool:
     """Dynamically search and activate deferred tools when the tool catalog is large."""
 
     name = "search_tools"
+    concurrent_safe = True
     description = (
-        "按关键词检索并激活当前会话中暂未展开的扩展工具（如记忆读写、自进化准则、脚本技能、MCP 扩展、协同调度等）。"
+        "按关键词检索并激活当前会话中暂未展开的扩展工具（如记忆读写、自进化准则、脚本技能、MCP 扩展、协同调度、"
+        "浏览器交互 browser_click/browser_type/browser_download/browser_close 等）。"
         "命中后下一轮即可直接按完整参数规范调用；传空或 'all' 可查看全部延迟工具。"
     )
     inputs = {
@@ -637,7 +544,7 @@ class SearchToolsTool:
 
         activated_items = []
         for _score, name, tool in matched:
-            self._agent._activated_tools.add(name)
+            self._agent._activate_tool(name)
             params = list((getattr(tool, "inputs", None) or {}).keys())
             activated_items.append(
                 {
@@ -656,7 +563,7 @@ class SearchToolsTool:
 
 
 class NativeToolCallingAgent:
-    """OpenAI-compatible native tool-calling loop paired with KillablePythonExecutor."""
+    """OpenAI-compatible native tool-calling loop paired with container/remote PythonExecutor."""
 
     def __init__(
         self,
@@ -672,6 +579,16 @@ class NativeToolCallingAgent:
         deferred_tool_threshold: int = DEFAULT_DEFERRED_TOOL_THRESHOLD,
         volatile_context: str = "",
         spill_dir: str | None = None,
+        context_window: int | None = None,
+        steer_drainer: Callable[[], list[str]] | None = None,
+        max_steer_overruns: int = 1,
+        initial_token_scale: float = 1.0,
+        semantic_compactor: Callable[[list[dict[str, Any]]], str] | None = None,
+        repeated_action_limit: int = 3,
+        vision_bridge: Callable[[list[dict[str, Any]], str], tuple[str | None, str | None]] | None = None,
+        hooks: list[AgentLoopHook] | None = None,
+        checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
+        initial_checkpoint: Mapping[str, Any] | None = None,
     ) -> None:
         self.model = model
         self.instructions = instructions or ""
@@ -684,6 +601,24 @@ class NativeToolCallingAgent:
         self.deferred_tool_threshold = max(1, int(deferred_tool_threshold or DEFAULT_DEFERRED_TOOL_THRESHOLD))
         self.volatile_context = str(volatile_context or "").strip()
         self.spill_dir = str(spill_dir).strip() if spill_dir else None
+        self.context_window = (
+            int(context_window)
+            if context_window
+            else estimate_model_context_window(
+                getattr(model, "model_id", None),
+                getattr(model, "_provider", None),
+                base_url=getattr(model, "api_base", None),
+            )
+        )
+        safe_scale = float(initial_token_scale) if isinstance(initial_token_scale, (int, float)) and 0.3 <= float(initial_token_scale) <= 3.0 else 1.0
+        self._token_calibrator = TokenCalibrator(scale=safe_scale)
+        self._steer_drainer = steer_drainer
+        self._max_steer_overruns = max(0, int(max_steer_overruns or 0))
+        self._semantic_compactor = semantic_compactor
+        self._repeated_action_limit = max(0, int(repeated_action_limit or 0))
+        self._semantic_compacted_summary: str | None = None
+        self._context_rewrites = 0
+        self._overflow_compaction_level = 0
         self._current_step_number = 0
         self._initial_state_vars: list[str] = []
 
@@ -692,10 +627,26 @@ class NativeToolCallingAgent:
         self.monitor = _SimpleMonitor()
         self.current_turn_images: list[dict[str, Any]] = []
         self.vision_fallback_notice: str = ""
+        self.vision_bridge = vision_bridge
+        self.vision_bridge_summary: str = ""
 
         self._sandbox_tools: dict[str, Any] = {tool.name: tool for tool in tools}
         self._sandbox_initialized = False
         self._activated_tools: set[str] = set()
+        self._activated_tool_order: list[str] = []
+        self._prefix_tracker = PrefixDivergenceTracker()
+        self._hook_runner = LoopHookRunner(hooks or [])
+        self._checkpoint_saver = checkpoint_saver
+        self._initial_checkpoint = dict(initial_checkpoint) if isinstance(initial_checkpoint, Mapping) else None
+        self._tool_clear_watermark: str | None = (
+            str(self._initial_checkpoint.get("tool_clear_watermark")).strip() or None
+            if self._initial_checkpoint and self._initial_checkpoint.get("tool_clear_watermark")
+            else None
+        )
+        self._file_ops_ledger: FileOpsLedger = FileOpsLedger.from_dict(
+            self._initial_checkpoint.get("file_ops") if self._initial_checkpoint else None
+        )
+        self._mid_run_checkpoint_saved = False
 
         self.run_python_tool = RunPythonTool(self)
         self.tools: dict[str, Any] = {}
@@ -706,7 +657,33 @@ class NativeToolCallingAgent:
         if len(self.tools) > self.deferred_tool_threshold and "search_tools" not in self.tools:
             self.search_tools_tool = SearchToolsTool(self)
             self.tools[self.search_tools_tool.name] = self.search_tools_tool
+        self._initial_deferred_names: list[str] = sorted(
+            name for name in self.tools if name not in _CORE_TOOL_NAMES
+        )
         self._tool_schemas = [tool_to_openai_schema(tool) for tool in self.tools.values()]
+
+    def _activate_tool(self, name: str) -> None:
+        if name in _CORE_TOOL_NAMES or name not in self.tools:
+            return
+        if name not in self._activated_tools:
+            self._activated_tools.add(name)
+        if name not in self._activated_tool_order:
+            self._activated_tool_order.append(name)
+
+    def register_dynamic_tools(self, tools: list[Any], *, activate: bool = True) -> list[str]:
+        """Register additional runtime tools (e.g. discovered MCP tools) safely."""
+        added: list[str] = []
+        for tool in tools:
+            name = str(getattr(tool, "name", "") or "").strip()
+            if not name or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name):
+                continue
+            self.tools[name] = tool
+            if activate:
+                self._activate_tool(name)
+            added.append(name)
+        if added:
+            self._tool_schemas = [tool_to_openai_schema(t) for t in self.tools.values()]
+        return added
 
     def _describe_sandbox_symbols(self) -> tuple[list[str], list[str]]:
         funcs = {name for name in self._sandbox_tools if not name.startswith("_")}
@@ -725,23 +702,30 @@ class NativeToolCallingAgent:
             self.search_tools_tool is not None
             and len(self.tools) > self.deferred_tool_threshold
         )
-        active_set = _CORE_TOOL_NAMES | self._activated_tools
         core_ordered = [
             self.tools[name]
             for name in sorted(self.tools)
             if name in _CORE_TOOL_NAMES
         ]
-        dynamic_ordered = [
-            self.tools[name]
-            for name in sorted(self.tools)
-            if name not in _CORE_TOOL_NAMES and (not deferred_active or name in active_set)
-        ]
+        if deferred_active:
+            ordered_names: list[str] = [
+                name
+                for name in self._activated_tool_order
+                if name in self.tools and name not in _CORE_TOOL_NAMES and name in self._activated_tools
+            ]
+            ordered_set = set(ordered_names)
+            for name in sorted(self._activated_tools):
+                if name in self.tools and name not in _CORE_TOOL_NAMES and name not in ordered_set:
+                    ordered_names.append(name)
+                    ordered_set.add(name)
+            dynamic_ordered = [self.tools[name] for name in ordered_names]
+        else:
+            dynamic_ordered = [
+                self.tools[name]
+                for name in sorted(self.tools)
+                if name not in _CORE_TOOL_NAMES
+            ]
         selected_tools = core_ordered + dynamic_ordered
-        deferred_remaining = (
-            sorted(name for name in self.tools if name not in active_set)
-            if deferred_active
-            else []
-        )
 
         schemas = [tool_to_openai_schema(tool) for tool in selected_tools]
         funcs, _vars = self._describe_sandbox_symbols()
@@ -758,10 +742,12 @@ class NativeToolCallingAgent:
                         extra_parts.append(f"核心签名：{sig_hints}")
                 extra_parts.append("沙箱不支持 dir()/globals()/locals()/vars()，请直接使用以上符号")
                 fn["description"] = f"{fn.get('description', '')}\n{'；'.join(extra_parts)}。"
-            elif deferred_remaining and fn.get("name") == "search_tools":
+            elif deferred_active and self._initial_deferred_names and fn.get("name") == "search_tools":
+                # Keep search_tools description frozen to the initial catalog so activating
+                # deferred tools never mutates the leading tool schema prefix.
                 fn["description"] = (
                     f"{fn.get('description', '')}\n"
-                    f"当前尚未展开的扩展工具（{len(deferred_remaining)} 项）：{', '.join(deferred_remaining)}。"
+                    f"可按需展开的扩展工具（{len(self._initial_deferred_names)} 项）：{', '.join(self._initial_deferred_names)}。"
                 )
         return schemas
 
@@ -775,8 +761,13 @@ class NativeToolCallingAgent:
                 self.python_executor.send_variables(dict(self.state))
             self._sandbox_initialized = True
 
-    def write_memory_to_messages(self, task_prompt: str) -> list[dict[str, Any]]:
-        """Assemble system instructions, native history, task prompt, and folded tool rounds."""
+    def write_memory_to_messages(
+        self,
+        task_prompt: str,
+        *,
+        runtime_notice: str = "",
+    ) -> list[dict[str, Any]]:
+        """Assemble cache-stable system/history/user prefix plus folded tool rounds and trailing notices."""
         messages: list[dict[str, Any]] = []
         if self.instructions.strip():
             messages.append({"role": "system", "content": self.instructions})
@@ -785,11 +776,88 @@ class NativeToolCallingAgent:
         for step in self.memory.steps:
             if isinstance(step, dict) and "assistant_message" in step:
                 tool_rounds.append(step)
+
+        if tool_rounds:
+            self._file_ops_ledger = extract_file_ops_from_rounds(
+                tool_rounds,
+                existing=self._file_ops_ledger,
+            )
+
+        for step in self.memory.steps:
+            if isinstance(step, dict) and "assistant_message" in step:
+                continue
             elif hasattr(step, "background_summary") and hasattr(step, "messages"):
+                raw_history = getattr(step, "messages", None) or []
+                bg_summary = getattr(step, "background_summary", "") or ""
+                if self._overflow_compaction_level >= 2 and len(raw_history) > 2:
+                    keep_budget = max(2000, int(self.context_window * 0.15))
+                    cut = select_cut_point(raw_history, keep_recent_tokens=keep_budget)
+                    compacted_slice = (
+                        list(raw_history[: cut.cut_index])
+                        if not cut.nothing_to_compact
+                        else list(raw_history[:-2])
+                    )
+                    kept_history = (
+                        list(raw_history[cut.cut_index :])
+                        if not cut.nothing_to_compact
+                        else list(raw_history[-2:])
+                    )
+                    if self._semantic_compacted_summary is None:
+                        file_ops_block = render_file_ops_xml(self._file_ops_ledger)
+                        degraded = False
+                        summary_candidate = ""
+                        if compacted_slice and callable(self._semantic_compactor):
+                            try:
+                                summary_candidate = (self._semantic_compactor(compacted_slice) or "").strip()
+                            except Exception as exc:
+                                logger.debug("Mid-run semantic compaction failed: %s", exc)
+                                summary_candidate = ""
+                        if not summary_candidate and (compacted_slice or cut.nothing_to_compact):
+                            degraded_payload = build_degraded_archive(
+                                compacted_slice or list(raw_history[:-2]),
+                                file_ops_block=file_ops_block,
+                            )
+                            summary_candidate = str(degraded_payload.get("summary") or "")
+                            degraded = True
+                        elif summary_candidate:
+                            source_ids = extract_critical_identifiers(compacted_slice)
+                            gap_report = check_summary_gaps(summary_candidate, source_ids)
+                            summary_candidate = repair_summary_with_gaps(
+                                summary_candidate,
+                                gap_report,
+                                file_ops_block=file_ops_block,
+                            )
+                        self._semantic_compacted_summary = summary_candidate
+                        if (
+                            summary_candidate
+                            and not self._mid_run_checkpoint_saved
+                            and callable(self._checkpoint_saver)
+                        ):
+                            self._mid_run_checkpoint_saved = True
+                            try:
+                                self._checkpoint_saver(
+                                    {
+                                        "summary": summary_candidate,
+                                        "file_ops": self._file_ops_ledger.to_dict(),
+                                        "tool_clear_watermark": self._tool_clear_watermark,
+                                        "degraded": degraded,
+                                        "split_turn": bool(cut.split_turn),
+                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                    }
+                                )
+                            except Exception as save_exc:
+                                logger.debug("Failed to persist context checkpoint: %s", save_exc)
+                    if self._semantic_compacted_summary:
+                        bg_summary = (
+                            f"{bg_summary}\n\n{self._semantic_compacted_summary}".strip()
+                            if bg_summary
+                            else self._semantic_compacted_summary
+                        )
+                    raw_history = kept_history
                 messages.extend(
                     build_native_history_messages(
-                        getattr(step, "background_summary", "") or "",
-                        getattr(step, "messages", None) or [],
+                        bg_summary,
+                        raw_history,
                     )
                 )
 
@@ -800,15 +868,54 @@ class NativeToolCallingAgent:
             effective_prompt = (
                 f"{effective_prompt}\n\n【当前沙箱已存变量】{', '.join(self._initial_state_vars)}"
             )
-        if self.vision_fallback_notice:
-            effective_prompt = f"{effective_prompt}\n\n【系统提示】{self.vision_fallback_notice}"
+        if self.vision_bridge_summary:
+            effective_prompt = (
+                f"{effective_prompt}\n\n## 🖼️ VLM 旁路读图解析结果\n{self.vision_bridge_summary}"
+            )
         if self.current_turn_images:
             user_content: Any = [{"type": "text", "text": effective_prompt}, *self.current_turn_images]
         else:
             user_content = effective_prompt
         messages.append({"role": "user", "content": user_content})
-        messages.extend(fold_native_tool_rounds(tool_rounds))
+
+        clear_res = clear_old_tool_outputs(
+            tool_rounds,
+            existing_watermark=self._tool_clear_watermark,
+            target_context_tokens=self.context_window,
+            force=(self._overflow_compaction_level >= 1),
+        )
+        if clear_res.watermark_tool_call_id:
+            self._tool_clear_watermark = clear_res.watermark_tool_call_id
+
+        folded_rounds = fold_native_tool_rounds(
+            clear_res.rounds,
+            aggressive=(self._overflow_compaction_level >= 1),
+        )
+        messages.extend(folded_rounds)
+
+        trailing_notices: list[str] = []
+        if self.vision_fallback_notice:
+            trailing_notices.append(self.vision_fallback_notice)
+        if self._overflow_compaction_level >= 1:
+            trailing_notices.append(
+                "上下文接近或超出模型窗口上限，已自动压缩较早步骤的原始输出，请基于保留的关键结论与最新观测继续完成任务。"
+            )
+        if runtime_notice.strip():
+            trailing_notices.append(runtime_notice.strip())
+        if trailing_notices:
+            notice_block = "【运行时系统提示】\n" + "\n".join(trailing_notices)
+            if not folded_rounds and isinstance(messages[-1].get("content"), str):
+                messages[-1] = {
+                    "role": "user",
+                    "content": f"{messages[-1]['content']}\n\n{notice_block}",
+                }
+            else:
+                messages.append({"role": "user", "content": notice_block})
         return messages
+
+    def _is_call_concurrent_safe(self, tc: NativeToolCall) -> bool:
+        tool = self.tools.get(tc.name)
+        return bool(tool is not None and getattr(tool, "concurrent_safe", False))
 
     def _call_model_stream(
         self,
@@ -816,20 +923,35 @@ class NativeToolCallingAgent:
         *,
         tools: list[dict[str, Any]] | None,
         tool_choice: str | None = "auto",
+        reasoning_effort: str | None = None,
     ) -> Iterator[NativeStreamDelta]:
         if self.stream_outputs and hasattr(self.model, "generate_native_stream"):
-            yield from self.model.generate_native_stream(
+            target_fn = self.model.generate_native_stream
+            extra = (
+                {"reasoning_effort_override": reasoning_effort}
+                if reasoning_effort is not None and _supports_kwarg(target_fn, "reasoning_effort_override")
+                else {}
+            )
+            yield from target_fn(
                 messages,
                 tools=tools,
                 tool_choice=tool_choice,
+                **extra,
             )
             return
 
         if not self.stream_outputs and hasattr(self.model, "generate_native"):
-            resp = self.model.generate_native(
+            target_fn = self.model.generate_native
+            extra = (
+                {"reasoning_effort_override": reasoning_effort}
+                if reasoning_effort is not None and _supports_kwarg(target_fn, "reasoning_effort_override")
+                else {}
+            )
+            resp = target_fn(
                 messages,
                 tools=tools,
                 tool_choice=tool_choice,
+                **extra,
             )
             if resp.reasoning:
                 yield NativeStreamDelta(reasoning=resp.reasoning)
@@ -845,12 +967,19 @@ class NativeToolCallingAgent:
             yield NativeStreamDelta(token_usage=resp.token_usage)
             return
 
-        # Fallback adapter for scripted or smolagents-style mock models in tests.
+        # Fallback adapter for scripted mock models in tests.
         if self.stream_outputs and hasattr(self.model, "generate_stream"):
+            target_fn = self.model.generate_stream
+            extra = (
+                {"reasoning_effort_override": reasoning_effort}
+                if reasoning_effort is not None and _supports_kwarg(target_fn, "reasoning_effort_override")
+                else {}
+            )
             splitter = _InlineThinkSplitter()
-            for chunk in self.model.generate_stream(
+            for chunk in target_fn(
                 messages,
                 tools_to_call_from=list(self.tools.values()) if tools else None,
+                **extra,
             ):
                 usage = getattr(chunk, "token_usage", None)
                 text = getattr(chunk, "content", None) or ""
@@ -869,9 +998,16 @@ class NativeToolCallingAgent:
                 yield NativeStreamDelta(reasoning=rem_r, content=rem_c)
             return
 
-        msg = self.model.generate(
+        target_fn = self.model.generate
+        extra = (
+            {"reasoning_effort_override": reasoning_effort}
+            if reasoning_effort is not None and _supports_kwarg(target_fn, "reasoning_effort_override")
+            else {}
+        )
+        msg = target_fn(
             messages,
             tools_to_call_from=list(self.tools.values()) if tools else None,
+            **extra,
         )
         raw_content = getattr(msg, "content", None) or ""
         splitter = _InlineThinkSplitter()
@@ -918,26 +1054,101 @@ class NativeToolCallingAgent:
         if usage:
             yield NativeStreamDelta(token_usage=usage)
 
+    def _drain_steers(self) -> list[str]:
+        if not callable(self._steer_drainer):
+            return []
+        try:
+            raw = self._steer_drainer() or []
+        except Exception as exc:
+            logger.debug("Failed to drain steering messages: %s", exc)
+            return []
+        return [str(item).strip() for item in raw if str(item or "").strip()]
+
     def _run_stream(self, task: str) -> Iterator[Any]:
+        turn_state = {"final_content": "", "stop_reason": ""}
+        try:
+            yield from self._run_stream_body(task, turn_state)
+        finally:
+            self._hook_runner.on_turn_end(
+                LoopHookContext(
+                    step_number=self._current_step_number,
+                    task=task,
+                    final_content=turn_state["final_content"],
+                    stop_reason=turn_state["stop_reason"],
+                )
+            )
+
+    def _run_stream_body(self, task: str, turn_state: dict[str, str]) -> Iterator[Any]:
         emitted_any_answer = False
         _funcs, init_vars = self._describe_sandbox_symbols()
         self._initial_state_vars = init_vars
+        repeated_guard = (
+            RepeatedActionGuard(limit=self._repeated_action_limit)
+            if self._repeated_action_limit > 0
+            else None
+        )
 
-        for step_number in range(1, self.max_steps + 1):
+        step_number = max(0, int(self._current_step_number or 0))
+        steer_overruns = 0
+        while step_number < self.max_steps + steer_overruns:
+            step_number += 1
             self._current_step_number = step_number
             check_model_cancellation()
-            wire_messages = self.write_memory_to_messages(task)
+            round_ctx = LoopHookContext(step_number=step_number, task=task)
+            round_notices = self._hook_runner.on_round_start(round_ctx)
+            wire_messages = self.write_memory_to_messages(
+                task,
+                runtime_notice="\n".join(round_notices),
+            )
 
             step_reasoning_parts: list[str] = []
+            step_model_reasoning_parts: list[str] = []
             step_content_parts: list[str] = []
-            tool_acc: dict[int, dict[str, str]] = {}
+            step_provider_metadata: dict[str, Any] = {}
+            pending_answer_chunks: list[str] = []
+            pending_answer_chars = 0
+            _answer_buffer_threshold = 160
+            tool_acc: dict[int, dict[str, Any]] = {}
             streamed_this_step = False
             saw_tool_calls = False
 
             tool_schemas = self._build_tool_schemas()
+            tool_tokens = estimate_tools_tokens(tool_schemas)
+            if (
+                self._overflow_compaction_level == 0
+                and len(self.memory.steps) > 0
+                and self._token_calibrator.calibrated_tokens(wire_messages, tool_tokens)
+                > int(self.context_window * 0.85)
+            ):
+                self._overflow_compaction_level = 1
+                self._context_rewrites += 1
+                wire_messages = self.write_memory_to_messages(
+                    task,
+                    runtime_notice="\n".join(round_notices),
+                )
+
+            prefix_div = self._prefix_tracker.observe(
+                str(getattr(self.model, "model_id", "") or ""),
+                tool_schemas,
+                wire_messages,
+            )
+            round_ctx.messages = wire_messages
+            round_ctx.tool_schemas = tool_schemas
+            round_ctx.prefix_diverged_at = prefix_div.diverged_at
+            self._hook_runner.on_before_llm(round_ctx)
+
+            step_prompt_tokens = 0
+            step_cached_tokens = 0
+            step_output_tokens = 0
+            step_llm_start = time.monotonic()
+            first_token_at: float | None = None
 
             def _consume_step_stream(step_messages: list[dict[str, Any]]):
                 nonlocal emitted_any_answer, streamed_this_step, saw_tool_calls
+                nonlocal pending_answer_chars, step_prompt_tokens, step_cached_tokens
+                nonlocal step_output_tokens, first_token_at
+                last_prepare_emit = 0.0
+                last_prepare_chars = 0
                 for delta in self._call_model_stream(
                     step_messages,
                     tools=tool_schemas,
@@ -946,15 +1157,43 @@ class NativeToolCallingAgent:
                     check_model_cancellation()
                     if delta.token_usage:
                         self.monitor.record(delta.token_usage)
+                        if delta.token_usage.input_tokens > 0:
+                            step_prompt_tokens = max(
+                                step_prompt_tokens,
+                                int(delta.token_usage.input_tokens),
+                            )
+                        raw_cached = int(getattr(delta.token_usage, "cached_input_tokens", 0) or 0)
+                        if raw_cached > 0:
+                            step_cached_tokens = max(step_cached_tokens, raw_cached)
+                        raw_out = int(getattr(delta.token_usage, "output_tokens", 0) or 0)
+                        if raw_out > 0:
+                            step_output_tokens = max(step_output_tokens, raw_out)
+                    if first_token_at is None and (delta.reasoning or delta.content or delta.tool_calls):
+                        first_token_at = time.monotonic()
+                    provider_meta = getattr(delta, "provider_metadata", None)
+                    if provider_meta:
+                        for mk, mv in provider_meta.items():
+                            if isinstance(mv, list) and isinstance(step_provider_metadata.get(mk), list):
+                                step_provider_metadata[mk].extend(mv)
+                            else:
+                                step_provider_metadata[mk] = deepcopy(mv)
                     if delta.reasoning:
                         step_reasoning_parts.append(delta.reasoning)
+                        step_model_reasoning_parts.append(delta.reasoning)
                         yield ReasoningDelta(delta=delta.reasoning)
                     if delta.tool_calls:
                         saw_tool_calls = True
+                        if pending_answer_chunks:
+                            preamble = "".join(pending_answer_chunks)
+                            pending_answer_chunks.clear()
+                            pending_answer_chars = 0
+                            if preamble:
+                                step_reasoning_parts.append(preamble)
+                                yield ReasoningDelta(delta=preamble)
                         for tc_delta in delta.tool_calls:
                             entry = tool_acc.setdefault(
                                 tc_delta.index,
-                                {"id": "", "name": "", "arguments": ""},
+                                {"id": "", "name": "", "arguments": "", "provider_metadata": {}},
                             )
                             if tc_delta.id:
                                 entry["id"] = tc_delta.id
@@ -962,35 +1201,122 @@ class NativeToolCallingAgent:
                                 entry["name"] += tc_delta.name
                             if tc_delta.arguments:
                                 entry["arguments"] += tc_delta.arguments
+                            if tc_delta.provider_metadata:
+                                entry["provider_metadata"].update(tc_delta.provider_metadata)
+                        if self.stream_outputs:
+                            total_arg_chars = sum(len(v["arguments"]) for v in tool_acc.values())
+                            now_mono = time.monotonic()
+                            if (
+                                last_prepare_emit == 0.0
+                                or (now_mono - last_prepare_emit) >= 3.0
+                                or (total_arg_chars - last_prepare_chars) >= 2000
+                            ):
+                                active_name = next(
+                                    (v["name"].strip() for v in reversed(list(tool_acc.values())) if v["name"].strip()),
+                                    "",
+                                )
+                                last_prepare_emit = now_mono
+                                last_prepare_chars = total_arg_chars
+                                yield ToolCallPreparing(
+                                    step=step_number,
+                                    tool_name=active_name,
+                                    arg_chars=total_arg_chars,
+                                )
                     if delta.content:
                         step_content_parts.append(delta.content)
                         if self.stream_outputs and not saw_tool_calls:
-                            if not streamed_this_step:
-                                yield AnswerStart(reset=emitted_any_answer)
-                                emitted_any_answer = True
-                                streamed_this_step = True
-                            yield AnswerDelta(delta=delta.content)
+                            if streamed_this_step:
+                                yield AnswerDelta(delta=delta.content)
+                            else:
+                                pending_answer_chunks.append(delta.content)
+                                pending_answer_chars += len(delta.content)
+                                if pending_answer_chars > _answer_buffer_threshold:
+                                    yield AnswerStart(reset=emitted_any_answer)
+                                    emitted_any_answer = True
+                                    streamed_this_step = True
+                                    yield AnswerDelta(delta="".join(pending_answer_chunks))
+                                    pending_answer_chunks.clear()
+                                    pending_answer_chars = 0
 
-            try:
-                yield from _consume_step_stream(wire_messages)
-            except Exception as exc:
-                if (
-                    step_number == 1
-                    and self.current_turn_images
-                    and not step_content_parts
-                    and not tool_acc
-                    and is_vision_unsupported_error(exc)
-                ):
-                    self.current_turn_images = []
-                    self.vision_fallback_notice = (
-                        "当前模型不支持原生图片视觉输入，已自动降级为文本/OCR 摘要模式处理；"
-                        "如需直接分析截图或曲线图，请在智能体设置中切换支持视觉的模型。"
-                    )
-                    yield ReasoningDelta(delta=self.vision_fallback_notice + "\n")
-                    wire_messages = self.write_memory_to_messages(task)
+            for _recovery_attempt in range(3):
+                try:
                     yield from _consume_step_stream(wire_messages)
-                else:
+                    break
+                except Exception as exc:
+                    if (
+                        step_number == 1
+                        and self.current_turn_images
+                        and not step_content_parts
+                        and not tool_acc
+                        and is_vision_unsupported_error(exc)
+                    ):
+                        pending_images = list(self.current_turn_images)
+                        self.current_turn_images = []
+                        if callable(self.vision_bridge):
+                            yield ReasoningDelta(
+                                delta="当前主模型不支持原生图片输入，正在调用 VLM 旁路模型解析图像...\n"
+                            )
+                            try:
+                                vlm_desc, vlm_err = self.vision_bridge(pending_images, task)
+                            except Exception as vlm_exc:
+                                vlm_desc, vlm_err = None, str(vlm_exc)
+                            if vlm_desc:
+                                self.vision_bridge_summary = vlm_desc
+                                self.vision_fallback_notice = (
+                                    "主模型不支持原生视觉输入，已通过 VLM 旁路读图桥接提取图像内容并交由主模型继续推理。"
+                                )
+                            else:
+                                self.vision_fallback_notice = (
+                                    f"当前模型不支持原生图片视觉输入，且 VLM 旁路读图未成功（{vlm_err or '未配置'}），"
+                                    "已降级为文本模式处理；可在模型配置中检查 VLM 旁路读图设置。"
+                                )
+                        else:
+                            self.vision_fallback_notice = (
+                                "当前模型不支持原生图片视觉输入，已自动降级为文本/OCR 摘要模式处理；"
+                                "可在「模型配置 → 视觉旁路模型（VLM 读图桥接）」中启用旁路读图，或切换支持视觉的主模型。"
+                            )
+                        self._context_rewrites += 1
+                        yield ReasoningDelta(delta=self.vision_fallback_notice + "\n")
+                        wire_messages = self.write_memory_to_messages(task)
+                        pending_answer_chunks.clear()
+                        pending_answer_chars = 0
+                        step_reasoning_parts.clear()
+                        step_model_reasoning_parts.clear()
+                        step_provider_metadata.clear()
+                        saw_tool_calls = False
+                        streamed_this_step = False
+                        step_prompt_tokens = 0
+                        continue
+                    if (
+                        not step_content_parts
+                        and not tool_acc
+                        and is_context_overflow_error(exc)
+                        and self._overflow_compaction_level < 2
+                    ):
+                        self._overflow_compaction_level += 1
+                        self._context_rewrites += 1
+                        yield ReasoningDelta(
+                            delta="⚠️ 请求上下文超出模型窗口上限，已自动压缩历史观测并重试当前步骤。\n"
+                        )
+                        wire_messages = self.write_memory_to_messages(task)
+                        pending_answer_chunks.clear()
+                        pending_answer_chars = 0
+                        step_reasoning_parts.clear()
+                        step_model_reasoning_parts.clear()
+                        step_provider_metadata.clear()
+                        saw_tool_calls = False
+                        streamed_this_step = False
+                        step_prompt_tokens = 0
+                        continue
                     raise
+
+            if step_prompt_tokens > 0:
+                self._token_calibrator.observe(
+                    wire_messages,
+                    tool_tokens,
+                    step_prompt_tokens,
+                    self._context_rewrites,
+                )
 
             step_reasoning = "".join(step_reasoning_parts).strip()
             step_content = strip_think_content("".join(step_content_parts)).strip()
@@ -999,12 +1325,35 @@ class NativeToolCallingAgent:
                     id=entry["id"] or f"call_{step_number}_{idx}_{uuid.uuid4().hex[:6]}",
                     name=entry["name"].strip(),
                     arguments=entry["arguments"] or "{}",
+                    provider_metadata=entry.get("provider_metadata") or None,
                 )
                 for idx, (_, entry) in enumerate(sorted(tool_acc.items()))
                 if entry["name"].strip()
             ]
 
+            if pending_answer_chunks:
+                buffered_text = "".join(pending_answer_chunks)
+                pending_answer_chunks.clear()
+                pending_answer_chars = 0
+                if completed_calls:
+                    step_reasoning_parts.append(buffered_text)
+                    yield ReasoningDelta(delta=buffered_text)
+                elif self.stream_outputs:
+                    yield AnswerStart(reset=emitted_any_answer)
+                    emitted_any_answer = True
+                    streamed_this_step = True
+                    yield AnswerDelta(delta=buffered_text)
+
+            step_llm_ms = int((time.monotonic() - step_llm_start) * 1000)
+            step_ttft_ms = (
+                int((first_token_at - step_llm_start) * 1000)
+                if first_token_at is not None
+                else None
+            )
+
             if completed_calls:
+                step_tool_start = time.monotonic()
+                model_reasoning = "".join(step_model_reasoning_parts).strip()
                 assistant_message: dict[str, Any] = {
                     "role": "assistant",
                     "content": step_content or None,
@@ -1016,147 +1365,332 @@ class NativeToolCallingAgent:
                                 "name": tc.name,
                                 "arguments": tc.arguments,
                             },
+                            **({"_provider_metadata": tc.provider_metadata} if tc.provider_metadata else {}),
                         }
                         for tc in completed_calls
                     ],
                 }
+                if model_reasoning:
+                    assistant_message["reasoning_content"] = model_reasoning
+                if step_provider_metadata:
+                    assistant_message["_provider_metadata"] = step_provider_metadata
                 tool_messages: list[dict[str, Any]] = []
                 obs_parts: list[str] = []
                 step_error: Exception | None = None
                 first_python_code: str | None = None
 
-                for tc in completed_calls:
-                    check_model_cancellation()
-                    parse_error: str | None = None
-                    try:
-                        parsed_args = json.loads(tc.arguments) if tc.arguments.strip() else {}
-                        if not isinstance(parsed_args, dict):
-                            parse_error = f"工具 {tc.name} 的参数必须是 JSON 对象"
-                            parsed_args = {}
-                    except ValueError as json_exc:
-                        parse_error = f"工具 {tc.name} 的 JSON 参数解析失败: {json_exc}"
-                        parsed_args = {}
+                # Partition into contiguous parallel-safe batches while preserving call ordering.
+                batches = partition_tool_call_batches(
+                    completed_calls, self._is_call_concurrent_safe
+                )
 
-                    display_code = (
-                        _strip_code_fences(str(parsed_args.get("code") or tc.arguments or ""))
-                        if tc.name == "run_python"
-                        else _format_tool_display_code(tc.name, parsed_args)
-                    )
-                    if tc.name == "run_python" and first_python_code is None:
-                        first_python_code = display_code
+                for is_safe_batch, batch_calls in batches:
+                    if is_safe_batch and len(batch_calls) >= 2:
+                        # Phase A: parse, validate, activate, and announce on the main thread.
+                        prepared: list[
+                            tuple[
+                                NativeToolCall,
+                                Any | None,
+                                dict[str, Any] | None,
+                                str | None,
+                                Exception | None,
+                            ]
+                        ] = []
+                        runnable_indices: list[int] = []
+                        for tc in batch_calls:
+                            check_model_cancellation()
+                            parsed_args, repair_err = repair_tool_arguments_json(tc.arguments)
+                            parse_error = f"工具 {tc.name} 的{repair_err}" if repair_err else None
 
-                    yield ToolCallStart(
-                        step=step_number,
-                        tool_name=tc.name,
-                        call_id=tc.id,
-                        arguments=parsed_args,
-                        display_code=display_code,
-                    )
+                            display_code = _format_tool_display_code(tc.name, parsed_args)
+                            yield ToolCallStart(
+                                step=step_number,
+                                tool_name=tc.name,
+                                call_id=tc.id,
+                                arguments=parsed_args,
+                                display_code=display_code,
+                            )
 
-                    is_error = False
-                    if parse_error:
-                        is_error = True
-                        step_error = ValueError(parse_error)
-                        output_text = f"参数错误: {parse_error}。请检查参数格式后重试。"
-                    elif tc.name not in self.tools:
-                        is_error = True
-                        step_error = ValueError(f"未知工具: {tc.name}")
-                        output_text = (
-                            f"错误: 工具 `{tc.name}` 不存在或当前未启用。"
-                            f"可用工具: {', '.join(self.tools.keys())}"
-                        )
-                    else:
-                        tool = self.tools[tc.name]
-                        if tc.name not in _CORE_TOOL_NAMES:
-                            self._activated_tools.add(tc.name)
-                        try:
-                            coerced = _coerce_tool_arguments(tool, parsed_args)
-                            if (
-                                tc.name == "run_python"
-                                and self.stream_outputs
-                                and hasattr(self.python_executor, "stream_stdout")
-                            ):
-                                stdout_queue: queue.Queue[str | None] = queue.Queue()
-                                result_holder: dict[str, Any] = {}
-                                ctx = contextvars.copy_context()
-
-                                def _run_python_worker() -> None:
-                                    try:
-                                        with self.python_executor.stream_stdout(stdout_queue.put):
-                                            result_holder["value"] = tool.forward(**coerced)
-                                    except BaseException as worker_exc:
-                                        result_holder["error"] = worker_exc
-                                    finally:
-                                        stdout_queue.put(None)
-
-                                runner = threading.Thread(
-                                    target=ctx.run, args=(_run_python_worker,), daemon=True
+                            if parse_error:
+                                prepared.append(
+                                    (
+                                        tc,
+                                        None,
+                                        None,
+                                        f"参数错误: {parse_error}。请检查参数格式后重试。",
+                                        ValueError(parse_error),
+                                    )
                                 )
-                                runner.start()
-                                while True:
+                                continue
+
+                            tool = self.tools[tc.name]
+                            self._activate_tool(tc.name)
+                            try:
+                                coerced = _coerce_tool_arguments(tool, parsed_args)
+                                if hasattr(tool, "_validate_inputs"):
+                                    tool._validate_inputs(coerced)
+                            except Exception as exc:
+                                prepared.append(
+                                    (
+                                        tc,
+                                        None,
+                                        None,
+                                        f"工具执行异常 ({type(exc).__name__}): {exc}",
+                                        exc,
+                                    )
+                                )
+                                continue
+
+                            runnable_indices.append(len(prepared))
+                            self._hook_runner.on_before_tool(
+                                round_ctx,
+                                tool_name=tc.name,
+                                call_id=tc.id,
+                                mutates_state=bool(getattr(tool, "mutates_state", False)),
+                            )
+                            prepared.append((tc, tool, coerced, None, None))
+
+                        # Phase B: execute validated read-only calls concurrently with ContextVar propagation.
+                        worker_results: dict[int, tuple[str, bool, Exception | None]] = {}
+                        if runnable_indices:
+                            max_workers = min(len(runnable_indices), 6)
+                            executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+                            future_to_idx: dict[concurrent.futures.Future[Any], int] = {}
+                            try:
+                                for idx in runnable_indices:
+                                    tc, tool, coerced, _, _ = prepared[idx]
+                                    ctx = contextvars.copy_context()
+                                    fut = executor.submit(
+                                        ctx.run,
+                                        _run_tool_call_in_worker,
+                                        tool,
+                                        coerced or {},
+                                        tc.name,
+                                        step_number,
+                                        self.max_print_outputs_length,
+                                        self.spill_dir,
+                                        tc.id,
+                                    )
+                                    future_to_idx[fut] = idx
+
+                                pending = set(future_to_idx.keys())
+                                while pending:
                                     check_model_cancellation()
-                                    try:
-                                        chunk = stdout_queue.get(timeout=0.05)
-                                    except queue.Empty:
-                                        if not runner.is_alive() and stdout_queue.empty():
-                                            break
-                                        continue
-                                    if chunk is None:
-                                        break
-                                    if chunk:
-                                        yield ToolCallOutputDelta(
-                                            step=step_number,
+                                    done, pending = concurrent.futures.wait(pending, timeout=0.05)
+                                    for fut in done:
+                                        worker_results[future_to_idx[fut]] = fut.result()
+                            except BaseException:
+                                for fut in future_to_idx:
+                                    fut.cancel()
+                                executor.shutdown(wait=False, cancel_futures=True)
+                                raise
+                            else:
+                                executor.shutdown(wait=True)
+
+                        # Phase C: emit results and append tool_messages strictly in original order.
+                        for idx, (tc, _, _, immediate_out, immediate_err) in enumerate(prepared):
+                            if immediate_out is not None:
+                                output_text = immediate_out
+                                is_error = True
+                                step_error = immediate_err
+                            else:
+                                output_text, is_error, exc_obj = worker_results[idx]
+                                if exc_obj is not None:
+                                    step_error = exc_obj
+                            yield ToolCallResult(
+                                step=step_number,
+                                tool_name=tc.name,
+                                call_id=tc.id,
+                                output=output_text,
+                                is_error=is_error,
+                            )
+                            self._hook_runner.on_after_tool(
+                                round_ctx,
+                                tool_name=tc.name,
+                                call_id=tc.id,
+                                output=output_text,
+                                is_error=is_error,
+                            )
+                            tool_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": output_text,
+                                    **({"is_error": True} if is_error else {}),
+                                }
+                            )
+                            obs_parts.append(output_text)
+                        continue
+
+                    for tc in batch_calls:
+                        check_model_cancellation()
+                        parsed_args, repair_err = repair_tool_arguments_json(tc.arguments)
+                        parse_error = f"工具 {tc.name} 的{repair_err}" if repair_err else None
+
+                        display_code = (
+                            _strip_code_fences(str(parsed_args.get("code") or tc.arguments or ""))
+                            if tc.name == "run_python"
+                            else _format_tool_display_code(tc.name, parsed_args)
+                        )
+                        if tc.name == "run_python" and first_python_code is None:
+                            first_python_code = display_code
+
+                        yield ToolCallStart(
+                            step=step_number,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            arguments=parsed_args,
+                            display_code=display_code,
+                        )
+
+                        is_error = False
+                        if parse_error:
+                            is_error = True
+                            step_error = ValueError(parse_error)
+                            output_text = f"参数错误: {parse_error}。请检查参数格式后重试。"
+                        elif tc.name not in self.tools:
+                            is_error = True
+                            step_error = ValueError(f"未知工具: {tc.name}")
+                            output_text = (
+                                f"错误: 工具 `{tc.name}` 不存在或当前未启用。"
+                                f"可用工具: {', '.join(self.tools.keys())}"
+                            )
+                        else:
+                            tool = self.tools[tc.name]
+                            self._activate_tool(tc.name)
+                            try:
+                                coerced = _coerce_tool_arguments(tool, parsed_args)
+                                if hasattr(tool, "_validate_inputs"):
+                                    tool._validate_inputs(coerced)
+                                _call_id_token = runtime_tool_call_id.set(str(tc.id or ""))
+                                try:
+                                    mutates = bool(getattr(tool, "mutates_state", False))
+                                    if is_read_only_mode() and mutates:
+                                        raw_result = {
+                                            "ok": False,
+                                            "blocked": True,
+                                            "error": f"当前会话处于「只读安全模式」，已拦截写操作工具 '{tc.name}'。",
+                                        }
+                                    elif (
+                                        tc.name == "run_python"
+                                        and self.stream_outputs
+                                        and hasattr(self.python_executor, "stream_stdout")
+                                    ):
+                                        self._hook_runner.on_before_tool(
+                                            round_ctx,
                                             tool_name=tc.name,
                                             call_id=tc.id,
-                                            delta=chunk,
+                                            mutates_state=mutates,
                                         )
-                                runner.join(timeout=1.0)
-                                if "error" in result_holder:
-                                    raise result_holder["error"]
-                                raw_result = result_holder.get("value")
-                            else:
-                                raw_result = tool.forward(**coerced)
-                            if tc.name == "run_python" and isinstance(raw_result, str) and len(raw_result) <= self.max_print_outputs_length:
-                                output_text = raw_result
-                            else:
-                                output_text = _serialize_tool_output(
-                                    raw_result,
-                                    self.max_print_outputs_length,
-                                    spill_dir=self.spill_dir,
-                                    step=step_number,
-                                    tool_name=tc.name,
-                                )
-                        except Exception as exc:
-                            check_model_cancellation()
-                            is_error = True
-                            step_error = exc
-                            output_text = f"工具执行异常 ({type(exc).__name__}): {exc}"
+                                        stdout_queue: queue.Queue[str | None] = queue.Queue()
+                                        result_holder: dict[str, Any] = {}
+                                        ctx = contextvars.copy_context()
 
-                    yield ToolCallResult(
-                        step=step_number,
-                        tool_name=tc.name,
-                        call_id=tc.id,
-                        output=output_text,
-                        is_error=is_error,
-                    )
-                    tool_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": output_text,
-                        }
-                    )
-                    obs_parts.append(output_text)
+                                        def _run_python_worker() -> None:
+                                            try:
+                                                with self.python_executor.stream_stdout(stdout_queue.put):
+                                                    result_holder["value"] = tool.forward(**coerced)
+                                            except BaseException as worker_exc:
+                                                result_holder["error"] = worker_exc
+                                            finally:
+                                                stdout_queue.put(None)
 
-                self.memory.steps.append(
-                    {
-                        "step_number": step_number,
-                        "assistant_message": assistant_message,
-                        "tool_messages": tool_messages,
+                                        runner = threading.Thread(
+                                            target=ctx.run, args=(_run_python_worker,), daemon=True
+                                        )
+                                        runner.start()
+                                        while True:
+                                            check_model_cancellation()
+                                            try:
+                                                chunk = stdout_queue.get(timeout=0.05)
+                                            except queue.Empty:
+                                                if not runner.is_alive() and stdout_queue.empty():
+                                                    break
+                                                continue
+                                            if chunk is None:
+                                                break
+                                            if chunk:
+                                                yield ToolCallOutputDelta(
+                                                    step=step_number,
+                                                    tool_name=tc.name,
+                                                    call_id=tc.id,
+                                                    delta=chunk,
+                                                )
+                                        runner.join(timeout=1.0)
+                                        if "error" in result_holder:
+                                            raise result_holder["error"]
+                                        raw_result = result_holder.get("value")
+                                    else:
+                                        self._hook_runner.on_before_tool(
+                                            round_ctx,
+                                            tool_name=tc.name,
+                                            call_id=tc.id,
+                                            mutates_state=mutates,
+                                        )
+                                        raw_result = tool.forward(**coerced)
+                                finally:
+                                    runtime_tool_call_id.reset(_call_id_token)
+                                if tc.name == "run_python" and isinstance(raw_result, str) and len(raw_result) <= self.max_print_outputs_length:
+                                    output_text = raw_result
+                                else:
+                                    output_text = _serialize_tool_output(
+                                        raw_result,
+                                        self.max_print_outputs_length,
+                                        spill_dir=self.spill_dir,
+                                        step=step_number,
+                                        tool_name=tc.name,
+                                    )
+                            except Exception as exc:
+                                check_model_cancellation()
+                                is_error = True
+                                step_error = exc
+                                output_text = f"工具执行异常 ({type(exc).__name__}): {exc}"
+
+                        yield ToolCallResult(
+                            step=step_number,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            output=output_text,
+                            is_error=is_error,
+                        )
+                        self._hook_runner.on_after_tool(
+                            round_ctx,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            output=output_text,
+                            is_error=is_error,
+                        )
+                        tool_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": output_text,
+                                **({"is_error": True} if is_error else {}),
+                            }
+                        )
+                        obs_parts.append(output_text)
+
+                step_tool_ms = int((time.monotonic() - step_tool_start) * 1000)
+                step_entry: dict[str, Any] = {
+                    "step_number": step_number,
+                    "assistant_message": assistant_message,
+                    "tool_messages": tool_messages,
+                }
+                steers = self._drain_steers()
+                if steers:
+                    joined_steer = "\n".join(steers)
+                    step_entry["user_message"] = {
+                        "role": "user",
+                        "content": (
+                            f"【用户运行中补充指令】\n{joined_steer}\n"
+                            "请结合上述最新补充指令调整接下来的执行计划。"
+                        ),
                     }
-                )
+                    if step_number >= self.max_steps and steer_overruns < self._max_steer_overruns:
+                        steer_overruns += 1
+                self.memory.steps.append(step_entry)
                 combined_obs = "\n\n".join(obs_parts).strip()
-                yield StepCompleted(
+                step_event = StepCompleted(
                     step_number=step_number,
                     thought=step_reasoning,
                     action_signature=_canonical_action_signature(completed_calls),
@@ -1164,7 +1698,32 @@ class NativeToolCallingAgent:
                     observations=combined_obs,
                     error=step_error,
                     is_final_answer=False,
+                    ttft_ms=step_ttft_ms,
+                    llm_ms=step_llm_ms,
+                    tool_ms=step_tool_ms,
+                    prompt_tokens=step_prompt_tokens,
+                    cached_input_tokens=step_cached_tokens,
+                    output_tokens=step_output_tokens,
+                    prefix_diverged_at=prefix_div.diverged_at,
                 )
+                round_ctx.step_event = step_event
+                self._hook_runner.on_step_completed(round_ctx)
+                yield step_event
+                if repeated_guard is not None and repeated_guard.observe(step_event):
+                    turn_state["final_content"] = (
+                        "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
+                        "继续重试无法推进当前任务，因此已提前终止，未等待耗尽步数上限。"
+                    )
+                    turn_state["stop_reason"] = "repeated_action"
+                    yield FinalAnswerEvent(
+                        content=turn_state["final_content"],
+                        streamed=False,
+                        is_max_steps_reached=False,
+                        stop_reason="repeated_action",
+                    )
+                    return
+                if steers:
+                    yield SteerInjected(step=step_number, message="\n".join(steers))
                 continue
 
             # No tool calls: treat model content as a final natural-language answer.
@@ -1196,7 +1755,7 @@ class NativeToolCallingAgent:
                         },
                     }
                 )
-                yield StepCompleted(
+                check_step_event = StepCompleted(
                     step_number=step_number,
                     thought=step_reasoning,
                     action_signature="",
@@ -1204,10 +1763,70 @@ class NativeToolCallingAgent:
                     observations="",
                     error=check_error,
                     is_final_answer=False,
+                    ttft_ms=step_ttft_ms,
+                    llm_ms=step_llm_ms,
+                    tool_ms=0,
+                    prompt_tokens=step_prompt_tokens,
+                    cached_input_tokens=step_cached_tokens,
+                    output_tokens=step_output_tokens,
+                    prefix_diverged_at=prefix_div.diverged_at,
                 )
+                round_ctx.step_event = check_step_event
+                self._hook_runner.on_step_completed(round_ctx)
+                yield check_step_event
                 continue
 
-            yield StepCompleted(
+            steers = self._drain_steers()
+            if steers and (step_number < self.max_steps or steer_overruns < self._max_steer_overruns):
+                if step_number >= self.max_steps:
+                    steer_overruns += 1
+                joined_steer = "\n".join(steers)
+                self.memory.steps.append(
+                    {
+                        "step_number": step_number,
+                        "assistant_message": {
+                            "role": "assistant",
+                            "content": candidate or "(empty)",
+                        },
+                        "user_message": {
+                            "role": "user",
+                            "content": (
+                                f"【用户运行中补充指令】\n{joined_steer}\n"
+                                "请基于以上最新补充指令修正或继续完善回复。"
+                            ),
+                        },
+                    }
+                )
+                steer_step_event = StepCompleted(
+                    step_number=step_number,
+                    thought=step_reasoning,
+                    action_signature="",
+                    code_action=None,
+                    observations=candidate,
+                    error=None,
+                    is_final_answer=False,
+                    ttft_ms=step_ttft_ms,
+                    llm_ms=step_llm_ms,
+                    tool_ms=0,
+                    prompt_tokens=step_prompt_tokens,
+                    cached_input_tokens=step_cached_tokens,
+                    output_tokens=step_output_tokens,
+                    prefix_diverged_at=prefix_div.diverged_at,
+                )
+                round_ctx.step_event = steer_step_event
+                self._hook_runner.on_step_completed(round_ctx)
+                yield steer_step_event
+                yield SteerInjected(step=step_number, message=joined_steer)
+                emitted_any_answer = True
+                continue
+
+            round_ctx.final_content = candidate
+            revised_final = self._hook_runner.on_before_final(round_ctx)
+            if revised_final is not None:
+                candidate = revised_final
+                round_ctx.final_content = candidate
+
+            final_step_event = StepCompleted(
                 step_number=step_number,
                 thought=step_reasoning,
                 action_signature="",
@@ -1215,7 +1834,18 @@ class NativeToolCallingAgent:
                 observations=candidate,
                 error=None,
                 is_final_answer=True,
+                ttft_ms=step_ttft_ms,
+                llm_ms=step_llm_ms,
+                tool_ms=0,
+                prompt_tokens=step_prompt_tokens,
+                cached_input_tokens=step_cached_tokens,
+                output_tokens=step_output_tokens,
+                prefix_diverged_at=prefix_div.diverged_at,
             )
+            round_ctx.step_event = final_step_event
+            self._hook_runner.on_step_completed(round_ctx)
+            yield final_step_event
+            turn_state["final_content"] = candidate
             yield FinalAnswerEvent(
                 content=candidate,
                 streamed=streamed_this_step,
@@ -1225,39 +1855,62 @@ class NativeToolCallingAgent:
 
         # Max steps reached: request one final tool-free summary directly in Markdown.
         check_model_cancellation()
-        summary_messages = self.write_memory_to_messages(task)
-        summary_messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "已达到最大执行步数上限。请基于上面已执行工具收集到的全部数据和输出，"
-                    "直接用清晰专业的自然语言和 Markdown 向用户汇报结果与尚未完成的部分；"
-                    "不要再调用任何工具或输出可执行代码块。"
-                ),
-            }
-        )
+        summary_instruction = {
+            "role": "user",
+            "content": (
+                "已达到最大执行步数上限。请基于上面已执行工具收集到的全部数据和输出，"
+                "直接用清晰专业的自然语言和 Markdown 向用户汇报结果与尚未完成的部分；"
+                "不要再调用任何工具或输出可执行代码块。"
+            ),
+        }
+        summary_messages = [*self.write_memory_to_messages(task), summary_instruction]
         summary_parts: list[str] = []
         streamed_summary = False
-        for delta in self._call_model_stream(
-            summary_messages,
-            tools=None,
-            tool_choice=None,
-        ):
-            check_model_cancellation()
-            if delta.token_usage:
-                self.monitor.record(delta.token_usage)
-            if delta.reasoning:
-                yield ReasoningDelta(delta=delta.reasoning)
-            if delta.content:
-                summary_parts.append(delta.content)
-                if self.stream_outputs:
-                    if not streamed_summary:
-                        yield AnswerStart(reset=emitted_any_answer)
-                        emitted_any_answer = True
-                        streamed_summary = True
-                    yield AnswerDelta(delta=delta.content)
+        for _summary_attempt in range(2):
+            try:
+                for delta in self._call_model_stream(
+                    summary_messages,
+                    tools=None,
+                    tool_choice=None,
+                    reasoning_effort="off",
+                ):
+                    check_model_cancellation()
+                    if delta.token_usage:
+                        self.monitor.record(delta.token_usage)
+                    if delta.reasoning:
+                        yield ReasoningDelta(delta=delta.reasoning)
+                    if delta.content:
+                        summary_parts.append(delta.content)
+                        if self.stream_outputs:
+                            if not streamed_summary:
+                                yield AnswerStart(reset=emitted_any_answer)
+                                emitted_any_answer = True
+                                streamed_summary = True
+                            yield AnswerDelta(delta=delta.content)
+                break
+            except Exception as exc:
+                if (
+                    not summary_parts
+                    and _summary_attempt == 0
+                    and is_context_overflow_error(exc)
+                    and self._overflow_compaction_level < 2
+                ):
+                    self._overflow_compaction_level = 2
+                    self._context_rewrites += 1
+                    yield ReasoningDelta(
+                        delta="⚠️ 汇总阶段上下文超出模型窗口上限，已深度压缩历史后重试。\n"
+                    )
+                    summary_messages = [*self.write_memory_to_messages(task), summary_instruction]
+                    continue
+                raise
 
         summary_text = strip_think_content("".join(summary_parts)).strip()
+        final_ctx = LoopHookContext(step_number=self._current_step_number, task=task, final_content=summary_text, stop_reason="max_steps")
+        revised_summary = self._hook_runner.on_before_final(final_ctx)
+        if revised_summary is not None:
+            summary_text = revised_summary
+        turn_state["final_content"] = summary_text
+        turn_state["stop_reason"] = "max_steps"
         yield FinalAnswerEvent(
             content=summary_text,
             streamed=streamed_summary,
@@ -1274,6 +1927,10 @@ class NativeToolCallingAgent:
         if reset:
             self.memory.reset()
             self.monitor.reset()
+            self._prefix_tracker.reset()
+            self._mid_run_checkpoint_saved = False
+            self._semantic_compacted_summary = None
+            self._current_step_number = 0
         if stream:
             return self._run_stream(task)
         final_text = ""
@@ -1281,6 +1938,32 @@ class NativeToolCallingAgent:
             if isinstance(event, FinalAnswerEvent):
                 final_text = event.content
         return final_text or "任务已处理。"
+
+    def hydrate_from_checkpoint(self, state: Mapping[str, Any]) -> None:
+        """Restore replayable safe-boundary state from a persisted ``StepCheckpointStore`` row."""
+        if not isinstance(state, Mapping):
+            return
+        steps = state.get("memory_steps")
+        if isinstance(steps, list):
+            prefix = [
+                s
+                for s in self.memory.steps
+                if not (isinstance(s, dict) and "assistant_message" in s)
+            ]
+            self.memory.steps = prefix + [deepcopy(s) for s in steps if isinstance(s, dict)]
+        activated = state.get("activated_tool_order")
+        if isinstance(activated, list):
+            for name in activated:
+                self._activate_tool(str(name))
+        wm = state.get("tool_clear_watermark")
+        if isinstance(wm, str) and wm.strip():
+            self._tool_clear_watermark = wm.strip()
+        file_ops = state.get("file_ops")
+        if isinstance(file_ops, Mapping):
+            self._file_ops_ledger = FileOpsLedger.from_dict(file_ops)
+        step_num = state.get("step_number")
+        if isinstance(step_num, int) and step_num >= 0:
+            self._current_step_number = step_num
 
 
 def NativeToolCallDeltaProxy(index: int, tc: NativeToolCall):
@@ -1335,8 +2018,10 @@ __all__ = [
     "ReasoningDelta",
     "RunPythonTool",
     "SearchToolsTool",
+    "SteerInjected",
     "StepCompleted",
     "ToolCallOutputDelta",
+    "ToolCallPreparing",
     "ToolCallResult",
     "ToolCallStart",
     "tool_to_openai_schema",

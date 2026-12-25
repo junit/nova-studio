@@ -16,6 +16,11 @@ from datetime import datetime
 from typing import Any
 
 from .constants import DEFAULT_SUMMARY_MAX_CHARS
+from .compaction.gap_check import (
+    check_summary_gaps,
+    extract_critical_identifiers,
+    repair_summary_with_gaps,
+)
 from .secret_redaction import redact_secrets, redact_structured
 
 logger = logging.getLogger(__name__)
@@ -310,15 +315,25 @@ def compact_deterministic(
 
     effective_total = len(older_history) if total_compacted is None else total_compacted
     summary_text = render_compacted_summary(state, effective_total, lightweight=lightweight)
+    source_ids = extract_critical_identifiers(older_history)
+    gap_report = check_summary_gaps(
+        summary_text,
+        source_ids,
+        prior_open_items=state.get("open_items") or (),
+    )
+    if gap_report.has_gaps:
+        summary_text = repair_summary_with_gaps(summary_text, gap_report)
     last_msg_id = older_history[-1].get("id") if older_history else None
     return {
         "schema_version": 2,
         "mode": "fallback",
+        "degraded": False,
         "topic_id": str(topic_id or ""),
         "last_compacted_msg_id": last_msg_id,
         "total_compacted_count": effective_total,
         "state": state,
         "summary": summary_text,
+        "gap_report": gap_report.to_summary_dict(repaired=gap_report.has_gaps),
         "entities": {
             "groups": list(ke["groups"]),
             "apis": list(ke["apis"]),
@@ -407,14 +422,24 @@ def compact_with_llm(
 
     effective_last_id = last_compacted_msg_id or (delta_messages[-1].get("id") if delta_messages else None)
     summary_text = render_compacted_summary(merged_state, total_compacted, lightweight=lightweight)
+    source_ids = extract_critical_identifiers(delta_messages)
+    gap_report = check_summary_gaps(
+        summary_text,
+        source_ids,
+        prior_open_items=base_state.get("open_items") or (),
+    )
+    if gap_report.has_gaps:
+        summary_text = repair_summary_with_gaps(summary_text, gap_report)
     return {
         "schema_version": 2,
         "mode": "llm",
+        "degraded": False,
         "topic_id": str(topic_id or ""),
         "last_compacted_msg_id": effective_last_id,
         "total_compacted_count": total_compacted,
         "state": merged_state,
         "summary": summary_text,
+        "gap_report": gap_report.to_summary_dict(repaired=gap_report.has_gaps),
         "entities": {
             "groups": list(ke["groups"]),
             "apis": list(ke["apis"]),

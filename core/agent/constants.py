@@ -6,10 +6,9 @@
 from typing import Any, Dict, List
 
 from .providers import PROVIDER_DEFAULTS, SUPPORTED_PROVIDERS  # noqa: F401
-# Compatibility name; the reviewed effective policy lives in one module.
-from .sandbox_policy import AGENT_IMPORTS
+from .sandbox.protocol import SANDBOX_PREINSTALLED_PACKAGES
 
-AUTHORIZED_IMPORTS: List[str] = list(AGENT_IMPORTS)
+AUTHORIZED_IMPORTS: List[str] = list(SANDBOX_PREINSTALLED_PACKAGES)
 
 # 沙箱执行输出与步骤限制
 DEFAULT_MAX_PRINT_OUTPUTS_LENGTH: int = 8000

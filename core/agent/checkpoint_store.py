@@ -1,0 +1,696 @@
+"""Side-effect-safe step checkpoint store and resume failure classifier.
+
+Combines WeKnora's recovery rule (only auto-resume from safe wait/completed
+boundaries, never blindly replay in-flight mutations) with Hermes' failure
+reason routing and CAS-guarded claiming.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
+from core.persistence import database_path, open_database
+
+from .loop_hooks import AgentLoopHook, LoopHookContext
+from .secret_redaction import redact_structured
+
+SAFE_BOUNDARY_KINDS = frozenset(
+    {
+        "step_completed",
+        "waiting_approval",
+        "waiting_human_help",
+        "waiting_delegation",
+    }
+)
+UNSAFE_BOUNDARY_KIND = "in_flight_mutation"
+
+CHECKPOINT_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS agent_step_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    step_number INTEGER NOT NULL DEFAULT 0,
+    boundary_kind TEXT NOT NULL,
+    side_effect_safe INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    resume_action TEXT NOT NULL DEFAULT 'HANDOFF',
+    retry_after DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_step_checkpoints_run
+    ON agent_step_checkpoints(run_id, version DESC);
+
+CREATE INDEX IF NOT EXISTS idx_agent_step_checkpoints_scope
+    ON agent_step_checkpoints(issuer, tenant_id, owner_subject, status, updated_at DESC);
+"""
+
+_schema_lock = threading.RLock()
+_INITIALIZED_SCHEMAS: set[tuple[str, int, int]] = set()
+
+_RATE_LIMIT_RE = re.compile(r"\b(?:429|529|rate[_ -]?limit|too many requests|overloaded)\b", re.IGNORECASE)
+_AUTH_CONFIG_RE = re.compile(
+    r"\b(?:401|403|unauthorized|forbidden|invalid[_ -]?api[_ -]?key|missing[_ -]?api[_ -]?key|authentication|credential)\b",
+    re.IGNORECASE,
+)
+_CONTEXT_REPAIR_RE = re.compile(
+    r"context[_ -]?length|maximum context|too many tokens|malformed.*message|orphan.*tool|invalid.*messages",
+    re.IGNORECASE,
+)
+_RESTART_RE = re.compile(
+    r"connection reset|broken pipe|worker restart|process restart|sigterm|server disconnected|read timeout",
+    re.IGNORECASE,
+)
+_BREAKER_RE = re.compile(
+    r"repeated_action|circuit[_ -]?breaker|approval_denial|uncertain",
+    re.IGNORECASE,
+)
+
+
+class UncertainExecutionError(RuntimeError):
+    """Raised when resuming would risk replaying an uncertain or mutating step."""
+
+
+class ResumeAction:
+    AUTO_AT = "AUTO_AT"
+    AUTO_ON_BOOT = "AUTO_ON_BOOT"
+    ON_FIX = "ON_FIX"
+    REPAIR_THEN_CONTINUE = "REPAIR_THEN_CONTINUE"
+    HANDOFF = "HANDOFF"
+
+
+@dataclass(frozen=True)
+class ResumeDecision:
+    action: str
+    safe_to_auto_resume: bool
+    retry_after_seconds: float
+    reason: str
+
+
+def classify_resume_action(
+    error: BaseException | str | None,
+    *,
+    boundary_kind: str,
+    retry_after_seconds: float = 0.0,
+) -> ResumeDecision:
+    """Classify a failure into a safe resume route."""
+    if boundary_kind == UNSAFE_BOUNDARY_KIND or boundary_kind not in SAFE_BOUNDARY_KINDS:
+        return ResumeDecision(
+            action=ResumeAction.HANDOFF,
+            safe_to_auto_resume=False,
+            retry_after_seconds=0.0,
+            reason="上次中断发生在可能产生副作用的工具执行中，已拒绝自动重放，等待人工确认。",
+        )
+
+    text = str(error or "").strip()
+    if not text:
+        return ResumeDecision(
+            action=ResumeAction.AUTO_ON_BOOT,
+            safe_to_auto_resume=True,
+            retry_after_seconds=0.0,
+            reason="停在安全边界，可在重启后自动续跑。",
+        )
+
+    if _BREAKER_RE.search(text):
+        return ResumeDecision(
+            action=ResumeAction.HANDOFF,
+            safe_to_auto_resume=False,
+            retry_after_seconds=0.0,
+            reason="触发安全熔断或不确定执行状态，已移交人工决策。",
+        )
+    if _RATE_LIMIT_RE.search(text):
+        delay = max(1.0, min(300.0, float(retry_after_seconds or 15.0)))
+        return ResumeDecision(
+            action=ResumeAction.AUTO_AT,
+            safe_to_auto_resume=True,
+            retry_after_seconds=delay,
+            reason=f"命中模型限流或过载，将在 {delay:g} 秒后从安全边界自动续跑。",
+        )
+    if _AUTH_CONFIG_RE.search(text):
+        return ResumeDecision(
+            action=ResumeAction.ON_FIX,
+            safe_to_auto_resume=False,
+            retry_after_seconds=0.0,
+            reason="认证凭据或模型配置异常，修复配置后可从当前检查点继续。",
+        )
+    if _CONTEXT_REPAIR_RE.search(text):
+        return ResumeDecision(
+            action=ResumeAction.REPAIR_THEN_CONTINUE,
+            safe_to_auto_resume=True,
+            retry_after_seconds=0.0,
+            reason="上下文超限或消息结构异常，压缩修复消息后可继续执行。",
+        )
+    if _RESTART_RE.search(text):
+        return ResumeDecision(
+            action=ResumeAction.AUTO_ON_BOOT,
+            safe_to_auto_resume=True,
+            retry_after_seconds=0.0,
+            reason="遇到进程重启或网络中断，且停在安全边界，可自动恢复。",
+        )
+    return ResumeDecision(
+        action=ResumeAction.HANDOFF,
+        safe_to_auto_resume=False,
+        retry_after_seconds=0.0,
+        reason="未知异常，为避免重复副作用已转为人工接手。",
+    )
+
+
+def reset_checkpoint_schema_cache() -> None:
+    with _schema_lock:
+        _INITIALIZED_SCHEMAS.clear()
+
+
+def _ensure_checkpoint_schema(db_path: str) -> Any:
+    connection = open_database(db_path)
+    try:
+        if is_postgres_url(db_path):
+            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
+        else:
+            resolved = os.path.abspath(db_path)
+            st = os.stat(resolved)
+            stamp = (resolved, st.st_dev, st.st_ino)
+        with _schema_lock:
+            if stamp not in _INITIALIZED_SCHEMAS:
+                connection.executescript(CHECKPOINT_SCHEMA_SQL)
+                commit_if_needed(connection)
+                _INITIALIZED_SCHEMAS.add(stamp)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _decode_row(row: Any) -> dict[str, Any]:
+    raw_state = str(row["state_json"] or "{}")
+    try:
+        state = json.loads(raw_state)
+    except ValueError:
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    return {
+        "checkpoint_id": str(row["checkpoint_id"]),
+        "run_id": str(row["run_id"]),
+        "bot_id": str(row["bot_id"]),
+        "issuer": str(row["issuer"] or ""),
+        "tenant_id": str(row["tenant_id"] or ""),
+        "owner_subject": str(row["owner_subject"] or "local"),
+        "step_number": int(row["step_number"] or 0),
+        "boundary_kind": str(row["boundary_kind"] or ""),
+        "side_effect_safe": bool(int(row["side_effect_safe"] or 0)),
+        "version": int(row["version"] or 1),
+        "status": str(row["status"] or "active"),
+        "resume_action": str(row["resume_action"] or ResumeAction.HANDOFF),
+        "retry_after": float(row["retry_after"] or 0.0),
+        "state": state,
+        "created_at": float(row["created_at"] or 0.0),
+        "updated_at": float(row["updated_at"] or 0.0),
+    }
+
+
+class StepCheckpointStore:
+    """Durable CAS-guarded step checkpoint store for SQLite and PostgreSQL."""
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = database_path(db_path)
+
+    def save_checkpoint(
+        self,
+        *,
+        run_id: str,
+        bot_id: str,
+        step_number: int,
+        boundary_kind: str,
+        state: Mapping[str, Any] | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+        resume_action: str | None = None,
+        retry_after: float = 0.0,
+    ) -> dict[str, Any]:
+        now = time.time()
+        norm_boundary = str(boundary_kind or "").strip() or UNSAFE_BOUNDARY_KIND
+        safe = norm_boundary in SAFE_BOUNDARY_KINDS
+        effective_action = (
+            ResumeAction.HANDOFF
+            if not safe
+            else (str(resume_action or "").strip() or ResumeAction.AUTO_ON_BOOT)
+        )
+        checkpoint_id = f"ckpt_{uuid.uuid4().hex[:16]}"
+        sanitized_state = redact_structured(dict(state or {}))
+        state_json = json.dumps(sanitized_state, ensure_ascii=False, default=str)
+
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM agent_step_checkpoints WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            next_version = int(row["max_ver"] or 0) + 1 if row else 1
+            conn.execute(
+                "UPDATE agent_step_checkpoints SET status = 'superseded', updated_at = ? "
+                "WHERE run_id = ? AND status = 'active'",
+                (now, run_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO agent_step_checkpoints (
+                    checkpoint_id, run_id, bot_id, issuer, tenant_id, owner_subject,
+                    step_number, boundary_kind, side_effect_safe, version, status,
+                    resume_action, retry_after, state_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                """,
+                (
+                    checkpoint_id,
+                    run_id,
+                    bot_id,
+                    str(issuer or ""),
+                    str(tenant_id or ""),
+                    str(owner_subject or "local"),
+                    int(step_number or 0),
+                    norm_boundary,
+                    1 if safe else 0,
+                    next_version,
+                    effective_action,
+                    max(0.0, float(retry_after or 0.0)),
+                    state_json,
+                    now,
+                    now,
+                ),
+            )
+            commit_if_needed(conn)
+            saved = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+            return _decode_row(saved)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def get_latest(
+        self,
+        run_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> dict[str, Any] | None:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = ["run_id = ?", "issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [run_id, str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            row = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY version DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            return _decode_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_latest_for_bot(
+        self,
+        bot_id: str,
+        *,
+        run_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+        active_only: bool = True,
+        safe_only: bool = False,
+    ) -> dict[str, Any] | None:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = ["bot_id = ?", "issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [str(bot_id or ""), str(issuer or ""), str(tenant_id or "")]
+            if run_id:
+                clauses.append("run_id = ?")
+                params.append(str(run_id))
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            if active_only:
+                clauses.append("status = 'active'")
+            if safe_only:
+                clauses.append("side_effect_safe = 1")
+                clauses.append("resume_action != ?")
+                params.append(ResumeAction.HANDOFF)
+            row = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at DESC, version DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            return _decode_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_resumable_checkpoints(
+        self,
+        *,
+        bot_id: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+        owner_subject: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = [
+                "status = 'active'",
+                "side_effect_safe = 1",
+                "resume_action != ?",
+            ]
+            params: list[Any] = [ResumeAction.HANDOFF]
+            if bot_id:
+                clauses.append("bot_id = ?")
+                params.append(str(bot_id))
+            if issuer is not None:
+                clauses.append("issuer = ?")
+                params.append(str(issuer or ""))
+            if tenant_id is not None:
+                clauses.append("tenant_id = ?")
+                params.append(str(tenant_id or ""))
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            params.append(max(1, min(int(limit or 50), 200)))
+            rows = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [_decode_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def mark_run_completed(self, run_id: str) -> int:
+        now = time.time()
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            cursor = conn.execute(
+                "UPDATE agent_step_checkpoints SET status = 'completed', updated_at = ? "
+                "WHERE run_id = ? AND status = 'active'",
+                (now, str(run_id or "")),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cursor, "rowcount", 0) or 0)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def get_by_id(self, checkpoint_id: str) -> dict[str, Any] | None:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ? LIMIT 1",
+                (str(checkpoint_id or ""),),
+            ).fetchone()
+            return _decode_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def annotate_failure_route(
+        self,
+        run_id: str,
+        *,
+        resume_action: str,
+        retry_after: float = 0.0,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Annotate the latest active SAFE checkpoint for ``run_id`` with a failure route.
+
+        Never promotes an unsafe ``in_flight_mutation`` checkpoint.
+        """
+        now = time.time()
+        safe_retry = max(0.0, float(retry_after or 0.0))
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = ["run_id = ?", "issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [str(run_id or ""), str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            row = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY version DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            if row is None:
+                return None
+            decoded = _decode_row(row)
+            if decoded["status"] != "active" or not decoded["side_effect_safe"]:
+                return None
+            conn.execute(
+                """
+                UPDATE agent_step_checkpoints
+                SET resume_action = ?, retry_after = ?, updated_at = ?
+                WHERE checkpoint_id = ? AND status = 'active' AND side_effect_safe = 1
+                """,
+                (str(resume_action or ResumeAction.HANDOFF), safe_retry, now, decoded["checkpoint_id"]),
+            )
+            commit_if_needed(conn)
+            updated = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (decoded["checkpoint_id"],),
+            ).fetchone()
+            return _decode_row(updated) if updated is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def list_due_auto_at_checkpoints(
+        self,
+        *,
+        now: float | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        now_ts = float(now if now is not None else time.time())
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_step_checkpoints
+                WHERE status = 'active'
+                  AND side_effect_safe = 1
+                  AND resume_action = ?
+                  AND (updated_at + retry_after) <= ?
+                ORDER BY (updated_at + retry_after) ASC
+                LIMIT ?
+                """,
+                (ResumeAction.AUTO_AT, now_ts, max(1, min(int(limit or 20), 100))),
+            ).fetchall()
+            return [_decode_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def claim_for_resume(
+        self,
+        checkpoint_id: str,
+        expected_version: int,
+    ) -> dict[str, Any] | None:
+        """Atomically claim a safe active checkpoint for resume using CAS."""
+        now = time.time()
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            decoded = _decode_row(row)
+            if not decoded["side_effect_safe"] or decoded["resume_action"] == ResumeAction.HANDOFF:
+                raise UncertainExecutionError(
+                    f"检查点 {checkpoint_id} 处于非安全边界 ({decoded['boundary_kind']})，拒绝自动重放。"
+                )
+            cursor = conn.execute(
+                """
+                UPDATE agent_step_checkpoints
+                SET status = 'resumed', version = version + 1, updated_at = ?
+                WHERE checkpoint_id = ? AND version = ? AND status = 'active'
+                  AND side_effect_safe = 1
+                """,
+                (now, checkpoint_id, int(expected_version)),
+            )
+            if int(getattr(cursor, "rowcount", 0) or 0) == 0:
+                rollback_if_needed(conn)
+                return None
+            commit_if_needed(conn)
+            updated = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+            return _decode_row(updated) if updated is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def prune_old(self, max_age_seconds: float = 30 * 86400) -> int:
+        """Delete old terminal checkpoints while preserving active/pending ones."""
+        cutoff = time.time() - max(60.0, float(max_age_seconds))
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            cursor = conn.execute(
+                """
+                DELETE FROM agent_step_checkpoints
+                WHERE status IN ('completed', 'superseded', 'resumed', 'expired', 'failed')
+                  AND updated_at < ?
+                """,
+                (cutoff,),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cursor, "rowcount", 0) or 0)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+
+class StepCheckpointHook(AgentLoopHook):
+    """Loop hook that persists replayable safe step checkpoints after each completed step."""
+
+    def __init__(
+        self,
+        store: StepCheckpointStore,
+        *,
+        run_id: str,
+        bot_id: str,
+        agent_getter: Callable[[], Any],
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> None:
+        self._store = store
+        self._run_id = run_id
+        self._bot_id = bot_id
+        self._agent_getter = agent_getter
+        self._issuer = issuer
+        self._tenant_id = tenant_id
+        self._owner_subject = owner_subject
+
+    def mark_in_flight_mutation(self, step_number: int, tool_name: str) -> dict[str, Any]:
+        return self._store.save_checkpoint(
+            run_id=self._run_id,
+            bot_id=self._bot_id,
+            step_number=step_number,
+            boundary_kind=UNSAFE_BOUNDARY_KIND,
+            state={"tool_name": str(tool_name or "")},
+            issuer=self._issuer,
+            tenant_id=self._tenant_id,
+            owner_subject=self._owner_subject,
+        )
+
+    def on_before_tool(
+        self,
+        ctx: LoopHookContext,
+        *,
+        tool_name: str,
+        call_id: str,
+        mutates_state: bool = False,
+    ) -> None:
+        del call_id
+        if mutates_state:
+            self.mark_in_flight_mutation(ctx.step_number, tool_name)
+
+    def on_step_completed(self, ctx: LoopHookContext) -> None:
+        agent = self._agent_getter()
+        if agent is None:
+            return
+        serializable_steps: list[dict[str, Any]] = []
+        for step in getattr(getattr(agent, "memory", None), "steps", None) or []:
+            if isinstance(step, dict) and "assistant_message" in step:
+                serializable_steps.append(step)
+        file_ops_ledger = getattr(agent, "_file_ops_ledger", None)
+        state = {
+            "task": ctx.task,
+            "step_number": int(ctx.step_number),
+            "memory_steps": serializable_steps,
+            "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
+            "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
+            "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
+            "prefix_diverged_at": ctx.prefix_diverged_at,
+        }
+        self._store.save_checkpoint(
+            run_id=self._run_id,
+            bot_id=self._bot_id,
+            step_number=ctx.step_number,
+            boundary_kind="step_completed",
+            state=state,
+            issuer=self._issuer,
+            tenant_id=self._tenant_id,
+            owner_subject=self._owner_subject,
+        )
+
+
+def checkpoint_public_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return safe, lightweight checkpoint metadata suitable for API responses."""
+    state = row.get("state") if isinstance(row.get("state"), Mapping) else {}
+    task_text = str(state.get("task") or "").strip()
+    resume_action = str(row.get("resume_action") or ResumeAction.HANDOFF)
+    retry_after = float(row.get("retry_after") or 0.0)
+    updated_at = float(row.get("updated_at") or 0.0)
+    resume_at = (
+        round(updated_at + retry_after, 3)
+        if (resume_action == ResumeAction.AUTO_AT and retry_after > 0)
+        else None
+    )
+    return {
+        "checkpoint_id": str(row.get("checkpoint_id") or ""),
+        "run_id": str(row.get("run_id") or ""),
+        "bot_id": str(row.get("bot_id") or ""),
+        "step_number": int(row.get("step_number") or 0),
+        "boundary_kind": str(row.get("boundary_kind") or ""),
+        "side_effect_safe": bool(row.get("side_effect_safe")),
+        "version": int(row.get("version") or 1),
+        "status": str(row.get("status") or ""),
+        "resume_action": resume_action,
+        "retry_after": retry_after,
+        "resume_at": resume_at,
+        "task_preview": task_text[:160],
+        "updated_at": updated_at,
+    }
+
+
+__all__ = [
+    "CHECKPOINT_SCHEMA_SQL",
+    "ResumeAction",
+    "ResumeDecision",
+    "SAFE_BOUNDARY_KINDS",
+    "StepCheckpointHook",
+    "StepCheckpointStore",
+    "UNSAFE_BOUNDARY_KIND",
+    "UncertainExecutionError",
+    "checkpoint_public_summary",
+    "classify_resume_action",
+    "reset_checkpoint_schema_cache",
+]

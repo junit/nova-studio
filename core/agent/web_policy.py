@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from core.network_rules import WebsiteRules, canonical_hostname, is_blocked_public_ip, is_proxy_fake_ip
@@ -39,16 +39,19 @@ def canonical_domain(value: str) -> str:
     return host
 
 
-class WebReadPolicy(WebsiteRules):
+class WebFetchPolicy(WebsiteRules):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
+    allow_http: bool = False
     allowed_ports: tuple[int, ...] = (443,)
     connect_timeout_seconds: int = Field(default=3, ge=1, le=10)
     total_timeout_seconds: int = Field(default=10, ge=2, le=30)
-    max_response_bytes: int = Field(default=524_288, ge=1024, le=2_097_152)
+    max_response_bytes: int = Field(default=1_048_576, ge=1024, le=2_097_152)
     max_text_chars: int = Field(default=40_000, ge=100, le=100_000)
     max_concurrent_requests: int = Field(default=2, ge=1, le=8)
     requests_per_minute: int = Field(default=20, ge=1, le=120)
+    max_redirects: int = Field(default=3, ge=0, le=3)
+    allow_compression: bool = True
 
     @field_validator("allowed_ports", mode="before")
     @classmethod
@@ -66,16 +69,49 @@ class WebReadPolicy(WebsiteRules):
         return self
 
 
-def validate_web_url(url: str, policy: WebReadPolicy) -> tuple[str, str, str]:
+def normalize_llm_web_url(raw_url: str) -> str:
+    """Normalize an LLM-supplied URL by stripping #fragment and percent-encoding UTF-8 path/query.
+
+    Control characters, backslashes, credentials, and host validation remain strictly
+    enforced by ``validate_web_url``.
+    """
+    if not isinstance(raw_url, str) or not raw_url:
+        return raw_url
+    trimmed = raw_url.strip()
+    if any(ord(ch) < 33 or ord(ch) == 127 for ch in trimmed) or "\\" in trimmed:
+        return trimmed
+    try:
+        parsed = urlsplit(trimmed)
+        if not parsed.scheme or not parsed.netloc:
+            return trimmed
+        path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
+        query = quote(parsed.query, safe="=&+%:@!$'()*,;-._~/?") if parsed.query else ""
+        return urlunsplit((parsed.scheme, parsed.netloc, path, query, ""))
+    except (ValueError, UnicodeError):
+        return trimmed
+
+
+def validate_web_url(url: str, policy: WebFetchPolicy) -> tuple[str, str, str]:
     if not isinstance(url, str) or not url or len(url) > 4096 or any(
         ord(char) < 33 or ord(char) == 127 for char in url
     ) or "\\" in url:
         raise WebAccessError("网页 URL 格式无效或超过长度限制")
     try:
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        scheme = (parsed.scheme or "").lower()
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
             raise ValueError
-        if parsed.fragment or (parsed.port if parsed.port is not None else 443) not in policy.allowed_ports:
+        if parsed.fragment:
+            raise ValueError
+        if scheme == "https":
+            port = parsed.port if parsed.port is not None else 443
+            if port not in policy.allowed_ports:
+                raise ValueError
+        elif scheme == "http" and policy.allow_http:
+            port = parsed.port if parsed.port is not None else 80
+            if port != 80:
+                raise ValueError
+        else:
             raise ValueError
         host = canonical_domain(parsed.hostname)
         if not policy.allows(host):
@@ -87,11 +123,12 @@ def validate_web_url(url: str, policy: WebReadPolicy) -> tuple[str, str, str]:
             raise ValueError
         target = path + ("?" + parsed.query if parsed.query else "")
         target.encode("ascii")  # Require percent encoding for non-ASCII paths.
-        return urlunsplit(("https", host, path, parsed.query, "")), host, target
+        return urlunsplit((scheme, host, path, parsed.query, "")), host, target
     except WebAccessError:
         raise
     except (ValueError, UnicodeError) as exc:
-        raise WebAccessError("仅允许批准域名的 HTTPS/443 URL，不接受账号密码、片段或 IP 地址") from exc
+        allowed_desc = "HTTPS/443 或 HTTP/80" if policy.allow_http else "HTTPS/443"
+        raise WebAccessError(f"仅允许批准域名的 {allowed_desc} URL，不接受账号密码、片段或 IP 地址") from exc
 
 
 def public_address(

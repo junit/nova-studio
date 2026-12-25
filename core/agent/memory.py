@@ -18,6 +18,7 @@ from typing import Any, Collection, cast
 from core.namespace import CANONICAL_DATABASE_FILENAME
 from core.persistence import SqliteBotMetadataStore
 
+from .compaction.fileops import FileOpsLedger, render_file_ops_xml
 from .constants import (
     DEFAULT_MESSAGE_CONTENT_MAX_CHARS,
     DEFAULT_SANDBOX_INSPECT_MAX_CHARS,
@@ -200,7 +201,7 @@ class HierarchicalMemoryManager:
 
         if omitted:
             lines.append(
-                f"- *(另有 {omitted} 个较早活跃变量未全量展开；沙箱禁用 globals()/dir()，请优先复用上方已列变量或重新拉取)*"
+                f"- *(另有 {omitted} 个较早活跃变量未全量展开；请优先复用上方已列变量，或按需查看/重新拉取)*"
             )
 
         prompt_block = (
@@ -470,6 +471,29 @@ class HierarchicalMemoryManager:
                 payload["llm_state"] = existing_data["llm_state"]
             elif existing_data.get("mode") == "llm" and isinstance(existing_data.get("state"), Mapping):
                 payload["llm_state"] = existing_data["state"]
+        if (
+            existing_data
+            and not existing_data.get("_cleared")
+            and isinstance(existing_data.get("context_token_scale"), (int, float))
+        ):
+            payload["context_token_scale"] = existing_data["context_token_scale"]
+        if (
+            existing_data
+            and not existing_data.get("_cleared")
+            and str(existing_data.get("topic_id") or "") == normalized_tid
+            and isinstance(existing_data.get("context_checkpoint"), Mapping)
+        ):
+            checkpoint = dict(existing_data["context_checkpoint"])
+            payload["context_checkpoint"] = checkpoint
+            file_ops_raw = checkpoint.get("file_ops")
+            if isinstance(file_ops_raw, Mapping):
+                file_ops_xml = render_file_ops_xml(FileOpsLedger.from_dict(file_ops_raw))
+                if (
+                    file_ops_xml
+                    and "<read-files>" not in str(payload["summary"])
+                    and "<modified-files>" not in str(payload["summary"])
+                ):
+                    payload["summary"] = f"{payload['summary']}\n\n{file_ops_xml}".strip()
 
         if read_only:
             return str(payload["summary"])
@@ -738,27 +762,29 @@ class HierarchicalMemoryManager:
 
         memories = manager.list_memories(bot.id) if enabled("memory") else []
         skills = manager.list_script_skills(bot.id) if enabled("script_skills") else []
-        recall_block = build_dynamic_recall_context(
+        knowledge_ok = not read_only and enabled("knowledge")
+        rag_mgr = None
+        if knowledge_ok:
+            try:
+                from .rag_manager import rag_manager as _rag_mgr
+                rag_mgr = _rag_mgr
+            except Exception as e:
+                logger.warning("RAG manager import error: %s", str(e))
+        from .experience_hub import recall_unified_experience
+        exp_res = recall_unified_experience(
             query=user_message,
+            bot_id=bot_id,
             memories=memories,
             guidelines=bot.learned_guidelines,
             skills=skills,
+            rag_manager_obj=rag_mgr,
             memory_enabled=enabled("memory") or MEMORY_SECTION_TITLE in system_prompt,
             prompt_enabled=enabled("prompt"),
             skills_enabled=enabled("script_skills") or SCRIPT_SKILL_SECTION_TITLE in system_prompt,
+            knowledge_enabled=knowledge_ok,
         )
-        if recall_block:
-            dynamic_sections.append(f"## 🔎 动态上下文按需召回 (Layer 3 Dynamic Recall)\n{recall_block}")
-
-        if not read_only and enabled("knowledge") and getattr(bot, "visibility", "private") != "public":
-            try:
-                from .rag_manager import rag_manager
-                matched_chunks = rag_manager.search(bot_id, user_message, top_k=3, min_score=0.15)
-                if matched_chunks:
-                    kb_context = rag_manager.format_chunks_for_prompt(matched_chunks)
-                    dynamic_sections.append(kb_context)
-            except Exception as e:
-                logger.warning("RAG knowledge recall error: %s", str(e))
+        if exp_res.get("prompt_section"):
+            dynamic_sections.append(str(exp_res["prompt_section"]))
 
         var_summaries: dict[str, str] = {}
         if not is_lite:
@@ -940,6 +966,8 @@ class HierarchicalMemoryManager:
                     )
                 payload["last_llm_compacted_msg_id"] = snapshot_history[-1].get("id")
                 payload["llm_state"] = payload.get("state")
+                if isinstance(existing_data.get("context_token_scale"), (int, float)):
+                    payload["context_token_scale"] = existing_data["context_token_scale"]
                 self._persist_summary_guarded(
                     bot_id=bot_id,
                     bot_dir=bot_dir,
@@ -963,6 +991,125 @@ class HierarchicalMemoryManager:
 
         ctx = contextvars.copy_context()
         compaction_scheduler.schedule(scope_key, lambda: ctx.run(run_async_compaction))
+
+    def save_context_checkpoint(
+        self,
+        bot_id: str,
+        bot_dir: str,
+        checkpoint: Mapping[str, Any],
+        *,
+        manager: Any | None = None,
+        topic_id: str | None = None,
+        start_clear_epoch: int | None = None,
+    ) -> bool:
+        """Persist a mid-run context compaction checkpoint safely inside session summary."""
+        normalized_tid = str(topic_id or "")
+        existing = (
+            self.get_session_summary(bot_dir, bot_id=bot_id, manager=manager) or {}
+        )
+        if existing and not existing.get("_cleared") and str(existing.get("topic_id") or "") == normalized_tid:
+            payload = dict(existing)
+        else:
+            payload = {
+                "schema_version": 2,
+                "mode": "checkpoint",
+                "topic_id": normalized_tid,
+                "summary": "",
+                "total_compacted_count": 0,
+            }
+        stored_checkpoint = dict(checkpoint)
+        stored_checkpoint["topic_id"] = normalized_tid
+        stored_checkpoint["updated_at"] = stored_checkpoint.get("updated_at") or datetime.now(timezone.utc).isoformat()
+        payload["context_checkpoint"] = stored_checkpoint
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return self._persist_summary_guarded(
+            bot_id=bot_id,
+            bot_dir=bot_dir,
+            payload=payload,
+            manager=manager,
+            start_clear_epoch=start_clear_epoch,
+            expected_topic_id=normalized_tid,
+        )
+
+    def get_context_checkpoint(
+        self,
+        bot_dir: str,
+        *,
+        bot_id: str | None = None,
+        manager: Any | None = None,
+        topic_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Load the persisted context checkpoint matching ``topic_id`` if present."""
+        existing = self.get_session_summary(bot_dir, bot_id=bot_id, manager=manager) or {}
+        if not existing or existing.get("_cleared"):
+            return None
+        checkpoint = existing.get("context_checkpoint")
+        if not isinstance(checkpoint, Mapping):
+            return None
+        if topic_id is not None and str(checkpoint.get("topic_id") or "") != str(topic_id or ""):
+            return None
+        return dict(checkpoint)
+
+    def get_calibrated_token_scale(
+        self,
+        bot_dir: str,
+        *,
+        bot_id: str | None = None,
+        manager: Any | None = None,
+    ) -> float:
+        """Read the persisted TokenCalibrator scale factor for a bot/user scope."""
+        data = self.get_session_summary(bot_dir, bot_id=bot_id, manager=manager) or {}
+        raw = data.get("context_token_scale")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if 0.3 <= val <= 3.0:
+                return val
+        return 1.0
+
+    def save_calibrated_token_scale(
+        self,
+        bot_id: str,
+        bot_dir: str,
+        scale: float,
+        *,
+        manager: Any | None = None,
+        topic_id: str | None = None,
+    ) -> bool:
+        """Persist a validated TokenCalibrator scale factor into the session summary record."""
+        if not isinstance(scale, (int, float)) or isinstance(scale, bool):
+            return False
+        val = float(scale)
+        if not (0.3 <= val <= 3.0):
+            return False
+        existing = self.get_session_summary(bot_dir, bot_id=bot_id, manager=manager) or {}
+        payload = (
+            dict(existing)
+            if existing and not existing.get("_cleared")
+            else {
+                "version": 2,
+                "mode": "none",
+                "summary": "",
+                "topic_id": str(topic_id or ""),
+            }
+        )
+        payload["context_token_scale"] = round(val, 4)
+        start_clear_epoch = (
+            manager.history_clear_epoch(bot_id)
+            if manager is not None and hasattr(manager, "history_clear_epoch")
+            else None
+        )
+        try:
+            return self._persist_summary_guarded(
+                bot_id=bot_id,
+                bot_dir=bot_dir,
+                payload=payload,
+                manager=manager,
+                start_clear_epoch=start_clear_epoch,
+                expected_topic_id=str(payload.get("topic_id") or topic_id or ""),
+            )
+        except Exception as exc:
+            logger.debug("Failed to persist calibrated token scale for %s: %s", bot_id, exc)
+            return False
 
 
 # 单例实例

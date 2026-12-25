@@ -1,22 +1,15 @@
-"""Model-output parsing and streaming helpers used by the smolagents integration."""
+"""Model-output parsing helpers (self-owned, zero smolagents dependency)."""
 
 from __future__ import annotations
 
 import ast
 import logging
 import re
-import threading
-from typing import Any
 
-import smolagents.agents as saa
+from .llm_types import AgentParsingError
 
 
 logger = logging.getLogger("tim.agent.model_parsing")
-_original_parse_code_blobs = getattr(saa, "parse_code_blobs", None)
-_original_live = getattr(saa, "Live", None)
-_original_markdown = getattr(saa, "Markdown", None)
-_original_agglomerate_stream_deltas = getattr(saa, "agglomerate_stream_deltas", None)
-_noop_live_state = threading.local()
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
@@ -74,28 +67,52 @@ def _extract_outermost_valid_block(
     return None
 
 
+def _primary_parse_code_blobs(text: str, code_block_tags: tuple[str, str]) -> str:
+    open_tag, close_tag = code_block_tags
+    pattern = rf"{re.escape(open_tag)}([\s\S]*?){re.escape(close_tag)}"
+    matches = re.findall(pattern, text)
+    if not matches:
+        # Also allow regex patterns passed directly as tags (legacy behavior)
+        matches = re.findall(rf"{open_tag}([\s\S]*?){close_tag}", text)
+    if not matches:
+        outer = _extract_outermost_valid_block(
+            text,
+            r"```(?:python|py)\b[^\n]*\n",
+            r"\n```(?=\s|$)",
+        )
+        if outer is not None:
+            return outer
+        pattern_fence = r"```(?:python|py)?\s*\n([\s\S]*?)\n```"
+        matches = re.findall(pattern_fence, text)
+    if not matches:
+        raise AgentParsingError(
+            f"Error in code parsing:\nYour code snippet is invalid, because the regex pattern {pattern} was not found in it."
+        )
+    return "\n\n".join(m.strip() for m in matches if m.strip())
+
+
 def _extract_code_candidate(
     candidate: str,
     code_block_tags: tuple[str, str],
 ) -> str | None:
     if not candidate:
         return None
-    if _original_parse_code_blobs:
-        try:
-            primary = _original_parse_code_blobs(candidate, code_block_tags)
-        except Exception as parse_error:
-            logger.debug("Primary code parser failed: %s", parse_error)
-        else:
-            if _is_valid_python(primary):
-                return primary
-            for open_pat, close_pat in (
-                (code_block_tags[0], code_block_tags[1]),
-                (r"```(?:python|py)\b[^\n]*\n", r"\n```(?=\s|$)"),
-            ):
-                recovered = _extract_outermost_valid_block(candidate, open_pat, close_pat)
-                if recovered is not None:
-                    return recovered
+    try:
+        primary = _primary_parse_code_blobs(candidate, code_block_tags)
+    except Exception as parse_error:
+        logger.debug("Primary code parser failed: %s", parse_error)
+    else:
+        if _is_valid_python(primary):
             return primary
+        for open_pat, close_pat in (
+            (re.escape(code_block_tags[0]), re.escape(code_block_tags[1])),
+            (code_block_tags[0], code_block_tags[1]),
+            (r"```(?:python|py)\b[^\n]*\n", r"\n```(?=\s|$)"),
+        ):
+            recovered = _extract_outermost_valid_block(candidate, open_pat, close_pat)
+            if recovered is not None:
+                return recovered
+        return primary
 
     dsml_match = re.search(
         r"<parameter name=[\"\']code[\"\']>([\s\S]*?)</parameter>",
@@ -127,9 +144,6 @@ def robust_parse_code_blobs(text: str, code_block_tags: tuple[str, str]) -> str:
         if extracted is not None:
             return extracted
 
-    # Only fall back to parsing inside <think> when every <think> block was properly
-    # closed; an unclosed <think> indicates an aborted reasoning stream whose draft
-    # code must not be executed.
     without_closed_think = _THINK_BLOCK_RE.sub("", str(text or ""))
     has_unclosed_think = bool(_UNCLOSED_THINK_RE.search(without_closed_think))
     if not has_unclosed_think:
@@ -137,81 +151,24 @@ def robust_parse_code_blobs(text: str, code_block_tags: tuple[str, str]) -> str:
         if extracted is not None:
             return extracted
 
-    if _original_parse_code_blobs:
-        if outside_think:
-            error_source = outside_think[:_MAX_PARSE_ERROR_INPUT_CHARS]
-        elif has_unclosed_think:
-            error_source = "模型思考过程未闭合，未在思考链外输出正式代码块"
-        else:
-            error_source = str(text or "")[:_MAX_PARSE_ERROR_INPUT_CHARS]
-        return _original_parse_code_blobs(error_source, code_block_tags)
-    return outside_think or ("" if has_unclosed_think else text)
-
-
-class _NoopLive:
-    """Drop-in replacement for rich.live.Live during server streaming."""
-
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        pass
-
-    def __enter__(self) -> _NoopLive:
-        depth = getattr(_noop_live_state, "depth", 0)
-        _noop_live_state.depth = depth + 1
-        return self
-
-    def __exit__(self, *_args: Any) -> bool:
-        depth = getattr(_noop_live_state, "depth", 0)
-        _noop_live_state.depth = max(0, depth - 1)
-        return False
-
-    def update(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
-class _DummyAgglomeratedMessage:
-    def render_as_markdown(self) -> str:
-        return ""
-
-
-_DUMMY_AGGLOMERATED_MESSAGE = _DummyAgglomeratedMessage()
-
-
-def _fast_agglomerate_stream_deltas(stream_deltas: Any, *args: Any, **kwargs: Any) -> Any:
-    if getattr(_noop_live_state, "depth", 0) > 0:
-        return _DUMMY_AGGLOMERATED_MESSAGE
-    if _original_agglomerate_stream_deltas:
-        return _original_agglomerate_stream_deltas(stream_deltas, *args, **kwargs)
-    return _DUMMY_AGGLOMERATED_MESSAGE
-
-
-def _fast_markdown(*args: Any, **kwargs: Any) -> Any:
-    if getattr(_noop_live_state, "depth", 0) > 0:
-        return ""
-    if _original_markdown:
-        return _original_markdown(*args, **kwargs)
-    return ""
+    if outside_think:
+        error_source = outside_think[:_MAX_PARSE_ERROR_INPUT_CHARS]
+    elif has_unclosed_think:
+        error_source = "模型思考过程未闭合，未在思考链外输出正式代码块"
+    else:
+        error_source = str(text or "")[:_MAX_PARSE_ERROR_INPUT_CHARS]
+    return _primary_parse_code_blobs(error_source, code_block_tags)
 
 
 def install_code_parser() -> None:
-    if _original_parse_code_blobs:
-        saa.parse_code_blobs = robust_parse_code_blobs
+    """Compatibility no-op: code parsing is now self-owned."""
+    return None
 
 
 def install_stream_optimizations() -> None:
-    """Bypass O(N^2) per-token Rich Live/Markdown rendering in smolagents."""
-    if _original_live is not None and saa.Live is not _NoopLive:
-        saa.Live = _NoopLive
-    if _original_markdown is not None and saa.Markdown is not _fast_markdown:
-        saa.Markdown = _fast_markdown
-    if (
-        _original_agglomerate_stream_deltas is not None
-        and saa.agglomerate_stream_deltas is not _fast_agglomerate_stream_deltas
-    ):
-        saa.agglomerate_stream_deltas = _fast_agglomerate_stream_deltas
+    """Compatibility no-op: Rich Live rendering is no longer used."""
+    return None
 
-
-install_code_parser()
-install_stream_optimizations()
 
 __all__ = [
     "install_code_parser",

@@ -1,0 +1,513 @@
+"""Workspace file exploration (grep / line-range read) and controlled sandbox shell tools."""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+from contextlib import suppress
+from typing import Any
+
+from .tool_base import BaseTool as Tool
+from .tool_runtime import _get_tool_dep, _register_tool_deps
+
+_SKIP_BINARY_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".gz",
+        ".tar",
+        ".7z",
+        ".rar",
+        ".xlsx",
+        ".xls",
+        ".docx",
+        ".doc",
+        ".pptx",
+        ".ppt",
+        ".mp4",
+        ".mp3",
+        ".wav",
+        ".bin",
+        ".exe",
+        ".so",
+        ".dylib",
+        ".parquet",
+        ".sqlite",
+        ".db",
+    }
+)
+
+MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
+MAX_READ_LINE_WINDOW = 300
+MAX_READ_LINE_FILE_BYTES = 20 * 1024 * 1024
+MAX_SYNC_SINGLE_BYTES = 10 * 1024 * 1024
+MAX_SYNC_TOTAL_BYTES = 25 * 1024 * 1024
+
+
+def _safe_workspace_file(uploads_dir: str, filename: str) -> str:
+    """Resolve a workspace filename strictly inside uploads_dir, blocking path traversal."""
+    if not uploads_dir:
+        raise ValueError("工作区目录未配置")
+    raw = str(filename or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("文件名不能为空")
+    if "/" in raw or "\\" in raw or raw in {".", ".."}:
+        # Allow rejecting explicit traversal attempts directly
+        base = os.path.basename(raw)
+        if not base or base in {".", ".."} or ".." in raw.replace("\\", "/").split("/"):
+            raise ValueError(f"非法文件路径: {filename}")
+        raise ValueError(f"仅支持工作区内的直接文件名，不允许子路径穿越: {filename}")
+    real_uploads = os.path.realpath(uploads_dir)
+    if not os.path.isdir(real_uploads):
+        raise FileNotFoundError(f"工作区文件不存在: {raw}")
+    candidate = os.path.realpath(os.path.join(real_uploads, raw))
+    if os.path.commonpath([real_uploads, candidate]) != real_uploads:
+        raise ValueError(f"非法文件路径: {filename}")
+    if not os.path.isfile(candidate):
+        raise FileNotFoundError(f"工作区文件不存在: {raw}")
+    return candidate
+
+
+def _is_probably_binary(path: str) -> bool:
+    _, ext = os.path.splitext(path.lower())
+    if ext in _SKIP_BINARY_EXTS:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            sample = fh.read(4096)
+    except OSError:
+        return True
+    return b"\x00" in sample
+
+
+def _read_text_lines(path: str, *, max_bytes: int) -> list[str]:
+    size = os.path.getsize(path)
+    if size > max_bytes:
+        raise ValueError(f"文件大小（{size} 字节）超出上限（{max_bytes} 字节）")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if b"\x00" in raw[:4096]:
+        raise ValueError("检测到二进制文件，请使用 query_table / run_python / inspect_image 处理")
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text.splitlines()
+
+
+def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tuple[str, str]:
+    """Resolve a workspace file by exact disk name OR display/original name via list_bot_files."""
+    uploads_dir = bot_manager.get_uploads_dir(bot_id)
+    raw = str(filename or "").strip()
+    try:
+        resolved = _safe_workspace_file(uploads_dir, raw)
+        return os.path.basename(resolved), resolved
+    except FileNotFoundError:
+        pass
+    target_base = os.path.basename(raw)
+    list_fn = getattr(bot_manager, "list_bot_files", None)
+    if callable(list_fn):
+        try:
+            listing = list(list_fn(bot_id) or [])
+        except Exception:
+            listing = []
+        for item in reversed(listing):
+            if not isinstance(item, dict):
+                continue
+            candidates = {
+                str(item.get("original_name") or "").strip(),
+                str(item.get("name") or "").strip(),
+                str(item.get("filename") or "").strip(),
+                str(item.get("saved_name") or "").strip(),
+            }
+            if raw in candidates or target_base in candidates:
+                saved = str(item.get("saved_name") or item.get("name") or "").strip()
+                if saved:
+                    resolved = _safe_workspace_file(uploads_dir, os.path.basename(saved))
+                    display = str(item.get("original_name") or item.get("name") or raw)
+                    return display, resolved
+    raise FileNotFoundError(f"工作区文件不存在: {raw}")
+
+
+def _resolve_target_files(bot_manager: Any, bot_id: str, filename: str | None) -> tuple[str, list[tuple[str, str]]]:
+    uploads_dir = bot_manager.get_uploads_dir(bot_id)
+    if filename and str(filename).strip():
+        display, resolved = _resolve_workspace_file(bot_manager, bot_id, str(filename).strip())
+        return uploads_dir, [(display, resolved)]
+
+    listing = bot_manager.list_bot_files(bot_id) or []
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    real_uploads = os.path.realpath(uploads_dir) if uploads_dir else ""
+    if not real_uploads or not os.path.isdir(real_uploads):
+        return uploads_dir, targets
+    for item in listing:
+        if not isinstance(item, dict):
+            continue
+        candidate_name = str(item.get("saved_name") or item.get("name") or "").strip()
+        if not candidate_name or candidate_name in seen:
+            continue
+        base = os.path.basename(candidate_name)
+        if not base or base in {".", ".."}:
+            continue
+        full = os.path.realpath(os.path.join(real_uploads, base))
+        if os.path.commonpath([real_uploads, full]) != real_uploads or not os.path.isfile(full):
+            continue
+        seen.add(base)
+        targets.append((str(item.get("original_name") or base), full))
+    return uploads_dir, targets
+
+
+class GrepFilesTool(Tool):
+    name = "grep_files"
+    concurrent_safe = True
+    description = (
+        "在当前智能体工作区的文本/日志/JSON/CSV/Markdown 文件中快速检索关键词或正则表达式，"
+        "返回命中文件名、行号与上下文行，适合大日志或报文片段排查而无需手写 Python 脚本。"
+    )
+    inputs = {
+        "query": {
+            "type": "string",
+            "description": "要搜索的文本关键词或正则表达式",
+        },
+        "filename": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：仅搜索指定文件名（留空则搜索工作区内全部文本文件）",
+        },
+        "is_regex": {
+            "type": "boolean",
+            "nullable": True,
+            "description": "可选：是否按正则表达式匹配，默认 false（字面量匹配）",
+        },
+        "case_sensitive": {
+            "type": "boolean",
+            "nullable": True,
+            "description": "可选：是否区分大小写，默认 false",
+        },
+        "context_lines": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：命中行前后附带的上下文行数（0~3），默认 1",
+        },
+        "max_matches": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：最多返回命中条数（1~100），默认 40",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, bot_id: str, bot_manager: Any) -> None:
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(
+        self,
+        query: str,
+        filename: str | None = None,
+        is_regex: bool | None = False,
+        case_sensitive: bool | None = False,
+        context_lines: int | None = 1,
+        max_matches: int | None = 40,
+    ) -> dict[str, Any]:
+        needle = str(query or "")
+        if not needle:
+            raise ValueError("检索关键词 query 不能为空")
+        use_regex = bool(is_regex)
+        sensitive = bool(case_sensitive)
+        ctx = max(0, min(int(context_lines if context_lines is not None else 1), 3))
+        limit = max(1, min(int(max_matches if max_matches is not None else 40), 100))
+
+        flags = 0 if sensitive else re.IGNORECASE
+        pattern: re.Pattern[str] | None = None
+        if use_regex:
+            try:
+                pattern = re.compile(needle, flags)
+            except re.error as exc:
+                raise ValueError(f"正则表达式语法错误: {exc}") from exc
+        else:
+            needle_cmp = needle if sensitive else needle.lower()
+
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        _, targets = _resolve_target_files(bot_manager, bot_id, filename)
+
+        matches: list[dict[str, Any]] = []
+        files_searched = 0
+        total_matches = 0
+        truncated = False
+
+        for display_name, full_path in targets:
+            try:
+                if os.path.getsize(full_path) > MAX_GREP_FILE_BYTES:
+                    continue
+                if _is_probably_binary(full_path):
+                    continue
+                lines = _read_text_lines(full_path, max_bytes=MAX_GREP_FILE_BYTES)
+            except Exception:
+                continue
+            files_searched += 1
+            for idx, line in enumerate(lines):
+                hit = (
+                    bool(pattern.search(line))
+                    if pattern is not None
+                    else (needle_cmp in (line if sensitive else line.lower()))
+                )
+                if not hit:
+                    continue
+                total_matches += 1
+                if len(matches) >= limit:
+                    truncated = True
+                    continue
+                before = lines[max(0, idx - ctx) : idx] if ctx > 0 else []
+                after = lines[idx + 1 : min(len(lines), idx + 1 + ctx)] if ctx > 0 else []
+                matches.append(
+                    {
+                        "file": display_name,
+                        "line": idx + 1,
+                        "text": line[:500],
+                        "context_before": [b[:300] for b in before],
+                        "context_after": [a[:300] for a in after],
+                    }
+                )
+
+        return {
+            "query": needle,
+            "files_searched": files_searched,
+            "total_matches": total_matches,
+            "truncated": truncated,
+            "matches": matches,
+        }
+
+
+class ReadFileLinesTool(Tool):
+    name = "read_file_lines"
+    concurrent_safe = True
+    description = (
+        "按行号区间精确读取工作区文本文件片段（单次最多 300 行），带行号前缀。"
+        "配合 grep_files 使用可高效查看大日志、配置或导出的 JSON/CSV 报文。"
+    )
+    inputs = {
+        "filename": {
+            "type": "string",
+            "description": "要读取的工作区文件名（由 list_files 返回）",
+        },
+        "start_line": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：起始行号（从 1 开始），默认 1",
+        },
+        "end_line": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：结束行号（含），默认 start_line + 149，单次最多读取 300 行",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, bot_id: str, bot_manager: Any) -> None:
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(
+        self,
+        filename: str,
+        start_line: int | None = 1,
+        end_line: int | None = None,
+    ) -> dict[str, Any]:
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        display_name, resolved = _resolve_workspace_file(bot_manager, bot_id, filename)
+        lines = _read_text_lines(resolved, max_bytes=MAX_READ_LINE_FILE_BYTES)
+        total_lines = len(lines)
+
+        start = max(1, int(start_line if start_line is not None else 1))
+        if end_line is None:
+            end = start + 149
+        else:
+            end = max(start, int(end_line))
+        window_capped = False
+        if end - start + 1 > MAX_READ_LINE_WINDOW:
+            end = start + MAX_READ_LINE_WINDOW - 1
+            window_capped = True
+
+        clamped_end = min(end, total_lines)
+        selected = lines[start - 1 : clamped_end] if start <= total_lines else []
+        formatted = "\n".join(f"L{start + idx}: {line}" for idx, line in enumerate(selected))
+        return {
+            "filename": display_name,
+            "saved_name": os.path.basename(resolved),
+            "start_line": start,
+            "end_line": clamped_end,
+            "total_lines": total_lines,
+            "truncated": window_capped or clamped_end < total_lines,
+            "content": formatted,
+        }
+
+
+class SandboxShellTool(Tool):
+    name = "sandbox_shell"
+    concurrent_safe = False
+    description = (
+        "在隔离容器沙箱的 /work 目录内执行非交互式 Shell 命令（无外网、只读根文件系统、受超时与资源限制）。"
+        "内置 head/tail/wc/grep/awk/sort/uniq/sed/jq/rg（ripgrep）等工具，适合快速分析大日志或 JSON/CSV 报文；"
+        "如需读取宿主工作区文件，请通过 sync_files 声明文件名（自动同步至 /work/inputs/）；"
+        "如需将 /work 中生成的结果发布回文件中心供用户下载，请通过 publish_files 声明相对路径。"
+    )
+    inputs = {
+        "command": {
+            "type": "string",
+            "description": "要在容器 /work 内执行的 Shell 命令",
+        },
+        "sync_files": {
+            "type": "array",
+            "nullable": True,
+            "description": "可选：需从工作区同步至容器 /work/inputs/ 的文件名列表（支持显示名或 saved_name）",
+        },
+        "publish_files": {
+            "type": "array",
+            "nullable": True,
+            "description": "可选：命令执行完成后需从容器 /work/ 导出并发布到文件中心的相对路径列表",
+        },
+        "timeout_seconds": {
+            "type": "number",
+            "nullable": True,
+            "description": "可选：超时秒数（1~45），默认 15",
+        },
+    }
+    output_type = "object"
+
+    def __init__(
+        self,
+        bot_id: str,
+        bot_manager: Any,
+        executor_getter: Any | None = None,
+        generated_files: Any | None = None,
+    ) -> None:
+        super().__init__()
+        _register_tool_deps(
+            self,
+            bot_id=bot_id,
+            bot_manager=bot_manager,
+            executor_getter=executor_getter,
+            generated_files=generated_files,
+        )
+
+    def _prepare_sync_payloads(self, sync_files: list[str] | None) -> list[dict[str, str]]:
+        if not sync_files:
+            return []
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        bot_id = _get_tool_dep(self, "bot_id")
+        payloads: list[dict[str, str]] = []
+        total_bytes = 0
+        for raw_name in sync_files:
+            display_name, resolved = _resolve_workspace_file(bot_manager, bot_id, str(raw_name))
+            size = os.path.getsize(resolved)
+            if size > MAX_SYNC_SINGLE_BYTES:
+                raise ValueError(f"同步文件 {raw_name} 超过 10 MiB 限制")
+            total_bytes += size
+            if total_bytes > MAX_SYNC_TOTAL_BYTES:
+                raise ValueError("单次同步文件总大小超过 25 MiB 限制")
+            with open(resolved, "rb") as fh:
+                data = fh.read()
+            safe_input_name = os.path.basename(display_name) or os.path.basename(resolved)
+            payloads.append(
+                {
+                    "name": safe_input_name,
+                    "content_b64": base64.b64encode(data).decode("ascii"),
+                }
+            )
+        return payloads
+
+    def forward(
+        self,
+        command: str,
+        sync_files: list[str] | None = None,
+        publish_files: list[str] | None = None,
+        timeout_seconds: float | None = 15.0,
+    ) -> dict[str, Any]:
+        from ..runtime_context import is_read_only_mode
+
+        req_publish = [str(p or "").strip() for p in (publish_files or []) if str(p or "").strip()]
+        if is_read_only_mode() and req_publish:
+            return {
+                "success": False,
+                "error": "当前会话处于「只读安全模式」，仅允许在隔离容器内做只读分析，已禁止通过 publish_files 发布写回文件。",
+            }
+        cmd = str(command or "").strip()
+        if not cmd:
+            raise ValueError("Shell 命令不能为空")
+        eff_timeout = max(1.0, min(float(timeout_seconds if timeout_seconds is not None else 15.0), 45.0))
+        payloads = self._prepare_sync_payloads(list(sync_files) if sync_files else None)
+
+        executor_getter = _get_tool_dep(self, "executor_getter")
+        executor = executor_getter() if callable(executor_getter) else None
+        owns_executor = False
+
+        if executor is None:
+            from .sandbox import create_sandbox_executor
+
+            executor = create_sandbox_executor(timeout_seconds=eff_timeout + 5.0)
+            owns_executor = True
+
+        if not hasattr(executor, "execute_shell"):
+            if owns_executor:
+                with suppress(Exception):
+                    executor.close()
+            raise RuntimeError("当前沙箱执行器不支持 execute_shell 协议")
+
+        try:
+            exec_kwargs: dict[str, Any] = {
+                "timeout_seconds": eff_timeout,
+                "sync_files": payloads or None,
+            }
+            if req_publish:
+                exec_kwargs["export_files"] = req_publish
+            res = executor.execute_shell(cmd, **exec_kwargs)
+            published_files: list[dict[str, Any]] = []
+            gen_files = _get_tool_dep(self, "generated_files", None)
+            if req_publish and gen_files is not None and hasattr(gen_files, "save_file"):
+                for item in res.get("exported_files") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_b64 = str(item.get("content_b64") or "")
+                    name = os.path.basename(str(item.get("name") or "")).strip()
+                    if not raw_b64 or not name:
+                        continue
+                    with suppress(Exception):
+                        raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+                        saved = gen_files.save_file(name, raw_bytes, publish=True)
+                        if isinstance(saved, dict):
+                            published_files.append(saved)
+            out: dict[str, Any] = {
+                "ok": bool(res.get("ok")),
+                "exit_code": res.get("exit_code"),
+                "output": str(res.get("output") or ""),
+                "error": res.get("error"),
+                "duration_ms": res.get("duration_ms", 0),
+                "cwd": res.get("cwd", "/work"),
+                "work_files": list(res.get("work_files") or []),
+            }
+            if published_files:
+                out["published_files"] = published_files
+            return out
+        finally:
+            if owns_executor:
+                with suppress(Exception):
+                    executor.close()
+
+
+__all__ = ["GrepFilesTool", "ReadFileLinesTool", "SandboxShellTool", "_safe_workspace_file"]

@@ -6,7 +6,7 @@ import hashlib
 import re
 from typing import Any
 
-from smolagents import Tool
+from .tool_base import BaseTool as Tool
 
 from .bot_manager import BotManager, ResourceQuotaExceeded
 from .tool_runtime import _get_tool_dep, _register_tool_deps
@@ -14,6 +14,7 @@ from .tool_runtime import _get_tool_dep, _register_tool_deps
 
 class EnhancePromptTool(Tool):
     name = "enhance_self_prompt"
+    mutates_state = True
     description = "记录当前用户的长期业务要求与偏好。公共智能体中只保存为当前用户的个人记忆；私有智能体中增强专属行为准则。已有准则可通过 list_learned_guidelines、replace_learned_guideline 和 delete_learned_guideline 管理。"
     inputs = {
         "instruction": {
@@ -39,6 +40,10 @@ class EnhancePromptTool(Tool):
         return bool(bot and bot_manager.can_edit_bot_definition(bot))
 
     def forward(self, instruction: str, reason: str = "") -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止修改行为准则或偏好"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         bot = bot_manager.get_bot(bot_id)
@@ -67,6 +72,7 @@ class EnhancePromptTool(Tool):
 
 class ListLearnedGuidelinesTool(Tool):
     name = "list_learned_guidelines"
+    concurrent_safe = True
     description = "查看当前智能体可见的行为准则及其 ID，替换或删除前先读取最新列表。"
     inputs = {}
     output_type = "array"
@@ -86,6 +92,7 @@ class ListLearnedGuidelinesTool(Tool):
 
 class ReplaceLearnedGuidelineTool(Tool):
     name = "replace_learned_guideline"
+    mutates_state = True
     description = "原子替换一条行为准则。先用 list_learned_guidelines 获取 guideline_id 和当前 instruction，再提交 expected_instruction 防止覆盖并发修改。"
     inputs = {
         "guideline_id": {
@@ -120,6 +127,10 @@ class ReplaceLearnedGuidelineTool(Tool):
         reason: str = "",
         expected_instruction: str | None = None,
     ) -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止替换行为准则"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
@@ -139,6 +150,7 @@ class ReplaceLearnedGuidelineTool(Tool):
 
 class DeleteLearnedGuidelineTool(Tool):
     name = "delete_learned_guideline"
+    mutates_state = True
     description = "删除当前智能体的一条过时行为准则。先用 list_learned_guidelines 获取准确的 guideline_id。"
     inputs = {
         "guideline_id": {
@@ -153,6 +165,10 @@ class DeleteLearnedGuidelineTool(Tool):
         _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
     def forward(self, guideline_id: str) -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止删除行为准则"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
@@ -168,6 +184,7 @@ class DeleteLearnedGuidelineTool(Tool):
 
 class SaveMemoryTool(Tool):
     name = "save_memory"
+    mutates_state = True
     description = "为当前智能体沉淀长期事实记忆，记录群 ID、管理员账号、特定业务配置或习惯。"
     inputs = {
         "key": {
@@ -186,17 +203,28 @@ class SaveMemoryTool(Tool):
         _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
     def forward(self, key: str, content: str) -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止写入长期记忆"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
             item = bot_manager.save_memory(bot_id, key, content)
         except ResourceQuotaExceeded as exc:
             return f"❌ 长期记忆保存失败：{exc}"
+        except ValueError as exc:
+            from .evolution.memory_sleep import MemoryReaddBlockedError
+
+            if isinstance(exc, MemoryReaddBlockedError):
+                return f"ℹ️ {exc}（若确为新事实，请在内容中补充最新时间、编号或具体变更点后重试）"
+            raise
         return f"🧠 长期记忆已保存：[{item.key}] -> {item.content}"
 
 
 class RecallMemoryTool(Tool):
     name = "recall_memory"
+    concurrent_safe = True
     description = "检索当前智能体记住的长期事实清单。"
     inputs = {
         "query": {
@@ -260,6 +288,7 @@ class RecallMemoryTool(Tool):
 
 class SearchSessionsTool(Tool):
     name = "search_sessions"
+    concurrent_safe = True
     description = (
         "跨话题与历史会话检索过往排障经过、接口参数、错误码定位结论与用户交代过的细节。"
         "当当前工作窗口找不到早期的完整过程时使用。"
@@ -321,6 +350,7 @@ class SearchSessionsTool(Tool):
 
 class DeleteMemoryTool(Tool):
     name = "delete_memory"
+    mutates_state = True
     description = "删除当前智能体中过时或不再适用的记忆项。"
     inputs = {
         "key": {
@@ -335,6 +365,10 @@ class DeleteMemoryTool(Tool):
         _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
     def forward(self, key: str) -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止删除长期记忆"
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         removed = bot_manager.delete_memory(bot_id, key)

@@ -30,8 +30,10 @@ from .questions import (
     validate_answers,
     validate_reply_text,
 )
+from .run_event_persister import RunEventPersister
 from .run_state_store import (
     RUN_HEARTBEAT_INTERVAL_SECONDS,
+    RUN_HEARTBEAT_TTL_SECONDS,
     AgentRunStateStore,
 )
 from ..db_pubsub import CHANNEL_RUN_COMMANDS, get_notification_hub
@@ -46,7 +48,116 @@ from ..runtime_context import (
     runtime_user_id,
 )
 
-_CHUNK_EVENTS = frozenset({"chunk", "thought_chunk", "execution_chunk"})
+def persist_interrupted_run_to_history(bot_manager: Any, record: dict[str, Any]) -> bool:
+    """Persist a stale/interrupted run's partial progress into conversation history idempotently."""
+    run_id = str(record.get("run_id") or "").strip()
+    bot_id = str(record.get("bot_id") or "").strip()
+    if not run_id or not bot_id or bot_manager is None:
+        return False
+    issuer = str(record.get("issuer") or "")
+    tenant_id = str(record.get("tenant_id") or "")
+    user_id = str(record.get("user_id") or "local")
+    snapshot = record.get("snapshot") if isinstance(record.get("snapshot"), dict) else {}
+
+    scope_token = runtime_auth_scope.set(
+        AuthScope(issuer=issuer, tenant_id=tenant_id, subject=user_id)
+    )
+    user_token = runtime_user_id.set(user_id)
+    try:
+        if hasattr(bot_manager, "get_bot") and bot_manager.get_bot(bot_id) is None:
+            return False
+        with bot_manager._history_storage_lock(bot_id, user_id):
+            recent = bot_manager.get_history(bot_id, limit=8, user_id=user_id)
+            if any(
+                msg.get("role") == "assistant"
+                and (msg.get("metadata") or {}).get("run_id") == run_id
+                for msg in recent
+            ):
+                return False
+
+            thought = str(snapshot.get("thought") or "")
+            raw_blocks = list(snapshot.get("code_blocks") or [])
+            code_blocks = [
+                {**b, "status": ("error" if b.get("status") == "running" else b.get("status"))}
+                for b in raw_blocks
+                if isinstance(b, dict)
+            ]
+            raw_logs = list(snapshot.get("execution_logs") or [])
+            execution_logs = [
+                {**l, "status": ("error" if l.get("status") == "running" else l.get("status"))}
+                for l in raw_logs
+                if isinstance(l, dict)
+            ]
+            partial_content = str(snapshot.get("content") or "").strip()
+            error_msg = str(snapshot.get("error") or "执行节点失联，任务已中断")
+            steps_done = max(len(execution_logs), len(code_blocks))
+            suffix = (
+                f"（已保留中断前的 {steps_done} 步执行记录，可展开上方执行过程查看，或点击下方「重试」继续）"
+                if steps_done > 0
+                else "（可点击下方「重试」重新执行）"
+            )
+            if partial_content:
+                content = f"{partial_content}\n\n---\n⚠️ **任务执行中断**：{error_msg}{suffix}"
+            else:
+                content = f"⚠️ **任务执行中断**：{error_msg}{suffix}"
+
+            start_time = float(record.get("start_time") or snapshot.get("start_time") or time.time())
+            end_time = float(record.get("end_time") or snapshot.get("end_time") or time.time())
+            elapsed = round(max(0.0, end_time - start_time), 1)
+            resumable_meta: dict[str, Any] = {}
+            meta_db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+            if isinstance(meta_db_path, str) and meta_db_path.strip():
+                with suppress(Exception):
+                    from .checkpoint_store import StepCheckpointStore
+
+                    ckpt = StepCheckpointStore(meta_db_path).get_latest(
+                        run_id,
+                        issuer=issuer,
+                        tenant_id=tenant_id,
+                        owner_subject=user_id,
+                    )
+                    if (
+                        ckpt is not None
+                        and ckpt.get("status") == "active"
+                        and ckpt.get("side_effect_safe")
+                    ):
+                        resumable_meta = {
+                            "resumable": True,
+                            "checkpoint_step": int(ckpt.get("step_number") or 0),
+                        }
+            bot_manager.append_history(
+                bot_id,
+                "assistant",
+                content,
+                metadata={
+                    "thought": thought,
+                    "code_blocks": code_blocks,
+                    "execution_logs": execution_logs,
+                    "interactions": list(snapshot.get("interactions") or []),
+                    "run_id": run_id,
+                    "interrupted": True,
+                    "error": error_msg,
+                    **resumable_meta,
+                    "code_count": len(code_blocks),
+                    "metrics": {
+                        "elapsed_seconds": elapsed,
+                        "code_executions": len(code_blocks),
+                    },
+                },
+                user_id=user_id,
+            )
+            return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Failed to persist interrupted run %s: %s", run_id, exc
+        )
+        return False
+    finally:
+        runtime_user_id.reset(user_token)
+        runtime_auth_scope.reset(scope_token)
+
+
+_CHUNK_EVENTS = None  # removed; moved to core.agent.run_event_persister
 
 MAX_EVENTS_PER_RUN = 2000
 
@@ -128,11 +239,29 @@ class AgentRun:
         question_followup: Optional[Dict[str, Any]] = None,
         db_path: Optional[str] = None,
         original_prompt: Optional[str] = None,
+        read_only_mode: bool = False,
+        pinned_mcp_ids: Optional[List[str]] = None,
+        pinned_skill_ids: Optional[List[str]] = None,
+        selected_shared_kb_ids: Optional[List[str]] = None,
+        include_private_kb: bool = True,
+        llm_override: Optional[Dict[str, Any]] = None,
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
     ):
         self.run_id = run_id
         self.bot_id = bot_id
         self.user_message = user_message
         self.original_prompt = str(original_prompt or user_message or "")
+        self.read_only_mode = bool(read_only_mode)
+        self.pinned_mcp_ids = list(pinned_mcp_ids or [])
+        self.pinned_skill_ids = list(pinned_skill_ids or [])
+        self.selected_shared_kb_ids = (
+            list(selected_shared_kb_ids)
+            if selected_shared_kb_ids is not None
+            else None
+        )
+        self.include_private_kb = bool(include_private_kb)
+        self.llm_override = dict(llm_override) if isinstance(llm_override, dict) and llm_override else None
+        self.resume_checkpoint = deepcopy(resume_checkpoint) if isinstance(resume_checkpoint, dict) else None
         self.attachments = attachments or []
         self.skip_user_append = skip_user_append
         self.command = json.loads(json.dumps(command)) if command else None
@@ -160,6 +289,10 @@ class AgentRun:
         self.content = ""
         self.message_id: Optional[str] = None
         self.interactions: List[Dict[str, Any]] = []
+        self.orchestrations: List[Dict[str, Any]] = []
+        self.plan: List[Dict[str, Any]] = []
+        self.metrics: Optional[Dict[str, Any]] = None
+        self.browser_events: List[Dict[str, Any]] = []
         self.error: Optional[str] = None
         self.current_step = 1
 
@@ -177,11 +310,32 @@ class AgentRun:
         self._question_consumed = False
         self._questions_closed = False
         self.question_count = 0
-        self._event_seq: int = 0
+        self._steer_queue: List[str] = []
         self._state_store: AgentRunStateStore | None = None
-        self._last_snapshot_sync_ts: float = 0.0
+        self._persister = RunEventPersister(self.run_id)
         self._commit_lock = threading.Lock()
         self._lock = threading.Lock()
+
+    def enqueue_steer(self, message: str) -> bool:
+        """Queue a user steering instruction for injection at the next step boundary."""
+        text = str(message or "").strip()[:4000]
+        if not text:
+            return False
+        with self._lock:
+            if self.status != "running" or self._stop_requested:
+                return False
+            self._steer_queue.append(text)
+        self.dispatch_event("steer_queued", {"message": text, "timestamp": time.time()})
+        return True
+
+    def drain_steers(self) -> List[str]:
+        """Atomically drain queued steering instructions."""
+        with self._lock:
+            if not self._steer_queue:
+                return []
+            items = list(self._steer_queue)
+            self._steer_queue.clear()
+            return items
 
     @contextmanager
     def commit_guard(self):
@@ -337,7 +491,16 @@ class AgentRun:
             store = SqliteDurableApprovalStore(self.db_path)
             approval_id = str(approval_data["approval_id"])
             if decision == "suspended":
-                store.mark_suspended(approval_id)
+                if not store.mark_suspended(approval_id):
+                    # Race recovery: an inline approval/rejection may have landed just before timeout.
+                    latest = store.get(approval_id)
+                    if isinstance(latest, dict):
+                        latest_status = str(latest.get("status") or "").upper()
+                        latest_dec = str(latest.get("decision") or "").lower()
+                        if latest_status == "APPROVED" or latest_dec == "approve":
+                            decision = "approve"
+                        elif latest_status == "REJECTED" or latest_dec == "reject":
+                            decision = "reject"
             elif decision in {"approve", "reject"}:
                 store.mark_inline_resolved(
                     approval_id,
@@ -571,50 +734,36 @@ class AgentRun:
             if len(self.events) > MAX_EVENTS_PER_RUN:
                 del self.events[:-MAX_EVENTS_PER_RUN]
             self._update_internal_state(event_name, data)
-            self._event_seq += 1
-            seq = self._event_seq
             cur_status = self.status
             cur_stream_status = self.stream_status
             cur_step = self.current_step
             end_time_val = self.end_time
-            if store is not None and (
-                event_name not in _CHUNK_EVENTS
-                or (now_ts - self._last_snapshot_sync_ts) >= 0.25
-                or cur_status != "running"
-            ):
-                snapshot_for_db = self._to_dict_unlocked()
-                snapshot_for_db["snapshot_seq"] = seq
-                self._last_snapshot_sync_ts = now_ts
+            seq, db_ops, snapshot_for_db = self._persister.prepare(
+                store=store,
+                event_name=event_name,
+                data=data,
+                now_ts=now_ts,
+                cur_status=cur_status,
+                cur_stream_status=cur_stream_status,
+                cur_step=cur_step,
+                snapshot_builder=self._to_dict_unlocked,
+            )
             # put_event only schedules a nonblocking queue write. Keep that
             # scheduling in event-log order so a concurrent done cannot reach
             # subscribers before an already accepted required event.
             for sub in self.subscribers:
                 sub.put_event(event_name, data)
 
-        if store is not None:
-            try:
-                store.append_event(
-                    self.run_id,
-                    seq,
-                    event_name,
-                    data,
-                    snapshot=snapshot_for_db,
-                    status=cur_status,
-                    stream_status=cur_stream_status,
-                    current_step=cur_step,
-                )
-                if cur_status in ("done", "error", "stopped"):
-                    store.mark_terminal(
-                        self.run_id,
-                        status=cur_status,
-                        stream_status=cur_stream_status or "done",
-                        snapshot=snapshot_for_db or self.to_dict(),
-                        end_time=float(end_time_val or now_ts),
-                    )
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "Persist run event %s/%s failed: %s", self.run_id, event_name, exc
-                )
+        self._persister.flush(
+            store=store,
+            db_ops=db_ops,
+            event_name=event_name,
+            cur_status=cur_status,
+            cur_stream_status=cur_stream_status,
+            snapshot_for_db=snapshot_for_db,
+            fallback_snapshot_builder=self.to_dict,
+            end_time_val=float(end_time_val or now_ts),
+        )
 
     def _update_internal_state(self, event_name: str, data: Dict[str, Any]):
         if event_name == "question_required":
@@ -632,10 +781,37 @@ class AgentRun:
                     item.update(status=data.get("status", "closed"),
                                 answers=deepcopy(data.get("answers") or []), text=data.get("text"))
                     break
+        elif event_name == "orchestration":
+            if isinstance(data, dict):
+                orch_id = str(data.get("orchestration_id") or "").strip()
+                item = deepcopy(data)
+                if orch_id:
+                    idx = next(
+                        (
+                            i
+                            for i, existing in enumerate(self.orchestrations)
+                            if str(existing.get("orchestration_id") or "").strip() == orch_id
+                        ),
+                        -1,
+                    )
+                    if idx >= 0:
+                        self.orchestrations[idx] = {**self.orchestrations[idx], **item}
+                    else:
+                        self.orchestrations.append(item)
+                else:
+                    self.orchestrations.append(item)
+        elif event_name == "plan_updated":
+            todos = data.get("todos")
+            if isinstance(todos, list):
+                self.plan = deepcopy(todos)
         elif event_name == "thought_chunk":
             delta = data.get("delta", "")
             self.thought += delta
             self.stream_status = "thinking"
+        elif event_name == "status":
+            next_status = data.get("stream_status")
+            if next_status in {"thinking", "coding", "executing", "answering"}:
+                self.stream_status = next_status
         elif event_name == "thought":
             c = data.get("content", "").strip()
             if c:
@@ -690,12 +866,23 @@ class AgentRun:
         elif event_name == "chunk":
             self.stream_status = "answering"
             self.content += data.get("delta", "")
+        elif event_name == "browser_event":
+            if isinstance(data, dict):
+                self.browser_events.append(deepcopy(data))
+                if len(self.browser_events) > 50:
+                    del self.browser_events[:-50]
         elif event_name == "message":
             self.stream_status = "answering"
             self.content = data.get("content", "") or self.content
         elif event_name == "done":
             if isinstance(data.get("message_id"), str):
                 self.message_id = data["message_id"]
+            if isinstance(data.get("orchestrations"), list):
+                self.orchestrations = deepcopy(data["orchestrations"])
+            if isinstance(data.get("plan"), list):
+                self.plan = deepcopy(data["plan"])
+            if isinstance(data.get("metrics"), dict):
+                self.metrics = deepcopy(data["metrics"])
             terminal_status = data.get("status")
             if terminal_status == "stopped":
                 self.status = "stopped"
@@ -751,7 +938,11 @@ class AgentRun:
             "pending_approval": self.pending_approval,
             "pending_question": self._question_view_unlocked(self.pending_question),
             "interactions": deepcopy(self.interactions),
-            "error": self.error
+            "orchestrations": deepcopy(self.orchestrations),
+            "plan": deepcopy(self.plan),
+            "browser_events": deepcopy(self.browser_events),
+            "error": self.error,
+            **({"metrics": deepcopy(self.metrics)} if self.metrics is not None else {}),
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -774,7 +965,57 @@ class AgentRunManager:
         self.run_ttl_seconds = run_ttl_seconds
         self._db_path = db_path if isinstance(db_path, str) and db_path.strip() else None
         self.worker_id = f"node-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._last_stale_reconcile_ts = 0.0
         self._lock = threading.Lock()
+
+    def scan_resumable_checkpoints(
+        self,
+        *,
+        bot_manager: Any | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        mgr = bot_manager if bot_manager is not None else self._manager()
+        meta_store = getattr(mgr, "metadata_store", None) if mgr is not None else None
+        raw_db_path = getattr(meta_store, "path", None) if meta_store is not None else None
+        db_path = raw_db_path if isinstance(raw_db_path, str) and raw_db_path.strip() else self._db_path
+        if not db_path:
+            return []
+        from .checkpoint_store import StepCheckpointStore
+
+        return StepCheckpointStore(db_path).list_resumable_checkpoints(limit=limit)
+
+    def reconcile_stale_runs(
+        self,
+        *,
+        bot_manager: Any | None = None,
+        stale_seconds: float = RUN_HEARTBEAT_TTL_SECONDS,
+    ) -> int:
+        mgr = bot_manager if bot_manager is not None else self._manager()
+        meta_store = getattr(mgr, "metadata_store", None) if mgr is not None else None
+        db_path = getattr(meta_store, "path", None) if bot_manager is not None else None
+        store = self._state_store(db_path)
+        if store is None:
+            return 0
+        reconciled = store.reconcile_stale_runs_with_records(stale_seconds=stale_seconds)
+        for record in reconciled:
+            persist_interrupted_run_to_history(mgr, record)
+        with suppress(Exception):
+            resumable = self.scan_resumable_checkpoints(bot_manager=mgr)
+            if resumable:
+                logging.getLogger(__name__).info(
+                    "Discovered %d safe resumable step checkpoint(s) during stale run reconciliation.",
+                    len(resumable),
+                )
+        return len(reconciled)
+
+    def _maybe_reconcile_stale_runs(self) -> None:
+        now_mono = time.monotonic()
+        with self._lock:
+            if now_mono - self._last_stale_reconcile_ts < 10.0:
+                return
+            self._last_stale_reconcile_ts = now_mono
+        with suppress(Exception):
+            self.reconcile_stale_runs()
 
     def _state_store(self, db_path: str | None = None) -> AgentRunStateStore | None:
         candidate = db_path
@@ -809,6 +1050,8 @@ class AgentRunManager:
                     payload = cmd.get("payload") or {}
                     if ctype == "stop":
                         run.request_stop()
+                    elif ctype == "steer":
+                        run.enqueue_steer(str(payload.get("message") or ""))
                     elif ctype == "approval_decision":
                         run.resolve_approval(
                             str(cmd.get("target_id") or ""),
@@ -991,6 +1234,7 @@ class AgentRunManager:
 
         store = self._state_store()
         if store is not None:
+            self._maybe_reconcile_stale_runs()
             with suppress(Exception):
                 remote_rows = store.list_active_run_rows(
                     issuer=effective_issuer,
@@ -1030,6 +1274,7 @@ class AgentRunManager:
         local = self.get_active_run(bot_id, user_id, issuer, tenant_id)
         if local is not None:
             return local.to_dict()
+        self._maybe_reconcile_stale_runs()
         store = self._state_store()
         if store is None:
             return None
@@ -1245,6 +1490,47 @@ class AgentRunManager:
         )
         return True
 
+    def steer_run(
+        self,
+        bot_id: str,
+        message: str,
+        user_id: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> bool:
+        """向运行中的会话任务注入补充/纠偏指令（支持跨节点投递）。"""
+        text = str(message or "").strip()[:4000]
+        if not text:
+            return False
+        run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
+        if run:
+            return run.enqueue_steer(text)
+
+        store = self._state_store()
+        if store is None:
+            return False
+        active_scope = runtime_auth_scope.get()
+        effective_issuer = active_scope.issuer if issuer is None else str(issuer or "")
+        effective_tenant = active_scope.tenant_id if tenant_id is None else str(tenant_id or "")
+        run_key = self._run_key(bot_id, user_id, effective_issuer, effective_tenant)
+        row = store.get_active_run_row(
+            run_key,
+            issuer=effective_issuer,
+            tenant_id=effective_tenant,
+        )
+        if row is None:
+            return False
+        store.enqueue_command(
+            run_id=row["run_id"],
+            bot_id=bot_id,
+            issuer=row["issuer"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            command_type="steer",
+            payload={"message": text},
+        )
+        return True
+
     def stop_all_runs(self, bot_id: str) -> int:
         """Stop every active run for a BOT before its definition is deleted."""
         runs_to_stop: list[AgentRun] = []
@@ -1300,6 +1586,13 @@ class AgentRunManager:
         tenant_id: str = "",
         command: Optional[Dict[str, Any]] = None,
         question_followup: Optional[Dict[str, Any]] = None,
+        read_only_mode: bool = False,
+        pinned_mcp_ids: Optional[List[str]] = None,
+        pinned_skill_ids: Optional[List[str]] = None,
+        selected_shared_kb_ids: Optional[List[str]] = None,
+        include_private_kb: bool = True,
+        llm_override: Optional[Dict[str, Any]] = None,
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
     ) -> AgentRun:
         """启动新的后台执行任务（若已有运行中的任务先中止旧任务）"""
         self._bot_manager = bot_manager
@@ -1334,6 +1627,17 @@ class AgentRunManager:
                 command=command,
                 question_followup=question_followup,
                 db_path=db_path,
+                read_only_mode=bool(read_only_mode),
+                pinned_mcp_ids=list(pinned_mcp_ids or []),
+                pinned_skill_ids=list(pinned_skill_ids or []),
+                selected_shared_kb_ids=(
+                    list(selected_shared_kb_ids)
+                    if selected_shared_kb_ids is not None
+                    else None
+                ),
+                include_private_kb=bool(include_private_kb),
+                llm_override=dict(llm_override) if isinstance(llm_override, dict) and llm_override else None,
+                resume_checkpoint=deepcopy(resume_checkpoint) if isinstance(resume_checkpoint, dict) else None,
             )
             run._state_store = store
             self.runs[run_id] = run
@@ -1587,6 +1891,7 @@ class AgentRunManager:
                 execution_controller=run.set_execution_terminator,
                 commit_guard=run.commit_guard,
                 run_id=run.run_id,
+                steer_drainer=run.drain_steers,
             )
             for event_obj in stream_gen:
                 if run.is_stopped:
@@ -1658,6 +1963,14 @@ class AgentRunManager:
                 execution_controller=run.set_execution_terminator,
                 commit_guard=run.commit_guard,
                 run_id=run.run_id,
+                steer_drainer=run.drain_steers,
+                read_only_mode=bool(getattr(run, "read_only_mode", False)),
+                pinned_mcp_ids=list(getattr(run, "pinned_mcp_ids", None) or []),
+                pinned_skill_ids=list(getattr(run, "pinned_skill_ids", None) or []),
+                selected_shared_kb_ids=getattr(run, "selected_shared_kb_ids", None),
+                include_private_kb=bool(getattr(run, "include_private_kb", True)),
+                llm_override=getattr(run, "llm_override", None),
+                **({"resume_checkpoint": run.resume_checkpoint} if getattr(run, "resume_checkpoint", None) else {}),
                 **({"command": run.command} if run.command else {}),
                 **({"question_followup": run.question_followup} if run.question_followup else {}),
             )

@@ -1,0 +1,694 @@
+"""Unified RPC protocol, configuration, and base executor for container/remote sandboxes."""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+import struct
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from types import ModuleType
+from typing import Any
+
+from ..executor_transport import decode_message, encode_message
+from ..file_capabilities import FILE_OPERATION, FileCapabilityBroker
+from ...namespace import get_env
+from ...runtime_context import capability_cancellation
+
+logger = logging.getLogger("tim.agent.sandbox")
+
+MAX_IPC_BYTES = 8 * 1024 * 1024
+MAX_STATE_BYTES = 512 * 1024
+DEFAULT_MAX_LEN_OUTPUT = 50_000
+DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS = 30.0
+DEFAULT_SANDBOX_IMAGE = "nova-studio-sandbox:latest"
+SANDBOX_PREINSTALLED_PACKAGES: tuple[str, ...] = (
+    "pandas",
+    "numpy",
+    "openpyxl",
+    "pillow",
+    "pypdf",
+    "reportlab",
+    "python-docx",
+    "matplotlib",
+)
+REMOVED_LEGACY_MODES = frozenset({"fork", "spawn", "nsjail", "local", "inprocess"})
+
+
+class InterpreterError(Exception):
+    """Raised when code executed inside the sandbox raises an error."""
+
+
+class ExecutionTimeoutError(InterpreterError):
+    """Raised when sandbox execution exceeds its wall-clock deadline."""
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when no valid container/remote sandbox backend is configured or reachable."""
+
+
+class FinalAnswerException(BaseException):
+    """Control-flow signal raised by final_answer() inside the sandbox."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+@dataclass
+class CodeOutput:
+    output: Any
+    logs: str
+    is_final_answer: bool
+
+
+def wire_value(value: Any, *, depth: int = 0, budget: list[int] | None = None) -> Any:
+    """Convert arbitrary Python values to bounded JSON-safe snapshots."""
+    if budget is None:
+        budget = [MAX_STATE_BYTES]
+    if budget[0] <= 0 or depth > 8:
+        return "<value truncated>"
+    if value is None or isinstance(value, (str, bool, int)):
+        size = len(value.encode("utf-8")) if isinstance(value, str) else 8
+        budget[0] -= size
+        return value if budget[0] >= 0 else "<value truncated>"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return str(value)
+        budget[0] -= 8
+        return value if budget[0] >= 0 else "<value truncated>"
+    if isinstance(value, (bytes, bytearray)):
+        budget[0] -= min(len(value), 256)
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 1000 or budget[0] <= 0:
+                break
+            result[str(key)] = wire_value(item, depth=depth + 1, budget=budget)
+        return result
+    if isinstance(value, (list, tuple, set)):
+        result_list: list[Any] = []
+        for index, item in enumerate(value):
+            if index >= 1000 or budget[0] <= 0:
+                break
+            result_list.append(wire_value(item, depth=depth + 1, budget=budget))
+        return result_list
+    text = str(value)
+    budget[0] -= len(text.encode("utf-8"))
+    return text if budget[0] >= 0 else "<value truncated>"
+
+
+def state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    """Build a bounded JSON-safe snapshot of user variables for host observation."""
+    snapshot: dict[str, Any] = {}
+    budget = [MAX_STATE_BYTES]
+    for key, value in state.items():
+        name = str(key)
+        if name.startswith("_") or callable(value) or isinstance(value, ModuleType) or budget[0] <= 0:
+            continue
+        snapshot[name] = wire_value(value, budget=budget)
+    return snapshot
+
+
+def pack_frame(message: dict[str, Any]) -> bytes:
+    """Encode a message dict into a 4-byte length-prefixed binary frame."""
+    payload = encode_message(message, MAX_IPC_BYTES)
+    return struct.pack("!I", len(payload)) + payload
+
+
+def unpack_payload(payload: bytes) -> dict[str, Any]:
+    """Decode a raw binary payload into a validated message dict."""
+    return decode_message(payload, MAX_IPC_BYTES)
+
+
+def _positive_int(raw: str | None, default: int) -> int:
+    try:
+        value = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _non_negative_int(raw: str | None, default: int) -> int:
+    try:
+        value = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
+def _positive_float(raw: str | None, default: float) -> float:
+    try:
+        value = float(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    text = str(raw).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+_MODULE_NAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_/+:-]{1,64}$")
+DEFAULT_SANDBOX_TIMEZONE = "Asia/Shanghai"
+
+
+def _parse_timezone(raw: str | None, default: str = DEFAULT_SANDBOX_TIMEZONE) -> str:
+    value = str(raw or "").strip()
+    if value and _TIMEZONE_RE.fullmatch(value):
+        return value
+    return default
+
+
+def _parse_module_list(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        name = part.strip()
+        if not name or not _MODULE_NAME_RE.fullmatch(name) or name in seen:
+            continue
+        seen.add(name)
+        result.append(name)
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class SandboxConfig:
+    backend: str = "docker"
+    image: str = DEFAULT_SANDBOX_IMAGE
+    docker_runtime: str = ""
+    memory_limit: str = "512m"
+    cpus: str = "1"
+    pids_limit: int = 64
+    tmpfs_size: str = "64m"
+    remote_url: str = ""
+    remote_token: str = ""
+    allow_runc_in_production: bool = False
+    warm_pool_size: int = 0
+    warm_pool_ttl_seconds: float = 600.0
+    preimport_modules: tuple[str, ...] = ()
+    timezone: str = DEFAULT_SANDBOX_TIMEZONE
+
+
+def load_sandbox_config() -> SandboxConfig:
+    """Load sandbox backend configuration strictly failing closed on legacy modes."""
+    raw_backend = (
+        get_env("SANDBOX_BACKEND", default="")
+        or get_env("CODE_EXECUTOR_MODE", default="")
+        or "docker"
+    ).strip().lower()
+    if raw_backend in REMOVED_LEGACY_MODES:
+        raise SandboxUnavailableError(
+            f"沙箱模式 '{raw_backend}' 已移除；宿主机进程/AST/nsjail 沙箱不再受支持。"
+            "请使用 NOVA_STUDIO_SANDBOX_BACKEND=docker（本地/自建容器）或 remote（远程沙箱网关）。"
+        )
+    if raw_backend not in {"docker", "remote"}:
+        raise SandboxUnavailableError(
+            f"不支持的沙箱后端 '{raw_backend}'；仅支持 docker 或 remote。"
+        )
+    return SandboxConfig(
+        backend=raw_backend,
+        image=(get_env("SANDBOX_IMAGE", default=DEFAULT_SANDBOX_IMAGE) or DEFAULT_SANDBOX_IMAGE).strip(),
+        docker_runtime=(get_env("SANDBOX_DOCKER_RUNTIME", default="") or "").strip(),
+        memory_limit=(get_env("SANDBOX_MEMORY", default="512m") or "512m").strip(),
+        cpus=(get_env("SANDBOX_CPUS", default="1") or "1").strip(),
+        pids_limit=_positive_int(get_env("SANDBOX_PIDS_LIMIT", default="64"), 64),
+        tmpfs_size=(get_env("SANDBOX_TMPFS_SIZE", default="64m") or "64m").strip(),
+        remote_url=(get_env("SANDBOX_REMOTE_URL", default="") or "").strip(),
+        remote_token=(get_env("SANDBOX_REMOTE_TOKEN", default="") or "").strip(),
+        allow_runc_in_production=_parse_bool(get_env("SANDBOX_ALLOW_RUNC_IN_PRODUCTION", default="false")),
+        warm_pool_size=_non_negative_int(get_env("SANDBOX_WARM_POOL_SIZE", default="0"), 0),
+        warm_pool_ttl_seconds=_positive_float(get_env("SANDBOX_WARM_POOL_TTL_SECONDS", default="600"), 600.0),
+        preimport_modules=_parse_module_list(get_env("SANDBOX_PREIMPORT", default="")),
+        timezone=_parse_timezone(get_env("SANDBOX_TZ", default=DEFAULT_SANDBOX_TIMEZONE)),
+    )
+
+
+def _is_cancelled(executor: BaseRpcSandboxExecutor) -> bool:
+    return bool(executor._closed)
+
+
+class PythonExecutor(ABC):
+    """Unified interface for Nova Studio code and script-skill execution backends."""
+
+    state: dict[str, Any]
+    additional_functions: dict[str, Any]
+
+    @abstractmethod
+    def send_variables(self, variables: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def send_tools(self, tools: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def __call__(self, code_action: str) -> CodeOutput: ...
+
+    @abstractmethod
+    def execute_skill(
+        self,
+        code: str,
+        args: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+        strict_json_result: bool = False,
+        execution_guard: Callable[[], None] | None = None,
+        args_json: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+    def terminate(self) -> None:
+        self.close()
+
+    @contextmanager
+    def stream_stdout(self, callback: Callable[[str], Any] | None):
+        del callback
+        yield
+
+    def approval_requester(self, callback: Any | None) -> Any | None:
+        return callback
+
+    def orchestration_recorder(self, callback: Any | None) -> Any | None:
+        return callback
+
+
+class BaseRpcSandboxExecutor(PythonExecutor):
+    """Shared RPC session, cancellation, deadline, and file-proxy orchestration."""
+
+    def __init__(
+        self,
+        *,
+        max_print_outputs_length: int | None = None,
+        timeout_seconds: float | None = DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
+    ) -> None:
+        self.max_print_outputs_length = (
+            DEFAULT_MAX_LEN_OUTPUT
+            if max_print_outputs_length is None
+            else int(max_print_outputs_length)
+        )
+        self.timeout_seconds = timeout_seconds
+        self.state: dict[str, Any] = {}
+        self.tools: dict[str, Any] = {}
+        self.additional_functions: dict[str, Any] = {}
+        self._lifecycle_lock = threading.RLock()
+        self._closed = False
+        self._initialized = False
+        self._file_broker = FileCapabilityBroker()
+        self._stdout_callback: Callable[[str], Any] | None = None
+        self._approval_callback: Any | None = None
+        self._approval_wait_callback: Callable[[bool], Any] | None = None
+        self._orchestration_callback: Any | None = None
+        self._in_worker = False
+
+    # ------------------------------------------------------------------
+    # Backend transport hooks (implemented by Docker / Remote backends)
+    # ------------------------------------------------------------------
+    @abstractmethod
+    def _start_backend(self) -> None: ...
+
+    @abstractmethod
+    def _is_backend_alive(self) -> bool: ...
+
+    @abstractmethod
+    def _send_message(self, message: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def _recv_message(self, timeout: float) -> dict[str, Any] | None: ...
+
+    @abstractmethod
+    def _terminate_backend(self) -> None: ...
+
+    @contextmanager
+    def stream_stdout(self, callback: Callable[[str], Any] | None):
+        previous = self._stdout_callback
+        self._stdout_callback = callback
+        try:
+            yield
+        finally:
+            self._stdout_callback = previous
+
+    def approval_requester(self, callback: Any | None) -> Any | None:
+        self._approval_callback = callback
+        return callback
+
+    def orchestration_recorder(self, callback: Any | None) -> Any | None:
+        self._orchestration_callback = callback
+        return callback
+
+    def _ensure_ready(self) -> None:
+        with self._lifecycle_lock:
+            if _is_cancelled(self):
+                raise RuntimeError("Python 沙箱已关闭或任务已取消")
+            if self._is_backend_alive() and self._initialized:
+                return
+            if not self._is_backend_alive():
+                self._initialized = False
+                self._start_backend()
+                ready_deadline = time.monotonic() + 15.0
+                while True:
+                    if _is_cancelled(self):
+                        self._terminate_backend()
+                        raise RuntimeError("Python 沙箱已关闭或任务已取消")
+                    remaining = ready_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._terminate_backend()
+                        raise SandboxUnavailableError("沙箱 worker 启动就绪超时")
+                    msg = self._recv_message(min(0.2, remaining))
+                    if msg is None:
+                        if not self._is_backend_alive():
+                            raise SandboxUnavailableError("沙箱 worker 启动后意外退出")
+                        continue
+                    if msg.get("kind") == "ready":
+                        break
+            self._send_init_locked()
+
+    def _send_init_locked(self) -> None:
+        self._send_message(
+            {
+                "kind": "init",
+                "tool_names": list(self.tools.keys()),
+                "function_names": list(self.additional_functions.keys()),
+                "state": state_snapshot(self.state),
+                "max_print_outputs_length": self.max_print_outputs_length,
+            }
+        )
+        init_deadline = time.monotonic() + 10.0
+        while True:
+            if _is_cancelled(self):
+                self._terminate_backend()
+                raise RuntimeError("Python 沙箱已关闭或任务已取消")
+            remaining = init_deadline - time.monotonic()
+            if remaining <= 0:
+                self._terminate_backend()
+                raise SandboxUnavailableError("沙箱 worker 初始化超时")
+            msg = self._recv_message(min(0.2, remaining))
+            if msg is None:
+                if not self._is_backend_alive():
+                    raise SandboxUnavailableError("沙箱 worker 初始化期间退出")
+                continue
+            if msg.get("kind") == "initialized":
+                self._initialized = True
+                return
+
+    def send_variables(self, variables: dict[str, Any]) -> None:
+        if not isinstance(variables, dict):
+            return
+        self.state.update(variables)
+        with self._lifecycle_lock:
+            if self._is_backend_alive() and self._initialized:
+                with suppress(Exception):
+                    self._send_message(
+                        {
+                            "kind": "variables",
+                            "variables": state_snapshot(variables),
+                        }
+                    )
+
+    def send_tools(self, tools: dict[str, Any]) -> None:
+        with self._lifecycle_lock:
+            self.tools = dict(tools or {})
+            self._initialized = False
+            if self._is_backend_alive():
+                self._send_init_locked()
+            else:
+                self._ensure_ready()
+
+    def _emit_stdout(self, text: str) -> None:
+        cb = self._stdout_callback
+        if cb and text:
+            with suppress(Exception):
+                cb(text)
+
+    def _dispatch_capability(self, message: dict[str, Any]) -> Any:
+        if self._closed:
+            raise RuntimeError("任务已取消或沙箱已关闭")
+        kind = message.get("kind")
+        name = str(message.get("name") or "")
+        args = tuple(message.get("args") or ())
+        kwargs = dict(message.get("kwargs") or {})
+        with capability_cancellation(lambda: self._closed):
+            if kind == "tool_call":
+                tool = self.tools.get(name)
+                if tool is None:
+                    raise PermissionError(f"工具 '{name}' 未授权或不存在")
+                if hasattr(tool, "forward"):
+                    return tool.forward(*args, **kwargs)
+                return tool(*args, **kwargs)
+            if kind == "function_call":
+                if name == FILE_OPERATION:
+                    if not args:
+                        raise ValueError("缺少文件操作句柄")
+                    return self._file_broker.call(str(args[0]), str(args[1]), *args[2:])
+                fn = self.additional_functions.get(name)
+                if fn is None:
+                    raise PermissionError(f"宿主函数 '{name}' 未授权或不存在")
+                result = fn(*args, **kwargs)
+                if name == "open":
+                    return self._file_broker.register(result)
+                return result
+        raise ValueError(f"不支持的 RPC 调用类型: {kind}")
+
+    def _apply_state(self, snapshot: Any, *, replace: bool = False) -> None:
+        if not isinstance(snapshot, dict):
+            return
+        if replace:
+            # Remove variables deleted inside the sandbox via `del x` while
+            # keeping host-side private/internal keys untouched.
+            for key in list(self.state.keys()):
+                if not key.startswith("_") and key not in snapshot:
+                    self.state.pop(key, None)
+        self.state.update(snapshot)
+
+    def _run_rpc_loop(
+        self,
+        *,
+        timeout_seconds: float | None,
+        expect_kind: str,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        deadline = (
+            None if timeout_seconds is None else time.monotonic() + float(timeout_seconds)
+        )
+        while True:
+            if _is_cancelled(self):
+                self._terminate_backend()
+                raise RuntimeError("Python 沙箱已关闭或任务已取消")
+            if execution_guard is not None:
+                try:
+                    execution_guard()
+                except BaseException:
+                    self._terminate_backend()
+                    raise
+            if deadline is None:
+                wait = 0.2
+            else:
+                wait = min(0.2, deadline - time.monotonic())
+                if wait <= 0:
+                    self._terminate_backend()
+                    raise ExecutionTimeoutError(
+                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
+                    )
+            try:
+                message = self._recv_message(wait)
+            except (EOFError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                self._terminate_backend()
+                if isinstance(exc, TimeoutError):
+                    raise ExecutionTimeoutError(
+                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
+                    ) from exc
+                raise RuntimeError(f"沙箱通信异常或容器意外退出: {exc}") from exc
+
+            if message is None:
+                if not self._is_backend_alive():
+                    self._terminate_backend()
+                    raise RuntimeError("沙箱容器意外退出（可能触发内存上限 OOM 或系统终止）")
+                continue
+
+            kind = message.get("kind")
+            if kind == "stdout_chunk":
+                self._emit_stdout(str(message.get("text") or ""))
+                continue
+            if kind in {"tool_call", "function_call"}:
+                tool_started = time.monotonic()
+                wait_cb = self._approval_wait_callback
+                if wait_cb is not None:
+                    with suppress(Exception):
+                        wait_cb(True)
+                try:
+                    value = self._dispatch_capability(message)
+                    response: dict[str, Any] = {
+                        "kind": "response",
+                        "ok": True,
+                        "value": value,
+                    }
+                except Exception as exc:
+                    response = {
+                        "kind": "response",
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                finally:
+                    if wait_cb is not None:
+                        with suppress(Exception):
+                            wait_cb(False)
+                    if deadline is not None:
+                        deadline += max(0.0, time.monotonic() - tool_started)
+                try:
+                    try:
+                        self._send_message(response)
+                    except ValueError as exc:
+                        self._send_message(
+                            {"kind": "response", "ok": False, "error": str(exc)}
+                        )
+                except (OSError, ValueError) as exc:
+                    self._terminate_backend()
+                    name = str(message.get("name") or "")
+                    raise RuntimeError(
+                        f"代码沙箱在能力调用「{name}」返回结果前已退出，"
+                        "下一步会自动重启；该调用可能已经执行，"
+                        "不要直接重试写操作，请先查询确认结果。"
+                    ) from exc
+                continue
+            if kind == expect_kind or kind in {"result", "error", "skill_result", "shell_result"}:
+                return message
+
+    def __call__(self, code_action: str) -> CodeOutput:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            self._send_message({"kind": "execute", "code": str(code_action or "")})
+            reply = self._run_rpc_loop(
+                timeout_seconds=self.timeout_seconds,
+                expect_kind="result",
+            )
+            self._apply_state(reply.get("state"), replace=True)
+            if reply.get("kind") == "error":
+                raise InterpreterError(str(reply.get("error") or "Python 执行失败"))
+            return CodeOutput(
+                output=reply.get("output"),
+                logs=str(reply.get("logs") or ""),
+                is_final_answer=bool(reply.get("is_final_answer")),
+            )
+
+    def execute_skill(
+        self,
+        code: str,
+        args: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+        strict_json_result: bool = False,
+        execution_guard: Callable[[], None] | None = None,
+        args_json: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            payload: dict[str, Any] = {
+                "kind": "execute_skill",
+                "code": str(code or ""),
+                "strict_json_result": bool(strict_json_result),
+            }
+            if args_json is not None:
+                payload["args_json"] = str(args_json)
+            else:
+                payload["args"] = dict(args or {})
+            self._send_message(payload)
+            eff_timeout = (
+                self.timeout_seconds if timeout_seconds is None else timeout_seconds
+            )
+            return self._run_rpc_loop(
+                timeout_seconds=eff_timeout,
+                expect_kind="skill_result",
+                execution_guard=execution_guard,
+            )
+
+    def execute_shell(
+        self,
+        command: str,
+        *,
+        timeout_seconds: float | None = None,
+        sync_files: list[dict[str, str]] | None = None,
+        export_files: list[str] | None = None,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            eff_timeout = max(
+                1.0,
+                min(
+                    float(timeout_seconds if timeout_seconds is not None else 15.0),
+                    45.0,
+                ),
+            )
+            payload: dict[str, Any] = {
+                "kind": "execute_shell",
+                "command": str(command or ""),
+                "timeout_seconds": eff_timeout,
+            }
+            if sync_files:
+                payload["sync_files"] = list(sync_files)
+            if export_files:
+                payload["export_files"] = list(export_files)
+            self._send_message(payload)
+            return self._run_rpc_loop(
+                timeout_seconds=eff_timeout + 5.0,
+                expect_kind="shell_result",
+                execution_guard=execution_guard,
+            )
+
+    def terminate(self) -> None:
+        self._closed = True
+        with suppress(Exception):
+            self._file_broker.close_all()
+        with suppress(Exception):
+            self._terminate_backend()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(Exception):
+            if self._is_backend_alive():
+                self._send_message({"kind": "close"})
+        with suppress(Exception):
+            self._file_broker.close_all()
+        with suppress(Exception):
+            self._terminate_backend()
+
+
+__all__ = [
+    "BaseRpcSandboxExecutor",
+    "CodeOutput",
+    "DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS",
+    "DEFAULT_MAX_LEN_OUTPUT",
+    "DEFAULT_SANDBOX_IMAGE",
+    "ExecutionTimeoutError",
+    "FinalAnswerException",
+    "InterpreterError",
+    "MAX_IPC_BYTES",
+    "MAX_STATE_BYTES",
+    "PythonExecutor",
+    "REMOVED_LEGACY_MODES",
+    "SANDBOX_PREINSTALLED_PACKAGES",
+    "SandboxConfig",
+    "SandboxUnavailableError",
+    "load_sandbox_config",
+    "pack_frame",
+    "state_snapshot",
+    "unpack_payload",
+    "wire_value",
+]

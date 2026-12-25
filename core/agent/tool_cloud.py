@@ -10,16 +10,19 @@ from contextlib import suppress
 from typing import Any
 from urllib.parse import unquote
 
-from smolagents import Tool
+from .tool_base import BaseTool as Tool
 
 from ..cloud_policy import (
     CloudAccessPolicy,
+    classify_api_access,
     evaluate_api_access,
     query_cloud_common_specs,
     redact_cloud_preview,
     resolve_cloud_api,
 )
 from ..runtime_context import (
+    is_read_only_mode,
+    is_untrusted_web_tainted,
     runtime_auth_scope,
     runtime_capability_cancelled,
     runtime_is_operator,
@@ -277,6 +280,21 @@ class CloudCallTool(Tool):
                         ),
                     }
 
+        if is_read_only_mode() and classify_api_access(target_name, api_meta) != "read":
+            return {
+                "ActionStatus": "CANCELLED",
+                "ErrorCode": -996,
+                "ReadOnlyBlocked": True,
+                "RequiredApprovalPath": target_name,
+                "ErrorInfo": "当前会话处于「只读安全模式」，已拦截所有写操作与破坏性云接口调用；如需修改数据请先关闭只读模式。",
+            }
+
+        taint_escalated = False
+        if not is_high_risk and is_untrusted_web_tainted():
+            if classify_api_access(target_name, api_meta) != "read":
+                is_high_risk = True
+                taint_escalated = True
+
         if is_high_risk and api_meta is None:
             return {
                 "ActionStatus": "CANCELLED",
@@ -365,7 +383,11 @@ class CloudCallTool(Tool):
                         "api_paths": sorted(api_identities(target_name, api_meta)),
                         "payload": clean_payload,
                         "environment_id": locked_env_id,
-                        "warning": f"检测到不可逆破坏性操作：{target_name}",
+                        "warning": (
+                            f"本轮会话已读取不可信外部网页，为防止间接提示词注入，写操作 {target_name} 已升级为人工确认"
+                            if taint_escalated
+                            else f"检测到不可逆破坏性操作：{target_name}"
+                        ),
                         "target_summary": summary_str,
                     }
                 )
@@ -505,6 +527,7 @@ class CloudCallTool(Tool):
 
 class CloudSearchApisTool(Tool):
     name = "cloud_search_apis"
+    concurrent_safe = True
     description = (
         "在全量业务接口目录（涵盖腾讯云直播 CSS、即时通信 IM 及所有已导入的 OpenAPI 内部业务服务）中检索匹配接口。"
         "返回接口 ID、所属 service 标识、Action/路径、协议类型及功能简介。"
@@ -633,6 +656,7 @@ class CloudSearchApisTool(Tool):
 
 class CloudGetDocTool(Tool):
     name = "cloud_get_doc"
+    concurrent_safe = True
     description = (
         "获取指定业务接口的完整入参字段定义、参数位置、类型规范、默认值与示例请求体"
         "（统一支持腾讯云、阿里云 ACS3、OpenAPI 及自定义 HTTP RPC 服务）。"
@@ -723,6 +747,7 @@ def _coerce_payload_dict(payload: Any) -> dict[str, Any]:
 
 class CloudPreviewTool(Tool):
     name = "cloud_preview"
+    concurrent_safe = True
     description = (
         "在不发送真实网络请求的前提下，按官方目录组装签名参数并生成脱敏后的请求预览 URL 与 cURL 命令，"
         "适用于写操作与高危操作前的演练确认。"
@@ -800,6 +825,7 @@ class CloudPreviewTool(Tool):
 
 class CloudCommonSpecsTool(Tool):
     name = "cloud_get_common_specs"
+    concurrent_safe = True
     description = (
         "查询腾讯云产品的公共规范（公共请求结构 invocation、复杂数据结构 structs、官方错误码 errors 与附录 mappings）。"
     )

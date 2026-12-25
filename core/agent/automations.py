@@ -102,11 +102,6 @@ _initialized_targets: set[tuple[str, int, int]] = set()
 _schema_reset_registered = False
 
 
-def reset_automation_schema_cache() -> None:
-    with _schema_lock:
-        _initialized_targets.clear()
-
-
 def _ensure_automation_schema(db_path: str) -> Any:
     connection = open_database(db_path)
     try:
@@ -704,7 +699,7 @@ class AutomationStore:
                 "SELECT * FROM agent_automations WHERE automation_id = ? AND kind = 'webhook'",
                 (str(automation_id),),
             ).fetchone()
-            if row is None or not int(row["enabled"] or 0):
+            if row is None:
                 return None
             stored_hash = str(row["webhook_token_hash"] or "")
             if not stored_hash:
@@ -1158,6 +1153,7 @@ def trigger_automation(
     http_client: Any | None = None,
     allow_http_for_tests: bool = False,
     is_operator: bool | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Trigger one cron/webhook/manual automation run and watch its completion for IM delivery."""
     if store is None:
@@ -1182,6 +1178,38 @@ def trigger_automation(
 
     auto = begin["automation"]
     exec_id = str(begin["exec_id"])
+    clean_idem_key = str(idempotency_key or "").strip()[:128]
+    receipt_store = None
+    receipt_scope = f"automation:{automation_id}"
+    receipt_method = f"trigger:{trigger_source}"
+    receipt_hash = ""
+    if clean_idem_key and store.path:
+        from .mutation_receipts import MutationReceiptStore
+
+        receipt_store = MutationReceiptStore(store.path)
+        begun_receipt = receipt_store.begin(
+            receipt_scope,
+            clean_idem_key,
+            method=receipt_method,
+            payload=webhook_payload if webhook_payload is not None else {},
+            issuer=auto["issuer"],
+            tenant_id=auto["tenant_id"],
+            owner_subject=auto["owner_subject"],
+        )
+        receipt_hash = begun_receipt["payload_hash"]
+        if begun_receipt["disposition"] == "completed":
+            with suppress(Exception):
+                store.finish_execution(
+                    automation_id=automation_id,
+                    exec_id=exec_id,
+                    run_id=str(begun_receipt["row"]["receipt"].get("run_id") or ""),
+                    status="skipped",
+                    summary_preview="幂等键已处理，已跳过重复触发",
+                    notify_status="none",
+                )
+            return {**dict(begun_receipt["row"]["receipt"]), "idempotent_replay": True}
+        if begun_receipt["disposition"] == "pending":
+            return {"accepted": False, "status": "in_progress", "idempotent_replay": True}
     # Verify the automation owner still exists and can access the target bot before running.
     target_bot = bot_manager.get_bot(auto["bot_id"]) if bot_manager is not None else None
     can_access = False
@@ -1240,6 +1268,15 @@ def trigger_automation(
             tenant_id=auto["tenant_id"],
         )
     except Exception as exc:
+        if receipt_store is not None and clean_idem_key:
+            with suppress(Exception):
+                receipt_store.discard_pending(
+                    receipt_scope,
+                    clean_idem_key,
+                    issuer=auto["issuer"],
+                    tenant_id=auto["tenant_id"],
+                    owner_subject=auto["owner_subject"],
+                )
         store.finish_execution(
             automation_id=automation_id,
             exec_id=exec_id,
@@ -1254,6 +1291,24 @@ def trigger_automation(
             "exec_id": exec_id,
             "error": str(exc),
         }
+
+    if receipt_store is not None and clean_idem_key:
+        with suppress(Exception):
+            receipt_store.complete(
+                receipt_scope,
+                clean_idem_key,
+                method=receipt_method,
+                payload_hash=receipt_hash,
+                receipt={
+                    "accepted": True,
+                    "status": "running",
+                    "exec_id": exec_id,
+                    "run_id": run.run_id,
+                },
+                issuer=auto["issuer"],
+                tenant_id=auto["tenant_id"],
+                owner_subject=auto["owner_subject"],
+            )
 
     store.bind_execution_run_id(automation_id, exec_id, run.run_id)
 

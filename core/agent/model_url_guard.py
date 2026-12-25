@@ -201,6 +201,12 @@ def _is_local_model_port_allowed(port: int, *, db_path: str | None = None) -> tu
     )
 
 
+def is_local_model_port_allowed(port: int, *, db_path: str | None = None) -> bool:
+    """Return whether a loopback port is permitted for local model requests."""
+    allowed, _ = _is_local_model_port_allowed(port, db_path=db_path)
+    return allowed
+
+
 def resolve_safe_model_target(base_url: str, *, db_path: str | None = None) -> tuple[str, str, int, str]:
     """Validate a model URL and return (normalized_url, host, port, pinned_ip)."""
     try:

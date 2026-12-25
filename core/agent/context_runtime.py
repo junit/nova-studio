@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import copy
 import inspect
+import json
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from smolagents import CodeAgent
-from smolagents.memory import ActionStep, ChatMessage, MemoryStep, MessageRole
+from .llm_types import ChatMessage, MessageRole
 
 from .constants import (
     DEFAULT_SANDBOX_MAX_TOTAL_BYTES,
@@ -38,18 +38,180 @@ _CONTEXT_WINDOW_RULES: tuple[tuple[str, int], ...] = (
     ("qwen", 128_000),
     ("kimi", 128_000),
     ("moonshot", 128_000),
+    ("glm-5", 128_000),
     ("glm-4", 128_000),
     ("llama", 64_000),
 )
+
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"context_length_exceeded|maximum context length|context window|too many tokens"
+    r"|prompt is too long|input length.{0,32}exceed|exceeds? the maximum"
+    r"|range of input length|token limit|max_tokens.{0,32}exceed|request too large"
+    r"|上下文超长|长度超限|超出最大.{0,12}(?:长度|token)",
+    re.IGNORECASE,
+)
+
+
+def estimate_text_tokens(text: str) -> int:
+    """Estimate token count with separate weights for CJK/non-ASCII vs ASCII text."""
+    if not text:
+        return 0
+    cjk_chars = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - cjk_chars
+    return max(1, int(cjk_chars / 1.5 + ascii_chars / 4.0))
+
+
+def estimate_message_tokens(msg: Mapping[str, Any]) -> int:
+    """Estimate token cost for a single OpenAI chat message dict."""
+    total = 4
+    content = msg.get("content")
+    if isinstance(content, str):
+        total += estimate_text_tokens(content)
+    elif isinstance(content, list):
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            part_type = str(part.get("type") or "")
+            if part_type == "image_url" or "image_url" in part:
+                total += 256
+            elif isinstance(part.get("text"), str):
+                total += estimate_text_tokens(part["text"])
+    reasoning = msg.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        total += estimate_text_tokens(reasoning)
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, Mapping):
+                total += estimate_text_tokens(str(fn.get("name") or ""))
+                total += estimate_text_tokens(str(fn.get("arguments") or ""))
+            total += 4
+    return total
+
+
+def estimate_messages_tokens(messages: list[Mapping[str, Any]]) -> int:
+    """Estimate total token count across a message list."""
+    if not messages:
+        return 0
+    return sum(estimate_message_tokens(m) for m in messages) + 2
+
+
+def estimate_tools_tokens(tools: list[Mapping[str, Any]] | None) -> int:
+    """Estimate token cost of tool JSON schemas."""
+    if not tools:
+        return 0
+    total = 0
+    for tool in tools:
+        try:
+            serialized = json.dumps(tool, ensure_ascii=False)
+        except Exception:
+            serialized = str(tool)
+        total += estimate_text_tokens(serialized)
+    return total
+
+
+def has_image_parts(messages: list[Mapping[str, Any]]) -> bool:
+    """Return True if any message contains image content parts."""
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, Mapping) and (part.get("type") == "image_url" or "image_url" in part):
+                return True
+    return False
+
+
+def is_context_overflow_error(exc: BaseException) -> bool:
+    """Detect provider context-window overflow errors eligible for compaction retry."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code in {401, 403, 429}:
+        return False
+    if status_code == 413:
+        return True
+    return bool(_CONTEXT_OVERFLOW_RE.search(str(exc or "")))
+
+
+@dataclass
+class TokenCalibrator:
+    """Learn provider-to-heuristic token ratio from consecutive prompt_tokens deltas."""
+
+    MIN_PLAUSIBLE_TOKEN_RATIO = 0.3
+    MAX_PLAUSIBLE_TOKEN_RATIO = 3.0
+    MIN_CALIBRATION_TOKENS = 256
+
+    scale: float = 1.0
+    provider_sum: float = 0.0
+    estimated_sum: float = 0.0
+    prev_prompt: int = 0
+    prev_msg_count: int = 0
+    prev_tool_tokens: int = 0
+    prev_rewrites: int = 0
+
+    def observe(
+        self,
+        messages: list[Mapping[str, Any]],
+        tool_tokens: int,
+        prompt_tokens: int,
+        rewrites: int,
+    ) -> float:
+        if prompt_tokens <= 0:
+            return self.scale
+
+        comparable = (
+            self.prev_prompt > 0
+            and prompt_tokens > self.prev_prompt
+            and self.prev_rewrites == rewrites
+            and self.prev_tool_tokens == tool_tokens
+            and 0 < self.prev_msg_count < len(messages)
+        )
+        if comparable:
+            appended = messages[self.prev_msg_count :]
+            if not has_image_parts(appended):
+                estimated = estimate_messages_tokens(appended)
+                counted = prompt_tokens - self.prev_prompt
+                if estimated > 0:
+                    ratio = counted / estimated
+                    if self.MIN_PLAUSIBLE_TOKEN_RATIO <= ratio <= self.MAX_PLAUSIBLE_TOKEN_RATIO:
+                        self.provider_sum += float(counted)
+                        self.estimated_sum += float(estimated)
+
+        self.prev_prompt = int(prompt_tokens)
+        self.prev_msg_count = len(messages)
+        self.prev_tool_tokens = int(tool_tokens)
+        self.prev_rewrites = int(rewrites)
+
+        if self.estimated_sum >= self.MIN_CALIBRATION_TOKENS:
+            self.scale = self.provider_sum / self.estimated_sum
+        return self.scale
+
+    def calibrated_tokens(
+        self,
+        messages: list[Mapping[str, Any]],
+        tool_tokens: int = 0,
+    ) -> int:
+        return int(estimate_messages_tokens(messages) * self.scale) + int(tool_tokens)
 
 
 def estimate_model_context_window(
     model_name: str | None,
     provider: str | None = None,
+    base_url: str | None = None,
 ) -> int:
     """Return practical auto-compaction context ceiling for a model/provider pair."""
     if (provider or "").strip().lower() == "ollama":
         return 32_000
+    try:
+        from .model_catalog import resolve_model_capabilities
+
+        caps = resolve_model_capabilities(provider, model_name, base_url=base_url)
+        if caps.context_window and caps.context_window > 0:
+            return int(caps.context_window)
+    except Exception:
+        pass
     normalized = (model_name or "").strip().lower()
     for prefix, window in _CONTEXT_WINDOW_RULES:
         if prefix in normalized:
@@ -104,7 +266,7 @@ def _merge_adjacent_same_role_messages(messages: list[ChatMessage]) -> list[Chat
 
 
 @dataclass
-class ConversationHistoryStep(MemoryStep):
+class ConversationHistoryStep:
     """Carry topic background summary and recent dialogue as native role turns."""
 
     background_summary: str = ""
@@ -193,16 +355,60 @@ def build_native_history_messages(
     return _merge_adjacent_plain_dicts(raw)
 
 
-def fold_native_tool_rounds(rounds: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def fold_native_tool_rounds(
+    rounds: list[Mapping[str, Any]],
+    *,
+    aggressive: bool = False,
+    max_total_chars: int | None = None,
+) -> list[dict[str, Any]]:
     """Fold older tool-result observations only on wire serialization without mutating stored steps."""
     if not rounds:
         return []
     tool_round_indices = [
         idx for idx, r in enumerate(rounds) if r.get("tool_messages")
     ]
+    if aggressive:
+        protected_count = 1
+        fold_threshold = 320
+        protected_budget = 1200
+        total_cap = min(max_total_chars or 8000, 8000)
+    else:
+        protected_count = RECENT_FULL_OBSERVATION_STEPS
+        fold_threshold = OLD_OBSERVATION_FOLD_THRESHOLD
+        protected_budget = 1600
+        total_cap = max_total_chars if max_total_chars is not None else MAX_INTRA_RUN_OBSERVATION_CHARS
+
+    # Append-only cache-preserving fast path: while total tool observations + reasoning
+    # fit within the intra-run cap, keep every prior round byte-identical on the wire so
+    # provider-side KV Prompt Cache prefixes remain valid across steps.
+    if not aggressive:
+        total_raw_chars = 0
+        for rnd in rounds:
+            assistant_msg = rnd.get("assistant_message")
+            if assistant_msg:
+                reasoning = assistant_msg.get("reasoning_content")
+                if isinstance(reasoning, str):
+                    total_raw_chars += len(reasoning)
+            for tmsg in rnd.get("tool_messages") or []:
+                c = tmsg.get("content")
+                if isinstance(c, str):
+                    total_raw_chars += len(c)
+        if total_raw_chars <= total_cap:
+            wire_messages: list[dict[str, Any]] = []
+            for rnd in rounds:
+                assistant_msg = rnd.get("assistant_message")
+                if assistant_msg:
+                    wire_messages.append(dict(assistant_msg))
+                for tmsg in rnd.get("tool_messages") or []:
+                    wire_messages.append(dict(tmsg))
+                user_msg = rnd.get("user_message")
+                if user_msg:
+                    wire_messages.append(dict(user_msg))
+            return wire_messages
+
     protected = (
-        set(tool_round_indices[-RECENT_FULL_OBSERVATION_STEPS:])
-        if RECENT_FULL_OBSERVATION_STEPS > 0
+        set(tool_round_indices[-protected_count:])
+        if protected_count > 0
         else set()
     )
 
@@ -215,8 +421,9 @@ def fold_native_tool_rounds(rounds: list[Mapping[str, Any]]) -> list[dict[str, A
         for tmsg in rnd.get("tool_messages") or []:
             c = tmsg.get("content")
             if isinstance(c, str):
-                if idx not in protected and len(c) > OLD_OBSERVATION_FOLD_THRESHOLD:
-                    fc = _fold_observation_text(step_num, c, OLD_OBSERVATION_FOLD_THRESHOLD)
+                row_limit = protected_budget if (aggressive and idx in protected) else fold_threshold
+                if (aggressive or idx not in protected) and len(c) > row_limit:
+                    fc = _fold_observation_text(step_num, c, row_limit)
                     copied_msgs.append({**tmsg, "content": fc})
                     total_obs_chars += len(fc)
                 else:
@@ -226,13 +433,13 @@ def fold_native_tool_rounds(rounds: list[Mapping[str, Any]]) -> list[dict[str, A
                 copied_msgs.append(dict(tmsg))
         folded_tool_msgs[idx] = copied_msgs
 
-    if total_obs_chars > MAX_INTRA_RUN_OBSERVATION_CHARS:
+    if total_obs_chars > total_cap:
         for idx in tool_round_indices:
-            if total_obs_chars <= MAX_INTRA_RUN_OBSERVATION_CHARS:
+            if total_obs_chars <= total_cap:
                 break
             rnd = rounds[idx]
             step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
-            target_budget = 1600 if idx in protected else OLD_OBSERVATION_FOLD_THRESHOLD
+            target_budget = protected_budget if idx in protected else fold_threshold
             updated_msgs: list[dict[str, Any]] = []
             for tmsg in folded_tool_msgs[idx]:
                 c = tmsg.get("content")
@@ -248,63 +455,18 @@ def fold_native_tool_rounds(rounds: list[Mapping[str, Any]]) -> list[dict[str, A
     for idx, rnd in enumerate(rounds):
         assistant_msg = rnd.get("assistant_message")
         if assistant_msg:
-            wire_messages.append(dict(assistant_msg))
+            copied_assistant = dict(assistant_msg)
+            if aggressive or idx not in protected:
+                # Strip stale reasoning and encrypted protocol blocks from older folded rounds.
+                copied_assistant.pop("reasoning_content", None)
+                copied_assistant.pop("_provider_metadata", None)
+            wire_messages.append(copied_assistant)
         if idx in folded_tool_msgs:
             wire_messages.extend(folded_tool_msgs[idx])
         user_msg = rnd.get("user_message")
         if user_msg:
             wire_messages.append(dict(user_msg))
     return wire_messages
-
-
-class PruningCodeAgent(CodeAgent):
-    """CodeAgent that folds stale ActionStep observations only on wire serialization."""
-
-    def write_memory_to_messages(
-        self,
-        summary_mode: bool = False,
-    ) -> list[ChatMessage]:
-        messages = self.memory.system_prompt.to_messages(summary_mode=summary_mode)
-        steps = list(self.memory.steps)
-        action_indices = [idx for idx, step in enumerate(steps) if isinstance(step, ActionStep)]
-        protected = set(action_indices[-RECENT_FULL_OBSERVATION_STEPS:]) if RECENT_FULL_OBSERVATION_STEPS > 0 else set()
-
-        # Track folded wire observations so cumulative multi-step output stays bounded.
-        rendered_steps: list[Any] = list(steps)
-        total_obs_chars = 0
-        for idx in action_indices:
-            step = rendered_steps[idx]
-            obs = getattr(step, "observations", None)
-            if not isinstance(obs, str):
-                continue
-            if idx not in protected and len(obs) > OLD_OBSERVATION_FOLD_THRESHOLD:
-                cloned = copy.copy(step)
-                folded = _fold_observation_text(getattr(step, "step_number", idx + 1), obs, OLD_OBSERVATION_FOLD_THRESHOLD)
-                cloned.observations = folded
-                rendered_steps[idx] = cloned
-                total_obs_chars += len(folded)
-            else:
-                total_obs_chars += len(obs)
-
-        if total_obs_chars > MAX_INTRA_RUN_OBSERVATION_CHARS:
-            for idx in action_indices:
-                if total_obs_chars <= MAX_INTRA_RUN_OBSERVATION_CHARS:
-                    break
-                step = rendered_steps[idx]
-                obs = getattr(step, "observations", None)
-                if not isinstance(obs, str) or len(obs) <= OLD_OBSERVATION_FOLD_THRESHOLD:
-                    continue
-                target_budget = 1600 if idx in protected else OLD_OBSERVATION_FOLD_THRESHOLD
-                if len(obs) > target_budget:
-                    cloned = copy.copy(step)
-                    folded = _fold_observation_text(getattr(step, "step_number", idx + 1), obs, target_budget)
-                    total_obs_chars -= len(obs) - len(folded)
-                    cloned.observations = folded
-                    rendered_steps[idx] = cloned
-
-        for memory_step in rendered_steps:
-            messages.extend(memory_step.to_messages(summary_mode=summary_mode))
-        return _merge_adjacent_same_role_messages(messages)
 
 
 def _estimate_var_bytes(value: Any, *, depth: int = 0, _seen: set[int] | None = None) -> int:

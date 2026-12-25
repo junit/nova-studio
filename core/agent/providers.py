@@ -110,6 +110,22 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         official_hosts=frozenset({"open.bigmodel.cn"}),
     ),
     ProviderSpec(
+        id="anthropic",
+        name="Anthropic (Claude)",
+        default_base_url="https://api.anthropic.com",
+        default_model="claude-sonnet-4-20250514",
+        models=("claude-sonnet-4-20250514", "claude-opus-4-6", "claude-haiku-4-5"),
+        official_hosts=frozenset({"api.anthropic.com"}),
+    ),
+    ProviderSpec(
+        id="google",
+        name="Google Gemini",
+        default_base_url="https://generativelanguage.googleapis.com/v1beta",
+        default_model="gemini-2.5-flash",
+        models=("gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash-preview"),
+        official_hosts=frozenset({"generativelanguage.googleapis.com"}),
+    ),
+    ProviderSpec(
         id="custom",
         name="自定义 OpenAI 兼容接口",
         # Leave empty by default rather than hardcoding an unreachable/unpermitted local port.
@@ -118,14 +134,6 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         models=(),
     ),
     # Official hosts recognized by the SSRF guard even when not shown in the compact dropdown.
-    ProviderSpec(
-        id="anthropic",
-        name="Anthropic",
-        default_base_url="https://api.anthropic.com",
-        default_model="claude-sonnet-4-20250514",
-        official_hosts=frozenset({"api.anthropic.com"}),
-        ui_visible=False,
-    ),
     ProviderSpec(
         id="groq",
         name="Groq",
@@ -233,6 +241,11 @@ def model_discovery_urls(provider: str | None, normalized_base: str) -> list[str
             f"{clean_base}/v1/models",
             f"{clean_base}/models",
         ]
+    norm_provider = (provider or "").strip().lower()
+    if norm_provider == "anthropic":
+        return [f"{clean_base}/models" if clean_base.endswith("/v1") else f"{clean_base}/v1/models"]
+    if norm_provider in {"google", "gemini"}:
+        return [f"{clean_base}/models"]
     candidates = [f"{clean_base}/models"]
     if not clean_base.endswith("/v1"):
         candidates.append(f"{clean_base}/v1/models")

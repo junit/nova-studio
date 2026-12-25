@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any
 
-from smolagents.utils import AgentParsingError
+from .llm_types import AgentParsingError
 
 
 logger = logging.getLogger("tim.agent.response_formatting")

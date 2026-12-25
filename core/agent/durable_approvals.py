@@ -831,19 +831,61 @@ def execute_approved_cloud_action(
     if exec_ctx is not None and hasattr(client, "execution_context"):
         client.execution_context = exec_ctx
     built_payload = api_meta.build_payload(payload)
+    receipt_store = None
+    receipt_key = str(record.get("approval_id") or "").strip()
+    receipt_method = str(getattr(api_meta, "api_id", target) or target)
+    receipt_hash = ""
+    receipt_issuer = str(record.get("issuer") or "")
+    receipt_tenant = str(record.get("tenant_id") or "")
+    receipt_owner = str(record.get("owner_subject") or "local")
+    if db_path and receipt_key:
+        from .mutation_receipts import MutationReceiptStore
+
+        receipt_store = MutationReceiptStore(db_path)
+        begun = receipt_store.begin(
+            "durable_approval",
+            receipt_key,
+            method=receipt_method,
+            payload={"digest": expected_digest, "env": env_id},
+            issuer=receipt_issuer,
+            tenant_id=receipt_tenant,
+            owner_subject=receipt_owner,
+        )
+        receipt_hash = begun["payload_hash"]
+        if begun["disposition"] == "completed":
+            return {**dict(begun["row"]["receipt"]), "idempotent_replay": True}
+        if begun["disposition"] == "pending":
+            return {
+                "ok": False,
+                "api_id": receipt_method,
+                "error": "该审批动作正在执行中，已拦截并发重放",
+            }
     try:
         cm = exec_ctx.activate() if exec_ctx is not None else nullcontext()
         with cm:
             result = client.invoke_api(api_meta, built_payload)
+        outcome = {"ok": True, "api_id": receipt_method, "result": result}
+        if receipt_store is not None and receipt_key:
+            with suppress(Exception):
+                receipt_store.complete(
+                    "durable_approval",
+                    receipt_key,
+                    method=receipt_method,
+                    payload_hash=receipt_hash,
+                    receipt=outcome,
+                    issuer=receipt_issuer,
+                    tenant_id=receipt_tenant,
+                    owner_subject=receipt_owner,
+                )
         with suppress(Exception):
             SqliteAuditStore(db_path).append(
                 action="agent.durable_approval.execute",
                 resource_type="cloud_api",
-                resource_id=getattr(api_meta, "api_id", target),
+                resource_id=receipt_method,
                 outcome="SUCCESS",
                 actor_subject=str(record.get("owner_subject") or ""),
-                issuer=str(record.get("issuer") or ""),
-                tenant_id=str(record.get("tenant_id") or ""),
+                issuer=receipt_issuer,
+                tenant_id=receipt_tenant,
                 metadata={
                     "approval_id": record.get("approval_id"),
                     "bot_id": record.get("bot_id"),
@@ -851,21 +893,30 @@ def execute_approved_cloud_action(
                     "environment_id": env_id or None,
                 },
             )
-        return {"ok": True, "api_id": getattr(api_meta, "api_id", target), "result": result}
+        return outcome
     except Exception as exc:
+        if receipt_store is not None and receipt_key:
+            with suppress(Exception):
+                receipt_store.discard_pending(
+                    "durable_approval",
+                    receipt_key,
+                    issuer=receipt_issuer,
+                    tenant_id=receipt_tenant,
+                    owner_subject=receipt_owner,
+                )
         with suppress(Exception):
             SqliteAuditStore(db_path).append(
                 action="agent.durable_approval.execute",
                 resource_type="cloud_api",
-                resource_id=getattr(api_meta, "api_id", target),
+                resource_id=receipt_method,
                 outcome="ERROR",
                 actor_subject=str(record.get("owner_subject") or ""),
-                issuer=str(record.get("issuer") or ""),
-                tenant_id=str(record.get("tenant_id") or ""),
+                issuer=receipt_issuer,
+                tenant_id=receipt_tenant,
                 metadata={
                     "approval_id": record.get("approval_id"),
                     "bot_id": record.get("bot_id"),
                     "error": str(exc)[:300],
                 },
             )
-        return {"ok": False, "api_id": getattr(api_meta, "api_id", target), "error": str(exc)}
+        return {"ok": False, "api_id": receipt_method, "error": str(exc)}

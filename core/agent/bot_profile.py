@@ -303,7 +303,7 @@ def generate_bot_suggested_prompts(
     )
     if resolved_key and resolved_model:
         try:
-            from smolagents import OpenAIServerModel
+            from core.agent.model_streaming import OpenAICompatModel as OpenAIServerModel
             from core.agent.model_url_guard import (
                 create_guarded_httpx_client,
                 validate_model_base_url,
@@ -460,7 +460,7 @@ def generate_bot_profile(
     )
     if resolved_key and resolved_model:
         try:
-            from smolagents import OpenAIServerModel
+            from core.agent.model_streaming import OpenAICompatModel as OpenAIServerModel
             from core.agent.model_url_guard import (
                 create_guarded_httpx_client,
                 validate_model_base_url,
@@ -506,7 +506,7 @@ def generate_bot_profile(
                 model_client = getattr(model, "client", None)
                 if model_client is not None and hasattr(model_client, "close"):
                     model_client.close()
-            # 关键修复：从 smolagents ChatMessage 对象提取 content 字符串，绝不可直接 str(resp)！
+            # 关键修复：从 ChatMessage 对象提取 content 字符串，绝不可直接 str(resp)！
             raw_text = ""
             if hasattr(resp, "content") and resp.content:
                 raw_text = str(resp.content).strip()

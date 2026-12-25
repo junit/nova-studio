@@ -1,0 +1,91 @@
+"""Unified container-first + remote-capable sandbox package for Nova Studio."""
+
+from __future__ import annotations
+
+from .docker_backend import DockerSandboxExecutor, validate_docker_runtime_policy
+from .protocol import (
+    DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
+    DEFAULT_MAX_LEN_OUTPUT,
+    DEFAULT_SANDBOX_IMAGE,
+    MAX_IPC_BYTES,
+    MAX_STATE_BYTES,
+    SANDBOX_PREINSTALLED_PACKAGES,
+    BaseRpcSandboxExecutor,
+    CodeOutput,
+    ExecutionTimeoutError,
+    FinalAnswerException,
+    InterpreterError,
+    PythonExecutor,
+    SandboxConfig,
+    SandboxUnavailableError,
+    load_sandbox_config,
+)
+from .remote_backend import RemoteSandboxExecutor
+from .settings import (
+    COMMON_TIMEZONES,
+    DEFAULT_SKILL_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
+    SANDBOX_SETTINGS_KEY,
+    SandboxRuntimeSettings,
+    effective_sandbox_config,
+    load_sandbox_runtime_settings,
+    probe_sandbox_status,
+    save_sandbox_runtime_settings,
+)
+
+
+def create_sandbox_executor(
+    *,
+    max_print_outputs_length: int | None = None,
+    timeout_seconds: float | None = DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
+    config: SandboxConfig | None = None,
+) -> BaseRpcSandboxExecutor:
+    """Instantiate the configured sandbox backend (docker or remote)."""
+    cfg = config or load_sandbox_config()
+    if cfg.backend == "docker":
+        return DockerSandboxExecutor(
+            config=cfg,
+            max_print_outputs_length=max_print_outputs_length,
+            timeout_seconds=timeout_seconds,
+        )
+    if cfg.backend == "remote":
+        return RemoteSandboxExecutor(
+            config=cfg,
+            max_print_outputs_length=max_print_outputs_length,
+            timeout_seconds=timeout_seconds,
+        )
+    raise SandboxUnavailableError(f"不支持的沙箱后端 '{cfg.backend}'")
+
+
+__all__ = [
+    "BaseRpcSandboxExecutor",
+    "COMMON_TIMEZONES",
+    "CodeOutput",
+    "DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS",
+    "DEFAULT_MAX_LEN_OUTPUT",
+    "DEFAULT_SANDBOX_IMAGE",
+    "DEFAULT_SKILL_TIMEOUT_SECONDS",
+    "DockerSandboxExecutor",
+    "ExecutionTimeoutError",
+    "FinalAnswerException",
+    "InterpreterError",
+    "MAX_IPC_BYTES",
+    "MAX_STATE_BYTES",
+    "MAX_TIMEOUT_SECONDS",
+    "MIN_TIMEOUT_SECONDS",
+    "PythonExecutor",
+    "RemoteSandboxExecutor",
+    "SANDBOX_PREINSTALLED_PACKAGES",
+    "SANDBOX_SETTINGS_KEY",
+    "SandboxConfig",
+    "SandboxRuntimeSettings",
+    "SandboxUnavailableError",
+    "create_sandbox_executor",
+    "effective_sandbox_config",
+    "load_sandbox_config",
+    "load_sandbox_runtime_settings",
+    "probe_sandbox_status",
+    "save_sandbox_runtime_settings",
+    "validate_docker_runtime_policy",
+]

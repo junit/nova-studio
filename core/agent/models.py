@@ -3,9 +3,26 @@
 """
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+ReasoningEffort = Literal["default", "off", "low", "medium", "high"]
+REASONING_EFFORT_VALUES: tuple[str, ...] = ("default", "off", "low", "medium", "high")
+ApiProtocol = Literal[
+    "auto",
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+]
+API_PROTOCOL_VALUES: tuple[str, ...] = (
+    "auto",
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+)
 
 from .constants import (
     DEFAULT_STREAM_MAX_STEPS,
@@ -68,6 +85,23 @@ class ScriptSkillItem(BaseModel):
     )
 
 
+class BotCapabilities(BaseModel):
+    """单智能体能力开关覆写（None 表示继承全局策略与 service_scope 默认行为）。"""
+
+    cloud: bool | None = Field(default=None, description="云业务接口与文档检索")
+    sandbox_shell: bool | None = Field(default=None, description="沙箱工作区 Shell")
+    web_search: bool | None = Field(default=None, description="联网搜索")
+    web_fetch: bool | None = Field(default=None, description="网页抓取 (web_fetch)")
+    browser: bool | None = Field(default=None, description="隔离浏览器沙箱")
+    delegation: bool | None = Field(default=None, description="多智能体协同委派")
+    memory: bool | None = Field(default=None, description="长期记忆与跨会话检索")
+    knowledge: bool | None = Field(default=None, description="知识库检索")
+    mcp: bool | None = Field(default=None, description="MCP 外部扩展连接")
+    skill_packages: bool | None = Field(default=None, description="SKILL.md 标准技能包")
+    script_skills: bool | None = Field(default=None, description="单助手 Python 脚本技能")
+    default_read_only: bool = Field(default=False, description="进入会话时默认开启只读安全模式")
+
+
 class BotStats(BaseModel):
     """智能体运行与消耗统计数据"""
 
@@ -118,6 +152,10 @@ class BotConfig(BaseModel):
     max_context_turns: int | None = Field(
         default=None, description="智能体专属即时工作记忆最大轮数覆盖"
     )
+    capabilities: BotCapabilities = Field(
+        default_factory=BotCapabilities,
+        description="单智能体能力开关覆写（仅收紧不越权；轻量模式允许豁免全局已启用的能力）",
+    )
     stats: BotStats = Field(
         default_factory=BotStats, description="累计执行与 Token 消耗统计"
     )
@@ -138,6 +176,105 @@ class ProviderProfile(BaseModel):
         default_factory=list,
         description="可选：同提供商/网关下的备选降级模型列表",
     )
+    reasoning_effort: ReasoningEffort = Field(
+        default="default",
+        description="思考强度：default / off / low / medium / high",
+    )
+    api_protocol: ApiProtocol = Field(
+        default="auto",
+        description="模型接口协议：auto 自动识别或显式指定",
+    )
+
+
+class EmbeddingConfig(BaseModel):
+    """知识库向量化（Embedding）模型配置；支持复用当前默认/已配厂商档案或自定义。"""
+
+    enabled: bool = Field(default=False, description="是否启用向量语义召回（BM25 + Embedding RRF）")
+    provider: str = Field(
+        default="",
+        description="接入来源：留空复用当前默认厂商、已保存厂商 ID（如 siliconflow/openai/ollama）或 custom 自定义",
+    )
+    model_name: str = Field(default="", description="Embedding 模型标识，如 text-embedding-3-small / BAAI/bge-m3")
+    base_url: str = Field(default="", description="可选：Embedding 服务 Base URL")
+    api_key: str = Field(default="", description="可选：Embedding 服务 API Key（对外脱敏展示）")
+
+
+class RerankConfig(BaseModel):
+    """知识库重排（Rerank）模型配置；支持复用当前默认/已配厂商档案或自定义。"""
+
+    enabled: bool = Field(default=False, description="是否启用 Reranker 精排")
+    provider: str = Field(
+        default="",
+        description="接入来源：留空复用当前默认厂商、已保存厂商 ID（如 siliconflow/openai/ollama）或 custom 自定义",
+    )
+    model_name: str = Field(default="", description="Rerank 模型标识，如 BAAI/bge-reranker-v2-m3")
+    base_url: str = Field(default="", description="可选：Rerank 服务 Base URL")
+    api_key: str = Field(default="", description="可选：Rerank 服务 API Key（对外脱敏展示）")
+    top_n: int = Field(default=4, ge=1, le=20, description="精排返回片段数")
+
+
+class VisionConfig(BaseModel):
+    """视觉旁路读图模型（VLM）配置；支持复用当前默认/已配厂商档案或自定义。"""
+
+    enabled: bool = Field(default=False, description="是否启用 VLM 旁路读图桥接")
+    provider: str = Field(
+        default="",
+        description="接入来源：留空复用当前默认厂商、已保存厂商 ID 或 custom 自定义",
+    )
+    model_name: str = Field(
+        default="",
+        description="视觉模型标识，如 gpt-4o-mini / glm-4v-flash / qwen2.5-vl-7b-instruct",
+    )
+    base_url: str = Field(default="", description="可选：VLM 服务 Base URL")
+    api_key: str = Field(default="", description="可选：VLM 服务 API Key（对外脱敏展示）")
+    api_protocol: ApiProtocol = Field(
+        default="auto",
+        description="VLM 接口协议：auto 自动识别或显式指定",
+    )
+
+
+ModelKind = Literal["chat", "embedding", "rerank", "vision"]
+
+
+class ModelChannel(BaseModel):
+    """模型渠道 / 网关凭证（可被多个已注册模型复用，改一次密钥全渠道生效）。"""
+
+    id: str = Field(..., min_length=1, max_length=64, description="渠道唯一 ID（内置厂商 ID 或 gw_xxx）")
+    name: str = Field(..., min_length=1, max_length=128, description="渠道显示名称")
+    provider_type: str = Field(default="custom", max_length=64, description="协议/厂商类型：deepseek/openai/anthropic/google/ollama/custom 等")
+    base_url: str = Field(default="", max_length=2048, description="网关 Base URL")
+    api_key: str = Field(default="", max_length=4096, description="API 密钥（持久化加密，对外脱敏）")
+    api_protocol: ApiProtocol = Field(default="auto", description="接口协议：auto 或显式指定")
+    is_builtin: bool = Field(default=False, description="是否为内置预设厂商渠道")
+
+
+class RegisteredModel(BaseModel):
+    """模型库中的单个独立模型资产。"""
+
+    id: str = Field(..., min_length=1, max_length=96, description="模型条目唯一 ID")
+    channel_id: str = Field(..., min_length=1, max_length=64, description="所属渠道 ID")
+    model_name: str = Field(..., min_length=1, max_length=256, description="上游真实模型标识")
+    display_name: str = Field(default="", max_length=128, description="可选展示别名")
+    kind: ModelKind = Field(default="chat", description="模型用途类型：chat / embedding / rerank / vision")
+    enabled: bool = Field(default=True, description="是否启用（停用后不在选择器中展示）")
+    context_window: int | None = Field(default=None, ge=0, le=10_000_000, description="上下文窗口（Token）")
+    supports_vision: bool = Field(default=False, description="是否支持视觉/图片输入")
+    supports_reasoning: bool = Field(default=False, description="是否支持推理/思考模式")
+    api_protocol: Literal["", "auto", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"] = Field(
+        default="", description="可选：单模型协议覆写，空串表示继承渠道"
+    )
+    description: str = Field(default="", max_length=512, description="备注说明")
+
+
+class ModelRoleDefaults(BaseModel):
+    """全局各业务角色绑定的默认模型 ID（引用 RegisteredModel.id）。"""
+
+    chat_model_id: str = Field(default="", max_length=96, description="默认对话模型 ID")
+    summary_model_id: str = Field(default="", max_length=96, description="摘要压缩模型 ID（留空复用对话模型）")
+    fallback_model_ids: list[str] = Field(default_factory=list, description="故障降级模型 ID 池（最多 5 个）")
+    embedding_model_id: str = Field(default="", max_length=96, description="知识库向量化模型 ID")
+    rerank_model_id: str = Field(default="", max_length=96, description="知识库重排模型 ID")
+    vision_model_id: str = Field(default="", max_length=96, description="视觉旁路读图模型 ID")
 
 
 class LLMConfig(BaseModel):
@@ -153,6 +290,14 @@ class LLMConfig(BaseModel):
     api_key: str = Field(default="", description="API 秘钥（支持前端脱敏展示）")
     temperature: float = Field(
         default=0.2, ge=0.0, le=2.0, description="采样温度（工具调用与代码执行推荐低温 0.1~0.3）"
+    )
+    reasoning_effort: ReasoningEffort = Field(
+        default="default",
+        description="思考强度：default / off / low / medium / high",
+    )
+    api_protocol: ApiProtocol = Field(
+        default="auto",
+        description="模型接口协议：auto 自动识别或显式指定",
     )
     max_steps: int = Field(
         default=DEFAULT_STREAM_MAX_STEPS,
@@ -188,4 +333,28 @@ class LLMConfig(BaseModel):
     provider_profiles: dict[str, ProviderProfile] = Field(
         default_factory=dict,
         description="按厂商保存的独立连接档案",
+    )
+    embedding: EmbeddingConfig = Field(
+        default_factory=EmbeddingConfig,
+        description="知识库向量化模型配置",
+    )
+    rerank: RerankConfig = Field(
+        default_factory=RerankConfig,
+        description="知识库重排模型配置",
+    )
+    vision: VisionConfig = Field(
+        default_factory=VisionConfig,
+        description="视觉旁路读图模型（VLM）配置",
+    )
+    model_channels: list[ModelChannel] = Field(
+        default_factory=list,
+        description="模型渠道 / 网关凭证列表（v3 模型库）",
+    )
+    registered_models: list[RegisteredModel] = Field(
+        default_factory=list,
+        description="模型库中已注册的独立模型资产（v3 模型库）",
+    )
+    role_defaults: ModelRoleDefaults = Field(
+        default_factory=ModelRoleDefaults,
+        description="全局各业务角色绑定的默认模型 ID（v3 模型库）",
     )

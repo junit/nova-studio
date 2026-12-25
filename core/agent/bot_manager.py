@@ -190,14 +190,39 @@ class BotManager:
                 "base_url": profile.base_url or "",
                 "summary_model_name": profile.summary_model_name or "",
                 "fallback_models": list(profile.fallback_models or []),
+                "reasoning_effort": getattr(profile, "reasoning_effort", "default") or "default",
+                "api_protocol": getattr(profile, "api_protocol", "auto") or "auto",
             }
 
-        secret_payload = {
+        raw_channel_keys: dict[str, str] = {}
+        sanitized_channels: list[dict[str, Any]] = []
+        for ch in getattr(config, "model_channels", None) or []:
+            if ch.api_key:
+                raw_channel_keys[str(ch.id)] = str(ch.api_key)
+            sanitized_channels.append(
+                {
+                    **ch.model_dump(exclude={"api_key"}),
+                    "api_key": "",
+                }
+            )
+
+        secret_payload: dict[str, Any] = {
             "api_key": config.api_key or "",
             "provider_api_keys": raw_provider_keys,
+            "channel_api_keys": raw_channel_keys,
+            "embedding_api_key": getattr(config.embedding, "api_key", "") or "",
+            "rerank_api_key": getattr(config.rerank, "api_key", "") or "",
+            "vision_api_key": getattr(config.vision, "api_key", "") or "",
         }
         secrets_envelope: dict[str, str] = {}
-        if secret_payload["api_key"] or secret_payload["provider_api_keys"]:
+        if (
+            secret_payload["api_key"]
+            or secret_payload["provider_api_keys"]
+            or secret_payload["channel_api_keys"]
+            or secret_payload["embedding_api_key"]
+            or secret_payload["rerank_api_key"]
+            or secret_payload["vision_api_key"]
+        ):
             key_id, ciphertext = self._keyring().seal_json(
                 self._llm_config_scope(),
                 visibility="tenant",
@@ -210,11 +235,15 @@ class BotManager:
                 "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
             }
 
-        public_data = config.model_dump(exclude={"api_key", "provider_profiles"})
+        public_data = config.model_dump(exclude={"api_key", "provider_profiles", "model_channels"})
+        for sub_key in ("embedding", "rerank", "vision"):
+            if isinstance(public_data.get(sub_key), dict):
+                public_data[sub_key] = {**public_data[sub_key], "api_key": ""}
         payload: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": 3,
             **public_data,
             "provider_profiles": sanitized_profiles,
+            "model_channels": sanitized_channels,
             "secrets": secrets_envelope,
         }
         self.settings_store.set(self._LLM_CONFIG_SETTING_KEY, payload)
@@ -232,6 +261,8 @@ class BotManager:
 
         top_api_key = ""
         provider_api_keys: dict[str, str] = {}
+        channel_api_keys: dict[str, str] = {}
+        sub_api_keys: dict[str, str] = {}
         secrets_env = raw.get("secrets")
         if isinstance(secrets_env, dict) and secrets_env.get("key_id") and secrets_env.get("ciphertext_b64"):
             try:
@@ -253,9 +284,22 @@ class BotManager:
                             for k, v in raw_keys.items()
                             if isinstance(k, str) and isinstance(v, str)
                         }
+                    raw_ch_keys = unsealed.get("channel_api_keys")
+                    if isinstance(raw_ch_keys, dict):
+                        channel_api_keys = {
+                            str(k): str(v)
+                            for k, v in raw_ch_keys.items()
+                            if isinstance(k, str) and isinstance(v, str)
+                        }
+                    for sub_name in ("embedding", "rerank", "vision"):
+                        val = unsealed.get(f"{sub_name}_api_key")
+                        if isinstance(val, str) and val:
+                            sub_api_keys[sub_name] = val
             except Exception:
                 top_api_key = ""
                 provider_api_keys = {}
+                channel_api_keys = {}
+                sub_api_keys = {}
 
         profiles_raw = raw.get("provider_profiles")
         rehydrated_profiles: dict[str, ProviderProfile] = {}
@@ -271,17 +315,39 @@ class BotManager:
                     fallback_models=[
                         str(item) for item in (entry.get("fallback_models") or []) if isinstance(item, str)
                     ],
+                    reasoning_effort=str(entry.get("reasoning_effort") or "default"),
+                    api_protocol=str(entry.get("api_protocol") or "auto"),
+                )
+
+        channels_raw = raw.get("model_channels")
+        rehydrated_channels: list[dict[str, Any]] = []
+        if isinstance(channels_raw, list):
+            for entry in channels_raw:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("id") or "").strip()
+                if not cid:
+                    continue
+                rehydrated_channels.append(
+                    {
+                        **entry,
+                        "api_key": channel_api_keys.get(cid, ""),
+                    }
                 )
 
         config_fields = {
             k: v for k, v in raw.items()
-            if k not in {"schema_version", "secrets", "api_key", "provider_profiles"}
+            if k not in {"schema_version", "secrets", "api_key", "provider_profiles", "model_channels"}
         }
+        for sub_name, sub_key in sub_api_keys.items():
+            if isinstance(config_fields.get(sub_name), dict):
+                config_fields[sub_name] = {**config_fields[sub_name], "api_key": sub_key}
         try:
             return LLMConfig(
                 **config_fields,
                 api_key=top_api_key,
                 provider_profiles=rehydrated_profiles,
+                model_channels=rehydrated_channels,
             )
         except Exception:
             return None
@@ -352,6 +418,8 @@ class BotManager:
                 "has_api_key": bool(raw_profile_key),
                 "summary_model_name": profile.summary_model_name or "",
                 "fallback_models": list(profile.fallback_models or []),
+                "reasoning_effort": getattr(profile, "reasoning_effort", "default") or "default",
+                "api_protocol": getattr(profile, "api_protocol", "auto") or "auto",
             }
         # 确保当前激活厂商始终拥有一份同步档案
         masked_profiles[model.provider] = {
@@ -362,8 +430,52 @@ class BotManager:
             "has_api_key": bool(key),
             "summary_model_name": model.summary_model_name or "",
             "fallback_models": list(model.fallback_models or []),
+            "reasoning_effort": getattr(model, "reasoning_effort", "default") or "default",
+            "api_protocol": getattr(model, "api_protocol", "auto") or "auto",
         }
         cfg["provider_profiles"] = masked_profiles
+        emb_raw = (getattr(model, "embedding", None).api_key if getattr(model, "embedding", None) else "") or ""
+        cfg["embedding"] = {
+            **(cfg.get("embedding") or {"enabled": False, "provider": "", "model_name": "", "base_url": ""}),
+            "api_key": "",
+            "api_key_masked": self._mask_secret_value(emb_raw),
+            "has_api_key": bool(emb_raw),
+        }
+        rerank_raw = (getattr(model, "rerank", None).api_key if getattr(model, "rerank", None) else "") or ""
+        cfg["rerank"] = {
+            **(cfg.get("rerank") or {"enabled": False, "provider": "", "model_name": "", "base_url": "", "top_n": 4}),
+            "api_key": "",
+            "api_key_masked": self._mask_secret_value(rerank_raw),
+            "has_api_key": bool(rerank_raw),
+        }
+        vision_raw = (getattr(model, "vision", None).api_key if getattr(model, "vision", None) else "") or ""
+        cfg["vision"] = {
+            **(
+                cfg.get("vision")
+                or {
+                    "enabled": False,
+                    "provider": "",
+                    "model_name": "",
+                    "base_url": "",
+                    "api_protocol": "auto",
+                }
+            ),
+            "api_key": "",
+            "api_key_masked": self._mask_secret_value(vision_raw),
+            "has_api_key": bool(vision_raw),
+        }
+        masked_channels: list[dict[str, Any]] = []
+        for ch in getattr(model, "model_channels", None) or []:
+            raw_ch_key = ch.api_key or ""
+            masked_channels.append(
+                {
+                    **ch.model_dump(exclude={"api_key"}),
+                    "api_key": "",
+                    "api_key_masked": self._mask_secret_value(raw_ch_key),
+                    "has_api_key": bool(raw_ch_key),
+                }
+            )
+        cfg["model_channels"] = masked_channels
         return cfg
 
     @staticmethod
@@ -796,6 +908,9 @@ class BotManager:
 
     def _uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return os.path.join(self._runtime_dir(bot_id, user_id), "uploads")
+
+    def get_uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
+        return self._uploads_dir(bot_id, user_id=user_id)
 
     DEFAULT_BUILTIN_REVISION = 3
     LIVE_BUILTIN_REVISION = 1
@@ -1364,7 +1479,14 @@ class BotManager:
         except Exception:
             return []
 
-    def save_memory(self, bot_id: str, key: str, content: str) -> MemoryItem:
+    def save_memory(
+        self,
+        bot_id: str,
+        key: str,
+        content: str,
+        *,
+        bypass_readd_guard: bool = False,
+    ) -> MemoryItem:
         from .secret_redaction import redact_secrets
 
         with self._lock:
@@ -1391,6 +1513,24 @@ class BotManager:
                 ),
                 None,
             )
+            if not bypass_readd_guard and existing is None:
+                hist_db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+                if isinstance(hist_db_path, str) and hist_db_path.strip():
+                    from .evolution.memory_sleep import (
+                        MemoryConsolidationHistoryStore,
+                        MemoryReaddBlockedError,
+                        find_recently_removed_match,
+                    )
+
+                    recent_removed = MemoryConsolidationHistoryStore(hist_db_path).recent_removed_items(
+                        bot_id,
+                        issuer=str(scope.get("issuer") or ""),
+                        tenant_id=str(scope.get("tenant_id") or ""),
+                        owner_subject=str(scope.get("owner_subject") or "local"),
+                    )
+                    matched = find_recently_removed_match(content, recent_removed)
+                    if matched is not None:
+                        raise MemoryReaddBlockedError(str(matched.get("content") or ""))
             target_item = MemoryItem(
                 key=key,
                 content=content,

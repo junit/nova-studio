@@ -5,36 +5,28 @@
 from __future__ import annotations
 
 import ast
-import asyncio
-import base64
-import inspect
 import json
-import multiprocessing
 import os
 import re
 import time
-from collections.abc import Coroutine
 from contextlib import suppress
-from typing import Any, cast
+from typing import Any
 
-from smolagents import Tool
+from .tool_base import BaseTool as Tool
 
 from ..runtime_context import (
     runtime_auth_scope,
-    runtime_capability_cancelled,
     runtime_is_admin,
     runtime_is_operator,
+    runtime_tool_call_id,
     runtime_user_id,
 )
 from ..tim_client import TimClient
 from .bot_manager import BotIdConflict, BotManager, ResourceQuotaExceeded
-from .executor_transport import decode_message, encode_message
-from .file_capabilities import FILE_OPERATION, FileCapabilityBroker, RemoteFile
-from .sandbox_policy import (
-    BLOCKED_INTROSPECTION_ATTRIBUTES,
-    SKILL_IMPORTS,
-    SKILL_MODULE_ATTRIBUTES,
-    scrub_worker_environment,
+from .sandbox import (
+    SANDBOX_PREINSTALLED_PACKAGES,
+    SandboxUnavailableError,
+    create_sandbox_executor,
 )
 from .tool_cloud import (
     CloudCallTool,
@@ -60,6 +52,7 @@ from .tool_runtime import (
     _get_tool_dep,
     _register_tool_deps,
 )
+from .tool_table import QueryTableTool
 
 DEFAULT_READ_FILE_CHARS = 4_000
 MAX_READ_FILE_CHARS = 100_000
@@ -88,6 +81,7 @@ __all__ = [
     "MAX_READ_FILE_CHARS",
     "MAX_SKILL_CODE_BYTES",
     "PythonScriptRunner",
+    "QueryTableTool",
     "ReadFileTool",
     "ReadScriptSkillTool",
     "RecallMemoryTool",
@@ -98,27 +92,7 @@ __all__ = [
     "ScriptSkillRunner",
     "SearchKnowledgeTool",
     "SearchSessionsTool",
-    "_MISSING",
-    "_SAFE_MODULE_ATTRS",
-    "_SKILL_ALLOWED_IMPORTS",
-    "_SKILL_BLOCKED_ATTRIBUTES",
-    "_SKILL_BLOCKED_NAMES",
-    "_SKILL_RLIMIT_AS_BYTES",
-    "_SKILL_RLIMIT_NOFILE",
-    "_SKILL_RLIMIT_NPROC",
     "_SKILL_TIMEOUT_SECONDS",
-    "_SkillCloudClientProxy",
-    "_SkillTimClientProxy",
-    "_SafeModuleProxy",
-    "_invoke_skill_callable",
-    "_rpc_recv",
-    "_rpc_send",
-    "_safe_rpc_value",
-    "_skill_dependency",
-    "_skill_rpc_call",
-    "_skill_rpc_callable",
-    "_skill_safe_builtins",
-    "_skill_worker_entry",
     "_validate_skill_ast",
     "build_bot_tools",
     "build_sandbox_scope",
@@ -126,6 +100,7 @@ __all__ = [
 
 class SaveScriptSkillTool(Tool):
     name = "save_script_skill"
+    mutates_state = True
     description = "将当前用户的 Python 脚本保存为脚本技能。保存会做静态检查，不代表业务验证通过；编辑时必须提供 expected_revision。"
     inputs = {
         "name": {
@@ -165,6 +140,10 @@ class SaveScriptSkillTool(Tool):
         return bool(bot and bot_manager.can_access_bot(bot))
 
     def forward(self, name: str, description: str, python_code: str, input_schema: dict | None = None, schema_format: str | None = None, expected_revision: int | None = None) -> str:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return "❌ 当前会话处于「只读安全模式」，已禁止保存脚本技能"
         if not self._can_edit_definition():
             return "❌ 无权修改该智能体中的个人技能"
         if len(python_code.encode("utf-8")) > MAX_SKILL_CODE_BYTES:
@@ -197,6 +176,7 @@ class SaveScriptSkillTool(Tool):
 
 class ListScriptSkillsTool(Tool):
     name = "list_script_skills"
+    concurrent_safe = True
     description = "查看当前智能体已沉淀的所有技能列表及入参规范。"
     inputs = {}
     output_type = "array"
@@ -225,6 +205,7 @@ class ListScriptSkillsTool(Tool):
 
 class ReadScriptSkillTool(Tool):
     name = "read_script_skill"
+    concurrent_safe = True
     description = "读取当前智能体指定脚本技能的完整源码、入参规范和当前 revision，编辑前应先读取以避免盲目覆盖。"
     inputs = {
         "name": {
@@ -267,6 +248,7 @@ class ReadScriptSkillTool(Tool):
 
 class DeleteScriptSkillTool(Tool):
     name = "delete_script_skill"
+    mutates_state = True
     description = "删除当前智能体的脚本技能。先用 read_script_skill 读取当前 revision，再提交 expected_revision，避免误删并发更新后的技能。"
     inputs = {
         "name": {
@@ -286,6 +268,10 @@ class DeleteScriptSkillTool(Tool):
         _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
 
     def forward(self, name: str, expected_revision: int | None = None) -> dict:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return {"success": False, "error": "当前会话处于「只读安全模式」，已禁止删除脚本技能"}
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         skill = bot_manager.get_script_skill(bot_id, name)
@@ -314,360 +300,20 @@ class DeleteScriptSkillTool(Tool):
             "message": "技能已删除" if removed else "技能未找到",
         }
 
-_SKILL_ALLOWED_IMPORTS = SKILL_IMPORTS
-_SKILL_BLOCKED_NAMES = frozenset({
-    "__import__",
-    "__builtins__",
-    "breakpoint",
-    "classmethod",
-    "compile",
-    "delattr",
-    "dir",
-    "eval",
-    "exec",
-    "format",
-    "getattr",
-    "globals",
-    "hasattr",
-    "help",
-    "id",
-    "input",
-    "locals",
-    "memoryview",
-    "object",
-    "property",
-    "setattr",
-    "staticmethod",
-    "super",
-    "vars",
-})
-_SKILL_BLOCKED_ATTRIBUTES = frozenset({
-    "__bases__",
-    "__builtins__",
-    "__class__",
-    "__code__",
-    "__dict__",
-    "__getattribute__",
-    "__globals__",
-    "__mro__",
-    "__subclasses__",
-    "__setattr__",
-}) | BLOCKED_INTROSPECTION_ATTRIBUTES
 _SKILL_TIMEOUT_SECONDS = 25.0
-_SKILL_RLIMIT_AS_BYTES = 512 * 1024 * 1024
-_SKILL_RLIMIT_NOFILE = 128
-_SKILL_RLIMIT_NPROC = 32
 MAX_SKILL_CODE_BYTES = 64 * 1024
-_MISSING = object()
-
-_SAFE_MODULE_ATTRS = SKILL_MODULE_ATTRIBUTES
-
-
-class _SafeModuleProxy:
-    """Expose only a fixed set of non-module attributes from an allowed module."""
-
-    __slots__ = ("_module", "_allowed")
-
-    def __init__(self, module: Any, allowed: set[str]):
-        object.__setattr__(self, "_module", module)
-        object.__setattr__(self, "_allowed", frozenset(allowed))
-
-    def __getattr__(self, name: str) -> Any:
-        if name not in object.__getattribute__(self, "_allowed"):
-            raise AttributeError(f"技能禁止访问模块属性 '{name}'")
-        value = getattr(object.__getattribute__(self, "_module"), name)
-        if inspect.ismodule(value):
-            raise AttributeError("技能禁止访问模块对象")
-        return value
+_SKILL_PACKAGES = SANDBOX_PREINSTALLED_PACKAGES
 
 
 def _validate_skill_ast(code: str) -> None:
-    """Reject imports/reflection that cannot be safely exposed to a skill worker."""
-    parsed_ast = ast.parse(code)
-    imported_modules: dict[str, str] = {}
-    for item in ast.walk(parsed_ast):
-        if isinstance(item, ast.Import):
-            for alias in item.names:
-                module = alias.name.split(".", 1)[0]
-                imported_modules[alias.asname or module] = module
-    for node in ast.walk(parsed_ast):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                module = alias.name.split(".", 1)[0]
-                if module not in _SKILL_ALLOWED_IMPORTS or alias.name != module:
-                    raise ValueError(f"技能代码禁止导入模块 '{alias.name}'")
-        elif isinstance(node, ast.ImportFrom):
-            module = (node.module or "").split(".", 1)[0]
-            if module not in _SKILL_ALLOWED_IMPORTS or node.module != module:
-                raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入")
-            allowed_attrs = _SAFE_MODULE_ATTRS.get(module, set())
-            for alias in node.names:
-                if alias.name == "*" or alias.name.startswith("_"):
-                    raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入内省或通配属性")
-                if alias.name not in allowed_attrs:
-                    raise ValueError(f"技能代码禁止从模块 '{node.module}' 导入属性 '{alias.name}'")
-        elif isinstance(node, ast.Name) and (
-            node.id in _SKILL_BLOCKED_NAMES
-            or (node.id.startswith("_") and node.id != "__name__")
-        ):
-            raise ValueError(f"技能代码禁止使用危险内置函数 '{node.id}'")
-        elif isinstance(node, (ast.Match, ast.MatchClass)):
-            raise ValueError("技能代码禁止使用 match/case 模式匹配语法")
-        elif isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
-                module = imported_modules[node.value.id]
-                if node.attr not in _SAFE_MODULE_ATTRS.get(module, set()):
-                    raise ValueError(f"技能代码禁止访问模块属性 '{node.value.id}.{node.attr}'")
-            if node.attr in {"format", "format_map"}:
-                raise ValueError(f"技能代码禁止调用字符串格式化属性 '{node.attr}'")
-            if node.attr in _SKILL_BLOCKED_ATTRIBUTES or (
-                node.attr.startswith("_") and node.attr != "__name__"
-            ):
-                raise ValueError(f"技能代码禁止访问内省属性 '{node.attr}'")
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SKILL_BLOCKED_NAMES:
-            raise ValueError(f"技能代码禁止调用危险内置函数 '{node.func.id}'")
-
-
-class _SafeTypeView:
-    """Expose only a value's class name without exposing the underlying class object."""
-
-    __slots__ = ("__name__",)
-
-    def __init__(self, name: str):
-        object.__setattr__(self, "__name__", name)
-
-    def __repr__(self) -> str:
-        return f"<type '{object.__getattribute__(self, '__name__')}'>"
-
-    def __str__(self) -> str:
-        return repr(self)
-
-    def __eq__(self, other: object) -> bool:
-        name = object.__getattribute__(self, "__name__")
-        if isinstance(other, _SafeTypeView):
-            return name == object.__getattribute__(other, "__name__")
-        if isinstance(other, type):
-            return name == other.__name__
-        return False
-
-
-def _safe_skill_type(*args):
-    if len(args) != 1:
-        raise TypeError("安全拦截：技能禁止使用多参数 type() 动态创建类")
-    return _SafeTypeView(type(args[0]).__name__)
-
-
-_SKILL_SAFE_BUILTIN_NAMES = frozenset({
-    "abs", "all", "any", "bool", "bytes", "bytearray", "callable", "chr",
-    "complex", "dict", "divmod", "enumerate", "filter", "float", "frozenset",
-    "hex", "int", "isinstance", "issubclass", "iter", "len", "list", "map",
-    "max", "min", "next", "oct", "ord", "pow", "print", "range", "repr",
-    "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple",
-    "zip", "bin",
-    "Exception", "BaseException", "ValueError", "TypeError", "KeyError",
-    "IndexError", "AttributeError", "RuntimeError", "ZeroDivisionError",
-    "StopIteration", "LookupError", "ArithmeticError", "AssertionError",
-    "True", "False", "None",
-})
-
-
-def _skill_safe_builtins() -> dict:
-    import builtins
-
-    return {
-        name: builtins.__dict__[name]
-        for name in _SKILL_SAFE_BUILTIN_NAMES
-        if name in builtins.__dict__
-    }
-
-
-def _safe_rpc_value(value: Any) -> Any:
-    # JSON-facing skill results carry binary data explicitly; the internal RPC
-    # transport still keeps bytes intact for file/PDF capability calls.
-    if isinstance(value, (bytes, bytearray)):
-        return {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_safe_rpc_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _safe_rpc_value(item) for key, item in value.items()}
-    return str(value)
-
-
-def _rpc_send(conn, message: dict[str, Any]) -> None:
-    conn.send_bytes(encode_message(message, 8 * 1024 * 1024))
-
-
-def _rpc_recv(conn) -> dict[str, Any]:
-    return decode_message(conn.recv_bytes(8 * 1024 * 1024), 8 * 1024 * 1024)
-
-
-def _skill_rpc_call(conn, name: str, args: tuple, kwargs: dict):
-    _rpc_send(conn, {"kind": "call", "name": name, "args": args, "kwargs": kwargs})
-    while True:
-        response = _rpc_recv(conn)
-        if response.get("kind") != "response":
-            continue
-        if response.get("ok"):
-            value = response.get("value")
-            if name == "open":
-                return RemoteFile(lambda *items: _skill_rpc_call(conn, FILE_OPERATION, items, {}), value)
-            return value
-        raise RuntimeError(response.get("error", "技能 RPC 调用失败"))
-
-
-def _skill_rpc_callable(conn, name: str):
-    def call(*args, **kwargs):
-        return _skill_rpc_call(conn, name, args, kwargs)
-
-    return call
-
-
-class _SkillTimClientProxy:
-    __slots__ = ("_conn",)
-
-    def __init__(self, conn):
-        self._conn = conn
-
-    def __call__(self, api_path: str = "", payload: dict | None = None, timeout: int = 15):
-        return _skill_rpc_call(self._conn, "tim_client.call", (api_path, payload or {}, timeout), {})
-
-    def invoke(self, service_name: str, command: str, payload: dict, timeout: int = 15):
-        return _skill_rpc_call(self._conn, "tim_client.invoke", (service_name, command, payload, timeout), {})
-
-_SkillTimClientProxy.__name__ = "TimClient"
-
-
-class _SkillCloudClientProxy:
-    __slots__ = ("_conn",)
-
-    def __init__(self, conn):
-        self._conn = conn
-
-    def invoke_api(self, action_or_path: str, payload: dict | None = None, service: str | None = None):
-        return _skill_rpc_call(
-            self._conn,
-            "cloud_call",
-            (action_or_path, payload or {}, service),
-            {},
-        )
-
-    @property
-    def tim_client(self):
-        return _SkillTimClientProxy(self._conn)
-
-
-_SkillCloudClientProxy.__name__ = "UniversalCloudClient"
-
-
-def _skill_dependency(name: str, scope: dict):
-    if name in ("client", "cloud_client"):
-        return scope.get("cloud_client", _MISSING)
-    if name == "tim_client":
-        return scope.get("tim_client", _MISSING)
-    if name == "cloud_call":
-        return scope.get(name, _MISSING)
-    if name in scope and not name.startswith("_"):
-        return scope[name]
-    if name.endswith("_call") and name in scope:
-        return scope[name]
-    return _MISSING
-
-
-def _invoke_skill_callable(execute, args: dict, scope: dict):
-    signature = inspect.signature(execute)
-    positional = []
-    keyword = dict(args)
-    has_var_keyword = False
-
-    for parameter in signature.parameters.values():
-        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
-            has_var_keyword = True
-            continue
-        if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
-            continue
-        if parameter.name in keyword:
-            value = keyword.pop(parameter.name)
-        else:
-            value = _skill_dependency(parameter.name, scope)
-            if value is _MISSING:
-                if parameter.default is not inspect.Parameter.empty:
-                    continue
-                continue
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-            positional.append(value)
-        else:
-            keyword[parameter.name] = value
-
-    if has_var_keyword:
-        keyword.update(args)
-    return execute(*positional, **keyword)
-
-
-def _scrub_worker_environment() -> None:
-    """Remove host secrets and control-plane config variables from skill workers."""
-    scrub_worker_environment()
-
-
-def _skill_worker_entry(conn, code: str, args: dict, function_names: list, constants: dict, cloud_enabled: bool):
-    """Execute a skill in a killable worker with only RPC-backed capabilities."""
-    try:
-        _scrub_worker_environment()
-        with suppress(Exception):
-            import resource
-            for limit_name, values in (
-                ("RLIMIT_CPU", (int(_SKILL_TIMEOUT_SECONDS) + 2, int(_SKILL_TIMEOUT_SECONDS) + 2)),
-                ("RLIMIT_FSIZE", (16 * 1024 * 1024, 16 * 1024 * 1024)),
-                ("RLIMIT_AS", (_SKILL_RLIMIT_AS_BYTES, _SKILL_RLIMIT_AS_BYTES)),
-                ("RLIMIT_NOFILE", (_SKILL_RLIMIT_NOFILE, _SKILL_RLIMIT_NOFILE)),
-                ("RLIMIT_NPROC", (_SKILL_RLIMIT_NPROC, _SKILL_RLIMIT_NPROC)),
-            ):
-                if hasattr(resource, limit_name):
-                    with suppress(Exception):
-                        resource.setrlimit(getattr(resource, limit_name), values)
-
-        def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-            module = str(name).split(".", 1)[0]
-            if module not in _SKILL_ALLOWED_IMPORTS:
-                raise ImportError(f"安全拦截：禁止导入模块 '{name}'")
-            real = __import__(name, globals, locals, fromlist, level)
-            return _SafeModuleProxy(real, _SAFE_MODULE_ATTRS[module])
-
-        safe_builtins = _skill_safe_builtins()
-        safe_builtins["__import__"] = safe_import
-        safe_builtins["type"] = _safe_skill_type
-        scope = {
-            "__builtins__": safe_builtins,
-            "args": args,
-            "kwargs": args,
-            "result": None,
-            **constants,
-            **{name: _skill_rpc_callable(conn, name) for name in function_names},
-        }
-        if cloud_enabled:
-            scope.update(tim_client=_SkillTimClientProxy(conn), cloud_client=_SkillCloudClientProxy(conn))
-
-        import builtins as _builtins
-        _builtins.exec(code, scope, scope)  # noqa: S102
-
-        execute = scope.get("execute")
-        if callable(execute):
-            result = _invoke_skill_callable(execute, args, scope)
-            if inspect.isawaitable(result):
-                result = asyncio.run(cast(Coroutine[Any, Any, Any], result))
-        else:
-            result = scope.get("result", "Skill executed successfully")
-        _rpc_send(conn, {"kind": "result", "ok": True, "value": result})
-    except BaseException as exc:
-        with suppress(Exception):
-            _rpc_send(conn, {"kind": "result", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
-    finally:
-        conn.close()
+    """Syntax-check script skill code (isolation is enforced by the container sandbox)."""
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("技能代码不能为空")
+    ast.parse(code)
 
 
 class PythonScriptRunner:
-    """Shared killable worker and host RPC; no domain target lookup."""
+    """Execute script skills inside the unified container/remote sandbox."""
 
     def __init__(
         self,
@@ -690,183 +336,112 @@ class PythonScriptRunner:
             capability_snapshot=capability_snapshot,
         )
 
-
-    def _dispatch_skill_rpc(self, caller_tool: CloudCallTool, request: dict, *, scope=None, broker=None):
-        cancelled = runtime_capability_cancelled.get()
-        if cancelled and cancelled():
-            raise RuntimeError("任务已取消")
-        name = request.get("name", "")
-        args = request.get("args", ())
-        kwargs = request.get("kwargs", {})
-        if not isinstance(args, (list, tuple)) or not isinstance(kwargs, dict):
-            raise ValueError("技能能力参数无效")
-        if scope is not None:
-            if name == FILE_OPERATION and broker is not None and "open" in scope:
-                return broker.call(*args, **kwargs)
-            function = scope.get(name)
-            if callable(function):
-                value = function(*args, **kwargs)
-                return broker.register(value) if name == "open" else value
-            if name not in {"tim_client.call", "tim_client.invoke"} or "cloud_call" not in scope:
-                raise RuntimeError(f"技能不允许调用未注册能力: {name}")
-        else:
-            from .capabilities import load_capability_snapshot
-            snapshot = _get_tool_dep(self, "capability_snapshot") or load_capability_snapshot(_get_tool_dep(self, "bot_manager"))
-            snapshot.validate_scope(_get_tool_dep(self, "bot_manager"))
-            if not snapshot.enabled("cloud", _get_tool_dep(self, "execution_context", "script_skill")):
-                raise RuntimeError("云 API 能力已禁用")
-        if name == "cloud_call":
-            return caller_tool.forward(*args, **kwargs)
-        if name == "im_call":
-            path = args[0] if args else kwargs.get("path", "")
-            payload = args[1] if len(args) > 1 else kwargs.get("payload", {})
-            return caller_tool.forward(path, payload or {}, service="im")
-        if name == "tim_client.call":
-            api_path, payload, timeout = args
-            return caller_tool.forward(api_path, payload or {}, service="im")
-        if name == "tim_client.invoke":
-            service_name, command, payload, _timeout = args
-            path = f"{service_name}/{command}" if service_name else command
-            return caller_tool.forward(path, payload or {}, service="im")
-        if name.startswith("service:"):
-            service = name.split(":", 1)[1]
-            action_or_path = args[0] if args else kwargs.get("action_or_path", "")
-            payload = args[1] if len(args) > 1 else kwargs.get("payload", {})
-            return caller_tool.forward(action_or_path, payload or {}, service=service)
-        raise RuntimeError(f"技能不允许调用未注册能力: {name}")
-
-
-    def _run_isolated(self, skill_code: str, args: dict, caller_tool: CloudCallTool, capability_snapshot=None) -> dict:
+    def _run_isolated(
+        self,
+        skill_code: str,
+        args: dict,
+        caller_tool: CloudCallTool,
+        capability_snapshot=None,
+    ) -> dict:
         from .capabilities import CapabilityContext, CapabilitySession
+
         context = CapabilityContext(
-            _get_tool_dep(self, "bot_id"), _get_tool_dep(self, "bot_manager"),
-            _get_tool_dep(self, "tim_client"), cloud_client=_get_tool_dep(self, "cloud_client"),
+            _get_tool_dep(self, "bot_id"),
+            _get_tool_dep(self, "bot_manager"),
+            _get_tool_dep(self, "tim_client"),
+            cloud_client=_get_tool_dep(self, "cloud_client"),
             approval_requester=_get_tool_dep(self, "approval_requester"),
-            kind=_get_tool_dep(self, "execution_context", "script_skill"), snapshot=capability_snapshot or _get_tool_dep(self, "capability_snapshot"),
+            kind=_get_tool_dep(self, "execution_context", "script_skill"),
+            snapshot=capability_snapshot or _get_tool_dep(self, "capability_snapshot"),
         )
+
         def bind_skill_tools(*_args, **_kwargs):
             from .capabilities import build_capability_tools
-            return [caller_tool if tool.name == "cloud_call" else tool
-                    for tool in build_capability_tools(context)]
 
-        with CapabilitySession(context, tools_builder=bind_skill_tools,
-                               shared_files=_get_tool_dep(self, "generated_files")) as session:
-            broker = FileCapabilityBroker()
+            return [
+                caller_tool if tool.name == "cloud_call" else tool
+                for tool in build_capability_tools(context)
+            ]
+
+        with CapabilitySession(
+            context,
+            tools_builder=bind_skill_tools,
+            shared_files=_get_tool_dep(self, "generated_files"),
+        ) as session:
             session.scope.update(_get_tool_dep(self, "extra_scope", {}))
             first_file = len(session.files)
-            try:
-                result = self._run_script_skill_process(skill_code, args, caller_tool, session, broker)
-                if result.get("success") and len(session.files) > first_file:
-                    result["files"] = list(session.files[first_file:])
-                return result
-            finally:
-                broker.close_all()
+            result = self._run_script_skill_sandbox(skill_code, args, caller_tool, session)
+            if result.get("success") and len(session.files) > first_file:
+                result["files"] = list(session.files[first_file:])
+            return result
 
-
-    def _run_script_skill_process(self, skill_code, args, caller_tool, session, broker):
-        from ..namespace import get_env as _ns_get_env
-        import sys as _sys
-
-        _exec_mode = (_ns_get_env("CODE_EXECUTOR_MODE", default="fork") or "fork").strip().lower()
-        _app_env = (_ns_get_env("APP_ENV", default="development") or "development").strip().lower()
-        _allow_unconfined = (_ns_get_env("ALLOW_UNCONFINED_CODE_EXECUTOR", default="") or "").strip().lower() in {"1", "true", "yes", "on"}
-        if _exec_mode == "nsjail" and _app_env in {"production", "prod", "staging"} and os.name == "posix" and _sys.platform.startswith("linux") and not _allow_unconfined:
-            return {
-                "success": False,
-                "error": "生产环境启用了 NOVA_STUDIO_CODE_EXECUTOR_MODE=nsjail，脚本技能进程隔离尚未绑定 nsjail；请显式配置受控策略或使用受限技能包容器运行时",
-            }
-        functions = [name for name, value in session.scope.items() if callable(value)]
+    def _run_script_skill_sandbox(self, skill_code: str, args: dict, caller_tool: CloudCallTool, session) -> dict:
+        functions = {name: value for name, value in session.scope.items() if callable(value)}
         constants = {name: value for name, value in session.scope.items() if not callable(value)}
-
-        context = multiprocessing.get_context("spawn")
-        parent_conn, child_conn = context.Pipe()
-        process = context.Process(
-            target=_skill_worker_entry,
-            args=(child_conn, skill_code, args, functions, constants, "cloud_call" in session.scope),
-            daemon=True,
-        )
-        approval_started_at = None
-        deadline = 0.0
+        execution_guard = _get_tool_dep(self, "execution_guard")
         previous_approval_callback = _get_tool_dep(caller_tool, "approval_wait_callback")
 
-        def mark_approval_waiting(waiting: bool):
-            nonlocal approval_started_at, deadline
-            if waiting:
-                approval_started_at = time.monotonic()
-            elif approval_started_at is not None:
-                # Human approval time must not consume the skill deadline. Extend
-                # it before the approved call re-checks cancellation, which
-                # includes this deadline.
-                deadline += time.monotonic() - approval_started_at
-                approval_started_at = None
+        sandbox_cfg = None
+        skill_timeout = _SKILL_TIMEOUT_SECONDS
+        try:
+            from .sandbox import DEFAULT_SKILL_TIMEOUT_SECONDS, effective_sandbox_config
 
+            bot_mgr = _get_tool_dep(self, "bot_manager")
+            sandbox_cfg, sandbox_rt = effective_sandbox_config(
+                getattr(bot_mgr, "settings_store", None)
+            )
+            if _SKILL_TIMEOUT_SECONDS == DEFAULT_SKILL_TIMEOUT_SECONDS:
+                skill_timeout = sandbox_rt.skill_timeout_seconds
+        except SandboxUnavailableError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception:
+            sandbox_cfg = None
+
+        try:
+            executor = create_sandbox_executor(
+                timeout_seconds=skill_timeout,
+                config=sandbox_cfg,
+            )
+        except SandboxUnavailableError as exc:
+            return {"success": False, "error": str(exc)}
+
+        def mark_approval_waiting(waiting: bool) -> None:
+            wait_cb = getattr(executor, "_approval_wait_callback", None)
+            if callable(wait_cb):
+                with suppress(Exception):
+                    wait_cb(waiting)
+
+        executor.additional_functions.update(functions)
+        executor.state.update(constants)
         _register_tool_deps(caller_tool, approval_wait_callback=mark_approval_waiting)
         try:
-            process.start()
-            child_conn.close()
+            executor.send_tools({})
+            reply = executor.execute_skill(
+                skill_code,
+                args,
+                timeout_seconds=skill_timeout,
+                execution_guard=execution_guard,
+            )
+        except SandboxUnavailableError as exc:
+            return {"success": False, "error": str(exc)}
         except Exception as exc:
-            if previous_approval_callback is None:
-                _clear_tool_dep(caller_tool, "approval_wait_callback")
-            else:
-                _register_tool_deps(caller_tool, approval_wait_callback=previous_approval_callback)
-            child_conn.close()
-            parent_conn.close()
-            return {"success": False, "error": f"技能隔离进程启动失败: {exc}"}
-
-        deadline = time.monotonic() + _SKILL_TIMEOUT_SECONDS
-        result_message = None
-        timed_out = False
-        try:
-            while time.monotonic() < deadline:
-                guard = _get_tool_dep(self, "execution_guard")
-                if guard:
-                    guard()
-                if parent_conn.poll(0.05):
-                    message = _rpc_recv(parent_conn)
-                    if message.get("kind") == "call":
-                        try:
-                            from ..runtime_context import capability_cancellation
-                            with capability_cancellation(lambda: time.monotonic() >= deadline or not process.is_alive()):
-                                value = self._dispatch_skill_rpc(caller_tool, message, scope=session.scope, broker=broker)
-                            _rpc_send(parent_conn, {"kind": "response", "ok": True, "value": value})
-                        except Exception as exc:
-                            _rpc_send(parent_conn, {"kind": "response", "ok": False, "error": str(exc)})
-                    elif message.get("kind") == "result":
-                        result_message = message
-                        break
-                if not process.is_alive():
-                    while parent_conn.poll():
-                        message = _rpc_recv(parent_conn)
-                        if message.get("kind") == "result":
-                            result_message = message
-                    break
-            else:
-                timed_out = True
-        except (EOFError, OSError, ValueError, json.JSONDecodeError) as exc:
-            if result_message is None:
-                result_message = {"kind": "result", "ok": False, "error": str(exc)}
+            err_text = str(exc)
+            if "exceeded the maximum execution time" in err_text:
+                return {
+                    "success": False,
+                    "error": f"执行技能超时，沙箱容器已终止（超过 {_SKILL_TIMEOUT_SECONDS:g} 秒限制）",
+                }
+            return {"success": False, "error": f"执行技能失败: {err_text}"}
         finally:
             if previous_approval_callback is None:
                 _clear_tool_dep(caller_tool, "approval_wait_callback")
             else:
                 _register_tool_deps(caller_tool, approval_wait_callback=previous_approval_callback)
-            if timed_out or process.is_alive():
-                process.terminate()
-                process.join(1.0)
-                if process.is_alive() and hasattr(process, "kill"):
-                    process.kill()
-                    process.join(1.0)
-            else:
-                process.join(1.0)
-            parent_conn.close()
+            executor.close()
 
-        if timed_out:
-            return {"success": False, "error": f"执行技能超时，隔离进程已终止（超过 {_SKILL_TIMEOUT_SECONDS:g} 秒限制）"}
-        if not result_message:
-            return {"success": False, "error": "技能隔离进程异常退出"}
-        if result_message.get("ok"):
-            return {"success": True, "result": _safe_rpc_value(result_message.get("value"))}
-        return {"success": False, "error": f"执行技能失败: {result_message.get('error', '未知错误')}"}
+        if reply.get("ok"):
+            return {"success": True, "result": reply.get("value")}
+        return {"success": False, "error": f"执行技能失败: {reply.get('error', '未知错误')}"}
 
 
 
@@ -991,6 +566,7 @@ class RunScriptSkillTool(ScriptSkillRunner, Tool):
 
 class CreateBotTool(Tool):
     name = "create_bot"
+    mutates_state = True
     description = (
         "【仅内建全能助手独享特权】创建并孵化新的专属智能体（支持轻量日常对话助手、单业务域助手或全量业务助手）。"
         "当用户要求创建、新增或孵化新的智能体时（如'帮我建一个社群风控官'、'建一个日常闲聊助手'、'建一个 CRM 订单助手'）调用此工具。"
@@ -1051,6 +627,11 @@ class CreateBotTool(Tool):
             goal or "",
             service_scope=service_scope,
         )
+        clean_name = name.strip()
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return {"success": False, "error": "当前会话处于「只读安全模式」，已禁止创建新智能体"}
         target_id = profile["id"]
         # 避免重名 ID 冲突
         if bot_manager.get_bot(target_id):
@@ -1099,6 +680,7 @@ class CreateBotTool(Tool):
 
 class ListAgentsTool(Tool):
     name = "list_agents"
+    concurrent_safe = True
     description = "查看当前工作室入驻的所有智能体清单（包含名称、ID、头像、职责定位与技能数），用于发现其他智能体以便进行协同指挥调度。"
     inputs = {}
     output_type = "array"
@@ -1127,22 +709,116 @@ class ListAgentsTool(Tool):
         ]
 
 
-class CallAgentTool(Tool):
-    name = "call_agent"
+def _resolve_delegate_target_bot(
+    bot_manager: BotManager,
+    caller_bot_id: str,
+    agent_name: str,
+) -> tuple[Any | None, list[dict[str, Any]]]:
+    """Resolve a target bot inside the caller's auth/visibility scope."""
+    raw_name = (agent_name or "").strip()
+    clean_name = re.sub(r"^[@#【\[\"'（(]+", "", raw_name)
+    clean_name = re.sub(r"[@#】\]\"'）)]+$", "", clean_name).strip()
+
+    id_match = re.search(r"[\(（]([a-zA-Z0-9_-]+)[\)）]", clean_name)
+    explicit_id = id_match.group(1) if id_match else None
+    if explicit_id:
+        clean_name = re.sub(r"[\(（][a-zA-Z0-9_-]+[\)）]", "", clean_name).strip()
+
+    all_bots = [
+        bot for bot in bot_manager.list_bots(user_id=runtime_user_id.get())
+        if runtime_is_admin.get() or bot.get("visibility") == "public" or bot.get("owner_id") == runtime_user_id.get()
+    ]
+    target_bot = None
+
+    if explicit_id:
+        cand = bot_manager.get_bot(explicit_id)
+        active_scope = runtime_auth_scope.get()
+        if (
+            cand
+            and BotManager.bot_scope_matches(
+                cand,
+                issuer=active_scope.issuer,
+                tenant_id=active_scope.tenant_id,
+            )
+            and (
+                runtime_is_admin.get()
+                or cand.visibility == "public"
+                or cand.owner_id == runtime_user_id.get()
+            )
+        ):
+            target_bot = cand
+
+    if not target_bot:
+        for b in all_bots:
+            b_id = b.get("id", "")
+            b_name = b.get("name", "")
+            if b_id == clean_name or b_name == clean_name or b_name.lower() == clean_name.lower():
+                target_bot = bot_manager.get_bot(b_id)
+                break
+
+    if not target_bot and clean_name:
+        for b in all_bots:
+            b_id = b.get("id", "")
+            b_name = b.get("name", "")
+            if clean_name in b_name or b_name in clean_name or clean_name.lower() in b_id.lower():
+                target_bot = bot_manager.get_bot(b_id)
+                break
+
+    if not target_bot and len(clean_name) >= 2:
+        from .context_assembly import tokenize_for_relevance
+
+        q_tokens = tokenize_for_relevance(clean_name)
+        if q_tokens:
+            best_bot = None
+            best_score = 0.0
+            for b in all_bots:
+                if b.get("id") == caller_bot_id:
+                    continue
+                candidate_text = f"{b.get('id', '')} {b.get('name', '')} {b.get('description', '')}"
+                overlap = q_tokens & tokenize_for_relevance(candidate_text)
+                if not overlap or not any(len(tok) >= 2 for tok in overlap):
+                    continue
+                score = sum(2.0 if len(tok) >= 2 else 0.25 for tok in overlap)
+                if score > best_score:
+                    best_score = score
+                    best_bot = b
+            if best_bot and best_score >= 1.0:
+                target_bot = bot_manager.get_bot(best_bot.get("id", ""))
+
+    return target_bot, all_bots
+
+
+def _call_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    import inspect as _inspect
+
+    try:
+        sig = _inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == _inspect.Parameter.VAR_KEYWORD or p.name == kwarg
+        for p in sig.parameters.values()
+    )
+
+
+class DelegateBatchTool(Tool):
+    name = "delegate_batch"
+    concurrent_safe = False
     description = (
-        "指挥或协同其他智能体处理专业子任务（智能体协同/调度指挥机制）。"
-        "支持通过智能体名称（例如 '社群风控官'、'@社群风控官'）或智能体 ID 定向派发指令。"
-        "目标智能体将独立结合其专属系统提示词、长期记忆与工具技能执行该任务，并返回其分析结论与执行产物。"
+        "并发扇出多个相互独立的子助手任务（使用隔离会话避免串台，共享同路由前缀缓存）。"
+        "每个任务需包含 agent_name 与 task，可选 output_schema（JSON Schema 对象）。"
     )
     inputs = {
-        "agent_name": {
-            "type": "string",
-            "description": "目标智能体名称或 ID，如 '社群风控官', '消息管理员', '@IM巡检官'"
+        "tasks": {
+            "type": "array",
+            "description": "并发任务数组，每项为 {agent_name, task, output_schema?}。",
+            "items": {"type": "object"},
         },
-        "task": {
-            "type": "string",
-            "description": "派发给该智能体的具体任务描述或要求"
-        }
+        "max_concurrency": {
+            "type": "integer",
+            "description": "最大并发数（1~6，默认 4）。",
+            "nullable": True,
+        },
     }
     output_type = "string"
 
@@ -1166,88 +842,190 @@ class CallAgentTool(Tool):
             orchestration_recorder=orchestration_recorder,
         )
 
-    def forward(self, agent_name: str, task: str) -> str:
+    def forward(self, tasks: list[dict[str, Any]], max_concurrency: int | None = 4) -> str:
         bot_id = _get_tool_dep(self, "bot_id")
         bot_manager = _get_tool_dep(self, "bot_manager")
         engine = _get_tool_dep(self, "engine")
         call_chain = _get_tool_dep(self, "call_chain", ())
         approval_requester = _get_tool_dep(self, "approval_requester")
         orchestration_recorder = _get_tool_dep(self, "orchestration_recorder")
-        raw_name = (agent_name or "").strip()
-        # 剥除各种标点符号、前缀与外包围符: @, #, 【】, [], "", '', 括号等
-        clean_name = re.sub(r"^[@#【\[\"'（(]+", "", raw_name)
-        clean_name = re.sub(r"[@#】\]\"'）)]+$", "", clean_name).strip()
 
-        # 如果传入了形如 "消息巡检员 (bot_inspector_9870)" 或 "社群风控官(security_bot)"，抽取 ID 或主要名称
-        id_match = re.search(r"[\(（]([a-zA-Z0-9_-]+)[\)）]", clean_name)
-        explicit_id = id_match.group(1) if id_match else None
-        if explicit_id:
-            clean_name = re.sub(r"[\(（][a-zA-Z0-9_-]+[\)）]", "", clean_name).strip()
+        if not engine or not hasattr(engine, "execute_subtask_batch"):
+            return json.dumps({"ok": False, "error": "系统执行引擎不支持并发委派。"}, ensure_ascii=False)
+        if not isinstance(tasks, list) or not tasks:
+            return json.dumps({"ok": False, "error": "tasks 不能为空数组。"}, ensure_ascii=False)
 
-        all_bots = [
-            bot for bot in bot_manager.list_bots(user_id=runtime_user_id.get())
-            if runtime_is_admin.get() or bot.get("visibility") == "public" or bot.get("owner_id") == runtime_user_id.get()
-        ]
-        target_bot = None
+        resolved_tasks: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for idx, raw_item in enumerate(tasks):
+            if not isinstance(raw_item, dict):
+                errors.append({"index": idx, "status": "error", "error": "任务项必须是对象"})
+                continue
+            agent_name = str(raw_item.get("agent_name") or "").strip()
+            task_text = str(raw_item.get("task") or "").strip()
+            target_bot, _all_bots = _resolve_delegate_target_bot(bot_manager, bot_id, agent_name)
+            if not target_bot:
+                errors.append({"index": idx, "agent_name": agent_name, "status": "error", "error": f"未找到智能体「{agent_name}」"})
+                continue
+            if target_bot.id == bot_id:
+                errors.append({"index": idx, "agent_name": agent_name, "status": "error", "error": "不支持并发委派给自己"})
+                continue
+            entry: dict[str, Any] = {
+                "target_bot_id": target_bot.id,
+                "agent_name": target_bot.name,
+                "task": task_text,
+            }
+            if isinstance(raw_item.get("output_schema"), dict):
+                entry["output_schema"] = raw_item["output_schema"]
+            resolved_tasks.append(entry)
 
-        # 1. 显式 ID 匹配
-        if explicit_id:
-            cand = bot_manager.get_bot(explicit_id)
-            active_scope = runtime_auth_scope.get()
-            if (
-                cand
-                and BotManager.bot_scope_matches(
-                    cand,
-                    issuer=active_scope.issuer,
-                    tenant_id=active_scope.tenant_id,
-                )
-                and (
-                    runtime_is_admin.get()
-                    or cand.visibility == "public"
-                    or cand.owner_id == runtime_user_id.get()
-                )
-            ):
-                target_bot = cand
+        snapshot = _get_tool_dep(self, "capability_snapshot")
+        results = (
+            engine.execute_subtask_batch(
+                caller_bot_id=bot_id,
+                tasks=resolved_tasks,
+                call_chain=list(call_chain),
+                approval_requester=approval_requester,
+                orchestration_recorder=orchestration_recorder,
+                capability_snapshot=snapshot,
+                max_concurrency=max(1, min(6, int(max_concurrency or 4))),
+            )
+            if resolved_tasks
+            else []
+        )
+        return json.dumps({"ok": True, "results": [*results, *errors]}, ensure_ascii=False, indent=2)
 
-        # 2. 精确 ID 或名称匹配
-        if not target_bot:
-            for b in all_bots:
-                b_id = b.get("id", "")
-                b_name = b.get("name", "")
-                if b_id == clean_name or b_name == clean_name or b_name.lower() == clean_name.lower():
-                    target_bot = bot_manager.get_bot(b_id)
-                    break
 
-        # 3. 子串双向包含匹配 (如 "风控官" in "社群风控官", "巡检" in "消息巡检员")
-        if not target_bot and clean_name:
-            for b in all_bots:
-                b_id = b.get("id", "")
-                b_name = b.get("name", "")
-                if clean_name in b_name or b_name in clean_name or clean_name.lower() in b_id.lower():
-                    target_bot = bot_manager.get_bot(b_id)
-                    break
+class FollowupDelegationTool(Tool):
+    name = "followup_delegation"
+    concurrent_safe = False
+    description = "对已完成的隔离委派会话（delegation_id）继续追问或补充指令，复用子助手上下文。"
+    inputs = {
+        "delegation_id": {
+            "type": "string",
+            "description": "之前 call_agent / delegate_batch 返回的 delegation_id。",
+        },
+        "message": {
+            "type": "string",
+            "description": "要向该子助手追问或补充的内容。",
+        },
+        "output_schema": {
+            "type": "object",
+            "description": "可选的结构化 JSON 输出约束。",
+            "nullable": True,
+        },
+    }
+    output_type = "string"
 
-        # 4. 跨语种分词相关性匹配 (复用 context_assembly 分词能力，要求正向词汇重合)
-        if not target_bot and len(clean_name) >= 2:
-            from .context_assembly import tokenize_for_relevance
+    def __init__(
+        self,
+        bot_id: str,
+        bot_manager: BotManager,
+        engine: Any | None = None,
+        call_chain: list[str] | None = None,
+        approval_requester: Any | None = None,
+        orchestration_recorder: Any | None = None,
+    ):
+        super().__init__()
+        _register_tool_deps(
+            self,
+            bot_id=bot_id,
+            bot_manager=bot_manager,
+            engine=engine,
+            call_chain=tuple(call_chain or (bot_id,)),
+            approval_requester=approval_requester,
+            orchestration_recorder=orchestration_recorder,
+        )
 
-            q_tokens = tokenize_for_relevance(clean_name)
-            if q_tokens:
-                best_bot = None
-                best_score = 0.0
-                for b in all_bots:
-                    if b.get("id") == bot_id:
-                        continue
-                    candidate_text = f"{b.get('id', '')} {b.get('name', '')} {b.get('description', '')}"
-                    overlap = q_tokens & tokenize_for_relevance(candidate_text)
-                    if not overlap or not any(len(tok) >= 2 for tok in overlap):
-                        continue
-                    score = sum(2.0 if len(tok) >= 2 else 0.25 for tok in overlap)
-                    if score > best_score:
-                        best_score = score
-                        best_bot = b
-                if best_bot and best_score >= 1.0:
-                    target_bot = bot_manager.get_bot(best_bot.get("id", ""))
+    def forward(
+        self,
+        delegation_id: str,
+        message: str,
+        output_schema: dict[str, Any] | None = None,
+    ) -> str:
+        bot_id = _get_tool_dep(self, "bot_id")
+        engine = _get_tool_dep(self, "engine")
+        call_chain = _get_tool_dep(self, "call_chain", ())
+        approval_requester = _get_tool_dep(self, "approval_requester")
+        orchestration_recorder = _get_tool_dep(self, "orchestration_recorder")
+        snapshot = _get_tool_dep(self, "capability_snapshot")
+        if not engine or not hasattr(engine, "followup_delegation"):
+            return json.dumps({"ok": False, "error": "系统执行引擎不支持委派续聊。"}, ensure_ascii=False)
+        try:
+            meta = engine.followup_delegation(
+                caller_bot_id=bot_id,
+                delegation_id=str(delegation_id or "").strip(),
+                message=str(message or "").strip(),
+                call_chain=list(call_chain),
+                approval_requester=approval_requester,
+                orchestration_recorder=orchestration_recorder,
+                capability_snapshot=snapshot,
+                output_schema=output_schema if isinstance(output_schema, dict) else None,
+            )
+            return json.dumps({"ok": True, **(meta if isinstance(meta, dict) else {"result": str(meta)})}, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+
+class CallAgentTool(Tool):
+    name = "call_agent"
+    concurrent_safe = True
+    description = (
+        "指挥或协同其他智能体处理专业子任务（智能体协同/调度指挥机制）。"
+        "支持通过智能体名称（例如 '社群风控官'、'@社群风控官'）或智能体 ID 定向派发指令。"
+        "多个相互独立的 call_agent 调用可在同一步同时发起，系统会自动并行执行并按顺序汇总结果。"
+        "目标智能体将独立结合其专属系统提示词、长期记忆与工具技能执行该任务，并返回其分析结论与执行产物。"
+    )
+    inputs = {
+        "agent_name": {
+            "type": "string",
+            "description": "目标智能体名称或 ID，如 '社群风控官', '消息管理员', '@IM巡检官'"
+        },
+        "task": {
+            "type": "string",
+            "description": "派发给该智能体的具体任务描述或要求"
+        },
+        "output_schema": {
+            "type": "object",
+            "description": "可选的结构化 JSON 输出约束（JSON Schema 对象），校验失败时自动单次纠错。",
+            "nullable": True,
+        },
+    }
+    output_type = "string"
+
+    def __init__(
+        self,
+        bot_id: str,
+        bot_manager: BotManager,
+        engine: Any | None = None,
+        call_chain: list[str] | None = None,
+        approval_requester: Any | None = None,
+        orchestration_recorder: Any | None = None,
+    ):
+        super().__init__()
+        _register_tool_deps(
+            self,
+            bot_id=bot_id,
+            bot_manager=bot_manager,
+            engine=engine,
+            call_chain=tuple(call_chain or (bot_id,)),
+            approval_requester=approval_requester,
+            orchestration_recorder=orchestration_recorder,
+        )
+
+    def forward(
+        self,
+        agent_name: str,
+        task: str,
+        output_schema: dict[str, Any] | None = None,
+    ) -> str:
+        bot_id = _get_tool_dep(self, "bot_id")
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        engine = _get_tool_dep(self, "engine")
+        call_chain = _get_tool_dep(self, "call_chain", ())
+        approval_requester = _get_tool_dep(self, "approval_requester")
+        orchestration_recorder = _get_tool_dep(self, "orchestration_recorder")
+        target_bot, all_bots = _resolve_delegate_target_bot(bot_manager, bot_id, agent_name)
 
         if not target_bot:
             available = ", ".join([f"【{b.get('name', '')}】" for b in all_bots])
@@ -1265,22 +1043,40 @@ class CallAgentTool(Tool):
 
         try:
             snapshot = _get_tool_dep(self, "capability_snapshot")
-            snapshot_kwargs = {"capability_snapshot": snapshot} if snapshot is not None else {}
-            result = engine.execute_subtask(
+            extra_kwargs: dict[str, Any] = {}
+            if snapshot is not None:
+                extra_kwargs["capability_snapshot"] = snapshot
+            exec_fn = engine.execute_subtask
+            if _call_accepts_kwarg(exec_fn, "isolated_session"):
+                extra_kwargs["isolated_session"] = True
+            if isinstance(output_schema, dict) and _call_accepts_kwarg(exec_fn, "output_schema"):
+                extra_kwargs["output_schema"] = output_schema
+            wants_meta = _call_accepts_kwarg(exec_fn, "return_meta")
+            if wants_meta:
+                extra_kwargs["return_meta"] = True
+            raw_result = exec_fn(
                 caller_bot_id=bot_id,
                 target_bot_id=target_bot.id,
                 task=task,
                 call_chain=list(call_chain),
                 approval_requester=approval_requester,
                 orchestration_recorder=orchestration_recorder,
-                **snapshot_kwargs,
+                **extra_kwargs,
             )
+            delegation_id = ""
+            if isinstance(raw_result, dict):
+                delegation_id = str(raw_result.get("delegation_id") or "")
+                result = str(raw_result.get("result") or "")
+            else:
+                result = str(raw_result or "")
             elapsed = round(time.time() - t0, 2)
             preview = result.strip()
             if len(preview) > 160:
                 preview = preview[:160] + "..."
 
+            orchestration_id = runtime_tool_call_id.get() or ""
             record = {
+                **({"orchestration_id": orchestration_id} if orchestration_id else {}),
                 "caller_bot_id": bot_id,
                 "caller_bot_name": caller_name,
                 "target_bot_id": target_bot.id,
@@ -1298,14 +1094,17 @@ class CallAgentTool(Tool):
             elif hasattr(engine, "record_orchestration"):
                 engine.record_orchestration(record)
 
+            meta_hint = f" (delegation_id={delegation_id})" if delegation_id else ""
             return (
-                f"🤖【{target_bot.name}】执行与协同反馈：\n\n"
+                f"🤖【{target_bot.name}】{meta_hint}执行与协同反馈：\n\n"
                 f"{result.strip()}\n"
             )
         except Exception as e:
             elapsed = round(time.time() - t0, 2)
             err_msg = str(e)
+            orchestration_id = runtime_tool_call_id.get() or ""
             record = {
+                **({"orchestration_id": orchestration_id} if orchestration_id else {}),
                 "caller_bot_id": bot_id,
                 "caller_bot_name": caller_name,
                 "target_bot_id": target_bot.id,
@@ -1328,6 +1127,7 @@ class CallAgentTool(Tool):
 
 class ReadFileTool(Tool):
     name = "read_file"
+    concurrent_safe = True
     description = "读取当前智能体产出物目录、已上传附件或超长输出临时溢出文件（支持 offset 分页读取）。只接受作用域内文件名或安全路径。"
     inputs = {
         "file_path": {
@@ -1434,6 +1234,26 @@ class ReadFileTool(Tool):
         else:
             start_offset = offset
 
+        if isinstance(file_path, str) and file_path.strip().startswith("skill://"):
+            skill_run = _get_tool_dep(self, "skill_package_run", None)
+            if skill_run is None:
+                return "❌ 当前会话未启用技能包能力，无法读取 skill:// 资源"
+            try:
+                res = skill_run.read_uri(file_path.strip())
+                text = res.get("content") if isinstance(res, dict) else str(res)
+                if not isinstance(text, str):
+                    text = json.dumps(res, ensure_ascii=False, indent=2)
+                chunk = text[start_offset : start_offset + limit]
+                end_pos = start_offset + len(chunk)
+                if end_pos < len(text):
+                    return (
+                        f"{chunk}\n\n[... 已读取第 {start_offset}~{end_pos} 字符（共 {len(text)} 字符），"
+                        f"可传 offset={end_pos} 继续分页读取]"
+                    )
+                return chunk
+            except (ValueError, PermissionError) as exc:
+                return f"❌ 读取技能包资源失败: {exc}"
+
         path = self._resolve_readable_path(file_path)
         if not path:
             return f"❌ 文件不存在: '{file_path}'"
@@ -1519,6 +1339,7 @@ class ReadFileTool(Tool):
 
 class ListFilesTool(Tool):
     name = "list_files"
+    concurrent_safe = True
     description = "列出当前智能体作用域内可读取的上传文件和产出文件，仅返回文件名、大小、类型、时间与历史引用状态。"
     inputs = {}
     output_type = "array"
@@ -1552,6 +1373,7 @@ class ListFilesTool(Tool):
 
 class SearchKnowledgeTool(Tool):
     name = "search_knowledge"
+    concurrent_safe = True
     description = (
         "在当前智能体挂载的企业私有知识库、运维手册与业务规范中检索相关文档段落。"
         "当遇到腾讯云 IM 错误排查规范、特定内部群规、违规处置流程、网络故障排查 SOP 或私有配置要求时，调用此工具获取精准规范依据。"
@@ -1569,6 +1391,8 @@ class SearchKnowledgeTool(Tool):
         bot_id: str,
         rag_mgr: Any | None = None,
         allow_private_knowledge: bool = True,
+        selected_shared_kb_ids: list[str] | None = None,
+        include_private_kb: bool = True,
     ):
         super().__init__()
         from .rag_manager import rag_manager
@@ -1577,6 +1401,12 @@ class SearchKnowledgeTool(Tool):
             bot_id=bot_id,
             rag_mgr=rag_mgr or rag_manager,
             allow_private_knowledge=allow_private_knowledge,
+            selected_shared_kb_ids=(
+                list(selected_shared_kb_ids)
+                if selected_shared_kb_ids is not None
+                else None
+            ),
+            include_private_kb=bool(include_private_kb),
         )
 
     def forward(self, query: str) -> str:
@@ -1584,13 +1414,41 @@ class SearchKnowledgeTool(Tool):
             return "当前公共智能体不提供企业私有知识库检索。"
         bot_id = _get_tool_dep(self, "bot_id")
         rag_mgr = _get_tool_dep(self, "rag_mgr")
-        results = rag_mgr.search(bot_id, query, top_k=4)
+        selected_shared_kb_ids = _get_tool_dep(self, "selected_shared_kb_ids", None)
+        include_private_kb = bool(_get_tool_dep(self, "include_private_kb", True))
+        if not include_private_kb and selected_shared_kb_ids is not None and len(selected_shared_kb_ids) == 0:
+            return "当前会话已临时关闭所有知识库检索（未选择私有库或共享库）。"
+        results = rag_mgr.search(
+            bot_id,
+            query,
+            top_k=4,
+            shared_kb_ids=selected_shared_kb_ids,
+            include_private=include_private_kb,
+        )
         if not results:
             return f"未在企业知识库中检索到与「{query}」相关的文档段落。请尝试更通用的关键词或查阅官方接口文档。"
 
-        lines = [f"🔍 在企业私有知识库中找到 {len(results)} 条相关依据：\n"]
+        from ..runtime_context import record_citations
+
+        record_citations(results)
+        mode = results[0].get("retrieval_mode") or "bm25"
+        scope_parts: list[str] = []
+        if include_private_kb:
+            scope_parts.append("本助手私有库")
+        if selected_shared_kb_ids is None or len(selected_shared_kb_ids) > 0:
+            scope_parts.append("本会话生效共享库")
+        scope_label = " + ".join(scope_parts) or "知识库"
+        lines = [
+            f"🔍 在知识库（{scope_label}）中找到 {len(results)} 条相关依据（检索模式: {mode}，请在最终回答中用对应引用标注来源）：\n"
+        ]
         for idx, r in enumerate(results, 1):
-            lines.append(f"【{idx}】《{r.get('doc_name')}》- {r.get('title')} (匹配度: {r.get('score')}):")
+            if r.get("kb_scope") == "shared":
+                kb_name = str(r.get("kb_name") or "").strip()
+                source_tag = f"共享库·{kb_name}" if kb_name else "共享库"
+            else:
+                source_tag = "私有库"
+            citation = r.get("citation") or f"[{r.get('doc_name')}#{r.get('chunk_index', 0)}]"
+            lines.append(f"【{idx}】({source_tag}) {citation} - {r.get('title')} (相关度: {r.get('score')}):")
             lines.append(f"{r.get('content')}\n")
         return "\n".join(lines)
 
@@ -1696,6 +1554,7 @@ def build_bot_tools(
     capability_context: str = "agent",
     question_requester: Any | None = None,
     interaction_recorder: Any | None = None,
+    plan_recorder: Any | None = None,
 ) -> list[Tool]:
     """Compatibility entry point; registration and policy belong to the catalog."""
     from .capabilities import CapabilityContext, build_capability_tools
@@ -1707,4 +1566,5 @@ def build_bot_tools(
         include_knowledge_tool=include_knowledge_tool,
         kind=capability_context, snapshot=capability_snapshot,
         question_requester=question_requester, interaction_recorder=interaction_recorder,
+        plan_recorder=plan_recorder,
     ))

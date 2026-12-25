@@ -146,13 +146,15 @@ class AgentRunStateStore:
 
     @staticmethod
     def _commit(conn: Any) -> None:
-        if getattr(conn, "in_transaction", False):
-            conn.commit()
+        from core.db_backend import commit_if_needed
+
+        commit_if_needed(conn)
 
     @staticmethod
     def _rollback(conn: Any) -> None:
-        if getattr(conn, "in_transaction", False):
-            conn.rollback()
+        from core.db_backend import rollback_if_needed
+
+        rollback_if_needed(conn)
 
     def register_run(
         self,
@@ -621,20 +623,22 @@ class AgentRunStateStore:
         finally:
             conn.close()
 
-    def reconcile_stale_runs(
+    def reconcile_stale_runs_with_records(
         self,
         *,
         stale_seconds: float = RUN_HEARTBEAT_TTL_SECONDS,
-    ) -> int:
+    ) -> list[dict[str, Any]]:
         now = time.time()
         cutoff = now - max(1.0, float(stale_seconds))
         conn = _ensure_run_state_schema(self.db_path)
-        updated = 0
+        reconciled: list[dict[str, Any]] = []
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
-                SELECT run_id, snapshot_json FROM agent_runs
+                SELECT run_id, bot_id, run_key, issuer, tenant_id, user_id,
+                       user_message, snapshot_json, start_time, heartbeat_at
+                FROM agent_runs
                 WHERE status = 'running' AND heartbeat_at < ?
                 """,
                 (cutoff,),
@@ -661,14 +665,34 @@ class AgentRunStateStore:
                     (json.dumps(snap, ensure_ascii=False), now, now, rid),
                 )
                 if cur.rowcount > 0:
-                    updated += 1
+                    reconciled.append(
+                        {
+                            "run_id": rid,
+                            "bot_id": str(row["bot_id"]),
+                            "run_key": str(row["run_key"]),
+                            "issuer": str(row["issuer"] or ""),
+                            "tenant_id": str(row["tenant_id"] or ""),
+                            "user_id": str(row["user_id"] or "local"),
+                            "user_message": str(row["user_message"] or ""),
+                            "snapshot": snap,
+                            "start_time": float(row["start_time"] or 0.0),
+                            "end_time": now,
+                        }
+                    )
             self._commit(conn)
         except BaseException:
             self._rollback(conn)
             raise
         finally:
             conn.close()
-        return updated
+        return reconciled
+
+    def reconcile_stale_runs(
+        self,
+        *,
+        stale_seconds: float = RUN_HEARTBEAT_TTL_SECONDS,
+    ) -> int:
+        return len(self.reconcile_stale_runs_with_records(stale_seconds=stale_seconds))
 
     def prune_old_runs(self, *, ttl_seconds: float = 3600.0) -> int:
         cutoff = time.time() - max(60.0, float(ttl_seconds))

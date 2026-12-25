@@ -22,7 +22,7 @@ from .secret_redaction import redact_secrets
 
 DEFAULT_MAX_DELEGATION_DEPTH = 4
 DEFAULT_MAX_TREE_NODES = 12
-DEFAULT_MAX_TREE_STEPS = 45
+DEFAULT_MAX_TREE_STEPS = 180
 DEFAULT_MAX_DUPLICATE_DISPATCHES = 2
 MAX_RESULT_PREVIEW_CHARS = 800
 MAX_TASK_PREVIEW_CHARS = 500
@@ -560,8 +560,8 @@ class DelegationStore:
             remaining_steps = eff_limits.max_tree_steps - used_or_reserved_steps
             if remaining_steps <= 0:
                 msg = (
-                    f"⚠️ 本次协同任务树累计步数预算已耗尽（{used_or_reserved_steps}/{eff_limits.max_tree_steps}），"
-                    "已阻止继续派发子任务，请直接汇总当前已有结果。"
+                    f"⚠️ 本次协同任务树步数预算已耗尽（已使用/预留 {used_or_reserved_steps}/{eff_limits.max_tree_steps}，"
+                    "含执行中子任务的预留上限），已阻止继续派发子任务，请直接汇总当前已有结果。"
                 )
                 admission = self._insert_refusal(
                     connection,
