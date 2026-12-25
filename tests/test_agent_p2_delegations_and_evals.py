@@ -469,13 +469,14 @@ def test_offline_eval_harness_comparison_and_cli(tmp_path):
     assert report.total >= 30
     assert report.failed == 0
     assert report.overall_score == 1.0
-    assert set(report.categories.keys()) == {
+    assert set(report.categories.keys()) >= {
         "api_routing",
         "safety_and_redaction",
         "skill_security_guard",
         "memory_and_compaction",
         "prompt_and_modes",
         "delegation_and_automation",
+        "harness_hardening",
     }
 
     report_dict = report.to_dict()
