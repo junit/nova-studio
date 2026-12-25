@@ -7,7 +7,7 @@ from typing import Any
 
 from core.agent.tool_base import BaseTool as Tool
 from core.agent.tool_runtime import _get_tool_dep, _register_tool_deps
-from core.runtime_context import is_read_only_mode
+from core.runtime_context import is_read_only_mode, is_untrusted_web_tainted
 from .policy import classify_browser_action_risk
 from .session import BrowserSessionManager
 
@@ -29,11 +29,19 @@ def _check_browser_approval(
         target_role=str(target_info.get("role") or ""),
         submit=submit,
     )
+    taint_active = is_untrusted_web_tainted()
+    taint_escalated = False
     needs_approval = risk_level == "high_risk" or (
         risk_level == "write" and bool(session.policy.require_approval_for_writes)
     )
+    if not needs_approval and taint_active and (submit or action == "download"):
+        needs_approval = True
+        taint_escalated = True
     if not needs_approval:
         return None
+    if taint_active and (submit or action == "download" or taint_escalated):
+        reason = f"{reason}（且当前上下文含未受信网页内容）"
+        taint_escalated = True
 
     approval_requester = _get_tool_dep(tool, "approval_requester")
     if not callable(approval_requester):
@@ -57,7 +65,11 @@ def _check_browser_approval(
             "kind": "browser_action",
             "api_path": f"browser:{action}",
             "target_summary": f"{target_info.get('text') or ref} @ {target_info.get('url') or ''}".strip(" @"),
-            "warning": f"检测到敏感浏览器操作（{reason}），请核对高亮截图后决定是否继续",
+            "warning": (
+                f"检测到未受信网页上下文下的敏感浏览器操作（{reason}），请核对高亮截图后决定是否继续"
+                if taint_escalated
+                else f"检测到敏感浏览器操作（{reason}），请核对高亮截图后决定是否继续"
+            ),
             "timeout_seconds": 180,
             "action": f"browser_{action}",
             "risk_level": risk_level,

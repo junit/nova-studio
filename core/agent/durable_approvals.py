@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext, suppress
 import hashlib
 import json
+import socket
 import time
 from typing import Any, Callable
 
@@ -31,6 +32,27 @@ MAX_APPROVAL_TTL_HOURS = 8760   # 365 days; 0 = never expire
 APPROVAL_POLICY_SETTINGS_KEY = "agent.approval_policy.v1"
 
 _ACTIVE_STATUSES = ("PENDING", "SUSPENDED")
+_DEFINITE_HTTP_REJECTION_CODES = frozenset({400, 401, 403, 404, 405, 422})
+_PRE_CONNECT_EXCEPTION_NAMES = frozenset(
+    {"ConnectError", "ConnectTimeout", "SSLError", "ProxyError"}
+)
+
+
+def _is_definite_non_committed_error(exc: BaseException) -> bool:
+    """Return True only when the error proves the remote mutation could not have committed."""
+    if isinstance(exc, (ValueError, TypeError, KeyError, PermissionError, LookupError)):
+        return True
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if type(exc).__name__ in _PRE_CONNECT_EXCEPTION_NAMES:
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int) and status_code in _DEFINITE_HTTP_REJECTION_CODES:
+        return True
+    return False
 
 
 class ApprovalPolicyConfig(BaseModel):
@@ -860,6 +882,13 @@ def execute_approved_cloud_action(
                 "api_id": receipt_method,
                 "error": "该审批动作正在执行中，已拦截并发重放",
             }
+        if begun["disposition"] == "uncertain":
+            return {
+                "ok": False,
+                "uncertain": True,
+                "api_id": receipt_method,
+                "error": "该审批动作上次执行结果不确定（可能已提交），已拦截自动重放，请先人工核查远端状态",
+            }
     try:
         cm = exec_ctx.activate() if exec_ctx is not None else nullcontext()
         with cm:
@@ -895,15 +924,28 @@ def execute_approved_cloud_action(
             )
         return outcome
     except Exception as exc:
+        definite_not_committed = _is_definite_non_committed_error(exc)
         if receipt_store is not None and receipt_key:
             with suppress(Exception):
-                receipt_store.discard_pending(
-                    "durable_approval",
-                    receipt_key,
-                    issuer=receipt_issuer,
-                    tenant_id=receipt_tenant,
-                    owner_subject=receipt_owner,
-                )
+                if definite_not_committed:
+                    receipt_store.discard_pending(
+                        "durable_approval",
+                        receipt_key,
+                        issuer=receipt_issuer,
+                        tenant_id=receipt_tenant,
+                        owner_subject=receipt_owner,
+                    )
+                else:
+                    receipt_store.mark_uncertain(
+                        "durable_approval",
+                        receipt_key,
+                        method=receipt_method,
+                        payload_hash=receipt_hash,
+                        error_summary=str(exc),
+                        issuer=receipt_issuer,
+                        tenant_id=receipt_tenant,
+                        owner_subject=receipt_owner,
+                    )
         with suppress(Exception):
             SqliteAuditStore(db_path).append(
                 action="agent.durable_approval.execute",
@@ -917,6 +959,12 @@ def execute_approved_cloud_action(
                     "approval_id": record.get("approval_id"),
                     "bot_id": record.get("bot_id"),
                     "error": str(exc)[:300],
+                    **({"uncertain": True} if not definite_not_committed else {}),
                 },
             )
-        return {"ok": False, "api_id": receipt_method, "error": str(exc)}
+        return {
+            "ok": False,
+            "api_id": receipt_method,
+            "error": str(exc),
+            **({"uncertain": True} if not definite_not_committed else {}),
+        }

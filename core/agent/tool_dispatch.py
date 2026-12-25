@@ -327,7 +327,12 @@ def _run_tool_call_in_worker(
     """Execute one concurrency-safe tool call inside a worker thread."""
     token = runtime_tool_call_id.set(str(call_id or ""))
     try:
-        if is_read_only_mode() and getattr(tool, "mutates_state", False):
+        mutates = (
+            bool(tool.is_mutating_call(coerced))
+            if callable(getattr(tool, "is_mutating_call", None))
+            else bool(getattr(tool, "mutates_state", False))
+        )
+        if is_read_only_mode() and mutates and not bool(getattr(tool, "handles_own_read_only", False)):
             raw_result = {
                 "ok": False,
                 "blocked": True,

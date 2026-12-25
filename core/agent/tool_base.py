@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -30,6 +31,12 @@ class BaseTool:
     output_type: str = "any"
     concurrent_safe: bool = False
     mutates_state: bool = False
+    handles_own_read_only: bool = False
+
+    def is_mutating_call(self, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Return True if invoking this tool with ``arguments`` may mutate external/durable state."""
+        del arguments
+        return bool(getattr(self, "mutates_state", False))
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.is_initialized = False

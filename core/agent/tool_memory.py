@@ -4,12 +4,40 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
 from typing import Any
 
 from .tool_base import BaseTool as Tool
 
 from .bot_manager import BotManager, ResourceQuotaExceeded
 from .tool_runtime import _get_tool_dep, _register_tool_deps
+
+
+def _check_taint_persistence_guard(tool: Tool, action_label: str, target_summary: str) -> str | None:
+    """Block silent persistence into memory/guidelines when untrusted web content was seen."""
+    from ..runtime_context import is_untrusted_web_tainted
+
+    if not is_untrusted_web_tainted():
+        return None
+    approval_requester = _get_tool_dep(tool, "approval_requester", None)
+    if not callable(approval_requester):
+        return (
+            f"❌ 当前上下文包含未受信网页内容，已阻止静默执行「{action_label}」；"
+            "请在新对话中由用户明确确认后再写入持久记忆或行为准则。"
+        )
+    decision = approval_requester(
+        {
+            "approval_id": f"appr_{uuid.uuid4().hex}",
+            "kind": "tainted_memory_write",
+            "api_path": f"memory:{tool.name}",
+            "target_summary": [target_summary[:160]],
+            "warning": f"检测到未受信网页内容尝试执行「{action_label}」，请核对内容安全后再放行。",
+            "timeout_seconds": 180,
+        }
+    )
+    if decision in {"approve", "approved"} or (isinstance(decision, dict) and decision.get("approved")):
+        return None
+    return f"❌ 未获人工批准，已阻止在未受信网页上下文下执行「{action_label}」"
 
 
 class EnhancePromptTool(Tool):
@@ -44,6 +72,9 @@ class EnhancePromptTool(Tool):
 
         if is_read_only_mode():
             return "❌ 当前会话处于「只读安全模式」，已禁止修改行为准则或偏好"
+        taint_err = _check_taint_persistence_guard(self, "修改行为准则或偏好", str(instruction or ""))
+        if taint_err is not None:
+            return taint_err
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         bot = bot_manager.get_bot(bot_id)
@@ -131,6 +162,11 @@ class ReplaceLearnedGuidelineTool(Tool):
 
         if is_read_only_mode():
             return "❌ 当前会话处于「只读安全模式」，已禁止替换行为准则"
+        taint_err = _check_taint_persistence_guard(
+            self, "替换行为准则", f"{guideline_id}: {instruction}"
+        )
+        if taint_err is not None:
+            return taint_err
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
@@ -169,6 +205,9 @@ class DeleteLearnedGuidelineTool(Tool):
 
         if is_read_only_mode():
             return "❌ 当前会话处于「只读安全模式」，已禁止删除行为准则"
+        taint_err = _check_taint_persistence_guard(self, "删除行为准则", str(guideline_id or ""))
+        if taint_err is not None:
+            return taint_err
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
@@ -207,6 +246,11 @@ class SaveMemoryTool(Tool):
 
         if is_read_only_mode():
             return "❌ 当前会话处于「只读安全模式」，已禁止写入长期记忆"
+        taint_err = _check_taint_persistence_guard(
+            self, "写入长期记忆", f"{key}: {content}"
+        )
+        if taint_err is not None:
+            return taint_err
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         try:
@@ -245,45 +289,9 @@ class RecallMemoryTool(Tool):
         memories = bot_manager.list_memories(bot_id)
         if not query or query.lower() in ("all", ""):
             return [memory.model_dump() for memory in memories]
-        query_lower = query.lower().strip()
-        exact_matches = [
-            memory.model_dump()
-            for memory in memories
-            if query_lower in memory.key.lower() or query_lower in memory.content.lower()
-        ]
-        if exact_matches:
-            return exact_matches
+        from .memory_search import search_memories
 
-        tokens = []
-        words = [word for word in re.findall(r"[a-z0-9_\-]+", query_lower) if len(word) >= 2]
-        tokens.extend(words)
-
-        chinese_chars = re.findall(r"[\u4e00-\u9fa5]", query_lower)
-        for index in range(len(chinese_chars) - 1):
-            tokens.append(chinese_chars[index] + chinese_chars[index + 1])
-
-        phrases = [
-            phrase.strip()
-            for phrase in re.split(r"[\s,，、/_\-]+", query_lower)
-            if 2 <= len(phrase.strip()) <= 6
-        ]
-        tokens.extend(phrases)
-
-        if not tokens:
-            return []
-
-        scored_memories = []
-        for memory in memories:
-            key_lower = memory.key.lower()
-            content_lower = memory.content.lower()
-            match_score = sum(
-                1 for token in tokens if token in key_lower or token in content_lower
-            )
-            if match_score > 0:
-                scored_memories.append((match_score, memory.model_dump()))
-
-        scored_memories.sort(key=lambda item: item[0], reverse=True)
-        return [item[1] for item in scored_memories]
+        return search_memories(memories, query)
 
 
 class SearchSessionsTool(Tool):

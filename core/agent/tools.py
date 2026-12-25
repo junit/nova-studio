@@ -140,10 +140,33 @@ class SaveScriptSkillTool(Tool):
         return bool(bot and bot_manager.can_access_bot(bot))
 
     def forward(self, name: str, description: str, python_code: str, input_schema: dict | None = None, schema_format: str | None = None, expected_revision: int | None = None) -> str:
-        from ..runtime_context import is_read_only_mode
+        from ..runtime_context import is_read_only_mode, is_untrusted_web_tainted
 
         if is_read_only_mode():
             return "❌ 当前会话处于「只读安全模式」，已禁止保存脚本技能"
+        if is_untrusted_web_tainted():
+            approval_requester = _get_tool_dep(self, "approval_requester", None)
+            if not callable(approval_requester):
+                return (
+                    "❌ 当前上下文包含未受信网页内容，已阻止静默保存脚本技能；"
+                    "请在新对话中由用户明确确认后再保存。"
+                )
+            import uuid as _uuid
+
+            decision = approval_requester(
+                {
+                    "approval_id": f"appr_{_uuid.uuid4().hex}",
+                    "kind": "tainted_skill_save",
+                    "api_path": "skill:save_script_skill",
+                    "target_summary": [f"{name}: {str(description or '')[:120]}"],
+                    "warning": "检测到未受信网页内容尝试保存脚本技能，请核对代码安全后再放行。",
+                    "timeout_seconds": 180,
+                }
+            )
+            if decision not in {"approve", "approved"} and not (
+                isinstance(decision, dict) and decision.get("approved")
+            ):
+                return "❌ 未获人工批准，已阻止在未受信网页上下文下保存脚本技能"
         if not self._can_edit_definition():
             return "❌ 无权修改该智能体中的个人技能"
         if len(python_code.encode("utf-8")) > MAX_SKILL_CODE_BYTES:

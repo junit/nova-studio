@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .model_streaming import check_model_cancellation
 
@@ -24,8 +25,25 @@ class LoopHookContext:
     stop_reason: str = ""
 
 
+@dataclass(frozen=True)
+class ToolHookDecision:
+    """Decision returned by intercepting ``AgentLoopHook.on_guard_tool`` hooks."""
+
+    action: Literal["allow", "deny", "ask", "rewrite"] = "allow"
+    reason: str = ""
+    updated_args: dict[str, Any] | None = None
+    hook_name: str = ""
+
+
 class AgentLoopHook:
-    """Base class for non-invasive extensions around the agent tool loop."""
+    """Base class for extensions around the agent tool loop.
+
+    Lifecycle observer methods are fail-open. ``on_guard_tool`` hooks can block
+    (``deny`` / ``ask``) or return rewritten ``updated_args`` (``rewrite``), and
+    hooks with ``fail_closed = True`` deny execution if they raise.
+    """
+
+    fail_closed: bool = False
 
     def on_round_start(self, ctx: LoopHookContext) -> str | None:
         del ctx
@@ -33,6 +51,103 @@ class AgentLoopHook:
 
     def on_before_llm(self, ctx: LoopHookContext) -> None:
         del ctx
+
+    def on_guard_tool(
+        self,
+        ctx: LoopHookContext,
+        *,
+        tool_name: str,
+        call_id: str,
+        arguments: Mapping[str, Any],
+        mutates_state: bool = False,
+    ) -> ToolHookDecision | None:
+        del ctx, tool_name, call_id, arguments, mutates_state
+        return None
+
+    def run_tool_guards(
+        self,
+        ctx: LoopHookContext,
+        *,
+        tool_name: str,
+        call_id: str,
+        arguments: Mapping[str, Any],
+        mutates_state: bool = False,
+    ) -> tuple[ToolHookDecision, dict[str, Any]]:
+        """Execute intercepting ``on_guard_tool`` hooks in order.
+
+        Returns ``(decision, effective_args)``. Caller dicts are never mutated
+        in place; ``rewrite`` decisions replace ``effective_args`` with a copy
+        so later guards inspect the rewritten arguments and the caller can
+        re-run schema validation before invoking the tool.
+        """
+        current_args = deepcopy(dict(arguments or {}))
+        for hook in self._hooks:
+            check_model_cancellation()
+            hook_name = type(hook).__name__
+            is_fail_closed = bool(getattr(hook, "fail_closed", False))
+            try:
+                decision = hook.on_guard_tool(
+                    ctx,
+                    tool_name=tool_name,
+                    call_id=call_id,
+                    arguments=deepcopy(current_args),
+                    mutates_state=mutates_state,
+                )
+            except Exception as exc:
+                check_model_cancellation()
+                if is_fail_closed:
+                    logger.warning(
+                        "Fail-closed guard hook %s.on_guard_tool raised on %s (denied): %s",
+                        hook_name,
+                        tool_name,
+                        exc,
+                    )
+                    return (
+                        ToolHookDecision(
+                            action="deny",
+                            reason=f"安全守卫钩子 {hook_name} 执行异常，已按 fail-closed 阻断：{exc}",
+                            hook_name=hook_name,
+                        ),
+                        current_args,
+                    )
+                logger.warning(
+                    "Agent loop guard hook %s.on_guard_tool failed (ignored): %s",
+                    hook_name,
+                    exc,
+                )
+                continue
+
+            if decision is None or decision.action == "allow":
+                continue
+            if decision.action == "rewrite":
+                if isinstance(decision.updated_args, Mapping):
+                    current_args = deepcopy(dict(decision.updated_args))
+                    continue
+                if is_fail_closed:
+                    return (
+                        ToolHookDecision(
+                            action="deny",
+                            reason=f"安全守卫钩子 {hook_name} 返回了无效的 rewrite 参数，已按 fail-closed 阻断",
+                            hook_name=hook_name,
+                        ),
+                        current_args,
+                    )
+                logger.warning(
+                    "Agent loop guard hook %s returned invalid rewrite args (ignored)",
+                    hook_name,
+                )
+                continue
+            if decision.action in {"deny", "ask"}:
+                return (
+                    ToolHookDecision(
+                        action=decision.action,
+                        reason=decision.reason,
+                        updated_args=None,
+                        hook_name=decision.hook_name or hook_name,
+                    ),
+                    current_args,
+                )
+        return ToolHookDecision(action="allow"), current_args
 
     def on_before_tool(
         self,
@@ -101,6 +216,91 @@ class LoopHookRunner:
         for hook in self._hooks:
             self._safe_call(hook, "on_before_llm", ctx)
 
+    def run_tool_guards(
+        self,
+        ctx: LoopHookContext,
+        *,
+        tool_name: str,
+        call_id: str,
+        arguments: Mapping[str, Any],
+        mutates_state: bool = False,
+    ) -> tuple[ToolHookDecision, dict[str, Any]]:
+        """Execute intercepting ``on_guard_tool`` hooks in order.
+
+        Returns ``(decision, effective_args)``. Caller dicts are never mutated
+        in place; ``rewrite`` decisions replace ``effective_args`` with a copy
+        so later guards inspect the rewritten arguments and the caller can
+        re-run schema validation before invoking the tool.
+        """
+        current_args = deepcopy(dict(arguments or {}))
+        for hook in self._hooks:
+            check_model_cancellation()
+            hook_name = type(hook).__name__
+            is_fail_closed = bool(getattr(hook, "fail_closed", False))
+            try:
+                decision = hook.on_guard_tool(
+                    ctx,
+                    tool_name=tool_name,
+                    call_id=call_id,
+                    arguments=deepcopy(current_args),
+                    mutates_state=mutates_state,
+                )
+            except Exception as exc:
+                check_model_cancellation()
+                if is_fail_closed:
+                    logger.warning(
+                        "Fail-closed guard hook %s.on_guard_tool raised on %s (denied): %s",
+                        hook_name,
+                        tool_name,
+                        exc,
+                    )
+                    return (
+                        ToolHookDecision(
+                            action="deny",
+                            reason=f"安全守卫钩子 {hook_name} 执行异常，已按 fail-closed 阻断：{exc}",
+                            hook_name=hook_name,
+                        ),
+                        current_args,
+                    )
+                logger.warning(
+                    "Agent loop guard hook %s.on_guard_tool failed (ignored): %s",
+                    hook_name,
+                    exc,
+                )
+                continue
+
+            if decision is None or decision.action == "allow":
+                continue
+            if decision.action == "rewrite":
+                if isinstance(decision.updated_args, Mapping):
+                    current_args = deepcopy(dict(decision.updated_args))
+                    continue
+                if is_fail_closed:
+                    return (
+                        ToolHookDecision(
+                            action="deny",
+                            reason=f"安全守卫钩子 {hook_name} 返回了无效的 rewrite 参数，已按 fail-closed 阻断",
+                            hook_name=hook_name,
+                        ),
+                        current_args,
+                    )
+                logger.warning(
+                    "Agent loop guard hook %s returned invalid rewrite args (ignored)",
+                    hook_name,
+                )
+                continue
+            if decision.action in {"deny", "ask"}:
+                return (
+                    ToolHookDecision(
+                        action=decision.action,
+                        reason=decision.reason,
+                        updated_args=None,
+                        hook_name=decision.hook_name or hook_name,
+                    ),
+                    current_args,
+                )
+        return ToolHookDecision(action="allow"), current_args
+
     def on_before_tool(
         self,
         ctx: LoopHookContext,
@@ -167,4 +367,5 @@ __all__ = [
     "AgentLoopHook",
     "LoopHookContext",
     "LoopHookRunner",
+    "ToolHookDecision",
 ]

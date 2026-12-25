@@ -361,6 +361,7 @@ class ReadFileLinesTool(Tool):
 class SandboxShellTool(Tool):
     name = "sandbox_shell"
     concurrent_safe = False
+    handles_own_read_only = True
     description = (
         "在隔离容器沙箱的 /work 目录内执行非交互式 Shell 命令（无外网、只读根文件系统、受超时与资源限制）。"
         "内置 head/tail/wc/grep/awk/sort/uniq/sed/jq/rg（ripgrep）等工具，适合快速分析大日志或 JSON/CSV 报文；"
@@ -406,6 +407,11 @@ class SandboxShellTool(Tool):
             generated_files=generated_files,
         )
 
+    def is_mutating_call(self, arguments: Any | None = None) -> bool:
+        args = arguments if isinstance(arguments, dict) else {}
+        raw_publish = args.get("publish_files") or []
+        return any(str(p or "").strip() for p in raw_publish)
+
     def _prepare_sync_payloads(self, sync_files: list[str] | None) -> list[dict[str, str]]:
         if not sync_files:
             return []
@@ -439,7 +445,7 @@ class SandboxShellTool(Tool):
         publish_files: list[str] | None = None,
         timeout_seconds: float | None = 15.0,
     ) -> dict[str, Any]:
-        from ..runtime_context import is_read_only_mode
+        from ..runtime_context import is_read_only_mode, is_untrusted_web_tainted
 
         req_publish = [str(p or "").strip() for p in (publish_files or []) if str(p or "").strip()]
         if is_read_only_mode() and req_publish:
@@ -447,6 +453,34 @@ class SandboxShellTool(Tool):
                 "success": False,
                 "error": "当前会话处于「只读安全模式」，仅允许在隔离容器内做只读分析，已禁止通过 publish_files 发布写回文件。",
             }
+        if is_untrusted_web_tainted() and req_publish:
+            approval_requester = _get_tool_dep(self, "approval_requester", None)
+            if not callable(approval_requester):
+                return {
+                    "success": False,
+                    "blocked": True,
+                    "taint_blocked": True,
+                    "error": "当前上下文包含未受信网页内容，已阻止直接通过 sandbox_shell publish_files 向文件中心发布文件（需人工确认）。",
+                }
+            decision = approval_requester(
+                {
+                    "approval_id": f"appr_{os.urandom(12).hex()}",
+                    "kind": "tainted_publish",
+                    "api_path": "sandbox_shell:publish_files",
+                    "target_summary": req_publish[:10],
+                    "warning": "检测到未受信网页内容尝试发布沙箱文件，请确认目标文件安全后再放行。",
+                    "timeout_seconds": 180,
+                }
+            )
+            if decision not in {"approve", "approved"} and not (
+                isinstance(decision, dict) and decision.get("approved")
+            ):
+                return {
+                    "success": False,
+                    "blocked": True,
+                    "taint_blocked": True,
+                    "error": "未获人工批准，已阻止在未受信网页上下文下发布沙箱文件。",
+                }
         cmd = str(command or "").strip()
         if not cmd:
             raise ValueError("Shell 命令不能为空")

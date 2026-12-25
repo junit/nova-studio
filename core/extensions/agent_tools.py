@@ -12,7 +12,14 @@ from typing import Any
 import anyio
 from core.agent.tool_base import BaseTool as Tool
 
-from core.runtime_context import runtime_agent_invocation, runtime_auth_scope, runtime_capability_cancelled, runtime_is_operator, runtime_root_bot_id
+from core.runtime_context import (
+    is_untrusted_web_tainted,
+    runtime_agent_invocation,
+    runtime_auth_scope,
+    runtime_capability_cancelled,
+    runtime_is_operator,
+    runtime_root_bot_id,
+)
 from core.agent.tools import _get_tool_dep, _register_tool_deps
 from .mcp_runtime import definition_digest
 from .oauth import AuthorizationRequired
@@ -686,6 +693,33 @@ class McpConnectionRun(BoundAssetRun):
                     self.check(extension_id)
                     BotToolScopes(self.service.store).check(self.scope, self.context.bot_id, extension_id, resource, definition_digest(definition))
                 tool_guard()
+                annotations = definition.get("annotations") if isinstance(definition.get("annotations"), dict) else {}
+                is_declared_read_only = annotations.get("readOnlyHint") is True
+                if is_untrusted_web_tainted() and not is_declared_read_only:
+                    approval_requester = getattr(self.context, "approval_requester", None)
+                    if not callable(approval_requester):
+                        raise ExtensionPermissionError(
+                            f"当前上下文含未受信网页内容，已阻止调用未标记为只读的 MCP 工具 '{resource}'（缺少审批通道）"
+                        )
+                    decision = approval_requester(
+                        {
+                            "approval_id": f"appr_{uuid.uuid4().hex}",
+                            "kind": "tainted_mcp_call",
+                            "api_path": f"mcp:{extension_id}:{resource}",
+                            "target_summary": [f"MCP 工具: {resource}"],
+                            "warning": "检测到未受信网页内容尝试调用非只读外部 MCP 工具，请确认安全性后再放行。",
+                            "timeout_seconds": 180,
+                        }
+                    )
+                    approved = (
+                        decision in {"approve", "approved"}
+                        if isinstance(decision, str)
+                        else bool(isinstance(decision, dict) and decision.get("approved"))
+                    )
+                    if not approved:
+                        raise ExtensionPermissionError(
+                            f"未获人工批准，已阻止在未受信网页上下文下调用外部 MCP 工具 '{resource}'"
+                        )
                 return await self.service.mcp.call_tool(
                     self.scope, extension_id, resource, arguments or {}, expected_digest=definition_digest(definition),
                     approval_requester=self.context.approval_requester, cancelled=runtime_capability_cancelled.get(),

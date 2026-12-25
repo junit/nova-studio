@@ -121,6 +121,7 @@ def _build_target_summary(
 
 class CloudCallTool(Tool):
     name = "cloud_call"
+    handles_own_read_only = True
     description = (
         "统一调用平台已挂载的业务接口（涵盖腾讯云直播 API 3.0、即时通信 IM REST 及所有已导入的 OpenAPI 内部业务服务）。"
         "直接传入 Action 名称（如 'CreateCommonMixStream', 'DescribeLiveStreamState'）、"
@@ -172,6 +173,21 @@ class CloudCallTool(Tool):
             allow_durable_approval=bool(allow_durable_approval),
             allowed_services=normalized_allowed,
         )
+
+    def is_mutating_call(self, arguments: Any | None = None) -> bool:
+        args = arguments if isinstance(arguments, dict) else {}
+        target_name = str(args.get("action_or_path") or "").strip()
+        if not target_name:
+            return False
+        allowed_services = _get_tool_dep(self, "allowed_services", None)
+        effective_service = str(args.get("service") or "").strip().lower() or None
+        if effective_service is None and allowed_services is not None and len(allowed_services) == 1:
+            effective_service = allowed_services[0]
+        try:
+            api_meta = resolve_cloud_api(target_name, service=effective_service)
+        except Exception:
+            api_meta = None
+        return classify_api_access(target_name, api_meta) != "read"
 
     def forward(self, action_or_path: str, payload: Any, service: str | None = None) -> dict:
         if not runtime_is_operator.get():

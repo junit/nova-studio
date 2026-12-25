@@ -279,6 +279,76 @@ class MutationReceiptStore:
         finally:
             conn.close()
 
+    def mark_uncertain(
+        self,
+        caller_scope: str,
+        request_id: str,
+        *,
+        method: str,
+        payload_hash: str,
+        error_summary: str = "",
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> dict[str, Any] | None:
+        eff_iss = str(issuer or "")
+        eff_tenant = str(tenant_id or "")
+        eff_owner = str(owner_subject or "local")
+        eff_scope = str(caller_scope or "").strip()
+        eff_req = str(request_id or "").strip()
+        eff_method = str(method or "").strip()
+        now = time.time()
+        receipt_json = json.dumps(
+            {
+                "ok": False,
+                "uncertain": True,
+                "error": str(error_summary or "")[:500],
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+
+        conn = _ensure_receipt_schema(self.db_path)
+        try:
+            cursor = conn.execute(
+                """
+                UPDATE agent_mutation_receipts
+                SET state = 'uncertain', receipt_json = ?, updated_at = ?
+                WHERE issuer = ? AND tenant_id = ? AND owner_subject = ?
+                  AND caller_scope = ? AND request_id = ?
+                  AND method = ? AND payload_hash = ? AND state = 'pending'
+                """,
+                (
+                    receipt_json,
+                    now,
+                    eff_iss,
+                    eff_tenant,
+                    eff_owner,
+                    eff_scope,
+                    eff_req,
+                    eff_method,
+                    payload_hash,
+                ),
+            )
+            if int(getattr(cursor, "rowcount", 0) or 0) != 1:
+                commit_if_needed(conn)
+                return None
+            updated = self._select_one(
+                conn,
+                issuer=eff_iss,
+                tenant_id=eff_tenant,
+                owner_subject=eff_owner,
+                caller_scope=eff_scope,
+                request_id=eff_req,
+            )
+            commit_if_needed(conn)
+            return _decode_row(updated) if updated is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
     def discard_pending(
         self,
         caller_scope: str,

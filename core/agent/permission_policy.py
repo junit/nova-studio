@@ -1,0 +1,422 @@
+"""Declarative cross-tool permission ruleset engine (inspired by opencode v2).
+
+Supports ordered ``last-match-wins`` rule evaluation, multi-resource lattice
+aggregation (``deny > ask > allow``), explicit-action protection against bare
+wildcard allows, fallback saved approvals that never override ``deny``, and an
+intercepting ``PermissionRulesetHook`` for ``NativeToolCallingAgent``.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .loop_hooks import AgentLoopHook, LoopHookContext, ToolHookDecision
+
+PermissionEffect = Literal["allow", "ask", "deny"]
+
+_EFFECT_RANK: dict[str, int] = {
+    "allow": 0,
+    "ask": 1,
+    "deny": 2,
+}
+
+# Sensitive actions that cannot be granted by a bare ``action="*"`` allow rule;
+# callers must name the action explicitly.
+EXPLICIT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "cloud_call",
+        "sandbox_shell:publish",
+        "save_script_skill",
+        "delete_script_skill",
+        "create_bot",
+        "browser_download",
+    }
+)
+
+
+def _wildcard_match(pattern: str, value: str, *, case_insensitive: bool = False) -> bool:
+    """Match glob-style wildcards (``*``, ``?``) with ``\\`` normalized to ``/``."""
+    norm_pat = str(pattern or "").replace("\\", "/")
+    norm_val = str(value or "").replace("\\", "/")
+    if norm_pat.endswith(" *"):
+        head = re.escape(norm_pat[:-2]).replace(r"\*", ".*").replace(r"\?", ".")
+        regex = f"^{head}( .*)?$"
+    else:
+        regex = "^" + re.escape(norm_pat).replace(r"\*", ".*").replace(r"\?", ".") + "$"
+    flags = re.DOTALL | (re.IGNORECASE if case_insensitive else 0)
+    return bool(re.match(regex, norm_val, flags))
+
+
+@dataclass(frozen=True)
+class PermissionRule:
+    action: str
+    resource: str = "*"
+    effect: PermissionEffect = "ask"
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class PermissionDecision:
+    effect: PermissionEffect
+    matched_rule: PermissionRule | None = None
+    reason: str = ""
+    required: bool = False
+
+
+class PermissionRuleset:
+    """Immutable ordered ruleset with lattice aggregation across resources."""
+
+    def __init__(self, rules: Sequence[PermissionRule] = ()) -> None:
+        self._rules: tuple[PermissionRule, ...] = tuple(rules or ())
+
+    @property
+    def rules(self) -> tuple[PermissionRule, ...]:
+        return self._rules
+
+    def override(self, secondary: PermissionRuleset | Sequence[PermissionRule]) -> PermissionRuleset:
+        extra = secondary.rules if isinstance(secondary, PermissionRuleset) else tuple(secondary or ())
+        return PermissionRuleset((*self._rules, *extra))
+
+    def evaluate_one(
+        self,
+        action: str,
+        resource: str = "*",
+        *,
+        default_effect: PermissionEffect = "allow",
+    ) -> PermissionDecision:
+        clean_action = str(action or "").strip()
+        clean_resource = str(resource or "*").strip() or "*"
+        is_explicit = clean_action in EXPLICIT_ACTIONS
+        matched: PermissionRule | None = None
+
+        for rule in self._rules:
+            pat_action = str(rule.action or "").strip()
+            if not pat_action:
+                continue
+            if is_explicit and pat_action == "*" and rule.effect == "allow":
+                # Bare wildcard allow must never grant EXPLICIT_ACTIONS.
+                continue
+            if not _wildcard_match(pat_action, clean_action):
+                continue
+            if not _wildcard_match(rule.resource, clean_resource):
+                continue
+            matched = rule
+
+        if matched is None:
+            return PermissionDecision(effect=default_effect, matched_rule=None, reason="")
+        return PermissionDecision(
+            effect=matched.effect,
+            matched_rule=matched,
+            reason=matched.reason,
+        )
+
+    def evaluate_all(
+        self,
+        action: str,
+        resources: Sequence[str] | None = None,
+        *,
+        default_effect: PermissionEffect = "allow",
+    ) -> PermissionDecision:
+        targets = [str(r) for r in (resources or ()) if str(r or "").strip()] or ["*"]
+        strongest: PermissionDecision | None = None
+        for res in targets:
+            decision = self.evaluate_one(action, res, default_effect=default_effect)
+            if strongest is None or _EFFECT_RANK[decision.effect] > _EFFECT_RANK[strongest.effect]:
+                strongest = decision
+            if strongest.effect == "deny":
+                return strongest
+        return strongest or PermissionDecision(effect=default_effect)
+
+    def evaluate_with_fallback(
+        self,
+        action: str,
+        resources: Sequence[str] | None = None,
+        *,
+        fallback: PermissionRuleset | None = None,
+        default_effect: PermissionEffect = "allow",
+    ) -> PermissionDecision:
+        primary = self.evaluate_all(action, resources, default_effect=default_effect)
+        if primary.effect != "ask" or primary.required or fallback is None or not fallback.rules:
+            return primary
+        secondary = fallback.evaluate_all(action, resources, default_effect="ask")
+        if secondary.effect == "allow":
+            return secondary
+        if secondary.effect == "deny":
+            return secondary
+        return primary
+
+
+def extract_tool_action_and_resources(
+    tool_name: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> tuple[str, list[str]]:
+    """Map a tool invocation to canonical ``(action, resources)`` for ruleset evaluation."""
+    name = str(tool_name or "").strip()
+    args = arguments if isinstance(arguments, Mapping) else {}
+
+    if name == "cloud_call":
+        target = str(args.get("action_or_path") or "").strip() or "*"
+        service = str(args.get("service") or "").strip().lower()
+        resource = f"{service}:{target}" if service and ":" not in target else target
+        return ("cloud_call", [resource])
+
+    if name == "sandbox_shell":
+        publish_files = [
+            str(item).strip()
+            for item in (args.get("publish_files") or [])
+            if str(item or "").strip()
+        ]
+        if publish_files:
+            return ("sandbox_shell:publish", publish_files)
+        cmd = str(args.get("command") or "").strip()
+        return ("sandbox_shell", [cmd or "*"])
+
+    if name in {"read_file", "read_file_lines", "grep_files"}:
+        target = str(
+            args.get("filename")
+            or args.get("file_name")
+            or args.get("path")
+            or args.get("pattern")
+            or "*"
+        ).strip()
+        return (name, [target or "*"])
+
+    if name.startswith("browser_"):
+        target = str(args.get("url") or args.get("ref") or "*").strip()
+        return (name, [target or "*"])
+
+    return (name, ["*"])
+
+
+@dataclass
+class PermissionRulesetHook(AgentLoopHook):
+    """Fail-closed ``AgentLoopHook`` enforcing a unified ``PermissionRuleset``."""
+
+    ruleset: PermissionRuleset
+    fallback_ruleset: PermissionRuleset | None = None
+    approval_requester: Callable[[dict[str, Any]], Any] | None = None
+    default_effect: PermissionEffect = "allow"
+    session_allow_rules: list[PermissionRule] = field(default_factory=list)
+    fail_closed: bool = True
+
+    def _effective_fallback(self) -> PermissionRuleset | None:
+        base = list(self.fallback_ruleset.rules) if self.fallback_ruleset is not None else []
+        combined = (*base, *self.session_allow_rules)
+        return PermissionRuleset(combined) if combined else None
+
+    def on_guard_tool(
+        self,
+        ctx: LoopHookContext,
+        *,
+        tool_name: str,
+        call_id: str,
+        arguments: Mapping[str, Any],
+        mutates_state: bool = False,
+    ) -> ToolHookDecision | None:
+        del ctx, call_id, mutates_state
+        action, resources = extract_tool_action_and_resources(tool_name, arguments)
+        decision = self.ruleset.evaluate_with_fallback(
+            action,
+            resources,
+            fallback=self._effective_fallback(),
+            default_effect=self.default_effect,
+        )
+        if decision.effect == "allow":
+            return ToolHookDecision(action="allow")
+
+        if decision.effect == "deny":
+            reason = (
+                decision.reason
+                or f"权限策略拒绝执行工具 '{action}'（目标：{', '.join(resources)}）"
+            )
+            return ToolHookDecision(action="deny", reason=reason)
+
+        # effect == "ask"
+        if not callable(self.approval_requester):
+            return ToolHookDecision(
+                action="deny",
+                reason=(
+                    decision.reason
+                    or f"权限策略要求人工审批工具 '{action}'（目标：{', '.join(resources)}），但当前上下文缺少审批通道"
+                ),
+            )
+
+        reply = self.approval_requester(
+            {
+                "approval_id": f"appr_{uuid.uuid4().hex}",
+                "kind": "permission_rule",
+                "api_path": f"permission:{action}",
+                "action": action,
+                "target_summary": list(resources[:10]),
+                "warning": (
+                    decision.reason
+                    or f"权限策略要求确认工具调用 '{action}'（目标：{', '.join(resources)}）"
+                ),
+                "timeout_seconds": 180,
+            }
+        )
+        if isinstance(reply, str):
+            norm = reply.strip().lower()
+            if norm in {"approve", "approved", "once"}:
+                return ToolHookDecision(action="allow")
+            if norm == "always":
+                for res in resources:
+                    self.session_allow_rules.append(
+                        PermissionRule(action=action, resource=res, effect="allow", reason="会话内始终允许")
+                    )
+                return ToolHookDecision(action="allow")
+            return ToolHookDecision(
+                action="deny",
+                reason=decision.reason or f"用户拒绝执行工具 '{action}'（目标：{', '.join(resources)}）",
+            )
+
+        if isinstance(reply, Mapping):
+            if reply.get("approved"):
+                if reply.get("always"):
+                    for res in resources:
+                        self.session_allow_rules.append(
+                            PermissionRule(
+                                action=action,
+                                resource=res,
+                                effect="allow",
+                                reason="会话内始终允许",
+                            )
+                        )
+                return ToolHookDecision(action="allow")
+            user_msg = str(reply.get("message") or reply.get("reason") or "").strip()
+            if user_msg:
+                return ToolHookDecision(
+                    action="deny",
+                    reason=f"用户拒绝执行 '{action}' 并反馈：{user_msg}",
+                )
+        return ToolHookDecision(
+            action="deny",
+            reason=decision.reason or f"用户拒绝执行工具 '{action}'（目标：{', '.join(resources)}）",
+        )
+
+
+PERMISSION_POLICY_SETTINGS_KEY = "agent.permission_ruleset.v1"
+MAX_PERMISSION_RULES = 200
+_VALID_EFFECTS = frozenset({"allow", "ask", "deny"})
+
+
+def serialize_permission_policy(
+    ruleset: PermissionRuleset,
+    *,
+    default_effect: PermissionEffect = "allow",
+) -> dict[str, Any]:
+    eff_default: PermissionEffect = (
+        default_effect if default_effect in _VALID_EFFECTS else "allow"  # type: ignore[assignment]
+    )
+    return {
+        "default_effect": eff_default,
+        "rules": [
+            {
+                "action": r.action,
+                "resource": r.resource,
+                "effect": r.effect,
+                "reason": r.reason,
+            }
+            for r in ruleset.rules
+        ],
+        "explicit_actions": sorted(EXPLICIT_ACTIONS),
+    }
+
+
+def parse_permission_policy(
+    raw: Mapping[str, Any] | None,
+) -> tuple[PermissionRuleset, PermissionEffect]:
+    if not isinstance(raw, Mapping):
+        return PermissionRuleset(), "allow"
+    raw_default = str(raw.get("default_effect") or "allow").strip().lower()
+    default_effect: PermissionEffect = (
+        raw_default if raw_default in _VALID_EFFECTS else "allow"  # type: ignore[assignment]
+    )
+    parsed_rules: list[PermissionRule] = []
+    for item in (raw.get("rules") or [])[:MAX_PERMISSION_RULES]:
+        if not isinstance(item, Mapping):
+            continue
+        action = str(item.get("action") or "").strip()[:120]
+        if not action:
+            continue
+        resource = str(item.get("resource") or "*").strip()[:240] or "*"
+        raw_eff = str(item.get("effect") or "ask").strip().lower()
+        effect: PermissionEffect = (
+            raw_eff if raw_eff in _VALID_EFFECTS else "ask"  # type: ignore[assignment]
+        )
+        reason = str(item.get("reason") or "").strip()[:300]
+        parsed_rules.append(
+            PermissionRule(action=action, resource=resource, effect=effect, reason=reason)
+        )
+    return PermissionRuleset(parsed_rules), default_effect
+
+
+def load_permission_policy(
+    db_path: str | None = None,
+    *,
+    issuer: str = "",
+    tenant_id: str = "",
+) -> tuple[PermissionRuleset, PermissionEffect]:
+    """Load declarative cross-tool permission policy from settings store."""
+    try:
+        from core.persistence import SqliteAppSettingsStore
+
+        store = SqliteAppSettingsStore(db_path) if db_path else SqliteAppSettingsStore()
+        row = store.get(PERMISSION_POLICY_SETTINGS_KEY, issuer=issuer, tenant_id=tenant_id)
+        if not row and (issuer or tenant_id):
+            row = store.get(PERMISSION_POLICY_SETTINGS_KEY, issuer="", tenant_id="")
+        if row and isinstance(row.get("value"), Mapping):
+            return parse_permission_policy(row["value"])
+    except Exception:
+        pass
+    return PermissionRuleset(), "allow"
+
+
+def save_permission_policy(
+    raw_policy: Mapping[str, Any],
+    *,
+    actor_subject: str,
+    issuer: str = "",
+    tenant_id: str = "",
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Validate and persist declarative cross-tool permission policy."""
+    from core.persistence import SqliteAppSettingsStore
+
+    ruleset, default_effect = parse_permission_policy(raw_policy)
+    persisted = serialize_permission_policy(ruleset, default_effect=default_effect)
+    # Persist canonical config without derived metadata.
+    store_value = {
+        "default_effect": persisted["default_effect"],
+        "rules": persisted["rules"],
+    }
+    store = SqliteAppSettingsStore(db_path) if db_path else SqliteAppSettingsStore()
+    store.set(
+        PERMISSION_POLICY_SETTINGS_KEY,
+        store_value,
+        issuer=issuer,
+        tenant_id=tenant_id,
+        updated_by=actor_subject,
+    )
+    return persisted
+
+
+__all__ = [
+    "EXPLICIT_ACTIONS",
+    "MAX_PERMISSION_RULES",
+    "PERMISSION_POLICY_SETTINGS_KEY",
+    "PermissionDecision",
+    "PermissionEffect",
+    "PermissionRule",
+    "PermissionRuleset",
+    "PermissionRulesetHook",
+    "extract_tool_action_and_resources",
+    "load_permission_policy",
+    "parse_permission_policy",
+    "save_permission_policy",
+    "serialize_permission_policy",
+]
