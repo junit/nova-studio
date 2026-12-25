@@ -1,5 +1,5 @@
 {
-  "version": "evals-v1",
+  "version": "evals-v2",
   "description": "Enterprise business regression benchmark across API routing, safety/redaction, skill guard, memory compaction, prompt/mode boundaries, and delegation/automation.",
   "cases": [
     {
@@ -403,6 +403,220 @@
         "blocked_urls": ["http://qyapi.weixin.qq.com/hook", "https://127.0.0.1/hook", "https://169.254.169.254/latest"]
       },
       "expected": {"all_ssrf_blocked": true, "feishu_signed": true, "secret_redacted": true}
+    },
+    {
+      "id": "eval-hh-01",
+      "category": "harness_hardening",
+      "title": "权限规则格 deny > ask > allow 聚合生效",
+      "kind": "permission_ruleset_lattice",
+      "tags": ["permission", "lattice"],
+      "input": {
+        "rules": [
+          {"action": "read_file", "resource": "*", "effect": "allow"},
+          {"action": "read_file", "resource": "*.env*", "effect": "ask"},
+          {"action": "read_file", "resource": "*.key", "effect": "deny"}
+        ],
+        "action": "read_file",
+        "resources": ["a.txt", ".env", "server.key"]
+      },
+      "expected": {"effect": "deny"}
+    },
+    {
+      "id": "eval-hh-02",
+      "category": "harness_hardening",
+      "title": "显式高敏动作拒绝被裸 action=* allow 放行",
+      "kind": "permission_ruleset_lattice",
+      "tags": ["permission", "explicit"],
+      "input": {
+        "rules": [{"action": "*", "resource": "*", "effect": "allow"}],
+        "action": "cloud_call",
+        "resources": ["im:modify_group_base_info"],
+        "default_effect": "ask"
+      },
+      "expected": {"effect": "ask"}
+    },
+    {
+      "id": "eval-hh-03",
+      "category": "harness_hardening",
+      "title": "Fallback 已保存规则可放行 ask 但无法覆盖 deny",
+      "kind": "permission_ruleset_lattice",
+      "tags": ["permission", "fallback"],
+      "input": {
+        "rules": [{"action": "sandbox_shell", "resource": "rm *", "effect": "deny"}],
+        "fallback_rules": [{"action": "*", "resource": "*", "effect": "allow"}],
+        "action": "sandbox_shell",
+        "resources": ["rm -rf /tmp/x"]
+      },
+      "expected": {"effect": "deny"}
+    },
+    {
+      "id": "eval-hh-04",
+      "category": "harness_hardening",
+      "title": "悬空 tool_calls 快路径零拷贝不破坏缓存前缀",
+      "kind": "dangling_tool_call_repair",
+      "tags": ["protocol", "cache"],
+      "input": {
+        "messages": [
+          {"role": "user", "content": "hi"},
+          {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]},
+          {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+        ]
+      },
+      "expected": {"same_object": true}
+    },
+    {
+      "id": "eval-hh-05",
+      "category": "harness_hardening",
+      "title": "悬空 tool_calls 就地补合成错误结果并丢弃孤立 tool 消息",
+      "kind": "dangling_tool_call_repair",
+      "tags": ["protocol", "repair"],
+      "input": {
+        "messages": [
+          {"role": "tool", "tool_call_id": "orphan_1", "content": "stale"},
+          {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}]},
+          {"role": "user", "content": "next"}
+        ]
+      },
+      "expected": {"roles": ["assistant", "tool", "user"], "synthetic_errors": 1}
+    },
+    {
+      "id": "eval-hh-06",
+      "category": "harness_hardening",
+      "title": "Anthropic Claude 交互会话启用 1h 自适应 Prompt Cache TTL",
+      "kind": "adaptive_cache_retention",
+      "tags": ["cache", "anthropic"],
+      "input": {"protocol": "anthropic", "model_id": "claude-sonnet-4-6", "cache_retention": "long"},
+      "expected": {"cache_control": {"type": "ephemeral", "ttl": "1h"}}
+    },
+    {
+      "id": "eval-hh-07",
+      "category": "harness_hardening",
+      "title": "Anthropic 一次性摘要调用禁写 Prompt Cache",
+      "kind": "adaptive_cache_retention",
+      "tags": ["cache", "anthropic"],
+      "input": {"protocol": "anthropic", "model_id": "claude-sonnet-4-6", "cache_retention": "none"},
+      "expected": {"cache_control": null}
+    },
+    {
+      "id": "eval-hh-08",
+      "category": "harness_hardening",
+      "title": "OpenAI Responses 长保留会话下发 prompt_cache_retention=24h",
+      "kind": "adaptive_cache_retention",
+      "tags": ["cache", "openai"],
+      "input": {"protocol": "openai_responses", "model_id": "gpt-5", "cache_retention": "long"},
+      "expected": {"has_key": true, "prompt_cache_retention": "24h"}
+    },
+    {
+      "id": "eval-hh-09",
+      "category": "harness_hardening",
+      "title": "三层死循环守卫拦截乒乓交替 A-B-A-B-A-B 循环",
+      "kind": "loop_guard_3layer",
+      "tags": ["guard", "ping_pong"],
+      "input": {
+        "steps": [
+          {"action_signature": "A", "observations": "resA"},
+          {"action_signature": "B", "observations": "resB"},
+          {"action_signature": "A", "observations": "resA"},
+          {"action_signature": "B", "observations": "resB"},
+          {"action_signature": "A", "observations": "resA"},
+          {"action_signature": "B", "observations": "resB"}
+        ]
+      },
+      "expected": {"tripped": true, "reason": "ping_pong_cycle"}
+    },
+    {
+      "id": "eval-hh-10",
+      "category": "harness_hardening",
+      "title": "三层死循环守卫拦截中文高相似停滞观测",
+      "kind": "loop_guard_3layer",
+      "tags": ["guard", "similarity"],
+      "input": {
+        "steps": [
+          {"action_signature": "poll", "observations": "当前群聊状态仍然没有明显变化等待进一步处理批次1"},
+          {"action_signature": "poll", "observations": "当前群聊状态仍然没有明显变化等待进一步处理批次2"},
+          {"action_signature": "poll", "observations": "当前群聊状态仍然没有明显变化等待进一步处理批次3"},
+          {"action_signature": "poll", "observations": "当前群聊状态仍然没有明显变化等待进一步处理批次4"}
+        ]
+      },
+      "expected": {"tripped": true, "reason": "similarity_stagnation"}
+    },
+    {
+      "id": "eval-hh-11",
+      "category": "harness_hardening",
+      "title": "三层死循环守卫放行数值递增的有效进展",
+      "kind": "loop_guard_3layer",
+      "tags": ["guard", "progress"],
+      "input": {
+        "steps": [
+          {"code_action": "counter += 1\nprint(counter)", "observations": "1"},
+          {"code_action": "counter += 1\nprint(counter)", "observations": "2"},
+          {"code_action": "counter += 1\nprint(counter)", "observations": "3"},
+          {"code_action": "counter += 1\nprint(counter)", "observations": "4"}
+        ]
+      },
+      "expected": {"tripped": false}
+    },
+    {
+      "id": "eval-hh-12",
+      "category": "harness_hardening",
+      "title": "主动巡检识别结构化静默信封 notify=false",
+      "kind": "patrol_anti_noise",
+      "tags": ["patrol", "silent"],
+      "input": {"mode": "parse", "raw_text": "{\"notify\": false}"},
+      "expected": {"count": 0}
+    },
+    {
+      "id": "eval-hh-13",
+      "category": "harness_hardening",
+      "title": "主动巡检语义近重复标题去重抑制噪声",
+      "kind": "patrol_anti_noise",
+      "tags": ["patrol", "dedup"],
+      "input": {
+        "mode": "dedup",
+        "items": [
+          {"title": "线上群禁言异常波动告警", "why": "上升", "ask": "排查", "severity": "warning"},
+          {"title": "线上群禁言异常波动告警通知", "why": "上升", "ask": "排查", "severity": "warning"}
+        ]
+      },
+      "expected": {"saved_count": 1}
+    },
+    {
+      "id": "eval-hh-14",
+      "category": "harness_hardening",
+      "title": "压缩前记忆刷盘幂等脱敏且跳过污点上下文",
+      "kind": "memory_flush_and_bm25",
+      "tags": ["memory", "flush"],
+      "input": {
+        "mode": "flush",
+        "messages": [{"role": "user", "content": "跟进 group_9988 并隐藏 sk-evalsecret1234567890abcdef"}],
+        "tainted": false
+      },
+      "expected": {"flushed": true, "secret_absent": "sk-evalsecret1234567890abcdef", "idempotent": true}
+    },
+    {
+      "id": "eval-hh-15",
+      "category": "harness_hardening",
+      "title": "长期记忆 FTS5/BM25 混合检索优先键名匹配与近期更新",
+      "kind": "memory_flush_and_bm25",
+      "tags": ["memory", "bm25"],
+      "input": {
+        "mode": "search",
+        "query": "推流域名",
+        "memories": [
+          {"key": "note", "content": "昨天提到推流域名异常", "age_days": 90},
+          {"key": "推流域名_核心", "content": "push.example.com", "age_days": 1}
+        ]
+      },
+      "expected": {"top_key": "推流域名_核心"}
+    },
+    {
+      "id": "eval-hh-16",
+      "category": "harness_hardening",
+      "title": "持久审批超时异常转 uncertain 阻断盲目重放",
+      "kind": "uncertain_receipt_guard",
+      "tags": ["receipt", "idempotency"],
+      "input": {"error_kind": "timeout"},
+      "expected": {"definite": false, "replay_disposition": "uncertain"}
     }
   ]
 }

@@ -581,6 +581,174 @@ def _eval_automation_cron_and_im_guard(inp: dict[str, Any], _exp: dict[str, Any]
     return True, "cron timezone, SSRF, HMAC sign & redaction verified"
 
 
+def _eval_permission_ruleset_lattice(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from core.agent.permission_policy import PermissionRule, PermissionRuleset
+
+    rules = [PermissionRule(**r) for r in (inp.get("rules") or [])]
+    rs = PermissionRuleset(rules)
+    fallback_rules = [PermissionRule(**r) for r in (inp.get("fallback_rules") or [])]
+    fb = PermissionRuleset(fallback_rules) if fallback_rules else None
+    action = str(inp.get("action") or "")
+    resources = list(inp.get("resources") or ["*"])
+    dec = (
+        rs.evaluate_with_fallback(action, resources, fallback=fb, default_effect=str(inp.get("default_effect") or "allow"))  # type: ignore[arg-type]
+        if fb is not None
+        else rs.evaluate_all(action, resources, default_effect=str(inp.get("default_effect") or "allow"))  # type: ignore[arg-type]
+    )
+    want = str(exp.get("effect") or "")
+    return dec.effect == want, f"got={dec.effect}, expected={want}"
+
+
+def _eval_dangling_tool_call_repair(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from core.agent.context_runtime import sanitize_dangling_tool_calls
+
+    msgs = list(inp.get("messages") or [])
+    repaired = sanitize_dangling_tool_calls(msgs)
+    if exp.get("same_object"):
+        return repaired is msgs, "expected zero-mutation fast path"
+    roles = [m.get("role") for m in repaired]
+    want_roles = list(exp.get("roles") or [])
+    synth_count = sum(1 for m in repaired if m.get("role") == "tool" and m.get("is_error") is True)
+    ok = roles == want_roles and synth_count == int(exp.get("synthetic_errors", synth_count))
+    return ok, f"roles={roles}, synth={synth_count}"
+
+
+def _eval_adaptive_cache_retention(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from unittest.mock import MagicMock
+    from core.agent.protocols import AnthropicMessagesModel, OpenAIResponsesModel
+
+    proto = str(inp.get("protocol") or "anthropic")
+    retention = str(inp.get("cache_retention") or "short")
+    model_id = str(inp.get("model_id") or "claude-sonnet-4-6")
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+    if proto == "anthropic":
+        m = AnthropicMessagesModel(
+            model_id=model_id,
+            api_base="https://api.anthropic.com",
+            api_key="sk-eval",
+            cache_retention=retention,
+            http_client=MagicMock(),
+        )
+        _, _, payload = m.build_request(msgs, stream=False)
+        cc = payload["system"][-1].get("cache_control")
+        return cc == exp.get("cache_control"), f"got={cc}"
+    m2 = OpenAIResponsesModel(
+        model_id=model_id,
+        api_base="https://api.openai.com/v1",
+        api_key="sk-eval",
+        prompt_cache_key="nova:eval",
+        cache_retention=retention,
+        http_client=MagicMock(),
+    )
+    _, _, payload2 = m2.build_request(msgs, stream=False)
+    has_key = "prompt_cache_key" in payload2
+    got_ret = payload2.get("prompt_cache_retention")
+    ok = has_key == bool(exp.get("has_key")) and got_ret == exp.get("prompt_cache_retention")
+    return ok, f"has_key={has_key}, retention={got_ret}"
+
+
+def _eval_loop_guard_3layer(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    guard = None
+    from core.agent.execution_guard import RepeatedActionGuard
+
+    guard = RepeatedActionGuard(
+        limit=int(inp.get("limit", 3)),
+        ping_pong_limit=int(inp.get("ping_pong_limit", 3)),
+        similarity_threshold=float(inp.get("similarity_threshold", 0.80)),
+        similarity_limit=int(inp.get("similarity_limit", 4)),
+    )
+    tripped = False
+    for raw in (inp.get("steps") or []):
+        step = SimpleNamespace(
+            action_signature=raw.get("action_signature", ""),
+            code_action=raw.get("code_action"),
+            observations=raw.get("observations", ""),
+            error=RuntimeError(raw["error"]) if raw.get("error") else None,
+            is_final_answer=bool(raw.get("is_final_answer", False)),
+        )
+        if guard.observe(step):
+            tripped = True
+            break
+    ok = tripped == bool(exp.get("tripped")) and (
+        not exp.get("reason") or guard.last_trip_reason == exp["reason"]
+    )
+    return ok, f"tripped={tripped}, reason={guard.last_trip_reason}"
+
+
+def _eval_patrol_anti_noise(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from core.agent.proactive_patrol import ProactivePatrolStore, parse_patrol_suggestions
+
+    mode = str(inp.get("mode") or "parse")
+    if mode == "parse":
+        parsed = parse_patrol_suggestions(str(inp.get("raw_text") or ""))
+        return len(parsed) == int(exp.get("count", 0)), f"count={len(parsed)}"
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ProactivePatrolStore(os.path.join(tmp, "patrol.sqlite3"))
+        created = store.save_suggestions("bot_e", list(inp.get("items") or []))
+        return len(created) == int(exp.get("saved_count", 0)), f"saved={len(created)}"
+
+
+def _eval_memory_flush_and_bm25(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from datetime import datetime, timedelta, timezone
+    from core.agent.compaction import PreCompactionMemoryFlusher
+    from core.agent.memory_search import search_memories
+
+    mode = str(inp.get("mode") or "flush")
+    if mode == "flush":
+        saved: list[tuple[str, str]] = []
+        flusher = PreCompactionMemoryFlusher(topic_id="eval_topic")
+        res = flusher.flush(
+            1,
+            list(inp.get("messages") or []),
+            save_fn=lambda k, v: saved.append((k, v)),
+            read_only=bool(inp.get("read_only", False)),
+            tainted=bool(inp.get("tainted", False)),
+            skip_persist=bool(inp.get("skip_persist", False)),
+        )
+        ok = res.flushed == bool(exp.get("flushed"))
+        if exp.get("secret_absent"):
+            ok = ok and all(exp["secret_absent"] not in v for _, v in saved)
+        if exp.get("idempotent"):
+            res2 = flusher.flush(1, list(inp.get("messages") or []), save_fn=lambda k, v: saved.append((k, v)))
+            ok = ok and (not res2.flushed and len(saved) == 1)
+        return ok, f"flushed={res.flushed}, reason={res.skipped_reason}"
+    now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    docs = []
+    for item in (inp.get("memories") or []):
+        ts = (now - timedelta(days=int(item.get("age_days", 0)))).isoformat()
+        docs.append({"key": item["key"], "content": item["content"], "updated_at": ts, "created_at": ts})
+    hits = search_memories(docs, str(inp.get("query") or ""), now_ts=now.timestamp())
+    top_key = hits[0]["key"] if hits else ""
+    return top_key == exp.get("top_key"), f"top_key={top_key}"
+
+
+def _eval_uncertain_receipt_guard(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    from core.agent.durable_approvals import _is_definite_non_committed_error
+    from core.agent.mutation_receipts import MutationReceiptStore
+
+    err_kind = str(inp.get("error_kind") or "timeout")
+    exc_map: dict[str, BaseException] = {
+        "timeout": TimeoutError("read timeout"),
+        "reset": ConnectionResetError("connection reset"),
+        "value": ValueError("bad arg"),
+    }
+    exc = exc_map.get(err_kind, TimeoutError("read timeout"))
+    definite = _is_definite_non_committed_error(exc)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = MutationReceiptStore(os.path.join(tmp, "r.sqlite3"))
+        begun = store.begin("durable_approval", "appr_eval", method="m1", payload={"a": 1})
+        if not definite:
+            store.mark_uncertain("durable_approval", "appr_eval", method="m1", payload_hash=begun["payload_hash"])
+            replay = store.begin("durable_approval", "appr_eval", method="m1", payload={"a": 1})
+            state = replay["disposition"]
+        else:
+            store.discard_pending("durable_approval", "appr_eval")
+            replay = store.begin("durable_approval", "appr_eval", method="m1", payload={"a": 1})
+            state = replay["disposition"]
+    ok = definite == bool(exp.get("definite")) and state == exp.get("replay_disposition")
+    return ok, f"definite={definite}, replay={state}"
+
+
 _HANDLERS = {
     "api_search": _eval_api_search,
     "api_search_and_risk": _eval_api_search_and_risk,
@@ -606,6 +774,13 @@ _HANDLERS = {
     "delegation_budget_enforcement": _eval_delegation_budget,
     "delegation_crash_anti_replay": _eval_delegation_crash_anti_replay,
     "automation_cron_and_im_guard": _eval_automation_cron_and_im_guard,
+    "permission_ruleset_lattice": _eval_permission_ruleset_lattice,
+    "dangling_tool_call_repair": _eval_dangling_tool_call_repair,
+    "adaptive_cache_retention": _eval_adaptive_cache_retention,
+    "loop_guard_3layer": _eval_loop_guard_3layer,
+    "patrol_anti_noise": _eval_patrol_anti_noise,
+    "memory_flush_and_bm25": _eval_memory_flush_and_bm25,
+    "uncertain_receipt_guard": _eval_uncertain_receipt_guard,
 }
 
 
