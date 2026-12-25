@@ -135,7 +135,7 @@ def resolve_stdio(store, scope, template_id="", artifact_id="", *, connection=No
     if artifact_id:
         from .builds import PackageBuilds
         return StdioTemplate.model_validate(PackageBuilds(store).runtime(scope, artifact_id, connection=connection))
-    asset = store.get_asset(scope, template_id, connection=connection) if connection is not None else store.get_asset(scope, template_id)
+    asset = store._get(connection, scope, template_id) if connection is not None else store.get_asset(scope, template_id)
     if asset["kind"] != "stdio_template" or asset["visibility"] != "shared" or not asset["enabled"]:
         raise ValueError("stdio 执行模板不可用")
     return StdioTemplate.model_validate(asset["config"])

@@ -343,13 +343,15 @@ class EnvVaultStore:
 
     @staticmethod
     def _commit(connection: sqlite3.Connection) -> None:
-        if connection.in_transaction:
-            connection.execute("COMMIT")
+        from core.db_backend import commit_if_needed
+
+        commit_if_needed(connection)
 
     @staticmethod
     def _rollback(connection: sqlite3.Connection) -> None:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
+        from core.db_backend import rollback_if_needed
+
+        rollback_if_needed(connection)
 
     def maybe_migrate_legacy_config(
         self,

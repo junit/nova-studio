@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -376,6 +377,15 @@ class AuthenticationMiddleware:
             hook_scope["query_string"] = b""
             scope["query_string"] = b""
             await self.app(hook_scope, receive, send)
+            return
+        if request.method == "GET" and re.match(
+            r"^/api/agent/bots/[^/]+/browser/live/[^/]+/novnc/",
+            request.url.path,
+        ):
+            # noVNC iframe assets authenticate in-route via single-session ticket or HttpOnly cookie.
+            live_scope = dict(scope)
+            scope["query_string"] = b""
+            await self.app(live_scope, receive, send)
             return
         path = request.url.path
         is_protected = path.startswith("/api/") or path == "/mcp" or path.startswith("/mcp/")

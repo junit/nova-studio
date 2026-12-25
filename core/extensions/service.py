@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,10 @@ from .secrets import SecretConfigurationError, SecretVault
 from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, ExtensionStore
 
 
+_SERVICE_CACHE_LOCK = threading.Lock()
+_SERVICE_CACHE: dict[tuple[str, str, str], "ExtensionService"] = {}
+
+
 class ExtensionService:
     def __init__(self, store: ExtensionStore, blobs: BundleStore, vault: SecretVault | None = None):
         self.store, self.blobs, self.vault = store, blobs, vault
@@ -26,7 +32,15 @@ class ExtensionService:
 
     @classmethod
     def for_manager(cls, manager):
-        store = ExtensionStore(manager.metadata_store.path)
+        db_path = str(manager.metadata_store.path)
+        master_key = os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "")
+        prev_keys = os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "")
+        cache_key = (db_path, master_key, prev_keys)
+        with _SERVICE_CACHE_LOCK:
+            cached = _SERVICE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        store = ExtensionStore(db_path)
         try:
             vault = SecretVault(store)
         except SecretConfigurationError:
@@ -34,20 +48,66 @@ class ExtensionService:
         result = cls(store, BundleStore(resolve_extension_blob_root(store.path), db_path=store.path), vault)
         from .sampling import ConfiguredSampler
         result.mcp.sampler_factory = lambda: ConfiguredSampler(manager.get_llm_config)
+        with _SERVICE_CACHE_LOCK:
+            existing = _SERVICE_CACHE.get(cache_key)
+            if existing is not None:
+                return existing
+            if len(_SERVICE_CACHE) >= 8:
+                _SERVICE_CACHE.clear()
+            _SERVICE_CACHE[cache_key] = result
         return result
 
     def public_assets(self, scope: AuthScope) -> list[dict[str, Any]]:
-        assets = self.store.list_assets(scope)
         with self.store.connection() as connection:
             connection.execute("BEGIN")
-            return [self.public_asset(scope, asset, connection=connection) for asset in assets]
+            assets = self.store.list_assets(scope, connection=connection)
+            if not assets:
+                return []
+            metadata_map = SecretVault.metadata_batch(self.store, scope, assets, connection=connection)
+            mcp_assets = [a for a in assets if a.get("kind") == "mcp"]
+            catalog_map = (
+                self.store.list_catalogs_for_assets(scope, mcp_assets, connection=connection)
+                if mcp_assets
+                else {}
+            )
+            skill_ids = [str(a["id"]) for a in assets if a.get("kind") == "skill_package" and a.get("id")]
+            install_map = (
+                self.store.list_installs_for_assets(scope, skill_ids, connection=connection)
+                if skill_ids
+                else {}
+            )
+            prefetched = (metadata_map, catalog_map, install_map)
+            results: list[dict[str, Any]] = []
+            for asset in assets:
+                try:
+                    results.append(
+                        self.public_asset(scope, asset, connection=connection, _prefetched=prefetched)
+                    )
+                except ExtensionNotFound:
+                    continue
+            return results
 
-    def public_asset(self, scope: AuthScope, asset: dict[str, Any], *, connection=None) -> dict[str, Any]:
+    def public_asset(
+        self,
+        scope: AuthScope,
+        asset: dict[str, Any],
+        *,
+        connection=None,
+        _prefetched: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         value = {key: data for key, data in asset.items() if key not in {"issuer", "tenant_id", "owner_subject"}}
         value["owned"] = asset["visibility"] == "personal" and asset["owner_subject"] == scope.subject
-        value["credentials"] = SecretVault.metadata(self.store, scope, asset["id"], connection=connection)
+        aid = str(asset["id"])
+        if _prefetched is not None:
+            metadata_map, catalog_map, install_map = _prefetched
+            value["credentials"] = metadata_map.get(aid, {})
+        else:
+            value["credentials"] = SecretVault.metadata(self.store, scope, aid, connection=connection)
         if asset["kind"] == "mcp":
-            snapshot = self.store.get_catalog(scope, asset["id"], connection=connection)
+            if _prefetched is not None:
+                snapshot = catalog_map.get(aid, {"stale": True, "catalog": None, "synced_at": None})
+            else:
+                snapshot = self.store.get_catalog(scope, aid, connection=connection)
             value["catalog"] = {"stale": snapshot["stale"], "synced_at": snapshot["synced_at"], "tool_count": len((snapshot["catalog"] or {}).get("tools", []))}
             if asset["config"].get("build_artifact_id"):
                 from .stdio import resolve_stdio
@@ -56,14 +116,25 @@ class ExtensionService:
                 from .builds import PackageBuilds
                 value["runtime_package"] = PackageBuilds(self.store).public_package(scope, asset["config"]["build_artifact_id"], connection=connection)
         if asset["kind"] == "skill_package":
-            try:
-                value["install"] = self.store.get_install(scope, asset["id"], connection=connection)
-                value["install"].pop("blob_uri", None)
-                value["install"].pop("issuer", None)
-                value["install"].pop("tenant_id", None)
-                value["install"].pop("owner_subject", None)
-            except ExtensionNotFound:
-                value["install"] = None
+            if _prefetched is not None:
+                inst = install_map.get(aid)
+                if inst is not None:
+                    inst = dict(inst)
+                    inst["enabled"] = bool(inst["enabled"]) and bool(asset["enabled"])
+                    inst.pop("blob_uri", None)
+                    inst.pop("issuer", None)
+                    inst.pop("tenant_id", None)
+                    inst.pop("owner_subject", None)
+                value["install"] = inst
+            else:
+                try:
+                    value["install"] = self.store.get_install(scope, aid, connection=connection)
+                    value["install"].pop("blob_uri", None)
+                    value["install"].pop("issuer", None)
+                    value["install"].pop("tenant_id", None)
+                    value["install"].pop("owner_subject", None)
+                except ExtensionNotFound:
+                    value["install"] = None
         return value
 
     def save_mcp(self, scope: AuthScope, *, name: str, config: dict[str, Any], visibility: str = "personal", enabled: bool = True,

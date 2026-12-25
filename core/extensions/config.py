@@ -41,6 +41,7 @@ class McpConfig(BaseModel):
     url: str = Field(default="", max_length=2048)
     mode: Literal["auto", "legacy", "2026-07-28"] = "auto"
     description: str = Field(default="", max_length=16000)
+    usage_instructions: str = Field(default="", max_length=8000)
     auth_type: Literal["none", "bearer", "api-key", "headers", "oauth", "client-credentials", "private-key-jwt", "enterprise"] = "none"
     api_key_header: str = "X-API-Key"
     secret_header_names: list[str] = Field(default_factory=list, max_length=16)

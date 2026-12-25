@@ -3,6 +3,7 @@
 API 注册中心与动态发现：整合官方 166 个 REST API 完整树型目录与自定义处理器
 """
 
+from collections import OrderedDict
 import importlib
 import json
 import os
@@ -102,14 +103,15 @@ class ApiRegistry:
         self._discovered = False
         self._lock = threading.RLock()
         self._catalog_signature: tuple[tuple[str, int, int], ...] = ()
-        self._openapi_cache: dict[
-            tuple[str, str, str],
-            tuple[tuple[str, str, str, int, float], dict[str, BaseApi], list[BaseApi], list[dict]],
-        ] = {}
-        self._protocol_catalog_cache: dict[
-            tuple[str, str, str],
-            tuple[tuple[str, str, str, int, float], dict[str, BaseApi], list[BaseApi], list[dict]],
-        ] = {}
+        self._openapi_cache: OrderedDict[
+            tuple[str, str, str, str],
+            tuple[tuple, dict[str, BaseApi], list[BaseApi], list[dict]],
+        ] = OrderedDict()
+        self._protocol_catalog_cache: OrderedDict[
+            tuple[str, str, str, str],
+            tuple[tuple, dict[str, BaseApi], list[BaseApi], list[dict]],
+        ] = OrderedDict()
+        self._cache_max_size = 256
 
     @staticmethod
     def _catalog_sources() -> dict[str, str]:
@@ -352,6 +354,7 @@ class ApiRegistry:
         with self._lock:
             cached = self._openapi_cache.get(cache_key)
             if cached is not None and cached[0] == combined_stamp:
+                self._openapi_cache.move_to_end(cache_key)
                 return cached[1], cached[2], cached[3]
 
         rows = store.list_services(scope, include_catalog=True)
@@ -455,6 +458,9 @@ class ApiRegistry:
 
         with self._lock:
             self._openapi_cache[cache_key] = (combined_stamp, lookup, ordered, service_defs)
+            self._openapi_cache.move_to_end(cache_key)
+            while len(self._openapi_cache) > self._cache_max_size:
+                self._openapi_cache.popitem(last=False)
         return lookup, ordered, service_defs
 
     def _protocol_catalog_overlay(self) -> tuple[dict[str, BaseApi], list[BaseApi], list[dict]]:
@@ -479,10 +485,11 @@ class ApiRegistry:
             vault_stamp = ()
 
         combined_stamp = (stamp, vault_stamp)
-        cache_key = (stamp[0], stamp[1], stamp[2])
+        cache_key = (stamp[0], stamp[1], stamp[2], getattr(scope, "subject", ""))
         with self._lock:
             cached = self._protocol_catalog_cache.get(cache_key)
             if cached is not None and cached[0] == combined_stamp:
+                self._protocol_catalog_cache.move_to_end(cache_key)
                 return cached[1], cached[2], cached[3]
 
         rows = store.list_services(scope, include_catalog=True)
@@ -595,6 +602,9 @@ class ApiRegistry:
 
         with self._lock:
             self._protocol_catalog_cache[cache_key] = (combined_stamp, lookup, ordered, service_defs)
+            self._protocol_catalog_cache.move_to_end(cache_key)
+            while len(self._protocol_catalog_cache) > self._cache_max_size:
+                self._protocol_catalog_cache.popitem(last=False)
         return lookup, ordered, service_defs
 
     def get_api(

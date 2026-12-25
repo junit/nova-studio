@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlsplit
 
+from core.db_backend import acquire_tx_lock
 from core.runtime_context import AuthScope
 from .config import OAUTH_TYPES
 from .contracts import validate_arguments
@@ -285,6 +286,7 @@ class McpInputs:
         payload_json = encode(payload, limit=40 * 1024)
         now = time.time()
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_input", "global")
             self._expire(connection, now)
             current = self.store._get(connection, scope, asset_id)
             if not current["enabled"] or current["version"] != asset["version"] or current["config"].get("auth_type") not in OAUTH_TYPES and current["credential_version"] != asset["credential_version"]:
@@ -345,6 +347,7 @@ class McpInputs:
         field = "response." + hashlib.sha256(encode(job["payload"]).encode()).hexdigest()
         sealed = self._seal(scope, input_id, field, {"action": action, "content": content})
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_input_job", input_id)
             current = self.store._get(connection, scope, job["asset_id"])
             if not current["enabled"] or current["version"] != job["payload"]["asset_version"] or current["config"].get("auth_type") not in OAUTH_TYPES and current["credential_version"] != job["payload"]["credential_version"]:
                 raise ExtensionConflict("等待期间 MCP 连接或授权已变更")
@@ -372,6 +375,7 @@ class McpInputs:
             prompt = self._unseal(scope, input_id, "prompt", job["payload"]["prompt_sealed"])
             validate_answer(prompt["schema"], answer.get("content"))
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_input_job", input_id)
             current = self.store._get(connection, scope, job["asset_id"])
             if not current["enabled"] or current["version"] != job["payload"]["asset_version"] or current["config"].get("auth_type") not in OAUTH_TYPES and current["credential_version"] != job["payload"]["credential_version"]:
                 raise ExtensionConflict("等待期间 MCP 连接或授权已变更")
@@ -395,6 +399,7 @@ class McpInputs:
         if reason not in {"cancelled", "expired", "revoked", "failed"}:
             raise ValueError("MCP 输入结束原因无效")
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_input_job", input_id)
             current_job = connection.execute(
                 "SELECT payload_json FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-input'",
                 (input_id, *scope_values(scope)),

@@ -43,13 +43,15 @@ class UnifiedCredentialVault(VaultMigrationMixin):
 
     @staticmethod
     def _commit(connection: Any) -> None:
-        if connection.in_transaction:
-            connection.execute("COMMIT")
+        from core.db_backend import commit_if_needed
+
+        commit_if_needed(connection)
 
     @staticmethod
     def _rollback(connection: Any) -> None:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
+        from core.db_backend import rollback_if_needed
+
+        rollback_if_needed(connection)
 
     @staticmethod
     def _resolve_scope(scope: AuthScope | None) -> AuthScope:
@@ -544,15 +546,27 @@ class UnifiedCredentialVault(VaultMigrationMixin):
                 (active_scope.issuer, active_scope.tenant_id, clean_pid),
             )
             if was_active:
-                next_row = connection.execute(
-                    """
-                    SELECT profile_id FROM protocol_credential_profiles
-                    WHERE issuer=? AND tenant_id=? AND provider=?
-                      AND (visibility='tenant' OR owner_subject=?)
-                    ORDER BY created_at ASC LIMIT 1
-                    """,
-                    (active_scope.issuer, active_scope.tenant_id, provider, active_scope.subject),
-                ).fetchone()
+                row_vis = _normalize_visibility(row["visibility"]) if "visibility" in row.keys() else "tenant"
+                if row_vis == "personal":
+                    next_row = connection.execute(
+                        """
+                        SELECT profile_id FROM protocol_credential_profiles
+                        WHERE issuer=? AND tenant_id=? AND provider=?
+                          AND visibility='personal' AND owner_subject=?
+                        ORDER BY created_at ASC LIMIT 1
+                        """,
+                        (active_scope.issuer, active_scope.tenant_id, provider, active_scope.subject),
+                    ).fetchone()
+                else:
+                    next_row = connection.execute(
+                        """
+                        SELECT profile_id FROM protocol_credential_profiles
+                        WHERE issuer=? AND tenant_id=? AND provider=?
+                          AND visibility='tenant'
+                        ORDER BY created_at ASC LIMIT 1
+                        """,
+                        (active_scope.issuer, active_scope.tenant_id, provider),
+                    ).fetchone()
                 if next_row is not None:
                     connection.execute(
                         """
@@ -1372,12 +1386,13 @@ class UnifiedCredentialVault(VaultMigrationMixin):
         try:
             rows = connection.execute(
                 """
-                SELECT service_id, env_id
+                SELECT service_id, env_id, visibility
                 FROM protocol_service_environments
                 WHERE issuer=? AND tenant_id=? AND is_active=1
-                ORDER BY updated_at DESC, env_id ASC
+                  AND (visibility='tenant' OR owner_subject=?)
+                ORDER BY CASE WHEN visibility='personal' THEN 0 ELSE 1 END, updated_at DESC, env_id ASC
                 """,
-                (t_scope.issuer, t_scope.tenant_id),
+                (t_scope.issuer, t_scope.tenant_id, active_scope.subject),
             ).fetchall()
             for row in rows:
                 sid = str(row["service_id"] or "").strip().lower()

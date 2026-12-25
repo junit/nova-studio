@@ -20,6 +20,7 @@ import anyio
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from core.db_backend import acquire_tx_lock
 from .admission import McpBusy
 from .bundles import MAX_INSTRUCTIONS, parse_skill, safe_path
 from .mcp_runtime import UpstreamError
@@ -82,6 +83,7 @@ def search_query(value):
 def discovery_slot(store, scope, *, personal_limit=1):
     with work_slot(store, scope, "extension-market", ttl=35, personal_limit=personal_limit) as check:
         with store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_market_rate", "global")
             now, identity = time.time(), scope_values(scope)
             connection.execute("DELETE FROM extension_leases WHERE purpose='market-rate' AND expires_at<=?", (now,))
             counts = connection.execute(

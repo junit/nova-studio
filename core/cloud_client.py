@@ -71,6 +71,14 @@ def resolve_legacy_config_for_service(
     except Exception:
         if explicit_env_id is not None:
             raise
+        if scope is not None:
+            from core.runtime_context import runtime_auth_scope
+
+            tok = runtime_auth_scope.set(scope)
+            try:
+                return dict(load_config())
+            finally:
+                runtime_auth_scope.reset(tok)
         return base
 
     base["id"] = profile.env_id
@@ -477,7 +485,8 @@ class UniversalCloudClient:
                     version=version,
                     payload=payload,
                     endpoint=endpoint,
-                    region=region
+                    region=region,
+                    redact_secrets=redact_secrets,
                 )
 
                 return {

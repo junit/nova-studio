@@ -207,6 +207,12 @@ class ExtensionStore:
                 stat = os.stat(self.path)
                 file_key = (self.path, stat.st_dev, stat.st_ino)
             if file_key not in _initialized_files:
+                from core.db_backend import acquire_tx_lock, is_postgres_connection
+
+                is_pg = is_postgres_connection(connection)
+                if is_pg:
+                    connection.execute("BEGIN")
+                    acquire_tx_lock(connection, "schema_init", "extensions_store")
                 connection.executescript(SCHEMA)
                 lease_cols = {
                     row[1]
@@ -221,6 +227,8 @@ class ExtensionStore:
                 initialize_accounting(connection)
                 from .package_pins import SCHEMA as PACKAGE_PIN_SCHEMA
                 connection.executescript(PACKAGE_PIN_SCHEMA)
+                if is_pg and getattr(connection, "in_transaction", False):
+                    connection.commit()
                 _initialized_files.add(file_key)
         self._quota_ready = True
 
@@ -300,9 +308,9 @@ class ExtensionStore:
         with self.connection() as connection:
             return self._get(connection, scope, asset_id)
 
-    def list_assets(self, scope: AuthScope, kind: str | None = None) -> list[dict[str, Any]]:
+    def list_assets(self, scope: AuthScope, kind: str | None = None, *, connection=None) -> list[dict[str, Any]]:
         issuer, tenant, subject = scope_values(scope)
-        with self.connection() as connection:
+        with nullcontext(connection) if connection is not None else self.connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM extension_assets WHERE issuer=? AND tenant_id=? AND deleted=0 "
                 "AND (owner_subject=? OR visibility='shared') AND (? IS NULL OR kind=?) "
@@ -823,6 +831,77 @@ class ExtensionStore:
             )
             self._audit(connection, scope, asset_id, "version.install")
         return self.get_install(scope, asset_id)
+
+    def list_installs_for_assets(
+        self,
+        scope: AuthScope,
+        asset_ids: list[str],
+        *,
+        connection=None,
+    ) -> dict[str, dict[str, Any]]:
+        clean_ids = [aid for aid in dict.fromkeys(asset_ids) if aid]
+        if not clean_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        identity = scope_values(scope)
+        with nullcontext(connection) if connection is not None else self.connection() as conn:
+            for start in range(0, len(clean_ids), 500):
+                chunk = clean_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT i.*,v.digest,v.manifest_json,v.blob_uri FROM extension_installs i "
+                    "JOIN extension_versions v ON v.id=i.version_id AND v.asset_id=i.asset_id "
+                    f"WHERE i.issuer=? AND i.tenant_id=? AND i.owner_subject=? AND i.asset_id IN ({ph})",
+                    (*identity, *chunk),
+                ).fetchall()
+                for row in rows:
+                    out[str(row["asset_id"])] = self._version(row)
+        return out
+
+    def list_catalogs_for_assets(
+        self,
+        scope: AuthScope,
+        assets: list[dict[str, Any]],
+        *,
+        connection=None,
+    ) -> dict[str, dict[str, Any]]:
+        by_id = {str(a["id"]): a for a in assets if a.get("id")}
+        if not by_id:
+            return {}
+        clean_ids = list(by_id.keys())
+        identity = scope_values(scope)
+        catalogs: dict[str, Any] = {}
+        revisions: dict[str, tuple[int, int]] = {}
+        with nullcontext(connection) if connection is not None else self.connection() as conn:
+            for start in range(0, len(clean_ids), 500):
+                chunk = clean_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT * FROM extension_catalogs WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id IN ({ph})",
+                    (*identity, *chunk),
+                ).fetchall():
+                    catalogs[str(row["asset_id"])] = row
+                for row in conn.execute(
+                    f"SELECT asset_id,revision,acknowledged FROM extension_catalog_revisions WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id IN ({ph})",
+                    (*identity, *chunk),
+                ).fetchall():
+                    revisions[str(row["asset_id"])] = (int(row[1]), int(row[2]))
+        out: dict[str, dict[str, Any]] = {}
+        for aid, asset in by_id.items():
+            row = catalogs.get(aid)
+            if row is None:
+                out[aid] = {"stale": True, "catalog": None, "synced_at": None}
+                continue
+            rev = revisions.get(aid)
+            out[aid] = {
+                "stale": row["asset_version"] != asset["version"]
+                or row["credential_version"] != asset["credential_version"]
+                or not asset["enabled"]
+                or bool(rev and rev[0] != rev[1]),
+                "catalog": json.loads(row["value_json"]),
+                "synced_at": row["synced_at"],
+            }
+        return out
 
     def get_install(self, scope: AuthScope, asset_id: str, *, connection=None) -> dict[str, Any]:
         with nullcontext(connection) if connection is not None else self.connection() as connection:

@@ -202,6 +202,35 @@ class SecretVault:
             ).fetchall()
             return {row["field"]: {"configured": True} for row in rows}
 
+    @staticmethod
+    def metadata_batch(
+        store: ExtensionStore,
+        scope: AuthScope,
+        assets: list[dict[str, Any]],
+        *,
+        connection=None,
+    ) -> dict[str, dict[str, dict[str, bool]]]:
+        personal_ids = [
+            str(a["id"])
+            for a in assets
+            if a.get("id") and a.get("owner_subject") == scope.subject and a.get("visibility") == "personal"
+        ]
+        result: dict[str, dict[str, dict[str, bool]]] = {str(a["id"]): {} for a in assets if a.get("id")}
+        if not personal_ids:
+            return result
+        identity = scope_values(scope)
+        with nullcontext(connection) if connection is not None else store.connection() as conn:
+            for start in range(0, len(personal_ids), 500):
+                chunk = personal_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT asset_id, field FROM extension_secrets WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id IN ({ph})",
+                    (*identity, *chunk),
+                ).fetchall()
+                for row in rows:
+                    result.setdefault(str(row["asset_id"]), {})[str(row["field"])] = {"configured": True}
+        return result
+
     def rotate(self, scope: AuthScope, asset_id: str) -> int:
         """Re-encrypt only accessible personal secrets, atomically, without exposing values."""
         count = 0

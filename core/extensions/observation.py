@@ -75,7 +75,7 @@ class McpObserver:
             issuer=scope.issuer,
             tenant_id=scope.tenant_id,
         )
-        disabled, _enabled, _web_read, _ext_net = parse_capability_policy(
+        disabled, _enabled, _web_fetch, _ext_net, _browser = parse_capability_policy(
             row["value"] if row else None,
             CAPABILITY_CATALOG,
         )

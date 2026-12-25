@@ -679,17 +679,25 @@ def _task_results_blob_uri(task_id: str) -> str:
     return f"batch-results/task_{safe_id}.jsonl"
 
 
+def _task_result_index_uri(task_id: str, path: str) -> str:
+    if is_db_blob_store_enabled(IDEMPOTENCY_DB_PATH):
+        return _task_results_blob_uri(task_id)
+    return path
+
+
 def _upload_task_results_blob(task_id: str, path: str) -> None:
     if not is_db_blob_store_enabled(IDEMPOTENCY_DB_PATH):
         return
     if not os.path.isfile(path):
         return
-    with suppress(Exception):
+    try:
         SharedBlobStore(IDEMPOTENCY_DB_PATH).put_file(
             _task_results_blob_uri(task_id),
             path,
             content_type="application/x-ndjson",
         )
+    except Exception as exc:
+        print(f"[WARN] Failed to upload batch results blob for {task_id}: {exc}")
 
 
 def _hydrate_task_results_blob(task_id: str, path: str) -> bool:
@@ -776,8 +784,9 @@ def append_task_result(task_id: str, result: dict[str, Any]) -> str:
         + b"\n"
     )
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
+    index_uri = _task_result_index_uri(task_id, path)
     try:
-        sequence = store.count_batch_task_items(task_id, result_uri=path)
+        sequence = store.count_batch_task_items(task_id, result_uri=index_uri)
     except Exception as exc:
         raise ResultPersistenceError("读取批处理结果索引失败") from exc
 
@@ -819,7 +828,7 @@ def append_task_result(task_id: str, result: dict[str, Any]) -> str:
             result_sha256=hashlib.sha256(encoded).hexdigest(),
             byte_offset=byte_offset,
             byte_length=len(encoded),
-            result_uri=path,
+            result_uri=index_uri,
         )
     except Exception as exc:
         rollback_file(byte_offset)
@@ -862,10 +871,17 @@ def task_result_consistency(task_id: str) -> dict[str, Any]:
     file_exists = _hydrate_task_results_blob(task_id, path)
     store = SqliteTaskStore(IDEMPOTENCY_DB_PATH)
     try:
+        index_uri = _task_result_index_uri(task_id, path)
         indexed_count = store.count_batch_task_items(
             task_id,
-            result_uri=path,
+            result_uri=index_uri,
         )
+        if indexed_count == 0 and index_uri != path:
+            # Compatibility fallback for rows indexed before logical blob URIs.
+            indexed_count = store.count_batch_task_items(
+                task_id,
+                result_uri=path,
+            )
         indexed_rows = store.list_batch_task_items(
             task_id,
             limit=max(1, indexed_count),
@@ -2420,8 +2436,16 @@ class TaskRunner:
                             if not done:
                                 task.refresh_from_store()
                                 if task._stop_event.is_set():
-                                    for fut in in_flight:
-                                        fut.cancel()
+                                    for fut in list(in_flight):
+                                        if fut.done():
+                                            in_flight.pop(fut, None)
+                                            if not fut.cancelled():
+                                                with suppress(Exception):
+                                                    outcome = fut.result()
+                                                    if outcome is not None:
+                                                        _record_result(None, *outcome)
+                                        else:
+                                            fut.cancel()
                                     break
                                 continue
                             for fut in done:

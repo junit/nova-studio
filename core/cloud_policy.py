@@ -1,6 +1,6 @@
 """Shared fail-closed cloud API resolution, access classification, and policy helpers.
 
-Intentionally independent from ``smolagents``, ``AgentEngine``, and ``BotManager``
+Intentionally independent from ``AgentEngine`` and ``BotManager``
 so both the decoupled MCP Server and built-in agent tools enforce the exact same
 policy rules, lexical access levels, API resolution, and preview redaction.
 """

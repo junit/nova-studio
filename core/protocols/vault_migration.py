@@ -276,9 +276,6 @@ class VaultMigrationMixin:
                     self.delete_service_environment(clean_sid, str(item["env_id"]), scope=active_scope)
             return
 
-        # Only sync if this service already has rows in unified vault
-        if not existing:
-            return
         oa_envs = svc.get("environments") or []
         oa_ids = {str(e.get("id") or "").strip() for e in oa_envs if isinstance(e, dict)}
         for item in existing:

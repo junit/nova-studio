@@ -164,7 +164,7 @@ class CustomHttpRpcDriver(OpenApiHttpDriver):
             str(next_body_mode or "auto").lower() in {"auto", "json"}
             or (
                 str(next_body_mode or "").lower() == "none"
-                and http_method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                and effective_op.http_method.upper() not in {"GET", "HEAD", "OPTIONS"}
             )
         ):
             raw_payload = dict(next_body_json) if isinstance(next_body_json, dict) else (next_body_json if next_body_json is not None else {})

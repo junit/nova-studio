@@ -63,6 +63,10 @@ class SqliteTaskStore:
         now = float(record.get("created_at") or time.time())
         connection = self._open()
         try:
+            connection.execute("BEGIN IMMEDIATE")
+            from core.db_backend import acquire_tx_lock
+
+            acquire_tx_lock(connection, "batch_task", str(record["task_id"]))
             tombstone = connection.execute(
                 """
                 SELECT 1
@@ -72,6 +76,7 @@ class SqliteTaskStore:
                 (str(record["task_id"]),),
             ).fetchone()
             if tombstone is not None:
+                connection.rollback()
                 return False
             cursor = connection.execute(
                 """
@@ -117,6 +122,10 @@ class SqliteTaskStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -258,6 +267,10 @@ class SqliteTaskStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -392,6 +405,10 @@ class SqliteTaskStore:
                 )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -738,6 +755,10 @@ class SqliteTaskStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -897,7 +918,6 @@ class SqliteTaskStore:
                 connection.commit()
                 return []
             now = time.time()
-            placeholders = ",".join("?" for _ in deleted_ids)
             connection.executemany(
                 """
                 INSERT INTO batch_task_tombstones(task_id, deleted_at) VALUES (?, ?)
@@ -905,14 +925,17 @@ class SqliteTaskStore:
                 """,
                 [(task_id, now) for task_id in deleted_ids],
             )
-            connection.execute(
-                f"DELETE FROM batch_tasks WHERE task_id IN ({placeholders})",
-                tuple(deleted_ids),
-            )
-            connection.execute(
-                f"DELETE FROM batch_task_items WHERE task_id IN ({placeholders})",
-                tuple(deleted_ids),
-            )
+            for start in range(0, len(deleted_ids), 500):
+                chunk = deleted_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                connection.execute(
+                    f"DELETE FROM batch_tasks WHERE task_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                connection.execute(
+                    f"DELETE FROM batch_task_items WHERE task_id IN ({placeholders})",
+                    tuple(chunk),
+                )
             connection.commit()
             return deleted_ids
         except Exception:
@@ -958,8 +981,9 @@ class SqliteTaskStore:
                     (now,),
                 ).fetchall()
             ]
-            if expired_ids:
-                placeholders = ",".join("?" for _ in expired_ids)
+            for start in range(0, len(expired_ids), 500):
+                chunk = expired_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
                 cur_exp = connection.execute(
                     f"""
                     UPDATE batch_tasks
@@ -976,7 +1000,7 @@ class SqliteTaskStore:
                     WHERE task_id IN ({placeholders})
                       AND status IN ('RUNNING', 'PAUSED')
                     """,
-                    (now, now, *expired_ids),
+                    (now, now, *chunk),
                 )
                 updated += int(cur_exp.rowcount or 0)
                 connection.execute(
@@ -994,7 +1018,7 @@ class SqliteTaskStore:
                     WHERE task_id IN ({placeholders})
                       AND state IN ('RUNNING', 'PAUSED')
                     """,
-                    (now, now, *expired_ids),
+                    (now, now, *chunk),
                 )
 
             stale_reserved_ids = [
@@ -1007,8 +1031,9 @@ class SqliteTaskStore:
                     (reserved_cutoff,),
                 ).fetchall()
             ]
-            if stale_reserved_ids:
-                placeholders = ",".join("?" for _ in stale_reserved_ids)
+            for start in range(0, len(stale_reserved_ids), 500):
+                chunk = stale_reserved_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
                 cur_res = connection.execute(
                     f"""
                     UPDATE batch_tasks
@@ -1025,7 +1050,7 @@ class SqliteTaskStore:
                     WHERE task_id IN ({placeholders})
                       AND status = 'RESERVED'
                     """,
-                    (now, now, *stale_reserved_ids),
+                    (now, now, *chunk),
                 )
                 updated += int(cur_res.rowcount or 0)
                 connection.execute(
@@ -1043,7 +1068,7 @@ class SqliteTaskStore:
                     WHERE task_id IN ({placeholders})
                       AND state IN ('RESERVED', 'PENDING')
                     """,
-                    (now, now, *stale_reserved_ids),
+                    (now, now, *chunk),
                 )
 
             connection.commit()
@@ -1456,6 +1481,10 @@ class SqliteSyncJobStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -1497,6 +1526,10 @@ class SqliteSyncJobStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -1602,6 +1635,10 @@ class SqliteSyncJobStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -1637,6 +1674,10 @@ class SqliteSyncJobStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -1699,6 +1740,10 @@ class SqliteSyncJobStore:
             )
             connection.commit()
             return cursor.rowcount > 0
+        except BaseException:
+            if getattr(connection, "in_transaction", False):
+                connection.rollback()
+            raise
         finally:
             connection.close()
 

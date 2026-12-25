@@ -19,14 +19,16 @@ import struct
 import threading
 import time
 import unicodedata
+import weakref
 import zipfile
 from typing import Any, Iterable, Iterator
 
 import strictyaml
 
 from core.blob_store import SharedBlobStore, is_db_blob_store_enabled
-from core.db_backend import is_postgres_url, mask_postgres_url
+from core.db_backend import acquire_tx_lock, is_postgres_connection, is_postgres_url, mask_postgres_url
 from core.file_storage import fcntl
+from core.persistence import open_database
 from core.runtime_paths import runtime_storage_dir
 from .store import ExtensionConflict, encode
 
@@ -62,7 +64,7 @@ MAX_MEMBER = 4 * 1024 * 1024
 MAX_MEMBERS = 512
 MAX_INSTRUCTIONS = 128 * 1024
 
-_storage_locks: dict[str, threading.Lock] = {}
+_storage_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 _storage_locks_guard = threading.Lock()
 _storage_lock_state = threading.local()
 
@@ -352,6 +354,7 @@ class BundleStore:
         if not local_lock.acquire(timeout=max(0, timeout)):
             raise ExtensionConflict("技能文件存储正忙，请稍后重试")
         fd = None
+        pg_lock_conn = None
         try:
             fd = os.open(self.root / ".storage.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
             os.fchmod(fd, 0o600)
@@ -363,13 +366,34 @@ class BundleStore:
                     if time.monotonic() >= deadline:
                         raise ExtensionConflict("技能文件存储正忙，请稍后重试") from None
                     time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+            if self.db_path and is_postgres_url(self.db_path):
+                pg_lock_conn = open_database(self.db_path)
+                if is_postgres_connection(pg_lock_conn):
+                    pg_lock_conn.execute("BEGIN")
+                    acquire_tx_lock(pg_lock_conn, "extension_bundle_store", key)
+                else:
+                    pg_lock_conn.close()
+                    pg_lock_conn = None
             _storage_lock_state.held = held | {key}
             try:
                 yield
             finally:
                 _storage_lock_state.held = held
+                if pg_lock_conn is not None:
+                    try:
+                        if getattr(pg_lock_conn, "in_transaction", False):
+                            pg_lock_conn.commit()
+                    finally:
+                        pg_lock_conn.close()
+                        pg_lock_conn = None
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
+            if pg_lock_conn is not None:
+                try:
+                    if getattr(pg_lock_conn, "in_transaction", False):
+                        pg_lock_conn.rollback()
+                finally:
+                    pg_lock_conn.close()
             if fd is not None:
                 os.close(fd)
             local_lock.release()
@@ -458,13 +482,38 @@ class BundleStore:
                     entries.append({"name": entry.name, "kind": "bundle" if is_bundle else "staging", "bytes": size})
                     if len(entries) >= limit:
                         break
+            shared = self._shared_blob_store()
+            seen_names = {entry["name"] for entry in entries}
+            if shared is not None and len(entries) < limit:
+                blob_rows = shared.list_prefix(
+                    "extension-bundle/",
+                    older_than=older_than,
+                    limit=max(100, limit * 16),
+                )
+                by_digest: dict[str, int] = {}
+                for row in blob_rows:
+                    parts = row["blob_uri"].split("/")
+                    if len(parts) < 3:
+                        continue
+                    digest_key = parts[1]
+                    if not re.fullmatch(r"[0-9a-f]{64}", digest_key):
+                        continue
+                    if digest_key in protected or digest_key in seen_names:
+                        continue
+                    by_digest[digest_key] = by_digest.get(digest_key, 0) + int(row["size_bytes"] or 0)
+                for digest_key, total_bytes in by_digest.items():
+                    if len(entries) >= limit:
+                        break
+                    if not dry_run:
+                        shared.delete_prefix(f"extension-bundle/{digest_key}/")
+                    entries.append({"name": digest_key, "kind": "bundle", "bytes": total_bytes})
+                    seen_names.add(digest_key)
             if entries and not dry_run:
                 directory_fd = os.open(self.root, os.O_RDONLY)
                 try:
                     os.fsync(directory_fd)
                 finally:
                     os.close(directory_fd)
-                shared = self._shared_blob_store()
                 if shared is not None:
                     for entry in entries:
                         if entry["kind"] == "bundle":

@@ -76,17 +76,36 @@ class NetworkPolicy:
     def deployment(self):
         return deployment_network(self.store)["values"]
 
+    def _approved_and_fake_ip(self) -> tuple[set[tuple[str, str, int]], bool]:
+        if self._approved is not None and self._allow_proxy_fake_ip is not None:
+            return self._approved, bool(self._allow_proxy_fake_ip)
+        dep = self.deployment()
+        approved = (
+            self._approved
+            if self._approved is not None
+            else {origin(value) for value in dep.get("extension_private_origins", ())}
+        )
+        allow_fake_ip = (
+            bool(self._allow_proxy_fake_ip)
+            if self._allow_proxy_fake_ip is not None
+            else bool(dep.get("allow_proxy_fake_ip", False))
+        )
+        return approved, allow_fake_ip
+
     def check_resolved(self, url: str, address: str | None = None):
-        key = self.validate_url(url)
+        approved, allow_fake_ip = self._approved_and_fake_ip()
+        key = origin(url)
+        if key[0] != "https" and key not in approved:
+            raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
         rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
-        if not rules.allows(key[1]):
+        if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
             raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
         if address is not None:
             self._check_address(
                 address,
                 key,
-                self.approved,
-                allow_proxy_fake_ip=self.allow_proxy_fake_ip,
+                approved,
+                allow_proxy_fake_ip=allow_fake_ip,
             )
         return key
 
@@ -123,8 +142,18 @@ class NetworkPolicy:
             raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
         return key
 
+    def _resolve_snapshot(self, url: str) -> tuple[tuple[str, str, int], set[tuple[str, str, int]], bool]:
+        approved, allow_fake_ip = self._approved_and_fake_ip()
+        key = origin(url)
+        if key[0] != "https" and key not in approved:
+            raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
+        rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
+        if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
+            raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
+        return key, approved, allow_fake_ip
+
     async def resolve(self, url: str) -> tuple[tuple[str, str, int], str]:
-        key = await anyio.to_thread.run_sync(self.check_resolved, url)
+        key, approved, allow_fake_ip = await anyio.to_thread.run_sync(self._resolve_snapshot, url)
         try:
             with anyio.fail_after(5):
                 records = await anyio.getaddrinfo(key[1], key[2], type=socket.SOCK_STREAM)
@@ -133,8 +162,6 @@ class NetworkPolicy:
         addresses = sorted({record[4][0].split("%", 1)[0] for record in records})
         if not addresses or len(addresses) > 32:
             raise ValueError("扩展域名未解析到有效地址")
-        approved = await anyio.to_thread.run_sync(lambda: self.approved)
-        allow_fake_ip = await anyio.to_thread.run_sync(lambda: self.allow_proxy_fake_ip)
         for value in addresses:
             self._check_address(value, key, approved, allow_proxy_fake_ip=allow_fake_ip)
         return key, addresses[0]
@@ -205,8 +232,6 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         return ctx
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        if self._verify_lazy and self.verify is None:
-            self.verify = await anyio.to_thread.run_sync(self._build_verify_context)
         key, address = await self.policy.resolve(str(request.url))
         if key != self.resource_origin and any(name in request.headers for name in self.secret_headers):
             raise ValueError("禁止向其他来源转发连接的静态凭据")
@@ -223,6 +248,9 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
             proxy_url = await anyio.to_thread.run_sync(
                 lambda: self.policy.deployment()["extension_proxy_url"] or None
             )
+            needs_tls = key[0] == "https" or bool(proxy_url and proxy_url.lower().startswith("https://"))
+            if needs_tls and self._verify_lazy and self.verify is None:
+                self.verify = await anyio.to_thread.run_sync(self._build_verify_context)
             self._transports[pool_key] = httpx2.AsyncHTTPTransport(
                 verify=True if self.verify is None else self.verify, trust_env=False, retries=0, http2=False,
                 proxy=proxy_url,
@@ -235,9 +263,13 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
             request.method, request.url.copy_with(host=address), headers=headers, stream=request.stream,
             extensions={**request.extensions, "sni_hostname": key[1]},
         )
-        if self.request_guard is not None:
-            await anyio.to_thread.run_sync(self.request_guard)
-        await anyio.to_thread.run_sync(self.policy.check_resolved, str(request.url), address)
+
+        def _send_boundary_check():
+            if self.request_guard is not None:
+                self.request_guard()
+            self.policy.check_resolved(str(request.url), address)
+
+        await anyio.to_thread.run_sync(_send_boundary_check)
         response = await self._transports[pool_key].handle_async_request(pinned)
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             await response.aclose()

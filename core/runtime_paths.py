@@ -84,13 +84,6 @@ def package_specs_path(service: str = "live") -> Path:
     return PACKAGE_CORE_DIR / f"{_safe_service_name(service)}_common_specs.json"
 
 
-def specs_read_path(service: str = "live") -> Path:
-    runtime_path = runtime_specs_path(service)
-    if runtime_path.exists():
-        return runtime_path
-    return package_specs_path(service)
-
-
 def runtime_data_types_path(service: str = "live") -> Path:
     return runtime_storage_dir() / f"{_safe_service_name(service)}_data_types.json"
 
@@ -99,22 +92,8 @@ def package_data_types_path(service: str = "live") -> Path:
     return PACKAGE_CORE_DIR / f"{_safe_service_name(service)}_data_types.json"
 
 
-def data_types_read_path(service: str = "live") -> Path:
-    runtime_path = runtime_data_types_path(service)
-    if runtime_path.exists():
-        return runtime_path
-    return package_data_types_path(service)
-
-
 def runtime_official_tree_path() -> Path:
     return runtime_storage_dir() / "official_live_tree.json"
-
-
-def official_tree_read_path() -> Path:
-    runtime_path = runtime_official_tree_path()
-    if runtime_path.exists():
-        return runtime_path
-    return PACKAGE_STORAGE_DIR / "official_live_tree.json"
 
 
 def official_tree_read_paths() -> tuple[Path, ...]:

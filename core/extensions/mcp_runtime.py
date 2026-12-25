@@ -319,7 +319,8 @@ class McpRuntime:
 
                             async def before_request(_request):
                                 await anyio.to_thread.run_sync(check_request)
-                                if allow_optimistic_freeze:
+                                # Never release oauth_lease from inside an active auth_flow / SSE request.
+                                if allow_optimistic_freeze and config.transport != "sse":
                                     await freeze_oauth(_request)
 
                             async def track_init_401(response):
@@ -374,9 +375,24 @@ class McpRuntime:
                                 return http
 
                             if config.transport == "sse":
+                                sse_headers = dict(static_headers)
+                                sse_auth = auth
+                                if allow_optimistic_freeze and storage and oauth_lease:
+                                    cached_token = await storage.get_tokens()
+                                    if cached_token and (cached_token.expires_in is None or cached_token.expires_in > 0):
+                                        sse_headers["Authorization"] = "Bearer " + cached_token.access_token
+                                        sse_auth = None
+                                        used_optimistic_freeze = True
+                                        await anyio.to_thread.run_sync(release_oauth_lease_locked)
                                 # SDK owns the one client created by this factory.
-                                transport = sse_client(config.url, timeout=config.connect_timeout, sse_read_timeout=config.stream_timeout,
-                                                       httpx_client_factory=factory, auth=auth)
+                                transport = sse_client(
+                                    config.url,
+                                    headers=sse_headers or None,
+                                    timeout=config.connect_timeout,
+                                    sse_read_timeout=config.stream_timeout,
+                                    httpx_client_factory=factory,
+                                    auth=sse_auth,
+                                )
                             else:
                                 http = await stack.enter_async_context(factory())
                                 transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=256 * 1024)

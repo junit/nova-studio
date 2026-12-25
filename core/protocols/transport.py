@@ -343,12 +343,3 @@ def parse_response_cookies(resp_headers: dict[str, str]) -> list[dict[str, str]]
             }
         )
     return cookies
-
-
-def extract_host_from_endpoint(endpoint_or_url: str) -> str:
-    raw = str(endpoint_or_url or "").strip()
-    if not raw:
-        return ""
-    if "://" not in raw:
-        raw = f"https://{raw}"
-    return urlsplit(raw).netloc.lower()

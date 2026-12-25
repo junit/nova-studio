@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 
+from core.db_backend import acquire_tx_lock
 from core.runtime_context import AuthScope
 from .admission import GLOBAL_ACTIVE, GLOBAL_WAITING, PERSONAL_ACTIVE, PERSONAL_WAITING, McpBusy
 from .config import OAUTH_TYPES
@@ -41,6 +42,7 @@ class McpObservations:
         payload = {"asset_version": asset["version"], "credential_version": asset["credential_version"],
                    "resource_uris": resource_uris, "expires_at": now + WATCH_SECONDS}
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation", asset_id)
             current = self.store._get(connection, scope, asset_id)
             if current["version"] != asset["version"] or current["credential_version"] != asset["credential_version"]:
                 raise ExtensionConflict("连接已变更")
@@ -119,6 +121,7 @@ class McpObservations:
     def claim(self, scope: AuthScope, job_id: str) -> str | None:
         owner = uuid.uuid4().hex
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation_claim", job_id)
             now = time.time()
             job = connection.execute(
                 "SELECT * FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-watch'",
@@ -159,6 +162,7 @@ class McpObservations:
         text = encode(result, limit=WATCH_RESERVATION)
         # Recheck fencing inside the write transaction; no network in this block.
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation_claim", job_id)
             row = connection.execute(
                 "SELECT * FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=?",
                 (job_id, *scope_values(scope)),
@@ -207,6 +211,7 @@ class McpActivities:
         now, job_id = time.time(), uuid.uuid4().hex
         payload = encode({"kind": kind, "name": name, "run_id": run_id, "bot_id": bot_id})
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation", asset_id)
             asset = self.store._get(connection, scope, asset_id)
             if asset["visibility"] != "personal" or not asset["enabled"]:
                 raise ExtensionPermissionError("调用需要个人连接")
@@ -256,6 +261,7 @@ class McpActivities:
         if total is not None and progress > total:
             raise ValueError("进度不能大于总量")
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation_claim", job_id)
             row = connection.execute(
                 "SELECT state,cancel_requested,lease_until,result_json FROM extension_jobs WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-activity'",
                 (job_id, *scope_values(scope)),
@@ -274,6 +280,7 @@ class McpActivities:
         # Keep the last displayed numbers, but reject callbacks queued before
         # RPC completion while the invocation waits for user input.
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_observation_claim", job_id)
             row = connection.execute(
                 "SELECT result_json FROM extension_jobs "
                 "WHERE id=? AND issuer=? AND tenant_id=? AND owner_subject=? AND operation='mcp-activity' "

@@ -107,7 +107,7 @@ def _ensure_openapi_schema(db_path: str) -> Any:
                 connection.executescript(OPENAPI_STORE_SCHEMA_SQL)
                 _migrate_openapi_columns(connection, db_path)
                 if connection.in_transaction:
-                    connection.execute("COMMIT")
+                    connection.commit()
                 _initialized_files.add(stamp)
         return connection
     except BaseException:
@@ -280,13 +280,15 @@ class OpenApiServiceStore:
 
     @staticmethod
     def _commit(connection: sqlite3.Connection) -> None:
-        if connection.in_transaction:
-            connection.execute("COMMIT")
+        from core.db_backend import commit_if_needed
+
+        commit_if_needed(connection)
 
     @staticmethod
     def _rollback(connection: sqlite3.Connection) -> None:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
+        from core.db_backend import rollback_if_needed
+
+        rollback_if_needed(connection)
 
     def scope_version_stamp(self, scope: AuthScope | None = None) -> tuple[str, str, str, int, float]:
         t_scope = self._tenant_scope(scope)

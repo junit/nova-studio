@@ -37,6 +37,106 @@ runtime_delegation_id: ContextVar[str | None] = ContextVar(
 runtime_openapi_env_pins: ContextVar[dict[str, str] | None] = ContextVar(
     "runtime_openapi_env_pins", default=None,
 )
+runtime_tool_call_id: ContextVar[str] = ContextVar(
+    "runtime_tool_call_id", default="",
+)
+runtime_untrusted_web_tainted: ContextVar[list[bool] | None] = ContextVar(
+    "runtime_untrusted_web_tainted", default=None,
+)
+
+
+@contextmanager
+def untrusted_web_taint_scope(*, inherit: bool = False):
+    """Track whether untrusted external web content was read in the current run."""
+    existing = runtime_untrusted_web_tainted.get()
+    if inherit and isinstance(existing, list):
+        yield existing
+        return
+    box = [False]
+    token = runtime_untrusted_web_tainted.set(box)
+    try:
+        yield box
+    finally:
+        runtime_untrusted_web_tainted.reset(token)
+
+
+def mark_untrusted_web_tainted() -> None:
+    """Mark the current run (and shared parent/subtask scope) as web-tainted."""
+    box = runtime_untrusted_web_tainted.get()
+    if isinstance(box, list):
+        box[0] = True
+
+
+def is_untrusted_web_tainted() -> bool:
+    """Return True if untrusted external web content was read in this run."""
+    box = runtime_untrusted_web_tainted.get()
+    return bool(box and box[0])
+
+
+runtime_citation_collector: ContextVar[list[dict] | None] = ContextVar(
+    "runtime_citation_collector", default=None,
+)
+
+
+@contextmanager
+def citation_collector_scope():
+    """Collect deduplicated RAG source citations during a single agent run."""
+    collector: list[dict] = []
+    token = runtime_citation_collector.set(collector)
+    try:
+        yield collector
+    finally:
+        runtime_citation_collector.reset(token)
+
+
+def record_citations(chunks: list[dict]) -> None:
+    """Record retrieved knowledge chunks into the active run's citation list."""
+    collector = runtime_citation_collector.get()
+    if not isinstance(collector, list) or not chunks:
+        return
+    seen = {str(item.get("citation") or "") for item in collector}
+    for raw in chunks:
+        if not isinstance(raw, dict):
+            continue
+        if len(collector) >= 24:
+            break
+        doc_name = str(raw.get("doc_name") or "知识文档")
+        chunk_index = int(raw.get("chunk_index", raw.get("index", 0)) or 0)
+        citation = str(raw.get("citation") or f"[{doc_name}#{chunk_index}]")
+        if citation in seen:
+            continue
+        seen.add(citation)
+        collector.append(
+            {
+                "citation": citation,
+                "doc_name": doc_name,
+                "chunk_index": chunk_index,
+                "title": str(raw.get("title") or ""),
+                "content": str(raw.get("content") or "")[:1200],
+                "score": raw.get("score"),
+                "retrieval_mode": str(raw.get("retrieval_mode") or "bm25"),
+            }
+        )
+
+
+runtime_read_only_mode: ContextVar[bool] = ContextVar(
+    "runtime_read_only_mode", default=False,
+)
+
+
+@contextmanager
+def read_only_mode_scope(enabled: bool):
+    """Enforce session read-only safety mode for the duration of a run."""
+    token = runtime_read_only_mode.set(bool(enabled))
+    try:
+        yield
+    finally:
+        runtime_read_only_mode.reset(token)
+
+
+def is_read_only_mode() -> bool:
+    """Return True when the current run is locked in read-only safety mode."""
+    return bool(runtime_read_only_mode.get())
 
 
 @contextmanager

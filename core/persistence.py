@@ -536,6 +536,64 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
     FOREIGN KEY (document_key) REFERENCES rag_documents(document_key) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS shared_knowledge_bases (
+    kb_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'shared',
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_shared_kb_scope
+    ON shared_knowledge_bases(issuer, tenant_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS shared_kb_documents (
+    document_key TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    blob_uri TEXT,
+    status TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (document_id, kb_id, issuer, tenant_id, owner_subject),
+    FOREIGN KEY (kb_id) REFERENCES shared_knowledge_bases(kb_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS shared_kb_chunks (
+    document_key TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (document_key, chunk_index),
+    FOREIGN KEY (document_key) REFERENCES shared_kb_documents(document_key) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS bot_shared_kb_links (
+    bot_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, kb_id, issuer, tenant_id, owner_subject),
+    FOREIGN KEY (kb_id) REFERENCES shared_knowledge_bases(kb_id) ON DELETE CASCADE,
+    FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS durable_approvals (
     approval_id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
@@ -738,7 +796,9 @@ def _sanitize_audit_metadata(value: Any, *, depth: int = 0) -> Any:
         ]
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return str(value)[:512]
+    from core.agent.secret_redaction import redact_secrets
+
+    return redact_secrets(str(value))[:512]
 
 
 
@@ -869,6 +929,16 @@ class SqliteBotMetadataStore:
             "content": content,
             "tokens": tokens,
             "token_count": int(metadata.get("token_count") or len(tokens)),
+            "enabled": metadata.get("enabled") is not False,
+            **(
+                {
+                    "embedding_b64": str(metadata["embedding_b64"]),
+                    "embedding_model": str(metadata.get("embedding_model") or ""),
+                    "embedding_dim": int(metadata.get("embedding_dim") or 0),
+                }
+                if metadata.get("embedding_b64")
+                else {}
+            ),
         }
 
     @staticmethod
@@ -3250,6 +3320,10 @@ def initialize_database(path: str | None = None) -> str:
                 return target_path
             connection = _connection(target_path, configure_wal=False)
             try:
+                from .db_backend import acquire_tx_lock
+
+                connection.execute("BEGIN")
+                acquire_tx_lock(connection, "schema_init", "core_persistence")
                 connection.executescript(SCHEMA_SQL)
                 batch_cols = {
                     row[1]
@@ -3257,6 +3331,12 @@ def initialize_database(path: str | None = None) -> str:
                 }
                 if "delay_sec" not in batch_cols:
                     connection.execute("ALTER TABLE batch_tasks ADD COLUMN delay_sec REAL")
+                skb_cols = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(shared_knowledge_bases)").fetchall()
+                }
+                if skb_cols and "config_json" not in skb_cols:
+                    connection.execute("ALTER TABLE shared_knowledge_bases ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
                 connection.commit()
             except Exception:
                 with _safe_rollback(connection):
@@ -3280,6 +3360,12 @@ def initialize_database(path: str | None = None) -> str:
             }
             if "delay_sec" not in batch_cols:
                 connection.execute("ALTER TABLE batch_tasks ADD COLUMN delay_sec REAL")
+            skb_cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(shared_knowledge_bases)").fetchall()
+            }
+            if skb_cols and "config_json" not in skb_cols:
+                connection.execute("ALTER TABLE shared_knowledge_bases ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
             connection.commit()
             _secure_file(Path(target_path))
             _secure_file(Path(f"{target_path}-wal"))

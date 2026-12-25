@@ -16,6 +16,7 @@ import httpx2
 from mcp.client.auth.utils import issuers_match
 from mcp.shared.auth import OAuthMetadata
 
+from core.db_backend import acquire_tx_lock
 from .admission import McpBusy
 from .config import McpConfig, OAUTH_TYPES
 from .machine_auth import client_authentication, sign_assertion
@@ -86,7 +87,7 @@ class OAuthRevocations:
         return {"disconnected": True, "remote_revocation": value,
                 "asset_version": self.store.get_asset(scope, asset_id)["version"]}
 
-    def _snapshot(self, asset, values):
+    def _snapshot(self, scope, asset, values):
         config = McpConfig.model_validate(asset["config"])
         token = json.loads(values.get("oauth.tokens") or "{}").get("token", {})
         tokens = {field: token[field] for field in ("refresh_token", "access_token") if token.get(field)}
@@ -104,7 +105,7 @@ class OAuthRevocations:
             return None, "unsupported"
         if not issuers_match(issuer, expected_issuer) or origin(endpoint) != origin(issuer):
             return None, "unsafe_endpoint"
-        NetworkPolicy().validate_url(endpoint)
+        NetworkPolicy(scope=scope, database_path=self.store.path).validate_url(endpoint)
         client = json.loads(values.get("oauth.client") or "{}")
         method = "private_key_jwt" if config.auth_type == "private-key-jwt" else (client.get("token_endpoint_auth_method") or config.token_endpoint_auth_method)
         supported = metadata.revocation_endpoint_auth_methods_supported
@@ -121,6 +122,7 @@ class OAuthRevocations:
 
     def disconnect(self, scope, asset_id, *, remote=False, expected_version=None):
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_oauth_revocation", asset_id)
             now = time.time()
             asset = self.store._get(connection, scope, asset_id)
             self._personal(asset, scope)
@@ -139,7 +141,7 @@ class OAuthRevocations:
                     if not self.vault:
                         raise ValueError("解密不可用")
                     values = {row["field"]: self.vault.unseal(scope, asset_id, row["field"], row["key_id"], row["ciphertext"]) for row in rows}
-                    payload, state = self._snapshot(asset, values)
+                    payload, state = self._snapshot(scope, asset, values)
                 except (ValueError, KeyError, TypeError):
                     # Even damaged/oversized legacy credentials must remain
                     # locally revocable. Never return their exception contents.
@@ -162,6 +164,7 @@ class OAuthRevocations:
 
     def _claim(self, scope, asset_id):
         with self.store.connection(write=True) as connection:
+            acquire_tx_lock(connection, "extension_oauth_revocation", asset_id)
             now = time.time()
             self._personal(self.store._get(connection, scope, asset_id), scope)
             row = connection.execute("SELECT * FROM extension_oauth_revocations WHERE asset_id=?", (asset_id,)).fetchone()
@@ -180,9 +183,6 @@ class OAuthRevocations:
             ).fetchall()
             if len(active) >= 16 or sum(tuple(item) == scope_values(scope) for item in active) >= 2:
                 raise McpBusy("capacity")
-            from core.db_backend import acquire_tx_lock
-
-            acquire_tx_lock(connection, "oauth_revocation", str(asset_id))
             owner = secrets.token_hex(16)
             cur = connection.execute(
                 "UPDATE extension_oauth_revocations SET state='running',lease_id=?,lease_until=?,attempts=attempts+1,updated_at=? "

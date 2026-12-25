@@ -14,6 +14,7 @@ import anyio
 import httpx2
 from openai import AsyncOpenAI
 
+from core.db_backend import acquire_tx_lock
 from .network import GuardedTransport, origin
 from .store import ExtensionConflict, ExtensionPermissionError, encode, scope_values
 
@@ -37,7 +38,7 @@ class _ModelPolicy:
         from core.agent import model_url_guard as guard
         host, port = self.origin[1:]
         if host in guard.LOCAL_MODEL_HOSTS:
-            if port not in guard._local_model_allowed_ports() or not all(address.is_loopback for address in addresses):
+            if not guard.is_local_model_port_allowed(port) or not all(address.is_loopback for address in addresses):
                 raise guard.UnsafeModelUrlError("本地模型解析到了未授权地址或端口")
         elif not (guard._is_configured_private_host(host, addresses) or guard._is_trusted_official_model_host(host, addresses)):
             # Match the model guard's public-address rule. Revalidating a
@@ -101,6 +102,7 @@ def reserve_sample(store, scope):
     refund a possibly billable request. No prompt/output enters these rows.
     """
     with store.connection(write=True) as connection:
+        acquire_tx_lock(connection, "extension_sampling_window", "global")
         now = time.time()
         connection.execute("DELETE FROM extension_leases WHERE purpose='sampling-window' AND expires_at<=?", (now,))
         total = connection.execute("SELECT count(*) FROM extension_leases WHERE purpose='sampling-window'").fetchone()[0]

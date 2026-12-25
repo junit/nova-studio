@@ -90,6 +90,18 @@ def acquire_tx_lock(conn: Any, namespace: str, key: str = "") -> None:
     conn.execute("SELECT pg_advisory_xact_lock(?)", (lock_id,))
 
 
+def commit_if_needed(conn: Any) -> None:
+    """Commit only when the connection currently holds an active transaction."""
+    if getattr(conn, "in_transaction", False):
+        conn.commit()
+
+
+def rollback_if_needed(conn: Any) -> None:
+    """Rollback only when the connection currently holds an active transaction."""
+    if getattr(conn, "in_transaction", False):
+        conn.rollback()
+
+
 def is_postgres_url(target: str | None) -> bool:
     raw = str(target or "").strip().lower()
     return raw.startswith("postgresql://") or raw.startswith("postgres://")
@@ -519,6 +531,12 @@ class PostgresConnection:
                 cur = self._conn.execute("BEGIN")
                 self._in_explicit_tx = True
                 return PostgresCursor(cur)
+            return _NoOpCursor()
+        if upper.rstrip(";") == "COMMIT":
+            self.commit()
+            return _NoOpCursor()
+        if upper.rstrip(";") == "ROLLBACK":
+            self.rollback()
             return _NoOpCursor()
 
         try:

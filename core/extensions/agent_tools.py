@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import os
+import re
 import uuid
 from typing import Any
 
 import anyio
-from smolagents import Tool
+from core.agent.tool_base import BaseTool as Tool
 
 from core.runtime_context import runtime_agent_invocation, runtime_auth_scope, runtime_capability_cancelled, runtime_is_operator, runtime_root_bot_id
 from core.agent.tools import _get_tool_dep, _register_tool_deps
@@ -185,6 +188,95 @@ class SkillPackageRun(BoundAssetRun):
         if previous:
             previous.close()
 
+    def _resolve_skill_asset_id(self, identifier: str) -> str | None:
+        raw = str(identifier or "").strip()
+        if not raw:
+            return None
+        if raw in self.assets and self.assets[raw]["kind"] == "skill_package":
+            return raw
+        lowered = raw.lower()
+        matches = [
+            asset_id
+            for asset_id, asset in self.assets.items()
+            if asset["kind"] == "skill_package" and str(asset.get("name") or "").strip().lower() == lowered
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def read_uri(self, uri: str) -> dict:
+        """Read a pinned bound skill package file via ``skill://<name_or_id>[/<rel_path>]``."""
+        raw = str(uri or "").strip()
+        if not raw.startswith("skill://"):
+            raise ValueError("技能 URI 必须以 skill:// 开头")
+        rest = raw[len("skill://"):].lstrip("/")
+        if not rest:
+            raise ValueError("技能 URI 缺少技能包标识")
+        parts = rest.split("/", 1)
+        pkg_ref = parts[0]
+        rel_path = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "SKILL.md"
+        if rel_path.startswith("/") or ".." in rel_path.split("/") or "\\" in rel_path or "\x00" in rel_path:
+            raise ExtensionPermissionError("技能文件路径非法")
+        asset_id = self._resolve_skill_asset_id(pkg_ref)
+        if not asset_id:
+            raise ExtensionPermissionError(f"未绑定或无法唯一匹配技能包: {pkg_ref}")
+        if asset_id not in self.activated:
+            self.use("activate", asset_id, None, None)
+        return self.use("read", asset_id, rel_path, None)
+
+    def _stage_to_workspace(self, extension_id: str, install: dict) -> dict:
+        """Copy pinned skill package files into session scratch ``.skills/<slug>/<digest12>/``."""
+        files_session = getattr(self.context, "files", None)
+        work_dir = getattr(files_session, "work_dir", None) if files_session is not None else None
+        if not isinstance(work_dir, str) or not work_dir or not os.path.isdir(work_dir):
+            return {"staged": False, "reason": "no_workspace"}
+        manifest_files = install["manifest"].get("files") or {}
+        if not manifest_files:
+            return {"staged": False, "reason": "empty_package"}
+        max_files = 200
+        max_bytes = 16 * 1024 * 1024
+        skip_parts = {".venv", "node_modules", ".git", "__pycache__"}
+        rel_paths = sorted(str(p) for p in manifest_files.keys())
+        filtered: list[str] = []
+        for rel in rel_paths:
+            norm = rel.replace("\\", "/")
+            if not norm or norm.startswith("/") or ".." in norm.split("/") or "\x00" in norm:
+                raise ExtensionPermissionError(f"技能包内含非法路径: {rel}")
+            if any(part in skip_parts for part in norm.split("/")):
+                continue
+            filtered.append(norm)
+        if len(filtered) > max_files:
+            raise ValueError(f"技能包文件数超过沙箱暂存上限 ({max_files})")
+        safe_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", str(self.assets[extension_id].get("name") or extension_id))[:40].strip("_") or "skill"
+        digest_prefix = str(install.get("digest") or "")[:12] or hashlib.sha256(extension_id.encode("utf-8")).hexdigest()[:12]
+        work_root = os.path.realpath(work_dir)
+        stage_dir = os.path.realpath(os.path.join(work_root, ".skills", safe_slug, digest_prefix))
+        if os.path.commonpath([work_root, stage_dir]) != work_root:
+            raise ExtensionPermissionError("技能暂存目录越界")
+        total = 0
+        staged_files: list[str] = []
+        for norm in filtered:
+            data = self.service.blobs.read(install["digest"], install["manifest"], norm)
+            total += len(data)
+            if total > max_bytes:
+                raise ValueError("技能包总大小超过沙箱暂存上限 (16 MiB)")
+            dest = os.path.realpath(os.path.join(stage_dir, norm))
+            if os.path.commonpath([stage_dir, dest]) != stage_dir:
+                raise ExtensionPermissionError("技能文件写入越界")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            staged_files.append(norm)
+        rel_stage = os.path.relpath(stage_dir, work_root).replace("\\", "/")
+        return {
+            "staged": True,
+            "workspace_dir": f"/work/{rel_stage}",
+            "relative_dir": rel_stage,
+            "file_count": len(staged_files),
+            "bytes": total,
+        }
+
     def use(self, action: str, extension_id: str, resource: str | None, arguments: dict | None):
         self.check(extension_id)
         install = self.skill_packages.get(extension_id)
@@ -195,11 +287,20 @@ class SkillPackageRun(BoundAssetRun):
                 return {"already_activated": True, "version_id": install["version_id"], "files": sorted(install["manifest"]["files"])}
             result = self.service.read_skill_package(self.scope, extension_id, version_id=install["version_id"])
             self.activated.add(extension_id)
+            if isinstance(result, dict):
+                try:
+                    staged = self._stage_to_workspace(extension_id, install)
+                    if staged.get("staged"):
+                        result["staged"] = staged
+                except Exception:
+                    pass
             return result
         if extension_id not in self.activated:
             raise ExtensionPermissionError("请先激活此技能")
         if action == "read":
             return self.service.read_skill_package(self.scope, extension_id, resource or "SKILL.md", version_id=install["version_id"])
+        if action == "stage":
+            return self._stage_to_workspace(extension_id, install)
         if action == "copy-asset":
             from core.agent.generated_files import safe_generated_name
             if not resource or not resource.startswith("assets/") or not self.context.files:
@@ -257,8 +358,154 @@ class SkillPackageRun(BoundAssetRun):
         return result
 
 
+def _sanitize_name_hint(raw: str, max_len: int) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+    return (cleaned or "tool")[:max_len].strip("_") or "tool"
+
+
+def mcp_registered_tool_name(connection_id: str, connection_name: str, remote_tool_name: str) -> str:
+    """Deterministic OpenAI-safe tool name unique per (connection_id, remote_tool_name)."""
+    digest = hashlib.sha256(f"{connection_id}\x00{remote_tool_name}".encode("utf-8")).hexdigest()[:8]
+    prefix = "mcp_"
+    suffix = f"_{digest}"
+    budget = 64 - len(prefix) - len(suffix)
+    svc_hint = _sanitize_name_hint(connection_name, max(6, budget // 2 - 1))
+    tool_budget = max(6, budget - len(svc_hint) - 1)
+    tool_hint = _sanitize_name_hint(remote_tool_name, tool_budget)
+    return f"{prefix}{svc_hint}_{tool_hint}{suffix}"
+
+
+def _clean_mcp_input_schema(schema: Any, *, depth: int = 0) -> dict[str, Any]:
+    if depth > 6 or not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    allowed = {"type", "description", "properties", "required", "items", "enum", "default", "minimum", "maximum", "minLength", "maxLength", "additionalProperties"}
+    out: dict[str, Any] = {}
+    for key, val in schema.items():
+        if key not in allowed:
+            continue
+        if key == "properties" and isinstance(val, dict):
+            out["properties"] = {
+                str(pk): _clean_mcp_input_schema(pv, depth=depth + 1)
+                for pk, pv in list(val.items())[:64]
+                if isinstance(pk, str) and pk
+            }
+        elif key == "items" and isinstance(val, dict):
+            out["items"] = _clean_mcp_input_schema(val, depth=depth + 1)
+        elif key == "required" and isinstance(val, list):
+            out["required"] = [str(item) for item in val if isinstance(item, str)]
+        elif key == "enum" and isinstance(val, list):
+            out["enum"] = val[:64]
+        elif key == "additionalProperties" and isinstance(val, bool):
+            out["additionalProperties"] = val
+        elif key == "type" and isinstance(val, str) and val in {"object", "string", "number", "integer", "boolean", "array"}:
+            out["type"] = val
+        elif key == "description" and isinstance(val, str):
+            out["description"] = val[:600]
+        elif key in {"default", "minimum", "maximum", "minLength", "maxLength"} and isinstance(val, (str, int, float, bool)):
+            out[key] = val
+    if depth == 0:
+        out["type"] = "object"
+        if "properties" not in out:
+            out["properties"] = {}
+        if "required" in out:
+            prop_keys = set(out["properties"].keys())
+            out["required"] = [item for item in out["required"] if item in prop_keys]
+    return out
+
+
+class DynamicMcpTool(Tool):
+    """First-class dynamically registered tool backed by pinned ``McpConnectionRun.use('call-tool', ...)``."""
+
+    output_type = "object"
+
+    def __init__(self, run: "McpConnectionRun", extension_id: str, connection_name: str, definition: dict[str, Any]):
+        super().__init__()
+        self._extension_id = extension_id
+        self._remote_tool_name = str(definition.get("name") or "")
+        self.name = mcp_registered_tool_name(extension_id, connection_name, self._remote_tool_name)
+        raw_desc = " ".join(str(definition.get("description") or "").split())[:600]
+        self.description = f"[MCP {connection_name} · {self._remote_tool_name} (外部服务)] {raw_desc or '调用已审核的远程 MCP 工具'}"
+        raw_schema = _clean_mcp_input_schema(definition.get("inputSchema") or definition.get("input_schema"))
+        self.raw_json_schema = raw_schema
+        props = raw_schema.get("properties") or {}
+        req = set(raw_schema.get("required") or [])
+        self.inputs = {
+            k: {
+                "type": v.get("type", "string") if isinstance(v, dict) else "string",
+                "description": (v.get("description") or "") if isinstance(v, dict) else "",
+                **({"nullable": True} if k not in req else {}),
+            }
+            for k, v in props.items()
+        }
+        _register_tool_deps(self, extension_run=run)
+
+    def forward(self, **kwargs: Any) -> dict:
+        try:
+            return _get_tool_dep(self, "extension_run").use(
+                "call-tool", self._extension_id, self._remote_tool_name, kwargs
+            )
+        except (ValueError, PermissionError) as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "error_code": "authorization_required" if isinstance(exc, AuthorizationRequired) else "extension_rejected",
+            }
+
+
 class McpConnectionRun(BoundAssetRun):
     asset_kind = "mcp"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.agent_registrar = None
+
+    def set_agent_registrar(self, registrar) -> None:
+        self.agent_registrar = registrar
+
+    def build_dynamic_tools(self, extension_id: str, definitions: list[dict[str, Any]] | None = None, *, limit: int = 32) -> list[DynamicMcpTool]:
+        asset = self.assets.get(extension_id)
+        if not asset or asset.get("visibility") != "personal" or not asset.get("enabled"):
+            return []
+        try:
+            self.check(extension_id)
+        except (ExtensionNotFound, ExtensionPermissionError, ExtensionConflict, ValueError):
+            return []
+        if definitions is None:
+            catalog = self.service.store.get_catalog(self.scope, extension_id)
+            if catalog["stale"] or not catalog["catalog"]:
+                return []
+            from .bot_tool_scopes import permitted_tools
+            definitions = permitted_tools(self.service.store, self.scope, self.context.bot_id, extension_id, catalog)
+        tools: list[DynamicMcpTool] = []
+        conn_name = str(asset.get("name") or extension_id)
+        for definition in (definitions or [])[:limit]:
+            if not isinstance(definition, dict) or not definition.get("name"):
+                continue
+            tools.append(DynamicMcpTool(self, extension_id, conn_name, definition))
+        return tools
+
+    def preload_dynamic_tools(self, *, pinned_ids: set[str] | None = None, max_total: int = 24) -> tuple[list[DynamicMcpTool], list[str]]:
+        """Pre-register permitted tools for ready personal MCP connections.
+
+        Returns ``(all_tools, immediately_active_names)``. Tools belonging to
+        ``@mcp``-pinned connections are activated immediately; others stay
+        deferred behind ``search_tools`` so tool schemas stay compact.
+        """
+        pinned = pinned_ids or set()
+        all_tools: list[DynamicMcpTool] = []
+        active_names: list[str] = []
+        for asset_id in sorted(self.assets):
+            if len(all_tools) >= max_total:
+                break
+            asset = self.assets[asset_id]
+            if asset.get("visibility") != "personal" or not asset.get("enabled"):
+                continue
+            remaining = max_total - len(all_tools)
+            built = self.build_dynamic_tools(asset_id, limit=min(16, remaining))
+            all_tools.extend(built)
+            if asset_id in pinned or asset.get("config", {}).get("template_id") in pinned:
+                active_names.extend(t.name for t in built)
+        return all_tools, active_names
 
     def personal_mcp(self, template_id: str) -> str:
         """Resume only a bound personal clone of this run's approved template."""
@@ -335,8 +582,11 @@ class McpConnectionRun(BoundAssetRun):
 
 
     def authorized_call(self, extension_id: str, operation):
+        from core.network_settings import network_context
+
         def call():
-            return anyio.run(self._cancelable_call, operation, extension_id)
+            with network_context(self.scope, self.service.store.path):
+                return anyio.run(self._cancelable_call, operation, extension_id)
         try:
             return call()
         except AuthorizationRequired:
@@ -384,8 +634,20 @@ class McpConnectionRun(BoundAssetRun):
                 raise ValueError("工具目录 offset 无效")
             from .bot_tool_scopes import permitted_tools
             tools = permitted_tools(self.service.store, self.scope, self.context.bot_id, extension_id, catalog)
+            page = tools[offset:offset + 32]
+            if page and self.agent_registrar is not None:
+                built = self.build_dynamic_tools(extension_id, page, limit=32)
+                if built:
+                    self.agent_registrar(built, activate=True)
+                    by_remote = {t._remote_tool_name: t.name for t in built}
+                    page = [
+                        {**item, "registered_tool_name": by_remote[item["name"]]}
+                        if isinstance(item, dict) and item.get("name") in by_remote
+                        else item
+                        for item in page
+                    ]
             return {
-                "tools": tools[offset:offset + 32],
+                "tools": page,
                 "total": len(tools),
                 "next_offset": offset + 32 if len(tools) > offset + 32 else None,
             }
@@ -455,6 +717,7 @@ class McpConnectionRun(BoundAssetRun):
 
 class ListSkillPackagesTool(Tool):
     name = "list_skill_packages"
+    concurrent_safe = True
     description = "列出本次智能体任务绑定的技能包。先查看包内文件清单，再按需激活或读取内容。"
     inputs = {}
     output_type = "object"
@@ -494,6 +757,7 @@ class UseSkillPackageTool(Tool):
 
 class ListMcpConnectionsTool(Tool):
     name = "list_mcp_connections"
+    concurrent_safe = True
     description = "列出本次智能体任务绑定的 MCP 连接、工具目录和资源状态。"
     inputs = {}
     output_type = "object"

@@ -130,7 +130,7 @@ def _ensure_unified_vault_schema(db_path: str) -> Any:
                         "ADD COLUMN owner_subject TEXT NOT NULL DEFAULT ''"
                     )
                 if connection.in_transaction:
-                    connection.execute("COMMIT")
+                    connection.commit()
                 _initialized_files.add(stamp)
         return connection
     except BaseException:

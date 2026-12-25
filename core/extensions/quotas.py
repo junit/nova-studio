@@ -154,6 +154,19 @@ def _pg_initialize_accounting(connection: PostgresConnection) -> None:
 
     connection.execute("BEGIN")
     try:
+        from core.db_backend import acquire_tx_lock
+
+        acquire_tx_lock(connection, "schema_init", "extensions_quotas")
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_storage_meta'"
+        ).fetchone()
+        if exists:
+            version = connection.execute(
+                "SELECT value FROM extension_storage_meta WHERE key='accounting-version'"
+            ).fetchone()
+            if version and version[0] == ACCOUNTING_VERSION:
+                connection.commit()
+                return
         connection.executescript(SCHEMA)
         for metric in METRICS[:-1]:
             connection.execute(

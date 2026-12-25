@@ -100,7 +100,25 @@ class CloudMcpGateway:
 
         effective_env_id = requested or (policy.env_id or "").strip()
         if not effective_env_id:
-            return self._client_factory(None)
+            if policy.allowed_env_ids:
+                active_eid = ""
+                try:
+                    from core.env_vault import EnvVaultStore
+
+                    active_eid = str(EnvVaultStore().get_active_env_id(scope=runtime_auth_scope.get()) or "").strip()
+                except Exception:
+                    active_eid = ""
+                if not active_eid:
+                    raise PermissionError(
+                        f"MCP 策略限制了允许环境 ({', '.join(policy.allowed_env_ids)})，无法确定当前默认环境，请显式指定 env_id"
+                    )
+                if active_eid not in policy.allowed_env_ids:
+                    raise PermissionError(
+                        f"当前激活环境 `{active_eid}` 不在 MCP 策略允许的环境列表 ({', '.join(policy.allowed_env_ids)}) 内"
+                    )
+                effective_env_id = active_eid
+            else:
+                return self._client_factory(None)
 
         from core.config import load_config_for_env
 
@@ -171,6 +189,32 @@ class CloudMcpGateway:
                 if hasattr(client, "execution_context"):
                     client.execution_context = exec_ctx
                 return client, exec_ctx
+
+            if not effective_env_id and policy.allowed_env_ids:
+                active_eid = ""
+                try:
+                    profile = UnifiedCredentialVault().resolve_credential_profile(
+                        service_id or "im",
+                        proto_id,
+                        env_id=None,
+                        scope=scope,
+                        include_secrets=False,
+                    )
+                    active_eid = str(getattr(profile, "env_id", "") or "").strip()
+                except Exception:
+                    active_eid = ""
+                if not active_eid:
+                    try:
+                        from core.env_vault import EnvVaultStore
+
+                        active_eid = str(EnvVaultStore().get_active_env_id(scope=scope) or "").strip()
+                    except Exception:
+                        active_eid = ""
+                if not active_eid or active_eid not in policy.allowed_env_ids:
+                    raise PermissionError(
+                        f"服务 '{service_id or 'im'}' 当前环境 `{active_eid or 'unknown'}` 不在 MCP 策略允许的环境列表 ({', '.join(policy.allowed_env_ids)}) 内"
+                    )
+                effective_env_id = active_eid
 
             if effective_env_id:
                 try:

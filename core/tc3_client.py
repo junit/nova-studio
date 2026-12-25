@@ -238,12 +238,17 @@ class TencentCloudApi3Client:
         version: str,
         payload: dict,
         endpoint: Optional[str] = None,
-        region: Optional[str] = None
+        region: Optional[str] = None,
+        *,
+        redact_secrets: bool = True,
     ) -> dict:
         """
         生成预览模式信息 (包括 cURL 命令、请求头及报文)
         """
-        if self.config.get("tc_secret_id"):
+        if redact_secrets:
+            secret_id = "AKID_REDACTED"
+            secret_key = "REDACTED_SECRET_KEY"
+        elif self.config.get("tc_secret_id"):
             secret_id = self.config.get("tc_secret_id")
             secret_key = self.config.get("tc_secret_key") or "PREVIEW_SECRET_KEY"
         else:
@@ -266,6 +271,11 @@ class TencentCloudApi3Client:
             secret_key=secret_key,
             timestamp=timestamp
         )
+        if redact_secrets and "Authorization" in headers:
+            auth_val = str(headers["Authorization"])
+            auth_val = re.sub(r"Credential=[^/,]+/", "Credential=***REDACTED***/", auth_val)
+            auth_val = re.sub(r"Signature=[0-9a-fA-F]+", "Signature=***REDACTED***", auth_val)
+            headers["Authorization"] = auth_val
 
         body_str = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
         headers_str = " \\\n  ".join([f'-H "{k}: {v}"' for k, v in headers.items()])

@@ -187,8 +187,15 @@ class PackageAccounting:
                 arguments.update(after_time=0, after_key="")
                 scanned = connection.execute(query, arguments).fetchall()
             keys.update(row[0] for row in scanned)
-        absent = [key for key in keys if key not in protected and not os.path.lexists(self.blobs.root / key)
-                  and not os.path.lexists(self.blobs.root / (".stage-" + key))]
+        shared = self.blobs._shared_blob_store() if hasattr(self.blobs, "_shared_blob_store") else None
+        absent = [
+            key
+            for key in keys
+            if key not in protected
+            and not os.path.lexists(self.blobs.root / key)
+            and not os.path.lexists(self.blobs.root / (".stage-" + key))
+            and not (shared is not None and shared.exists_prefix(f"extension-bundle/{key}/"))
+        ]
         with self.store.connection(write=True) as connection:
             next_cursor = after
             if scan_limit:

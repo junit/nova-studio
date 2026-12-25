@@ -224,17 +224,72 @@ class SharedBlobStore:
         finally:
             conn.close()
 
+    def exists_prefix(self, prefix: str) -> bool:
+        clean_prefix = str(prefix or "").strip()
+        if not clean_prefix:
+            return False
+        escaped = clean_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        conn = _ensure_blob_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM shared_blobs WHERE blob_uri LIKE ? ESCAPE '\\' LIMIT 1",
+                (escaped,),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def list_prefix(self, prefix: str, *, older_than: float | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        clean_prefix = str(prefix or "").strip()
+        if not clean_prefix:
+            return []
+        escaped = clean_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        conn = _ensure_blob_schema(self.db_path)
+        try:
+            if older_than is not None:
+                rows = conn.execute(
+                    """
+                    SELECT blob_uri, size_bytes, updated_at
+                    FROM shared_blobs
+                    WHERE blob_uri LIKE ? ESCAPE '\\' AND updated_at < ?
+                    ORDER BY updated_at ASC, blob_uri ASC
+                    LIMIT ?
+                    """,
+                    (escaped, float(older_than), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT blob_uri, size_bytes, updated_at
+                    FROM shared_blobs
+                    WHERE blob_uri LIKE ? ESCAPE '\\'
+                    ORDER BY blob_uri ASC
+                    LIMIT ?
+                    """,
+                    (escaped, max(1, int(limit))),
+                ).fetchall()
+            return [
+                {
+                    "blob_uri": str(r[0]),
+                    "size_bytes": int(r[1] or 0),
+                    "updated_at": float(r[2] or 0.0),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
     def delete_prefix(self, prefix: str) -> int:
         clean_prefix = str(prefix or "").strip()
         if not clean_prefix:
             return 0
-        upper = clean_prefix[:-1] + chr(ord(clean_prefix[-1]) + 1)
+        escaped = clean_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         conn = _ensure_blob_schema(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
-                "DELETE FROM shared_blobs WHERE blob_uri >= ? AND blob_uri < ?",
-                (clean_prefix, upper),
+                "DELETE FROM shared_blobs WHERE blob_uri LIKE ? ESCAPE '\\'",
+                (escaped,),
             )
             if getattr(conn, "in_transaction", False):
                 conn.commit()

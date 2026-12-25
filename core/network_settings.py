@@ -283,8 +283,8 @@ def web_request_policy(path: str, scope: AuthScope):
     from core.agent.web_policy import WebAccessError
     row = SqliteAppSettingsStore(path).get(CAPABILITY_POLICY_KEY, issuer=scope.issuer, tenant_id=scope.tenant_id)
     try:
-        disabled, enabled, policy, _ = parse_capability_policy(row["value"] if row else None)
-        if "web_read" not in enabled or "web_read" in disabled:
+        disabled, enabled, policy, _, _ = parse_capability_policy(row["value"] if row else None)
+        if "web_fetch" not in enabled or "web_fetch" in disabled:
             raise ValueError("disabled")
         return policy
     except (ValueError, KeyError, TypeError):
@@ -297,8 +297,11 @@ def web_origin_approved(path: str, url: str) -> bool:
     )["values"]["web_private_origins"]
 
 
-def proxy_fake_ip_allowed(path: str | None = None) -> bool:
-    return bool(deployment_network(network_store(path))["values"].get("allow_proxy_fake_ip", False))
+def proxy_fake_ip_allowed(path: Any = None) -> bool:
+    store = path if (path is not None and hasattr(path, "get")) else network_store(
+        getattr(path, "path", path) if path is not None else None
+    )
+    return bool(deployment_network(store)["values"].get("allow_proxy_fake_ip", False))
 
 
 def configured_local_model_allowed_ports(path: str | None = None) -> str:

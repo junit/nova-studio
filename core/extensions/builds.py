@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 
@@ -304,7 +305,8 @@ class PackageBuilds:
                        for path, item in packages.items() if path):
                     return None
             else:
-                fixed = next(item["version"] for item in locked if item["name"].lower().replace("_", "-").replace(".", "-") == package.identifier)
+                norm_pkg = re.sub(r"[-_.]+", "-", package.identifier.lower())
+                fixed = next(item["version"] for item in locked if re.sub(r"[-_.]+", "-", item["name"].lower()) == norm_pkg)
             if not fixed or manifest.get("resolved_version") != fixed:
                 return None
         except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
