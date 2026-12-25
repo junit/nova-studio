@@ -63,7 +63,7 @@ export function useAgentInteractions({
 
   const handleApprovalDecision = async (
     approvalId: string,
-    decision: 'approve' | 'reject',
+    decision: 'approve' | 'always' | 'reject',
   ) => {
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
@@ -103,13 +103,16 @@ export function useAgentInteractions({
       }
       const resultData = await response.json().catch(() => ({}))
       if (!isCurrentSubmission()) return
+      const isAllowed = decision === 'approve' || decision === 'always'
       showToast({
-        type: decision === 'approve' ? 'success' : 'info',
+        type: isAllowed ? 'success' : 'info',
         message: resultData?.resumed_run_id
           ? '已批准，正在自动执行并唤醒智能体继续收尾'
-          : decision === 'approve'
-            ? '已授权高危操作执行'
-            : '已拒绝此高危操作',
+          : decision === 'always'
+            ? '已授权并记住「始终允许」规则'
+            : decision === 'approve'
+              ? '已授权高危操作执行'
+              : '已拒绝此高危操作',
       })
       setMessages((previous) =>
         previous.map((message) => {
@@ -117,12 +120,12 @@ export function useAgentInteractions({
           return {
             ...message,
             pendingApproval: { ...message.pendingApproval, decision },
-            streamStatus: decision === 'approve' ? 'executing' : message.streamStatus,
+            streamStatus: isAllowed ? 'executing' : message.streamStatus,
           }
         })
       )
-      onDurableDecisionSettled?.(botId, approvalId, decision)
-      if (decision === 'approve' && typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id) {
+      onDurableDecisionSettled?.(botId, approvalId, decision === 'always' ? 'approve' : decision)
+      if (isAllowed && typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id) {
         attachResumedRun?.(botId, resultData.resumed_run_id)
       }
     } catch (error: any) {

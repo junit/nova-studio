@@ -56,7 +56,7 @@ interface AgentChatMessagesProps {
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
-  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'reject') => void
+  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'always' | 'reject') => void
   handleQuestionResponse: (
     question: AgentQuestionData,
     action: 'answer' | 'skip',
@@ -134,7 +134,7 @@ interface AgentMessageRowProps {
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
-  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'reject') => void
+  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'always' | 'reject') => void
   handleQuestionResponse: (
     question: AgentQuestionData,
     action: 'answer' | 'skip',

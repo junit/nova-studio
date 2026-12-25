@@ -35,6 +35,19 @@ type PermissionPolicyResponse = {
   }
 }
 
+type AlwaysAllowGrantItem = {
+  rule_id: string
+  bot_id: string
+  action: string
+  resource: string
+  reason: string
+  updated_at?: number
+}
+
+type AlwaysAllowListResponse = {
+  grants?: AlwaysAllowGrantItem[]
+}
+
 const PERMISSION_ACTION_SUGGESTIONS = [
   'cloud_call',
   'sandbox_shell',
@@ -112,6 +125,8 @@ export const PlatformSecuritySettings = forwardRef<
   const [newRuleReason, setNewRuleReason] = useState('')
   const [savingPerm, setSavingPerm] = useState(false)
   const [permNotice, setPermNotice] = useState<{ ok: boolean; text: string } | null>(null)
+  const [alwaysGrants, setAlwaysGrants] = useState<AlwaysAllowGrantItem[]>([])
+  const [revokingRuleId, setRevokingRuleId] = useState<string | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -126,8 +141,11 @@ export const PlatformSecuritySettings = forwardRef<
       settingsRequest<PermissionPolicyResponse>('/api/agent/security/permission-policy', { signal: controller.signal }).catch(
         () => ({ policy: { default_effect: 'allow' as PermissionEffect, rules: [], explicit_actions: [] } }),
       ),
+      settingsRequest<AlwaysAllowListResponse>('/api/agent/security/permission-always-allows', { signal: controller.signal }).catch(
+        () => ({ grants: [] }),
+      ),
     ])
-      .then(([approvalRes, keywordsRes, permRes]) => {
+      .then(([approvalRes, keywordsRes, permRes, alwaysRes]) => {
         if (controller.signal.aborted) return
         const nextWait =
           typeof approvalRes?.policy?.inline_wait_seconds === 'number'
@@ -165,6 +183,7 @@ export const PlatformSecuritySettings = forwardRef<
         setSavedPermRules(nextPermRules)
         setPermRules(nextPermRules)
         setExplicitActions(nextExplicit)
+        setAlwaysGrants(Array.isArray(alwaysRes?.grants) ? alwaysRes.grants : [])
       })
       .catch((cause) => {
         if (!controller.signal.aborted) {
@@ -240,6 +259,23 @@ export const PlatformSecuritySettings = forwardRef<
       next.splice(target, 0, item)
       return next
     })
+  }
+
+  async function revokeAlwaysGrant(ruleId: string) {
+    if (revokingRuleId) return
+    setRevokingRuleId(ruleId)
+    setPermNotice(null)
+    try {
+      await settingsRequest(`/api/agent/security/permission-always-allows/${encodeURIComponent(ruleId)}`, {
+        method: 'DELETE',
+      })
+      setAlwaysGrants((prev) => prev.filter((item) => item.rule_id !== ruleId))
+      setPermNotice({ ok: true, text: '已撤销该「始终允许」授权' })
+    } catch (err) {
+      setPermNotice({ ok: false, text: `撤销失败：${err instanceof Error ? err.message : '未知错误'}` })
+    } finally {
+      setRevokingRuleId(null)
+    }
   }
 
   async function savePermissionPolicy(): Promise<boolean> {
@@ -763,6 +799,50 @@ export const PlatformSecuritySettings = forwardRef<
             )}
           </div>
         )}
+
+        <div className="border-t border-slate-100 pt-3 dark:border-slate-800 space-y-2">
+          <div className="flex items-center justify-between">
+            <h5 className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+              已记住的「始终允许」授权
+            </h5>
+            <span className="text-[10px] text-slate-400 dark:text-slate-500">
+              仅用于自动放行 ask 规则，永远不会覆盖显式 deny
+            </span>
+          </div>
+          {alwaysGrants.length === 0 ? (
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              暂无已记住的「始终允许」授权。
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {alwaysGrants.map((grant) => (
+                <div
+                  key={grant.rule_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-1.5 text-[11px] dark:border-slate-700/70 dark:bg-slate-800/40"
+                >
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-slate-700 dark:text-slate-200">
+                    <span className="font-semibold">{grant.action}</span>
+                    <span className="text-slate-400">:</span>
+                    <span>{grant.resource}</span>
+                    <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                      {grant.bot_id === '*' ? '全局' : grant.bot_id}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={controlsDisabled || revokingRuleId === grant.rule_id}
+                    onClick={() => void revokeAlwaysGrant(grant.rule_id)}
+                    className="h-7 rounded-lg px-2.5 text-[11px] text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 cursor-pointer"
+                  >
+                    {revokingRuleId === grant.rule_id ? '撤销中...' : '撤销'}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   )

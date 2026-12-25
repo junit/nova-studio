@@ -26,11 +26,12 @@ export interface ApprovalData {
   warning?: string
   target_summary?: string
   timeout_seconds?: number
-  decision?: 'approve' | 'reject' | 'timeout' | 'suspended' | 'expired' | 'failed'
+  decision?: 'approve' | 'always' | 'reject' | 'timeout' | 'suspended' | 'expired' | 'failed'
   durable?: boolean
   expires_at?: number | null
   execution_result?: { ok?: boolean; error?: string } | null
-  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'batch_delegation'
+  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'batch_delegation' | 'permission_rule'
+  allow_always?: boolean
   connection_id?: string
   screenshot_file?: string
   risk_level?: string
@@ -40,7 +41,7 @@ export interface ApprovalData {
 interface ConsentGateCardProps {
   approval: ApprovalData
   activeBotId?: string
-  onDecide: (decision: 'approve' | 'reject') => void
+  onDecide: (decision: 'approve' | 'always' | 'reject') => void
   isResolving?: boolean
   onOpenExtensions?: (connectionId: string) => void
   onOpenLiveDesktop?: (sessionId: string) => void
@@ -336,16 +337,17 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   }
 
   // 1. 已授权决议状态
-  if (approval.decision === 'approve') {
+  if (approval.decision === 'approve' || approval.decision === 'always') {
+    const isAlways = approval.decision === 'always'
     return (
       <div className="w-full my-2.5 p-3.5 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30 text-xs shadow-xs space-y-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold">
             <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            <span>高危操作已授权执行</span>
+            <span>{isAlways ? '已始终允许并记住授权规则' : '高危操作已授权执行'}</span>
           </div>
           <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-900/80 dark:text-emerald-200 border-emerald-300 text-[10px]">
-            已批准 (Approved)
+            {isAlways ? '已始终允许 (Always)' : '已批准 (Approved)'}
           </Badge>
         </div>
         <div className="text-[11px] text-emerald-700 dark:text-emerald-300/80 font-mono">
@@ -516,7 +518,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           ⚡ 授权后将直接向目标业务接口提交高危指令；拒绝后沙箱将安全中止调用并反馈给模型。
         </div>
 
-        <div className="flex items-center gap-2 justify-end shrink-0">
+        <div className="flex items-center gap-2 justify-end shrink-0 flex-wrap">
           <Button
             size="sm"
             variant="outline"
@@ -527,6 +529,19 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
             {isResolving ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
             <span>拒绝此操作 (Reject)</span>
           </Button>
+
+          {(approval.kind === 'permission_rule' || approval.allow_always) && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isResolving}
+              onClick={() => onDecide('always')}
+              className="h-8 px-3.5 text-xs text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-semibold cursor-pointer"
+            >
+              {isResolving ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <CheckCircle2 className="h-3.5 w-3.5 mr-1" />}
+              <span>始终允许</span>
+            </Button>
+          )}
 
           <Button
             size="sm"
