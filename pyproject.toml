@@ -16,7 +16,6 @@ dependencies = [
     "pypdf>=5,<7",
     "reportlab>=4.4,<5",
     "Pillow>=10,<13",
-    "smolagents[openai]>=1.26,<2",
     "openai>=3,<4",
     "mcp==2.3.0",
     "cryptography>=46,<51",
@@ -24,6 +23,7 @@ dependencies = [
     "strictyaml>=1.7,<2",
     "httpx2>=2.16,<3",
     "anyio>=4,<5",
+    "websockets>=12,<16",
 ]
 
 [dependency-groups]

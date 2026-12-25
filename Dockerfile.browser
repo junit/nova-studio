@@ -1,0 +1,28 @@
+FROM mcr.microsoft.com/playwright/python:v1.52.0-noble
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        xvfb \
+        x11vnc \
+        novnc \
+        websockify \
+        fonts-wqy-microhei \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages playwright==1.52.0
+
+WORKDIR /opt/nova_browser
+COPY core/agent/executor_transport.py /opt/nova_browser/executor_transport.py
+COPY core/agent/browser/worker.py /opt/nova_browser/worker.py
+
+RUN chmod -R a+rX /opt/nova_browser
+
+ENV TZ=Asia/Shanghai
+USER 65534:65534
+WORKDIR /work
+
+ENTRYPOINT ["python3", "-I", "/opt/nova_browser/worker.py"]

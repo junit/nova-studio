@@ -15,6 +15,12 @@ jobs:
         run: uv python install 3.13
       - name: Install dependencies
         run: uv sync --frozen --group dev
+      - name: Build sandbox image
+        run: docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .
+      - name: Build browser image
+        run: docker build -f Dockerfile.browser -t nova-studio-browser:latest .
+      - name: Build main application image
+        run: docker build -f Dockerfile -t nova-studio:ci .
       - name: Run pytest
         run: uv run --no-sync pytest -n 4 -q
 
@@ -43,12 +49,18 @@ jobs:
         run: uv python install 3.13
       - name: Install dependencies
         run: uv sync --frozen --group dev --extra postgres
+      - name: Build sandbox image
+        run: docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .
       - name: Run PostgreSQL integration tests
         run: >-
           uv run --no-sync pytest
           tests/test_postgres_adapter.py
           tests/test_stateless_pg_multinode.py
           tests/test_phase_c_production_readiness.py
+          tests/test_extensions_storage.py
+          tests/test_extensions_mcp.py
+          tests/test_unified_config_routes.py
+          tests/test_universal_batch_refactor.py
           -q
 
   frontend:
@@ -66,9 +78,9 @@ jobs:
       - name: Install dependencies
         working-directory: web
         run: pnpm install --frozen-lockfile
-      - name: Typecheck and unit tests
+      - name: Typecheck, unit tests, and build
         working-directory: web
         run: |
-          ./node_modules/.bin/tsc --noEmit
-          node --experimental-strip-types --test tests/*.test.ts
-          node scripts/run-all-tests.mjs
+          pnpm run typecheck
+          pnpm run test:all
+          pnpm run build

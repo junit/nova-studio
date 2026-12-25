@@ -1,0 +1,35 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/tmp \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    XDG_CACHE_HOME=/tmp
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+    "numpy>=2,<3" \
+    "pandas>=2.2,<3" \
+    "openpyxl>=3.1,<4" \
+    "pillow>=10,<13" \
+    "pypdf>=5,<7" \
+    "reportlab>=4.4,<5" \
+    "python-docx>=1.1,<2" \
+    "matplotlib>=3.9,<4"
+
+WORKDIR /opt/nova_sandbox
+COPY core/agent/executor_transport.py /opt/nova_sandbox/executor_transport.py
+COPY core/agent/file_capabilities.py /opt/nova_sandbox/file_capabilities.py
+COPY core/agent/sandbox/worker.py /opt/nova_sandbox/worker.py
+
+RUN chmod -R a+rX /opt/nova_sandbox
+
+ENV TZ=Asia/Shanghai
+USER 65534:65534
+WORKDIR /work
+
+ENTRYPOINT ["python3", "-I", "/opt/nova_sandbox/worker.py"]
