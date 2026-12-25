@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -35,7 +36,10 @@ from .agent_dependencies import require_bot_access
 from .agent_schemas import (
     ApprovalDecisionPayload,
     ChatPayload,
+    CreateSnapshotPayload,
+    ForkBranchPayload,
     QuestionResponsePayload,
+    SwitchBranchPayload,
     TruncateHistoryPayload,
 )
 
@@ -531,6 +535,296 @@ def truncate_bot_history(
     return {"success": True}
 
 
+@router.get(
+    "/bots/{bot_id}/snapshots",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_snapshots(
+    bot_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前智能体工作区的影子 Git 快照记录。"""
+    from core.agent.workspace_snapshot import WorkspaceSnapshotStore
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        return {"success": True, "snapshots": []}
+    snapshots = WorkspaceSnapshotStore(db_path).list_snapshots(
+        bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+        limit=limit,
+    )
+    return {"success": True, "snapshots": snapshots}
+
+
+@router.post(
+    "/bots/{bot_id}/snapshots",
+    dependencies=[Depends(require_bot_access)],
+)
+def create_bot_snapshot(
+    bot_id: str,
+    payload: CreateSnapshotPayload | None = None,
+    user: CurrentUser = Depends(current_user),
+):
+    """手动为当前智能体工作区创建影子 Git 快照。"""
+    from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+    if not ShadowGitRepo.is_available():
+        raise HTTPException(status_code=503, detail="当前环境未安装 git，无法创建工作区快照")
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=503, detail="当前环境未启用持久化存储")
+    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
+    snap = WorkspaceSnapshotStore(db_path).capture_snapshot(
+        work_tree,
+        git_dir,
+        bot_id=bot_id,
+        label=(payload.label if payload else "") or "手动快照",
+        kind="manual",
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    return {"success": True, "snapshot": snap}
+
+
+@router.get(
+    "/bots/{bot_id}/snapshots/{snapshot_id}/diff",
+    dependencies=[Depends(require_bot_access)],
+)
+def diff_bot_snapshot(
+    bot_id: str,
+    snapshot_id: str,
+    compare_to: str | None = Query(default=None, max_length=128),
+    user: CurrentUser = Depends(current_user),
+):
+    """比较指定工作区快照与当前工作区（或另一快照）的文件差异。"""
+    from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+    if not ShadowGitRepo.is_available():
+        raise HTTPException(status_code=503, detail="当前环境未安装 git，无法计算快照差异")
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到指定的快照")
+    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
+    try:
+        diff = WorkspaceSnapshotStore(db_path).diff_snapshot(
+            snapshot_id,
+            work_tree,
+            git_dir,
+            compare_to_snapshot_id=compare_to,
+            bot_id=bot_id,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=user.subject,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return {"success": True, "diff": diff}
+
+
+@router.post(
+    "/bots/{bot_id}/snapshots/{snapshot_id}/revert",
+    dependencies=[Depends(require_bot_access)],
+)
+def revert_bot_snapshot(
+    bot_id: str,
+    snapshot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """回退工作区到指定快照（自动保存回退前备份快照以便撤销）。"""
+    from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+    if not ShadowGitRepo.is_available():
+        raise HTTPException(status_code=503, detail="当前环境未安装 git，无法回退工作区快照")
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到指定的快照")
+    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        try:
+            result = WorkspaceSnapshotStore(db_path).revert_to_snapshot(
+                snapshot_id,
+                work_tree,
+                git_dir,
+                bot_id=bot_id,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                owner_subject=user.subject,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.workspace_snapshot.revert",
+        bot_id=bot_id,
+        metadata={"snapshot_id": snapshot_id},
+    )
+    return {"success": True, **result}
+
+
+@router.get(
+    "/bots/{bot_id}/branches",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_branches(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前智能体的所有非破坏性会话分支。"""
+    branches = agent_dependencies.bot_manager.list_session_branches(
+        bot_id,
+        user_id=user.subject,
+    )
+    return {"success": True, "branches": branches}
+
+
+@router.post(
+    "/bots/{bot_id}/branches/fork",
+    dependencies=[Depends(require_bot_access)],
+)
+def fork_bot_branch(
+    bot_id: str,
+    payload: ForkBranchPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """从指定历史消息无损分叉出新分支（保留原分支完整历史）。"""
+    from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+    snap = None
+    workspace_tree_id = ""
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+        if payload.capture_workspace and db_path and ShadowGitRepo.is_available():
+            work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+            git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
+            snap = WorkspaceSnapshotStore(db_path).capture_snapshot(
+                work_tree,
+                git_dir,
+                bot_id=bot_id,
+                label=f"分支分叉快照 ({payload.name or payload.from_message_id})",
+                kind="branch_fork",
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                owner_subject=user.subject,
+            )
+            if snap:
+                workspace_tree_id = str(snap["tree_id"])
+        try:
+            branch = agent_dependencies.bot_manager.fork_session_branch(
+                bot_id,
+                payload.from_message_id,
+                name=payload.name,
+                workspace_tree_id=workspace_tree_id,
+                user_id=user.subject,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+    return {"success": True, "branch": branch, "workspace_snapshot": snap}
+
+
+@router.post(
+    "/bots/{bot_id}/branches/{branch_id}/switch",
+    dependencies=[Depends(require_bot_access)],
+)
+def switch_bot_branch(
+    bot_id: str,
+    branch_id: str,
+    payload: SwitchBranchPayload | None = None,
+    user: CurrentUser = Depends(current_user),
+):
+    """切换到指定会话分支（自动暂存当前分支历史，可选恢复关联工作区快照）。"""
+    from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+    restore_ws = bool(payload.restore_workspace) if payload else False
+    restored_info = None
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+        work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+        git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
+        current_tree_id = ""
+        if ShadowGitRepo.is_available() and os.path.isdir(work_tree):
+            try:
+                current_tree_id = ShadowGitRepo(work_tree, git_dir).capture_tree()
+            except Exception:
+                current_tree_id = ""
+        try:
+            branch = agent_dependencies.bot_manager.switch_session_branch(
+                bot_id,
+                branch_id,
+                current_workspace_tree_id=current_tree_id,
+                user_id=user.subject,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+        target_tree_id = str(branch.get("workspace_tree_id") or "")
+        if restore_ws and target_tree_id and ShadowGitRepo.is_available():
+            repo = ShadowGitRepo(work_tree, git_dir)
+            restore_res = repo.restore_tree(target_tree_id)
+            backup_snap = None
+            if db_path and restore_res["backup_tree_id"] != target_tree_id:
+                backup_snap = WorkspaceSnapshotStore(db_path)._insert_snapshot_row(
+                    bot_id=bot_id,
+                    tree_id=restore_res["backup_tree_id"],
+                    label=f"切分支前备份（切换至 {branch['name']}）",
+                    kind="pre_switch_backup",
+                    summary={"changed_files": len(restore_res["diff"]["files"])},
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                    owner_subject=user.subject,
+                )
+            restored_info = {"backup_snapshot": backup_snap, "diff": restore_res["diff"]}
+    return {"success": True, "branch": branch, "workspace_restored": restored_info}
+
+
+@router.delete(
+    "/bots/{bot_id}/branches/{branch_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_bot_branch(
+    bot_id: str,
+    branch_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """删除一个非激活状态的会话分支。"""
+    try:
+        deleted = agent_dependencies.bot_manager.delete_session_branch(
+            bot_id,
+            branch_id,
+            user_id=user.subject,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到指定的会话分支")
+    return {"success": True, "branch_id": branch_id}
+
+
 @router.post(
     "/bots/{bot_id}/topics/new",
     dependencies=[Depends(require_bot_access)],
@@ -1013,15 +1307,23 @@ __all__ = [
     "_stream_run_sse",
     "available_chat_commands",
     "chat_with_bot_stream",
+    "create_bot_snapshot",
+    "delete_bot_branch",
+    "diff_bot_snapshot",
+    "fork_bot_branch",
     "get_bot_active_run",
     "get_latest_bot_checkpoint",
     "list_all_active_runs",
+    "list_bot_branches",
+    "list_bot_snapshots",
     "regenerate_bot_stream",
     "resolve_bot_approval",
     "resolve_bot_question",
     "resume_bot_run_from_checkpoint",
     "resume_chat_stream",
+    "revert_bot_snapshot",
     "search_bot_history",
     "stop_bot_chat",
+    "switch_bot_branch",
     "truncate_bot_history",
 ]

@@ -912,6 +912,10 @@ class BotManager:
     def get_uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return self._uploads_dir(bot_id, user_id=user_id)
 
+    def get_shadow_git_dir(self, bot_id: str, user_id: str | None = None) -> str:
+        """Return isolated bare shadow Git directory stored outside uploads/."""
+        return os.path.join(self._runtime_dir(bot_id, user_id), ".shadow-git")
+
     DEFAULT_BUILTIN_REVISION = 3
     LIVE_BUILTIN_REVISION = 1
 
@@ -2226,6 +2230,195 @@ class BotManager:
                 return self.metadata_store.pop_last_assistant(
                     bot_id=bot_id,
                     **scope,
+                )
+
+    def _read_all_history_locked(
+        self,
+        bot_id: str,
+        scope: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Read the full conversation message list in chronological order (caller holds locks)."""
+        chunks: list[list[dict[str, Any]]] = []
+        before_id: str | None = None
+        while True:
+            page = self.metadata_store.read_conversation(
+                bot_id=bot_id,
+                limit=5000,
+                before_id=before_id,
+                **scope,
+            )
+            batch = list(page.get("history") or [])
+            if not batch:
+                break
+            chunks.append(batch)
+            if not page.get("has_more"):
+                break
+            oldest_id = str(batch[0].get("id") or "")
+            if not oldest_id or oldest_id == before_id:
+                break
+            before_id = oldest_id
+        messages: list[dict[str, Any]] = []
+        for batch in reversed(chunks):
+            messages.extend(batch)
+        return messages
+
+    def list_session_branches(
+        self,
+        bot_id: str,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List conversation branches, lazily creating 'main' if history already exists."""
+        from .session_branches import SessionBranchStore
+
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                page = self.metadata_store.read_conversation(bot_id=bot_id, limit=1, **scope)
+                total = int(page.get("total") or 0)
+                store = SessionBranchStore(self.metadata_store.path)
+                branches = store.list_branches(
+                    bot_id,
+                    issuer=scope["issuer"],
+                    tenant_id=scope["tenant_id"],
+                    owner_subject=scope["owner_subject"],
+                    live_message_count=total,
+                )
+                if not branches and total > 0:
+                    all_msgs = self._read_all_history_locked(bot_id, scope)
+                    main_branch = store.ensure_main_branch(
+                        bot_id,
+                        current_messages=all_msgs,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        owner_subject=scope["owner_subject"],
+                    )
+                    return [main_branch]
+                return branches
+
+    def fork_session_branch(
+        self,
+        bot_id: str,
+        from_message_id: str,
+        *,
+        name: str = "",
+        workspace_tree_id: str = "",
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fork conversation non-destructively from ``from_message_id`` and activate the new branch."""
+        from .session_branches import SessionBranchStore
+
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                all_msgs = self._read_all_history_locked(bot_id, scope)
+                store = SessionBranchStore(self.metadata_store.path)
+                new_branch, prefix = store.fork_from_message(
+                    bot_id,
+                    current_messages=all_msgs,
+                    from_message_id=from_message_id,
+                    name=name,
+                    workspace_tree_id=workspace_tree_id,
+                    issuer=scope["issuer"],
+                    tenant_id=scope["tenant_id"],
+                    owner_subject=scope["owner_subject"],
+                )
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+                session_id = self.metadata_store.session_id(bot_id, **scope)
+                self.metadata_store.replace_conversation(
+                    session_id=session_id,
+                    bot_id=bot_id,
+                    messages=prefix,
+                    **scope,
+                )
+            try:
+                from .engine import agent_engine
+
+                agent_engine.clear_sandbox(bot_id, user_id)
+            except Exception:
+                pass
+            try:
+                from .memory import memory_manager
+
+                memory_manager.clear_session_memory(
+                    bot_id,
+                    self._runtime_dir(bot_id, user_id),
+                    manager=self,
+                )
+            except Exception:
+                pass
+            return new_branch
+
+    def switch_session_branch(
+        self,
+        bot_id: str,
+        branch_id: str,
+        *,
+        current_workspace_tree_id: str = "",
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Park the current live timeline onto its active branch and switch to ``branch_id``."""
+        from .session_branches import SessionBranchStore
+
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                all_msgs = self._read_all_history_locked(bot_id, scope)
+                store = SessionBranchStore(self.metadata_store.path)
+                target_branch, target_msgs = store.switch_branch(
+                    bot_id,
+                    target_branch_id=branch_id,
+                    current_messages=all_msgs,
+                    current_workspace_tree_id=current_workspace_tree_id,
+                    issuer=scope["issuer"],
+                    tenant_id=scope["tenant_id"],
+                    owner_subject=scope["owner_subject"],
+                )
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+                session_id = self.metadata_store.session_id(bot_id, **scope)
+                self.metadata_store.replace_conversation(
+                    session_id=session_id,
+                    bot_id=bot_id,
+                    messages=target_msgs,
+                    **scope,
+                )
+            try:
+                from .engine import agent_engine
+
+                agent_engine.clear_sandbox(bot_id, user_id)
+            except Exception:
+                pass
+            try:
+                from .memory import memory_manager
+
+                memory_manager.clear_session_memory(
+                    bot_id,
+                    self._runtime_dir(bot_id, user_id),
+                    manager=self,
+                )
+            except Exception:
+                pass
+            return target_branch
+
+    def delete_session_branch(
+        self,
+        bot_id: str,
+        branch_id: str,
+        user_id: str | None = None,
+    ) -> bool:
+        """Delete an inactive session branch."""
+        from .session_branches import SessionBranchStore
+
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                return SessionBranchStore(self.metadata_store.path).delete_branch(
+                    bot_id,
+                    branch_id=branch_id,
+                    issuer=scope["issuer"],
+                    tenant_id=scope["tenant_id"],
+                    owner_subject=scope["owner_subject"],
                 )
 
     def truncate_history(self, bot_id: str, keep_up_to_message_id: str, user_id: str | None = None) -> bool:

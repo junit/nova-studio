@@ -632,6 +632,20 @@ class ApprovalDecisionPayload(BaseModel):
     decision: Literal["approve", "always", "reject"] = Field(..., description="决策：'approve'、'always' 或 'reject'")
 
 
+class CreateSnapshotPayload(BaseModel):
+    label: str = Field(default="", max_length=160)
+
+
+class ForkBranchPayload(BaseModel):
+    from_message_id: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(default="", max_length=80)
+    capture_workspace: bool = True
+
+
+class SwitchBranchPayload(BaseModel):
+    restore_workspace: bool = False
+
+
 class QuestionResponsePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_id: str = Field(..., min_length=1, max_length=200)

@@ -1617,6 +1617,26 @@ class AgentEngine:
                     owner_subject=ckpt_user,
                 )
             )
+        if (
+            ckpt_db_path
+            and run_id
+            and not skip_history_persist
+            and hasattr(self.manager, "get_shadow_git_dir")
+        ):
+            from .workspace_snapshot import WorkspaceSnapshotHook, WorkspaceSnapshotStore
+
+            agent_hooks.append(
+                WorkspaceSnapshotHook(
+                    WorkspaceSnapshotStore(ckpt_db_path),
+                    work_tree=capabilities.uploads_dir,
+                    git_dir=self.manager.get_shadow_git_dir(bot_id),
+                    run_id=str(run_id),
+                    bot_id=bot_id,
+                    issuer=ckpt_scope.issuer,
+                    tenant_id=ckpt_scope.tenant_id,
+                    owner_subject=ckpt_user,
+                )
+            )
 
         from ..runtime_context import is_untrusted_web_tainted as _is_web_tainted
         from .compaction import PreCompactionMemoryFlusher
