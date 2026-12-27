@@ -675,14 +675,14 @@ class _ModelRetryer:
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
-        if isinstance(exc, (openai.RateLimitError, openai.APIConnectionError, openai.APITimeoutError)):
-            return True
-        status_code = getattr(exc, "status_code", None)
-        if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
-            return True
-        return False
+        from .error_classifier import classify_error
+
+        classified = classify_error(exc)
+        return bool(classified.retryable and not classified.should_compress)
 
     def __call__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        from .error_classifier import classify_error
+
         attempts = max(1, int(self.max_attempts))
         last_exc: Exception | None = None
         for attempt in range(attempts):
@@ -690,11 +690,16 @@ class _ModelRetryer:
                 return fn(*args, **kwargs)
             except Exception as exc:
                 last_exc = exc
-                if attempt + 1 >= attempts or not self._is_retryable(exc):
+                classified = classify_error(exc)
+                if attempt + 1 >= attempts or not (
+                    classified.retryable and not classified.should_compress
+                ):
                     raise
                 if self._check_cancelled is not None:
                     self._check_cancelled()
                 delay = self.wait_seconds * (self.exponential_base ** attempt)
+                if classified.retry_after_explicit and self.wait_seconds > 0:
+                    delay = max(delay, min(classified.retry_after_seconds, 30.0))
                 if delay > 0:
                     time.sleep(delay)
         assert last_exc is not None
@@ -1851,64 +1856,40 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
             self._close_response(stream_response)
 
 
-_FAILOVER_STATUS_CODES = frozenset({401, 403, 408, 429, 500, 502, 503, 504, 529})
-_FAILOVER_NON_RETRYABLE_CODES = frozenset({400, 404, 422})
+_FAILOVER_NON_RETRYABLE_CODES = frozenset({400, 422})
 
 
 def is_failover_eligible_error(exc: BaseException) -> bool:
     """Return True when a model error warrants failing over to a backup model."""
+    from .error_classifier import FailoverReason, classify_error
+
     if isinstance(exc, KeyboardInterrupt):
-        return False
-    msg = str(exc or "").lower()
-    if "已取消" in msg or "cancelled" in msg or "canceled" in msg:
         return False
     if is_vision_unsupported_error(exc):
         return False
     status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        if status_code in _FAILOVER_NON_RETRYABLE_CODES:
-            return False
-        if status_code in _FAILOVER_STATUS_CODES:
-            return True
-    if isinstance(
-        exc,
-        (
-            TimeoutError,
-            httpx2.TimeoutException,
-            httpx2.ConnectError,
-            httpx2.RemoteProtocolError,
-        ),
-    ):
-        return True
-    exc_name = type(exc).__name__
-    if exc_name in {
-        "RateLimitError",
-        "APITimeoutError",
-        "APIConnectionError",
-        "InternalServerError",
-        "AuthenticationError",
-        "PermissionDeniedError",
-        "ServiceUnavailableError",
+    if isinstance(status_code, int) and status_code in _FAILOVER_NON_RETRYABLE_CODES:
+        return False
+    classified = classify_error(exc)
+    if isinstance(status_code, int) and status_code == 404 and classified.reason != FailoverReason.MODEL_NOT_FOUND:
+        return False
+    if classified.reason in {
+        FailoverReason.CANCELLED,
+        FailoverReason.CIRCUIT_BREAKER,
+        FailoverReason.CONTEXT_OVERFLOW,
+        FailoverReason.MALFORMED_MESSAGES,
     }:
-        return True
-    if any(
-        marker in msg
-        for marker in (
-            "rate limit",
-            "too many requests",
-            "429",
-            "502",
-            "503",
-            "504",
-            "529",
-            "overloaded",
-            "timed out",
-            "timeout",
-            "connection error",
-        )
-    ):
-        return True
-    return False
+        return False
+    return bool(
+        classified.should_fallback_model
+        or classified.reason
+        in {
+            FailoverReason.AUTH_INVALID,
+            FailoverReason.PERMISSION_DENIED,
+            FailoverReason.TIMEOUT,
+            FailoverReason.NETWORK_TRANSIENT,
+        }
+    )
 
 
 class FallbackModelProxy:

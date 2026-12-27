@@ -162,7 +162,7 @@ def schedule_after_turn_evolution(
     evo_key = (evo_scope.issuer, evo_scope.tenant_id, evo_user, bot_id, str(evo_topic or ""))
 
     def _run_after_turn_evo() -> None:
-        from .evolution import build_structural_eval_replay_fn
+        from .evolution import build_sandbox_eval_replay_fn, build_structural_eval_replay_fn
         from .skill_distill import refine_skill_draft_with_llm
 
         bot_eval_cases: list[dict[str, Any]] = []
@@ -181,13 +181,25 @@ def schedule_after_turn_evolution(
         except Exception as eval_exc:
             logger.debug("EvalStore lookup skipped for after-turn evolution: %s", eval_exc)
 
+        use_sandbox_eval = (
+            os.getenv("NOVA_STUDIO_SKILL_SANDBOX_EVAL_ENABLED", "true").lower() == "true"
+        )
         replay_fn = (
             (
-                lambda case, draft: build_structural_eval_replay_fn(
-                    {"draft": draft},
-                    tool_calls=evo_calls,
-                    assistant_content=evo_answer,
-                )(case, draft)
+                lambda case, draft: (
+                    build_sandbox_eval_replay_fn(
+                        {"draft": draft},
+                        timeout_seconds=10.0,
+                        fallback_tool_calls=evo_calls,
+                        fallback_assistant_content=evo_answer,
+                    )(case, draft)
+                    if use_sandbox_eval
+                    else build_structural_eval_replay_fn(
+                        {"draft": draft},
+                        tool_calls=evo_calls,
+                        assistant_content=evo_answer,
+                    )(case, draft)
+                )
             )
             if bot_eval_cases
             else None

@@ -80,6 +80,29 @@ class FailoverReason(str, Enum):
     UNKNOWN = "unknown"
 
 
+_TIMEOUT_EXC_NAMES = frozenset(
+    {
+        "TimeoutError",
+        "TimeoutException",
+        "APITimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    }
+)
+_NETWORK_EXC_NAMES = frozenset(
+    {
+        "ConnectionResetError",
+        "BrokenPipeError",
+        "APIConnectionError",
+        "ConnectError",
+        "RemoteProtocolError",
+    }
+)
+_SERVER_EXC_NAMES = frozenset({"InternalServerError", "ServiceUnavailableError"})
+
+
 @dataclass(frozen=True)
 class ErrorClassification:
     reason: FailoverReason
@@ -89,6 +112,13 @@ class ErrorClassification:
     should_handoff: bool
     retry_after_seconds: float
     summary: str
+    retry_after_explicit: bool = False
+
+
+def _exc_mro_names(error: BaseException | str | None) -> set[str]:
+    if not isinstance(error, BaseException):
+        return set()
+    return {cls.__name__ for cls in type(error).__mro__}
 
 
 def _extract_status_code(error: BaseException | str | None, explicit: int | None) -> int | None:
@@ -104,16 +134,34 @@ def _extract_status_code(error: BaseException | str | None, explicit: int | None
     return None
 
 
-def _extract_retry_after(text: str, explicit: float) -> float:
+def _extract_retry_after(
+    error: BaseException | str | None,
+    text: str,
+    explicit: float,
+) -> tuple[float, bool]:
     if explicit and float(explicit) > 0:
-        return float(explicit)
+        return float(explicit), True
+    if isinstance(error, BaseException):
+        resp = getattr(error, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "items"):
+            for key, val in headers.items():
+                if str(key).strip().lower() == "retry-after":
+                    try:
+                        parsed = float(str(val).strip())
+                        if parsed > 0:
+                            return parsed, True
+                    except (TypeError, ValueError):
+                        pass
     match = _RETRY_AFTER_HINT_RE.search(text)
     if match:
         try:
-            return float(match.group(1))
+            parsed = float(match.group(1))
+            if parsed > 0:
+                return parsed, True
         except ValueError:
             pass
-    return 0.0
+    return 0.0, False
 
 
 def classify_error(
@@ -125,7 +173,8 @@ def classify_error(
     """Classify an exception or error message into a structured ``ErrorClassification``."""
     text = str(error or "").strip()
     code = _extract_status_code(error, status_code)
-    hint_delay = _extract_retry_after(text, retry_after_seconds)
+    hint_delay, has_explicit_delay = _extract_retry_after(error, text, retry_after_seconds)
+    mro_names = _exc_mro_names(error)
 
     if _CIRCUIT_BREAKER_RE.search(text):
         return ErrorClassification(
@@ -149,7 +198,7 @@ def classify_error(
             summary="任务已取消。",
         )
 
-    if code == 429 or _RATE_LIMIT_RE.search(text):
+    if code == 429 or "RateLimitError" in mro_names or _RATE_LIMIT_RE.search(text):
         delay = max(1.0, min(300.0, hint_delay or 15.0))
         return ErrorClassification(
             reason=FailoverReason.RATE_LIMIT,
@@ -159,6 +208,7 @@ def classify_error(
             should_handoff=False,
             retry_after_seconds=delay,
             summary=f"命中模型限流，将在 {delay:g} 秒后从安全边界自动续跑。",
+            retry_after_explicit=has_explicit_delay,
         )
 
     if code == 529 or _OVERLOADED_RE.search(text):
@@ -171,6 +221,7 @@ def classify_error(
             should_handoff=False,
             retry_after_seconds=delay,
             summary=f"模型服务过载，将在 {delay:g} 秒后从安全边界自动续跑。",
+            retry_after_explicit=has_explicit_delay,
         )
 
     if code == 402 or _BILLING_QUOTA_RE.search(text):
@@ -184,7 +235,7 @@ def classify_error(
             summary="模型额度或计费异常，请核查配额或切换备选模型。",
         )
 
-    if code == 401 or _AUTH_INVALID_RE.search(text):
+    if code == 401 or "AuthenticationError" in mro_names or _AUTH_INVALID_RE.search(text):
         return ErrorClassification(
             reason=FailoverReason.AUTH_INVALID,
             retryable=False,
@@ -195,7 +246,7 @@ def classify_error(
             summary="认证凭据或模型配置异常，修复配置后可从当前检查点继续。",
         )
 
-    if code == 403 or _PERMISSION_DENIED_RE.search(text):
+    if code == 403 or "PermissionDeniedError" in mro_names or _PERMISSION_DENIED_RE.search(text):
         return ErrorClassification(
             reason=FailoverReason.PERMISSION_DENIED,
             retryable=False,
@@ -239,29 +290,44 @@ def classify_error(
             summary="消息结构或工具配对异常，修复消息后可继续执行。",
         )
 
-    if isinstance(error, TimeoutError) or _TIMEOUT_RE.search(text):
+    if (
+        code == 408
+        or isinstance(error, TimeoutError)
+        or bool(mro_names & _TIMEOUT_EXC_NAMES)
+        or _TIMEOUT_RE.search(text)
+    ):
         return ErrorClassification(
             reason=FailoverReason.TIMEOUT,
             retryable=True,
             should_compress=False,
-            should_fallback_model=False,
+            should_fallback_model=True,
             should_handoff=False,
-            retry_after_seconds=0.0,
+            retry_after_seconds=max(1.0, min(60.0, hint_delay)) if has_explicit_delay else 0.0,
             summary="遇到请求超时，且停在安全边界，可自动恢复。",
+            retry_after_explicit=has_explicit_delay,
         )
 
-    if isinstance(error, (ConnectionResetError, BrokenPipeError)) or _NETWORK_TRANSIENT_RE.search(text):
+    if (
+        isinstance(error, (ConnectionResetError, BrokenPipeError))
+        or bool(mro_names & _NETWORK_EXC_NAMES)
+        or _NETWORK_TRANSIENT_RE.search(text)
+    ):
         return ErrorClassification(
             reason=FailoverReason.NETWORK_TRANSIENT,
             retryable=True,
             should_compress=False,
-            should_fallback_model=False,
+            should_fallback_model=True,
             should_handoff=False,
-            retry_after_seconds=0.0,
+            retry_after_seconds=max(1.0, min(60.0, hint_delay)) if has_explicit_delay else 0.0,
             summary="遇到进程重启或网络中断，且停在安全边界，可自动恢复。",
+            retry_after_explicit=has_explicit_delay,
         )
 
-    if (isinstance(code, int) and code in {500, 502, 503, 504}) or _SERVER_ERROR_RE.search(text):
+    if (
+        (isinstance(code, int) and code in {500, 502, 503, 504})
+        or bool(mro_names & _SERVER_EXC_NAMES)
+        or _SERVER_ERROR_RE.search(text)
+    ):
         return ErrorClassification(
             reason=FailoverReason.SERVER_ERROR,
             retryable=True,
@@ -270,6 +336,7 @@ def classify_error(
             should_handoff=False,
             retry_after_seconds=max(1.0, min(60.0, hint_delay or 5.0)),
             summary="上游服务临时故障，可重试或回退到备选模型。",
+            retry_after_explicit=has_explicit_delay,
         )
 
     return ErrorClassification(

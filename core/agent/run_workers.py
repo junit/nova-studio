@@ -7,6 +7,7 @@ import logging
 from contextlib import contextmanager, suppress
 from typing import Any, Dict, Iterator
 
+from .command_lanes import LANE_INTERACTIVE, command_lane_scheduler
 from .run_entity import AgentRun
 from ..runtime_context import (
     AuthScope,
@@ -20,6 +21,11 @@ from ..runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _run_lane_session_key(run: AgentRun) -> str:
+    """Stable per-session mutex key shared across interactive worker runs."""
+    return f"run:{run.issuer}:{run.tenant_id}:{run.user_id}:{run.bot_id}"
 
 
 @contextmanager
@@ -85,75 +91,81 @@ def execute_resumed_approval_worker(
         store = SqliteDurableApprovalStore(run.db_path)
         stop_watcher = manager._start_remote_control_watcher(run)
         try:
-            if run.is_stopped:
-                store.mark_execution_result(
-                    record["approval_id"],
-                    status="CANCELLED",
-                    execution_result={"ok": False, "error": "任务已被人工中止，未执行该已批准动作"},
-                    resumed_run_id=run.run_id,
-                )
-                return
-            run.dispatch_event("status", {"status": "executing", "step": 1})
-            try:
-                exec_res = execute_approved_cloud_action(
-                    record,
-                    cloud_client_factory=cloud_client_factory,
-                    db_path=run.db_path,
-                    bot_manager=bot_manager,
-                )
-                store.mark_execution_result(
-                    record["approval_id"],
-                    status="EXECUTED" if exec_res.get("ok") else "FAILED",
-                    execution_result=exec_res,
-                    resumed_run_id=run.run_id,
-                )
-            except Exception as exc:
-                exec_res = {"ok": False, "error": str(exc)}
-                store.mark_execution_result(
-                    record["approval_id"],
-                    status="FAILED",
-                    execution_result=exec_res,
-                    resumed_run_id=run.run_id,
-                )
-
-            if engine is None:
-                run.dispatch_event(
-                    "message",
-                    {"content": f"已完成批准动作执行：{json.dumps(exec_res, ensure_ascii=False, default=str)}"},
-                )
-                run.dispatch_event("done", {"status": "done"})
-                return
-
-            exec_json = json.dumps(exec_res, ensure_ascii=False, default=str)[:12000]
-            continuation_prompt = (
-                f"【异步高危审批已获授权并完成确定性执行】\n"
-                f"- 审批单 ID：{record['approval_id']}\n"
-                f"- 原始任务目标：{record.get('original_prompt') or '执行高危云接口操作'}\n"
-                f"- 已执行接口：{record.get('api_id') or record.get('api_path')}（环境：{record.get('environment_id') or '默认环境'}）\n"
-                f"- 挂起前摘要：{record.get('context_summary') or '无'}\n"
-                f"- 真实执行结果 JSON：\n{exec_json}\n\n"
-                "请基于以上真实执行结果向用户清晰总结已完成的操作结果与影响，若原任务还有后续只读核查步骤请继续完成；切勿重复调用同一已执行的高危写接口。"
-            )
-            stream_gen = engine.run_agent_stream(
-                run.bot_id,
-                continuation_prompt,
-                skip_user_append=True,
-                stop_checker=lambda: run.is_stopped,
-                approval_requester=run.request_approval,
-                question_requester=run.request_question,
-                execution_controller=run.set_execution_terminator,
-                commit_guard=run.commit_guard,
-                run_id=run.run_id,
-                steer_drainer=run.drain_steers,
-                follow_up_drainer=run.drain_follow_ups,
-            )
-            for event_obj in stream_gen:
+            with command_lane_scheduler.acquire(
+                LANE_INTERACTIVE,
+                session_key=_run_lane_session_key(run),
+                cancel_checker=lambda: run.is_stopped,
+                timeout_seconds=120.0,
+            ):
                 if run.is_stopped:
-                    break
-                evt_name = event_obj.get("event", "message")
-                run.dispatch_event(evt_name, event_obj.get("data", {}))
-                if evt_name in ("done", "error"):
-                    break
+                    store.mark_execution_result(
+                        record["approval_id"],
+                        status="CANCELLED",
+                        execution_result={"ok": False, "error": "任务已被人工中止，未执行该已批准动作"},
+                        resumed_run_id=run.run_id,
+                    )
+                    return
+                run.dispatch_event("status", {"status": "executing", "step": 1})
+                try:
+                    exec_res = execute_approved_cloud_action(
+                        record,
+                        cloud_client_factory=cloud_client_factory,
+                        db_path=run.db_path,
+                        bot_manager=bot_manager,
+                    )
+                    store.mark_execution_result(
+                        record["approval_id"],
+                        status="EXECUTED" if exec_res.get("ok") else "FAILED",
+                        execution_result=exec_res,
+                        resumed_run_id=run.run_id,
+                    )
+                except Exception as exc:
+                    exec_res = {"ok": False, "error": str(exc)}
+                    store.mark_execution_result(
+                        record["approval_id"],
+                        status="FAILED",
+                        execution_result=exec_res,
+                        resumed_run_id=run.run_id,
+                    )
+
+                if engine is None:
+                    run.dispatch_event(
+                        "message",
+                        {"content": f"已完成批准动作执行：{json.dumps(exec_res, ensure_ascii=False, default=str)}"},
+                    )
+                    run.dispatch_event("done", {"status": "done"})
+                    return
+
+                exec_json = json.dumps(exec_res, ensure_ascii=False, default=str)[:12000]
+                continuation_prompt = (
+                    f"【异步高危审批已获授权并完成确定性执行】\n"
+                    f"- 审批单 ID：{record['approval_id']}\n"
+                    f"- 原始任务目标：{record.get('original_prompt') or '执行高危云接口操作'}\n"
+                    f"- 已执行接口：{record.get('api_id') or record.get('api_path')}（环境：{record.get('environment_id') or '默认环境'}）\n"
+                    f"- 挂起前摘要：{record.get('context_summary') or '无'}\n"
+                    f"- 真实执行结果 JSON：\n{exec_json}\n\n"
+                    "请基于以上真实执行结果向用户清晰总结已完成的操作结果与影响，若原任务还有后续只读核查步骤请继续完成；切勿重复调用同一已执行的高危写接口。"
+                )
+                stream_gen = engine.run_agent_stream(
+                    run.bot_id,
+                    continuation_prompt,
+                    skip_user_append=True,
+                    stop_checker=lambda: run.is_stopped,
+                    approval_requester=run.request_approval,
+                    question_requester=run.request_question,
+                    execution_controller=run.set_execution_terminator,
+                    commit_guard=run.commit_guard,
+                    run_id=run.run_id,
+                    steer_drainer=run.drain_steers,
+                    follow_up_drainer=run.drain_follow_ups,
+                )
+                for event_obj in stream_gen:
+                    if run.is_stopped:
+                        break
+                    evt_name = event_obj.get("event", "message")
+                    run.dispatch_event(evt_name, event_obj.get("data", {}))
+                    if evt_name in ("done", "error"):
+                        break
         except Exception as e:
             if not run.is_stopped:
                 run.dispatch_event("error", {"error": str(e)})
@@ -186,34 +198,40 @@ def execute_run_worker(manager: Any, run: AgentRun, engine: Any, bot_manager: An
         stream_gen = None
         stop_watcher = manager._start_remote_control_watcher(run)
         try:
-            stream_gen = engine.run_agent_stream(
-                run.bot_id, run.user_message, attachments=run.attachments,
-                skip_user_append=run.skip_user_append,
-                stop_checker=lambda: run.is_stopped,
-                approval_requester=run.request_approval,
-                question_requester=run.request_question,
-                execution_controller=run.set_execution_terminator,
-                commit_guard=run.commit_guard,
-                run_id=run.run_id,
-                steer_drainer=run.drain_steers,
-                follow_up_drainer=run.drain_follow_ups,
-                read_only_mode=bool(getattr(run, "read_only_mode", False)),
-                pinned_mcp_ids=list(getattr(run, "pinned_mcp_ids", None) or []),
-                pinned_skill_ids=list(getattr(run, "pinned_skill_ids", None) or []),
-                selected_shared_kb_ids=getattr(run, "selected_shared_kb_ids", None),
-                include_private_kb=bool(getattr(run, "include_private_kb", True)),
-                llm_override=getattr(run, "llm_override", None),
-                **({"resume_checkpoint": run.resume_checkpoint} if getattr(run, "resume_checkpoint", None) else {}),
-                **({"command": run.command} if run.command else {}),
-                **({"question_followup": run.question_followup} if run.question_followup else {}),
-            )
-            for event_obj in stream_gen:
-                if run.is_stopped:
-                    break
-                evt_name = event_obj.get("event", "message")
-                run.dispatch_event(evt_name, event_obj.get("data", {}))
-                if evt_name in ("done", "error"):
-                    break
+            with command_lane_scheduler.acquire(
+                LANE_INTERACTIVE,
+                session_key=_run_lane_session_key(run),
+                cancel_checker=lambda: run.is_stopped,
+                timeout_seconds=120.0,
+            ):
+                stream_gen = engine.run_agent_stream(
+                    run.bot_id, run.user_message, attachments=run.attachments,
+                    skip_user_append=run.skip_user_append,
+                    stop_checker=lambda: run.is_stopped,
+                    approval_requester=run.request_approval,
+                    question_requester=run.request_question,
+                    execution_controller=run.set_execution_terminator,
+                    commit_guard=run.commit_guard,
+                    run_id=run.run_id,
+                    steer_drainer=run.drain_steers,
+                    follow_up_drainer=run.drain_follow_ups,
+                    read_only_mode=bool(getattr(run, "read_only_mode", False)),
+                    pinned_mcp_ids=list(getattr(run, "pinned_mcp_ids", None) or []),
+                    pinned_skill_ids=list(getattr(run, "pinned_skill_ids", None) or []),
+                    selected_shared_kb_ids=getattr(run, "selected_shared_kb_ids", None),
+                    include_private_kb=bool(getattr(run, "include_private_kb", True)),
+                    llm_override=getattr(run, "llm_override", None),
+                    **({"resume_checkpoint": run.resume_checkpoint} if getattr(run, "resume_checkpoint", None) else {}),
+                    **({"command": run.command} if run.command else {}),
+                    **({"question_followup": run.question_followup} if run.question_followup else {}),
+                )
+                for event_obj in stream_gen:
+                    if run.is_stopped:
+                        break
+                    evt_name = event_obj.get("event", "message")
+                    run.dispatch_event(evt_name, event_obj.get("data", {}))
+                    if evt_name in ("done", "error"):
+                        break
         except Exception as e:
             if not run.is_stopped:
                 run.dispatch_event("error", {"error": str(e)})

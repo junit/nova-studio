@@ -13,9 +13,11 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from evals.runner import (  # noqa: E402
+    build_env_llm_judge_fn,
     compare_eval_reports,
     format_eval_summary,
     run_live_evals,
+    run_multiturn_suite,
     run_offline_evals,
 )
 
@@ -57,6 +59,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="同时执行基于真实 LLM API 的在线探测评测（未配置环境变量时跳过）",
     )
+    parser.add_argument(
+        "--multiturn",
+        action="store_true",
+        help="执行多轮端到端对话评测场景",
+    )
+    parser.add_argument(
+        "--multiturn-file",
+        default="",
+        help="自定义多轮评测场景 JSON 文件路径（自动启用多轮评测）",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="在多轮评测中启用 fail-closed LLM-as-Judge 评分（需配置 EVAL_LIVE_*）",
+    )
     args = parser.parse_args(argv)
 
     report = run_offline_evals(categories=args.categories, case_ids=args.cases)
@@ -79,6 +96,31 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(live_res.get("reason"))
 
+    multiturn_below_gate = False
+    if args.multiturn or args.multiturn_file:
+        scenarios = None
+        if args.multiturn_file:
+            raw_mt = json.loads(Path(args.multiturn_file).read_text(encoding="utf-8"))
+            scenarios = raw_mt["scenarios"] if isinstance(raw_mt, dict) and "scenarios" in raw_mt else list(raw_mt)
+        judge_fn = None
+        judge_skip_reason = None
+        if args.judge:
+            judge_fn, judge_skip_reason = build_env_llm_judge_fn()
+            if judge_skip_reason:
+                print(judge_skip_reason)
+        mt_res = run_multiturn_suite(scenarios, judge_fn=judge_fn)
+        if judge_skip_reason:
+            mt_res["judge_skipped_reason"] = judge_skip_reason
+        report_dict["multiturn"] = mt_res
+        print(
+            f"Multi-turn Evals (judge={'on' if mt_res['judge_enabled'] else 'off'}): "
+            f"{mt_res['passed']}/{mt_res['total']} passed ({mt_res['overall_score'] * 100:.1f}%)"
+        )
+        for item in mt_res.get("results") or []:
+            if not item.get("passed"):
+                print(f"  [MT FAIL] {item['id']} ({item['title']}): {item['detail']}")
+        multiturn_below_gate = float(mt_res["overall_score"]) < float(args.min_pass_rate)
+
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
 
     has_regression = bool(comparison and comparison.get("regressions"))
     below_gate = report.overall_score < float(args.min_pass_rate)
-    return 1 if (has_regression or below_gate) else 0
+    return 1 if (has_regression or below_gate or multiturn_below_gate) else 0
 
 
 if __name__ == "__main__":
