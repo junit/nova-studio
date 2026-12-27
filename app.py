@@ -318,6 +318,7 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
+    from core.agent.collab.background import BackgroundSubagentStore
     from core.agent.delegations import DelegationStore
     from core.agent.durable_approvals import SqliteDurableApprovalStore
     from core.agent.run_manager import agent_run_manager
@@ -348,6 +349,9 @@ async def lifespan(_app: FastAPI):
             DelegationStore(
                 bot_manager.metadata_store.path
             ).prune_old_delegations(),
+            BackgroundSubagentStore(
+                bot_manager.metadata_store.path
+            ).reconcile_orphaned_on_startup(),
             cleanup_retention_records(bot_manager.metadata_store.path),
         )
     )

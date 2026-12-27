@@ -505,15 +505,19 @@ def test_builtin_bot_exclusive_create_bot_tool(temp_bot_manager):
     tools_default = build_bot_tools("default_assistant", temp_bot_manager, tim)
     tool_names_default = [t.name for t in tools_default]
     assert "create_bot" in tool_names_default
-    assert "list_agents" in tool_names_default
+    assert "manage_subagents" in tool_names_default
     assert "call_agent" in tool_names_default
+    assert "spawn_subagent" not in tool_names_default
+    assert "check_subagent" not in tool_names_default
 
     # 2. 自定义 BOT 严禁拥有 create_bot
     tools_custom = build_bot_tools("my_custom_bot", temp_bot_manager, tim)
     tool_names_custom = [t.name for t in tools_custom]
     assert "create_bot" not in tool_names_custom
-    assert "list_agents" in tool_names_custom
+    assert "manage_subagents" in tool_names_custom
     assert "call_agent" in tool_names_custom
+    assert "spawn_subagent" not in tool_names_custom
+    assert "check_subagent" not in tool_names_custom
 
     # 3. 执行 create_bot 工具创建新智能体
     create_tool = next(t for t in tools_default if t.name == "create_bot")

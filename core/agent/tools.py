@@ -75,6 +75,7 @@ __all__ = [
     "DeleteScriptSkillTool",
     "EnhancePromptTool",
     "ListAgentsTool",
+    "ManageSubagentsTool",
     "ListFilesTool",
     "ListLearnedGuidelinesTool",
     "ListScriptSkillsTool",
@@ -1236,23 +1237,127 @@ class FollowupDelegationTool(Tool):
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
 
+class ManageSubagentsTool(Tool):
+    name = "manage_subagents"
+    concurrent_safe = True
+    description = (
+        "统一查询与控制团队协同伙伴及后台子智能体任务。"
+        "支持 action=list_agents（查看可协同智能体名单）|"
+        "list_jobs（列举后台任务）| status（查单个任务）| wait（短暂等待完成）| cancel（取消后台任务）。"
+    )
+    inputs = {
+        "action": {
+            "type": "string",
+            "description": "操作类型：list_agents | list_jobs | status | wait | cancel（默认 list_agents）。",
+            "nullable": True,
+        },
+        "job_id": {
+            "type": "string",
+            "description": "后台子任务 job_id（action 为 status / wait / cancel 时必填）。",
+            "nullable": True,
+        },
+        "timeout_seconds": {
+            "type": "integer",
+            "description": "wait 超时秒数（1~60，默认 20）。",
+            "nullable": True,
+        },
+    }
+    output_type = "string"
+
+    def __init__(self, bot_id: str, bot_manager: BotManager):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(
+        self,
+        action: str | None = "list_agents",
+        job_id: str | None = None,
+        timeout_seconds: int | None = 20,
+    ) -> str:
+        bot_id = _get_tool_dep(self, "bot_id")
+        bot_manager = _get_tool_dep(self, "bot_manager")
+        act = str(action or "list_agents").strip().lower()
+        if act == "list_agents":
+            agents = ListAgentsTool(bot_manager).forward()
+            return json.dumps(
+                {"ok": True, "action": "list_agents", "agents": agents},
+                ensure_ascii=False,
+                indent=2,
+            )
+        check_action = "list" if act == "list_jobs" else act
+        if check_action not in {"list", "status", "wait", "cancel"}:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"未知 action '{act}'，可选值：list_agents | list_jobs | status | wait | cancel。",
+                },
+                ensure_ascii=False,
+            )
+        return CheckSubagentTool(bot_id, bot_manager).forward(
+            action=check_action,
+            job_id=job_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+
 class CallAgentTool(Tool):
     name = "call_agent"
     concurrent_safe = True
     description = (
-        "指挥或协同其他智能体处理专业子任务（智能体协同/调度指挥机制）。"
-        "支持通过智能体名称（例如 '社群风控官'、'@社群风控官'）或智能体 ID 定向派发指令。"
-        "多个相互独立的 call_agent 调用可在同一步同时发起，系统会自动并行执行并按顺序汇总结果。"
-        "目标智能体将独立结合其专属系统提示词、长期记忆与工具技能执行该任务，并返回其分析结论与执行产物。"
+        "统一智能体协同调度入口：可委派已注册伙伴（agent_name），"
+        "也可按角色临时派生只读子助手（role_name + instructions，权限绝不超过主助手），"
+        "支持同一步并行扇出、mode='background' 后台异步执行（完成后自动通知主会话，用 manage_subagents 查看/取消），"
+        "以及传 delegation_id 对已完成委派会话续聊追问。"
     )
     inputs = {
-        "agent_name": {
-            "type": "string",
-            "description": "目标智能体名称或 ID，如 '社群风控官', '消息管理员', '@IM巡检官'"
-        },
         "task": {
             "type": "string",
-            "description": "派发给该智能体的具体任务描述或要求"
+            "description": "派发给目标智能体/临时子角色的任务描述，或 delegation_id 续聊追问内容。",
+        },
+        "agent_name": {
+            "type": "string",
+            "description": "可选：已注册的目标智能体名称或 ID（如 '社群风控官'、'@IM巡检官'）。",
+            "nullable": True,
+        },
+        "mode": {
+            "type": "string",
+            "description": "可选：执行模式 'sync'（默认，同步/同一步并行）或 'background'（后台异步）。",
+            "nullable": True,
+        },
+        "delegation_id": {
+            "type": "string",
+            "description": "可选：传入此前返回的 delegation_id 直接续聊追问，复用子助手上下文。",
+            "nullable": True,
+        },
+        "role_name": {
+            "type": "string",
+            "description": "可选：免注册临时子角色名称。",
+            "nullable": True,
+        },
+        "instructions": {
+            "type": "string",
+            "description": "可选：临时子角色的系统提示词/行为约束。",
+            "nullable": True,
+        },
+        "read_only": {
+            "type": "boolean",
+            "description": "可选：临时子角色是否强制只读（默认 true）。",
+            "nullable": True,
+        },
+        "service_scope": {
+            "type": "string",
+            "description": "可选：收窄临时子角色的服务作用域（不可越权放大）。",
+            "nullable": True,
+        },
+        "max_steps": {
+            "type": "integer",
+            "description": "可选：临时子角色最大执行步数。",
+            "nullable": True,
+        },
+        "token_budget": {
+            "type": "integer",
+            "description": "可选：子任务 token 预算上限。",
+            "nullable": True,
         },
         "output_schema": {
             "type": "object",
@@ -1284,9 +1389,18 @@ class CallAgentTool(Tool):
 
     def forward(
         self,
-        agent_name: str,
-        task: str,
+        agent_name: str | None = None,
+        task: str = "",
         output_schema: dict[str, Any] | None = None,
+        *,
+        mode: str | None = "sync",
+        delegation_id: str | None = None,
+        role_name: str | None = None,
+        instructions: str | None = None,
+        read_only: bool | None = True,
+        service_scope: str | None = None,
+        max_steps: int | None = None,
+        token_budget: int | None = None,
     ) -> str:
         bot_id = _get_tool_dep(self, "bot_id")
         bot_manager = _get_tool_dep(self, "bot_manager")
@@ -1294,11 +1408,69 @@ class CallAgentTool(Tool):
         call_chain = _get_tool_dep(self, "call_chain", ())
         approval_requester = _get_tool_dep(self, "approval_requester")
         orchestration_recorder = _get_tool_dep(self, "orchestration_recorder")
-        target_bot, all_bots = _resolve_delegate_target_bot(bot_manager, bot_id, agent_name)
+        snapshot = _get_tool_dep(self, "capability_snapshot")
+
+        clean_delegation_id = str(delegation_id or "").strip()
+        if clean_delegation_id:
+            if not engine or not hasattr(engine, "followup_delegation"):
+                return json.dumps({"ok": False, "error": "系统执行引擎不支持委派续聊。"}, ensure_ascii=False)
+            try:
+                meta = engine.followup_delegation(
+                    caller_bot_id=bot_id,
+                    delegation_id=clean_delegation_id,
+                    message=str(task or "").strip(),
+                    call_chain=list(call_chain),
+                    approval_requester=approval_requester,
+                    orchestration_recorder=orchestration_recorder,
+                    capability_snapshot=snapshot,
+                    output_schema=output_schema if isinstance(output_schema, dict) else None,
+                )
+                return json.dumps(
+                    {"ok": True, "mode": "followup", **(meta if isinstance(meta, dict) else {"result": str(meta)})},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+        norm_mode = str(mode or "sync").strip().lower()
+        clean_agent = str(agent_name or "").strip()
+        clean_role = str(role_name or "").strip()
+        clean_instr = str(instructions or "").strip()
+        use_spawn_path = norm_mode == "background" or (not clean_agent and bool(clean_role or clean_instr))
+
+        if use_spawn_path:
+            spawn = SpawnSubagentTool(
+                bot_id=bot_id,
+                bot_manager=bot_manager,
+                engine=engine,
+                call_chain=list(call_chain),
+                approval_requester=approval_requester,
+                orchestration_recorder=orchestration_recorder,
+            )
+            if snapshot is not None:
+                _register_tool_deps(spawn, capability_snapshot=snapshot)
+            return spawn.forward(
+                task=task,
+                agent_name=clean_agent or None,
+                role_name=clean_role or None,
+                instructions=clean_instr or None,
+                background=(norm_mode == "background"),
+                read_only=read_only,
+                service_scope=service_scope,
+                max_steps=max_steps,
+                token_budget=token_budget,
+                output_schema=output_schema,
+            )
+
+        if not clean_agent:
+            return "❌ 请提供 agent_name（已注册助手）、role_name/instructions（临时子角色）或 delegation_id（续聊）。"
+
+        target_bot, all_bots = _resolve_delegate_target_bot(bot_manager, bot_id, clean_agent)
 
         if not target_bot:
             available = ", ".join([f"【{b.get('name', '')}】" for b in all_bots])
-            return f"❌ 未能通过「{agent_name}」识别到对应智能体。当前团队入驻的智能体伙伴有：{available}。请告知目标智能体名称。"
+            return f"❌ 未能通过「{clean_agent}」识别到对应智能体。当前团队入驻的智能体伙伴有：{available}。请告知目标智能体名称。"
 
         if target_bot.id == bot_id:
             return f"⚠️ 智能体「{target_bot.name}」即为当前智能体自身，无需通过 call_agent 自调用，请直接在当前流程中执行该任务。"
@@ -1311,7 +1483,6 @@ class CallAgentTool(Tool):
         caller_name = caller_bot.name if caller_bot else bot_id
 
         try:
-            snapshot = _get_tool_dep(self, "capability_snapshot")
             extra_kwargs: dict[str, Any] = {}
             if snapshot is not None:
                 extra_kwargs["capability_snapshot"] = snapshot
@@ -1320,6 +1491,9 @@ class CallAgentTool(Tool):
                 extra_kwargs["isolated_session"] = True
             if isinstance(output_schema, dict) and _call_accepts_kwarg(exec_fn, "output_schema"):
                 extra_kwargs["output_schema"] = output_schema
+            budget = max(0, int(token_budget or 0))
+            if budget > 0 and _call_accepts_kwarg(exec_fn, "token_budget"):
+                extra_kwargs["token_budget"] = budget
             wants_meta = _call_accepts_kwarg(exec_fn, "return_meta")
             if wants_meta:
                 extra_kwargs["return_meta"] = True

@@ -31,7 +31,7 @@ from .runtime import _GLOBAL_LIMITER
 
 logger = logging.getLogger("tim.agent.background_subagents")
 
-_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 BACKGROUND_SUBAGENT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_background_subagents (
@@ -358,6 +358,31 @@ class BackgroundSubagentStore:
         finally:
             conn.close()
 
+    def reconcile_orphaned_on_startup(
+        self,
+        *,
+        reason: str = "服务进程已重启，未完成的后台子任务已中断",
+    ) -> int:
+        """Mark in-flight queued/running background subagent jobs as interrupted after restart."""
+        now = time.time()
+        conn = _ensure_bg_schema(self.db_path)
+        try:
+            cur = conn.execute(
+                """
+                UPDATE agent_background_subagents
+                SET status = 'interrupted', error_message = ?, finished_at = ?, updated_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (str(reason or "服务进程已重启，未完成的后台子任务已中断")[:4000], now, now),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cur, "rowcount", 0) or 0)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
     def prune_old(self, max_age_seconds: float = 7 * 86400) -> int:
         cutoff = time.time() - max(60.0, float(max_age_seconds))
         conn = _ensure_bg_schema(self.db_path)
@@ -365,7 +390,7 @@ class BackgroundSubagentStore:
             cur = conn.execute(
                 """
                 DELETE FROM agent_background_subagents
-                WHERE status IN ('completed', 'failed', 'cancelled')
+                WHERE status IN ('completed', 'failed', 'cancelled', 'interrupted')
                   AND updated_at < ?
                 """,
                 (cutoff,),
