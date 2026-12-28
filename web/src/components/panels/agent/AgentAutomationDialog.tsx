@@ -6,6 +6,7 @@ import {
   History,
   Key,
   Loader2,
+  MessageSquare,
   Pencil,
   Play,
   Plus,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import { AgentImBindingsPanel } from './AgentImBindingsPanel'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
 
@@ -90,6 +92,7 @@ export const AgentAutomationDialog: React.FC<Props> = ({
   onClose,
   showToast,
 }) => {
+  const [activeTab, setActiveTab] = useState<'automations' | 'im'>('automations')
   const [items, setItems] = useState<AutomationItem[]>([])
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
@@ -379,24 +382,26 @@ export const AgentAutomationDialog: React.FC<Props> = ({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <Button
-              type="button"
-              size="sm"
-              variant={showCreateForm ? 'outline' : 'default'}
-              onClick={() => {
-                if (showCreateForm) {
-                  resetForm()
-                  setShowCreateForm(false)
-                } else {
-                  resetForm()
-                  setShowCreateForm(true)
-                }
-              }}
-              className="h-8 text-xs cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5 mr-1" />
-              {showCreateForm ? '收起表单' : '新建触发器'}
-            </Button>
+            {activeTab === 'automations' && (
+              <Button
+                type="button"
+                size="sm"
+                variant={showCreateForm ? 'outline' : 'default'}
+                onClick={() => {
+                  if (showCreateForm) {
+                    resetForm()
+                    setShowCreateForm(false)
+                  } else {
+                    resetForm()
+                    setShowCreateForm(true)
+                  }
+                }}
+                className="h-8 text-xs cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5 mr-1" />
+                {showCreateForm ? '收起表单' : '新建触发器'}
+              </Button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -409,7 +414,38 @@ export const AgentAutomationDialog: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="flex items-center gap-2 border-b border-slate-100 dark:border-slate-800 px-5 py-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('automations')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              activeTab === 'automations'
+                ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>定时与 Webhook ({items.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('im')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              activeTab === 'im'
+                ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>IM 双向通道</span>
+          </button>
+        </div>
+
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {activeTab === 'im' ? (
+            <AgentImBindingsPanel botId={botId} showToast={showToast} />
+          ) : (
+            <>
           {oneTimeSecret && (
             <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3.5 space-y-2 text-xs">
               <div className="flex items-center justify-between">
@@ -787,6 +823,8 @@ export const AgentAutomationDialog: React.FC<Props> = ({
                 </div>
               )}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>
