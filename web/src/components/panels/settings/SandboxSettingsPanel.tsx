@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Cpu,
   HardDrive,
@@ -177,6 +179,8 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [form, setForm] = useState<SandboxRuntimeSettings>(DEFAULT_SETTINGS)
   const [savedForm, setSavedForm] = useState<SandboxRuntimeSettings>(DEFAULT_SETTINGS)
+  const [showSecurityDetails, setShowSecurityDetails] = useState(false)
+  const [showBrowserDetails, setShowBrowserDetails] = useState(false)
 
   const fetchStatus = useCallback(async (syncForm = true) => {
     setLoading(true)
@@ -629,35 +633,59 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
             </div>
           )}
 
-          <div className="space-y-2">
-            <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1.5">
-              <HardDrive className="h-3.5 w-3.5" />
-              <span>默认强制隔离参数</span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {dep.security_flags.map((flag) => (
-                <span
-                  key={flag}
-                  className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
-                >
-                  {flag}
+          <div className="rounded-lg border border-slate-200/80 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30">
+            <button
+              type="button"
+              onClick={() => setShowSecurityDetails((v) => !v)}
+              aria-expanded={showSecurityDetails}
+              className="flex w-full items-center justify-between px-3 py-2 text-xs cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                <HardDrive className="h-3.5 w-3.5 text-slate-400" />
+                <span>查看容器安全标志与预装依赖</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+                <span className="font-mono">
+                  {dep.security_flags.length} 项安全标志 · {dep.preinstalled_packages.length} 个预装库
                 </span>
-              ))}
-            </div>
-          </div>
+                {showSecurityDetails ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+            {showSecurityDetails && (
+              <div className="space-y-3 border-t border-slate-200/80 px-3 pb-3 pt-2.5 dark:border-slate-800">
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-slate-500">默认强制隔离参数</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {dep.security_flags.map((flag) => (
+                      <span
+                        key={flag}
+                        className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
+                      >
+                        {flag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
 
-          <div className="space-y-2">
-            <div className="text-[11px] font-medium text-slate-500">镜像预装数据与文档库</div>
-            <div className="flex flex-wrap gap-1.5">
-              {dep.preinstalled_packages.map((pkg) => (
-                <span
-                  key={pkg}
-                  className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-300"
-                >
-                  {pkg}
-                </span>
-              ))}
-            </div>
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-slate-500">镜像预装数据与文档库</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {dep.preinstalled_packages.map((pkg) => (
+                      <span
+                        key={pkg}
+                        className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-300"
+                      >
+                        {pkg}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -760,88 +788,123 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
               )}
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              statusData.browser_sandbox.docker_network
-                ? statusData.browser_sandbox.internal_network_verified
-                  ? `--internal 硬隔离 (${statusData.browser_sandbox.docker_network})`
-                  : `网络 ${statusData.browser_sandbox.docker_network} (待验证)`
-                : '默认 Egress Proxy',
-              ...(statusData.browser_sandbox.external_proxy_configured ? ['独立 Sidecar 代理'] : []),
-              'DNS Pinning',
-              '下载隔离区',
-              '高危截图审批',
-              statusData.browser_sandbox.warm_pool_size && statusData.browser_sandbox.warm_pool_size > 0
-                ? `预热池 ${statusData.browser_sandbox.warm_pool_ready ?? 0}/${statusData.browser_sandbox.warm_pool_size}`
-                : '容器按需启动',
-              statusData.browser_sandbox.live_desktop_enabled
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+            <span>
+              {statusData.browser_sandbox.live_desktop_enabled
                 ? '完整可视桌面 (Xvfb + noVNC)'
-                : '轻量无头模式 (Headless)',
-              `当前保活会话 ${statusData.browser_sandbox.active_sessions ?? 0}`,
-              statusData.browser_sandbox.idle_ttl_seconds === 0
-                ? '跨轮保活已关闭'
-                : `空闲保活 ${Math.round((statusData.browser_sandbox.idle_ttl_seconds ?? 600) / 60)} 分钟`,
-              ...(typeof statusData.browser_sandbox.allow_http === 'boolean'
-                ? [statusData.browser_sandbox.allow_http ? 'HTTP + HTTPS' : '仅 HTTPS']
-                : []),
-              ...(typeof statusData.browser_sandbox.max_concurrent_connections === 'number'
-                ? [`并发上限 ${statusData.browser_sandbox.max_concurrent_connections}`]
-                : []),
-              ...(typeof statusData.browser_sandbox.per_host_requests_per_minute === 'number'
-                ? [
-                    statusData.browser_sandbox.per_host_requests_per_minute > 0
-                      ? `单域防洪 ${statusData.browser_sandbox.per_host_requests_per_minute}/分`
-                      : '单域防洪 不限',
-                  ]
-                : []),
-              ...(typeof statusData.browser_sandbox.max_egress_mb === 'number'
-                ? [
-                    statusData.browser_sandbox.max_egress_mb > 0
-                      ? `流量上限 ${statusData.browser_sandbox.max_egress_mb}MB`
-                      : '流量不限',
-                  ]
-                : []),
-            ].map((pill) => (
-              <span
-                key={pill}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-              >
-                {pill}
-              </span>
-            ))}
+                : '轻量无头模式 (Headless)'}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700">·</span>
+            <span className="font-mono">
+              活跃会话 {statusData.browser_sandbox.active_sessions ?? 0}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700">·</span>
+            <span>
+              {statusData.browser_sandbox.warm_pool_size && statusData.browser_sandbox.warm_pool_size > 0
+                ? `预热池 ${statusData.browser_sandbox.warm_pool_ready ?? 0}/${statusData.browser_sandbox.warm_pool_size} 就绪`
+                : '按需冷启动'}
+            </span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 space-y-1">
-              <div className="text-slate-500">浏览器镜像</div>
-              <div className="font-mono font-medium text-slate-800 dark:text-slate-100 break-all">
-                {statusData.browser_sandbox.image}
+
+          <div className="rounded-lg border border-slate-200/80 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30">
+            <button
+              type="button"
+              onClick={() => setShowBrowserDetails((v) => !v)}
+              aria-expanded={showBrowserDetails}
+              className="flex w-full items-center justify-between px-3 py-2 text-xs cursor-pointer"
+            >
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                查看隔离策略与资源配额详情
+              </span>
+              {showBrowserDetails ? (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+            {showBrowserDetails && (
+              <div className="space-y-3 border-t border-slate-200/80 px-3 pb-3 pt-2.5 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    statusData.browser_sandbox.docker_network
+                      ? statusData.browser_sandbox.internal_network_verified
+                        ? `--internal 硬隔离 (${statusData.browser_sandbox.docker_network})`
+                        : `网络 ${statusData.browser_sandbox.docker_network} (待验证)`
+                      : '默认 Egress Proxy',
+                    ...(statusData.browser_sandbox.external_proxy_configured ? ['独立 Sidecar 代理'] : []),
+                    'DNS Pinning',
+                    '下载隔离区',
+                    '高危截图审批',
+                    statusData.browser_sandbox.warm_pool_size && statusData.browser_sandbox.warm_pool_size > 0
+                      ? `预热池 ${statusData.browser_sandbox.warm_pool_ready ?? 0}/${statusData.browser_sandbox.warm_pool_size}`
+                      : '容器按需启动',
+                    statusData.browser_sandbox.idle_ttl_seconds === 0
+                      ? '跨轮保活已关闭'
+                      : `空闲保活 ${Math.round((statusData.browser_sandbox.idle_ttl_seconds ?? 600) / 60)} 分钟`,
+                    ...(typeof statusData.browser_sandbox.allow_http === 'boolean'
+                      ? [statusData.browser_sandbox.allow_http ? 'HTTP + HTTPS' : '仅 HTTPS']
+                      : []),
+                    ...(typeof statusData.browser_sandbox.max_concurrent_connections === 'number'
+                      ? [`并发上限 ${statusData.browser_sandbox.max_concurrent_connections}`]
+                      : []),
+                    ...(typeof statusData.browser_sandbox.per_host_requests_per_minute === 'number'
+                      ? [
+                          statusData.browser_sandbox.per_host_requests_per_minute > 0
+                            ? `单域防洪 ${statusData.browser_sandbox.per_host_requests_per_minute}/分`
+                            : '单域防洪 不限',
+                        ]
+                      : []),
+                    ...(typeof statusData.browser_sandbox.max_egress_mb === 'number'
+                      ? [
+                          statusData.browser_sandbox.max_egress_mb > 0
+                            ? `流量上限 ${statusData.browser_sandbox.max_egress_mb}MB`
+                            : '流量不限',
+                        ]
+                      : []),
+                  ].map((pill) => (
+                    <span
+                      key={pill}
+                      className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      {pill}
+                    </span>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1">
+                    <div className="text-slate-500">浏览器镜像</div>
+                    <div className="font-mono font-medium text-slate-800 dark:text-slate-100 break-all">
+                      {statusData.browser_sandbox.image}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1">
+                    <div className="text-slate-500">独立资源配额</div>
+                    <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {statusData.browser_sandbox.cpus} CPU · {statusData.browser_sandbox.memory_limit} · PIDs ≤ {statusData.browser_sandbox.pids_limit}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1">
+                    <div className="text-slate-500">共享内存 / 网络隔离</div>
+                    <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      SHM {statusData.browser_sandbox.shm_size} ·{' '}
+                      {statusData.browser_sandbox.docker_network
+                        ? statusData.browser_sandbox.external_proxy_configured
+                          ? 'Internal + Sidecar'
+                          : statusData.browser_sandbox.docker_network
+                        : 'Egress Proxy'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-1">
+                    <div className="text-slate-500">浏览器预热池</div>
+                    <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {statusData.browser_sandbox.warm_pool_size && statusData.browser_sandbox.warm_pool_size > 0
+                        ? `${statusData.browser_sandbox.warm_pool_ready ?? 0} / ${statusData.browser_sandbox.warm_pool_size} 就绪`
+                        : '未开启（按需冷启）'}
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 space-y-1">
-              <div className="text-slate-500">独立资源配额</div>
-              <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
-                {statusData.browser_sandbox.cpus} CPU · {statusData.browser_sandbox.memory_limit} · PIDs ≤ {statusData.browser_sandbox.pids_limit}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 space-y-1">
-              <div className="text-slate-500">共享内存 / 网络隔离</div>
-              <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
-                SHM {statusData.browser_sandbox.shm_size} ·{' '}
-                {statusData.browser_sandbox.docker_network
-                  ? statusData.browser_sandbox.external_proxy_configured
-                    ? 'Internal + Sidecar'
-                    : statusData.browser_sandbox.docker_network
-                  : 'Egress Proxy'}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 space-y-1">
-              <div className="text-slate-500">浏览器预热池</div>
-              <div className="font-mono font-medium text-slate-800 dark:text-slate-100">
-                {statusData.browser_sandbox.warm_pool_size && statusData.browser_sandbox.warm_pool_size > 0
-                  ? `${statusData.browser_sandbox.warm_pool_ready ?? 0} / ${statusData.browser_sandbox.warm_pool_size} 就绪`
-                  : '未开启（按需冷启）'}
-              </div>
-            </div>
+            )}
           </div>
           {statusData.browser_sandbox.image_ready &&
             (statusData.browser_sandbox.capability_enabled === false ||

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   Lock,
@@ -173,6 +175,9 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
   const [configTab, setConfigTab] = useState<'stdio' | 'streamable_http'>('stdio')
   const [copiedConfig, setCopiedConfig] = useState(false)
   const [previewSamples, setPreviewSamples] = useState<Record<string, SampleApiEntry>>({})
+  const [showApiRules, setShowApiRules] = useState(false)
+  const [showClientSnippet, setShowClientSnippet] = useState(false)
+  const initializedApiRulesRef = useRef(false)
 
   const dirty = JSON.stringify(policy) !== savedPolicyJson
   const lastSyncedPolicyJsonRef = useRef<string>('')
@@ -203,6 +208,12 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
       setSavedPolicyJson(normalizedJson)
       setCoverage(data.coverage)
       setClientConfigs(data.client_configs)
+      if (!initializedApiRulesRef.current) {
+        initializedApiRulesRef.current = true
+        if (normalized.allow_apis.length > 0 || normalized.deny_apis.length > 0) {
+          setShowApiRules(true)
+        }
+      }
     } catch (e: any) {
       if (e?.name === 'AbortError' || controller.signal.aborted) return
       showToast({ type: 'error', message: e?.message || '读取 MCP Server 配置失败' })
@@ -288,6 +299,12 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
       setSavedPolicyJson(normalizedJson)
       setCoverage(data.coverage)
       setClientConfigs(data.client_configs)
+      if (!initializedApiRulesRef.current) {
+        initializedApiRulesRef.current = true
+        if (normalized.allow_apis.length > 0 || normalized.deny_apis.length > 0) {
+          setShowApiRules(true)
+        }
+      }
       showToast({
         type: 'success',
         message: `MCP 网关配置已生效（当前开放 ${data.coverage?.allowed_apis ?? 0} 项接口）`,
@@ -707,17 +724,40 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
         </CardContent>
       </Card>
 
-      {/* Fine-grained Allow / Deny API Picker */}
+      {/* Fine-grained Allow / Deny API Picker (collapsible) */}
       <Card className="dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 shadow-xs">
-        <CardHeader className="pb-3 pt-4 px-5">
-          <CardTitle className="text-sm font-semibold">接口黑白名单</CardTitle>
-          <CardDescription className="text-xs">
-            按服务与分类分组勾选具体接口（按钮本身直接体现加白/禁用状态）；上方仅用于添加通配符规则（如 <code className="font-mono">live/Describe*</code>）。黑名单优先级始终高于白名单。
-          </CardDescription>
+        <CardHeader className="py-3.5 px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-sm font-semibold">接口黑白名单</CardTitle>
+                <Badge variant="outline" className="text-[10px] font-mono">
+                  {policy.allow_apis.length + policy.deny_apis.length > 0
+                    ? `已配 ${policy.allow_apis.length + policy.deny_apis.length} 项规则`
+                    : '按模式自动生效'}
+                </Badge>
+              </div>
+              <CardDescription className="text-xs mt-0.5">
+                按服务与分类分组勾选具体接口或添加通配符规则（如 <code className="font-mono">live/Describe*</code>）。黑名单优先级始终高于白名单。
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setShowApiRules((v) => !v)}
+              aria-expanded={showApiRules}
+              className="h-7 px-2.5 text-xs gap-1 cursor-pointer shrink-0"
+            >
+              <span>{showApiRules ? '收起' : '展开配置'}</span>
+              {showApiRules ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </Button>
+          </div>
         </CardHeader>
-        <CardContent className="space-y-4 px-5 pb-5">
+        {showApiRules && (
+        <CardContent className="space-y-4 px-5 pb-5 pt-0 border-t border-slate-100 dark:border-slate-800/80">
           {/* 精简通配符规则输入区 */}
-          <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3 dark:border-slate-800 dark:bg-slate-950/40">
+          <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3 mt-4 dark:border-slate-800 dark:bg-slate-950/40">
             <div className="flex flex-wrap items-center gap-2">
               <SegmentedControl<'allow_apis' | 'deny_apis'>
                 ariaLabel="通配符规则类型"
@@ -806,6 +846,7 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
             onClearAllDeny={() => setPolicy((p) => ({ ...p, deny_apis: [] }))}
           />
         </CardContent>
+        )}
       </Card>
 
       {/* Client Snippets */}
@@ -814,14 +855,14 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
         Object.keys(clientConfigs.streamable_http || {}).length > 0
       ) && (
       <Card className="dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-2xs">
-        <CardHeader className="pb-3 pt-4 px-5 flex flex-row items-center justify-between gap-3">
+        <CardHeader className="py-3.5 px-5 flex flex-row flex-wrap items-center justify-between gap-3">
           <div>
             <CardTitle className="text-sm font-bold">客户端接入配置</CardTitle>
             <CardDescription className="text-xs">
               可用于 Claude Code / Cursor / Codex / Antigravity，独立于平台内置 Agent 运行。
             </CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <FilterSegmentedBar
               ariaLabel="选择接入协议"
               size="sm"
@@ -842,13 +883,26 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
               {copiedConfig ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
               <span>{copiedConfig ? '已复制' : '复制 JSON'}</span>
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setShowClientSnippet((v) => !v)}
+              aria-expanded={showClientSnippet}
+              className="h-8 text-xs gap-1 cursor-pointer text-slate-600 dark:text-slate-300"
+            >
+              <span>{showClientSnippet ? '收起 JSON' : '展开配置 JSON'}</span>
+              {showClientSnippet ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </Button>
           </div>
         </CardHeader>
-        <CardContent className="px-5 pb-5">
-          <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
-            {snippetText}
-          </pre>
-        </CardContent>
+        {showClientSnippet && (
+          <CardContent className="px-5 pb-5 pt-0">
+            <pre className="p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
+              {snippetText}
+            </pre>
+          </CardContent>
+        )}
       </Card>
       )}
       </div>

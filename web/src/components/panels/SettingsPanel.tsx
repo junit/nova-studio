@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { Key, Server } from 'lucide-react'
 import { SettingsSection, useApiStore } from '@/stores/apiStore'
 import { readAppStorage, writeAppStorage } from '@/lib/storage'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
@@ -21,8 +22,21 @@ function readInitialSettingsSection(): SettingsSection {
   try {
     if (typeof localStorage === 'undefined') return 'services'
     const saved = readAppStorage(localStorage, SETTINGS_SECTION_STORAGE_KEY)
+    if (saved === 'accounts') return 'services'
     if (saved && VALID_SETTINGS_SECTIONS.has(saved as SettingsSection)) {
       return saved as SettingsSection
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return 'services'
+}
+
+function readInitialServicesSubTab(): 'services' | 'accounts' {
+  try {
+    if (typeof localStorage === 'undefined') return 'services'
+    if (readAppStorage(localStorage, SETTINGS_SECTION_STORAGE_KEY) === 'accounts') {
+      return 'accounts'
     }
   } catch {
     // Ignore storage access errors in restricted environments.
@@ -37,6 +51,7 @@ function isGovernanceSection(s: SettingsSection): boolean {
 export const SettingsPanel: React.FC = () => {
   const { settingsTarget, clearSettingsTarget, setSettingsDirty } = useApiStore()
   const [activeSection, setActiveSection] = useState<SettingsSection>(readInitialSettingsSection)
+  const [servicesSubTab, setServicesSubTab] = useState<'services' | 'accounts'>(readInitialServicesSubTab)
   const [focusServiceId, setFocusServiceId] = useState<string | undefined>(undefined)
   const [focusProfileId, setFocusProfileId] = useState<string | undefined>(undefined)
   const [evalsSubTab, setEvalsSubTab] = useState<'evals' | 'tracing'>('evals')
@@ -56,6 +71,18 @@ export const SettingsPanel: React.FC = () => {
   }, [setSettingsDirty])
 
   const requestSectionChange = (next: SettingsSection) => {
+    if (next === 'accounts') {
+      if (activeSection !== 'services') {
+        if (sectionDirty) {
+          setPendingSection('accounts')
+          return
+        }
+        setSectionDirty(false)
+        setActiveSection('services')
+      }
+      setServicesSubTab('accounts')
+      return
+    }
     if (next === activeSection) return
     const stayInGovernance = isGovernanceSection(activeSection) && isGovernanceSection(next)
     if (sectionDirty && !stayInGovernance) {
@@ -80,7 +107,14 @@ export const SettingsPanel: React.FC = () => {
 
   useEffect(() => {
     if (!settingsTarget) return
-    if (settingsTarget.section && settingsTarget.section !== activeSection) {
+    if (settingsTarget.section === 'accounts') {
+      requestSectionChange('accounts')
+    } else if (settingsTarget.section === 'services') {
+      if (activeSection !== 'services') {
+        requestSectionChange('services')
+      }
+      setServicesSubTab(settingsTarget.subTab === 'accounts' ? 'accounts' : 'services')
+    } else if (settingsTarget.section && settingsTarget.section !== activeSection) {
       requestSectionChange(settingsTarget.section)
     }
     if (settingsTarget.section === 'evals' && (settingsTarget.subTab === 'tracing' || settingsTarget.subTab === 'evals')) {
@@ -166,24 +200,56 @@ export const SettingsPanel: React.FC = () => {
 
       {/* Right content area */}
       <div className="flex-1 min-w-0 min-h-0 overflow-hidden">
-        {activeSection === 'services' ? (
-          <UnifiedServicesManager
-            initialServiceId={focusServiceId}
-            onOpenAccounts={(profileId) => {
-              setFocusProfileId(profileId)
-              requestSectionChange('accounts')
-            }}
-            onOpenNetworkSettings={() => requestSectionChange('network')}
-          />
-        ) : activeSection === 'accounts' ? (
-          <CloudAccountsView
-            focusProfileId={focusProfileId}
-            onClearFocusProfile={() => setFocusProfileId(undefined)}
-            onOpenService={(serviceId) => {
-              setFocusServiceId(serviceId)
-              requestSectionChange('services')
-            }}
-          />
+        {activeSection === 'services' || activeSection === 'accounts' ? (
+          <div className="flex h-full flex-col overflow-hidden">
+            <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setServicesSubTab('services')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  servicesSubTab === 'services'
+                    ? 'bg-blue-50 text-blue-700 font-semibold dark:bg-blue-950/50 dark:text-blue-300'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>服务清单</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setServicesSubTab('accounts')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  servicesSubTab === 'accounts'
+                    ? 'bg-blue-50 text-blue-700 font-semibold dark:bg-blue-950/50 dark:text-blue-300'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Key className="h-3.5 w-3.5" />
+                <span>共享账号凭据</span>
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              {servicesSubTab === 'accounts' ? (
+                <CloudAccountsView
+                  focusProfileId={focusProfileId}
+                  onClearFocusProfile={() => setFocusProfileId(undefined)}
+                  onOpenService={(serviceId) => {
+                    setFocusServiceId(serviceId)
+                    setServicesSubTab('services')
+                  }}
+                />
+              ) : (
+                <UnifiedServicesManager
+                  initialServiceId={focusServiceId}
+                  onOpenAccounts={(profileId) => {
+                    setFocusProfileId(profileId)
+                    setServicesSubTab('accounts')
+                  }}
+                  onOpenNetworkSettings={() => requestSectionChange('network')}
+                />
+              )}
+            </div>
+          </div>
         ) : activeSection === 'mcp_server' ? (
           <McpServerSettingsCard onDirtyChange={setSectionDirty} />
         ) : activeSection === 'extensions' ? (
@@ -221,7 +287,12 @@ export const SettingsPanel: React.FC = () => {
             const next = pendingSection
             setPendingSection(null)
             setSectionDirty(false)
-            setActiveSection(next)
+            if (next === 'accounts') {
+              setActiveSection('services')
+              setServicesSubTab('accounts')
+            } else {
+              setActiveSection(next)
+            }
           }}
         />
       )}

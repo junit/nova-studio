@@ -4,7 +4,6 @@ import {
   Box,
   Cpu,
   FlaskConical,
-  Key,
   Server,
   Shield,
   ShieldCheck,
@@ -34,16 +33,9 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       {
         id: 'services',
         label: '服务配置',
-        description: '管理已接入的云服务与业务接口，配置运行环境、认证方式与风控规则',
-        keywords: 'services api env auth',
+        description: '管理已接入的云服务、业务接口与共享云账号凭据，配置运行环境、认证方式与风控规则',
+        keywords: 'services api env auth accounts credentials keys 共享凭据 云账号 账号凭据',
         Icon: Server,
-      },
-      {
-        id: 'accounts',
-        label: '账号凭据',
-        description: '集中存放可跨服务复用的云厂商账号密钥，修改一次全平台生效',
-        keywords: 'accounts credentials keys 共享凭据 云账号',
-        Icon: Key,
       },
       {
         id: 'mcp_server',
@@ -114,10 +106,13 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = SETTINGS_NAV_G
   (group) => group.items,
 )
 
-export const SETTINGS_SECTION_META: Record<SettingsSection, SettingsNavItem> = SETTINGS_NAV_ITEMS.reduce(
-  (acc, item) => {
-    acc[item.id] = item
-    return acc
-  },
-  {} as Record<SettingsSection, SettingsNavItem>,
-)
+export const SETTINGS_SECTION_META: Record<SettingsSection, SettingsNavItem> = {
+  ...SETTINGS_NAV_ITEMS.reduce(
+    (acc, item) => {
+      acc[item.id] = item
+      return acc
+    },
+    {} as Partial<Record<SettingsSection, SettingsNavItem>>,
+  ),
+  accounts: SETTINGS_NAV_ITEMS.find((item) => item.id === 'services')!,
+} as Record<SettingsSection, SettingsNavItem>

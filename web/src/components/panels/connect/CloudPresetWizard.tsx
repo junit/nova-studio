@@ -1,14 +1,29 @@
 import React, { useState } from 'react'
-import { Cloud, Sparkles, Download, ChevronDown, ChevronRight, ArrowRight } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Download,
+  Key,
+  Loader2,
+  Sparkles,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
+import type { UnifiedProviderProfile } from '@/stores/apiStore'
+import { buildProviderProfilePayload } from './authDraft'
 import type { AliyunPreset, ServicePresetTemplate } from './types'
 
 interface CloudPresetWizardProps {
   aliyunPresets: AliyunPreset[]
   servicePresets: ServicePresetTemplate[]
+  profiles?: UnifiedProviderProfile[]
+  onProfilesChanged?: () => Promise<void>
   onApplyPreset: (preset: ServicePresetTemplate) => void
   onCompleted: (serviceId?: string) => Promise<void>
   setFeedback: (fb: { type: 'success' | 'error'; message: string } | null) => void
@@ -18,6 +33,8 @@ interface CloudPresetWizardProps {
 export const CloudPresetWizard: React.FC<CloudPresetWizardProps> = ({
   aliyunPresets,
   servicePresets,
+  profiles = [],
+  onProfilesChanged,
   onApplyPreset,
   onCompleted,
   setFeedback,
@@ -31,6 +48,65 @@ export const CloudPresetWizard: React.FC<CloudPresetWizardProps> = ({
   const [showCloudAdvanced, setShowCloudAdvanced] = useState(false)
   const [offlineMetaJson, setOfflineMetaJson] = useState('')
   const [isImportingCloud, setIsImportingCloud] = useState(false)
+
+  const aliyunProfiles = profiles.filter((p) => p.provider === 'alibaba_cloud' && p.has_credentials)
+  const [showInlineAliyunKey, setShowInlineAliyunKey] = useState(false)
+  const [akName, setAkName] = useState('阿里云默认凭据')
+  const [akId, setAkId] = useState('')
+  const [akSecret, setAkSecret] = useState('')
+  const [savingAk, setSavingAk] = useState(false)
+
+  const handleSaveInlineAliyunKey = async () => {
+    if (!akId.trim() || !akSecret.trim()) {
+      setFeedback({ type: 'error', message: '请填写阿里云 AccessKey ID 与 AccessKey Secret' })
+      return
+    }
+    setSavingAk(true)
+    setFeedback(null)
+    try {
+      const payload = buildProviderProfilePayload({
+        editingProfileId: '',
+        provider: 'alibaba_cloud',
+        name: akName.trim() || '阿里云默认凭据',
+        tag: 'PROD',
+        region: 'cn-hangzhou',
+        endpoint: '',
+        accessKeyId: akId.trim(),
+        accessKeySecret: akSecret.trim(),
+        securityToken: '',
+        awsServiceName: 'sts',
+        gcpClientEmail: '',
+        gcpPrivateKey: '',
+        gcpScope: '',
+        gcpProjectId: '',
+        azureTenantId: '',
+        azureClientId: '',
+        azureClientSecret: '',
+        azureScope: '',
+        azureSubscriptionId: '',
+        azureApiVersion: '',
+      })
+      const res = await fetch('/api/protocols/provider-profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || json.status === 'error') {
+        throw new Error(json.detail || '保存阿里云凭据失败')
+      }
+      setAkId('')
+      setAkSecret('')
+      setShowInlineAliyunKey(false)
+      showToast({ type: 'success', message: '阿里云共享凭据已保存并启用' })
+      setFeedback({ type: 'success', message: '已保存阿里云 AccessKey，接入后的阿里云产品会自动共用。' })
+      await onProfilesChanged?.()
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || '保存阿里云凭据失败' })
+    } finally {
+      setSavingAk(false)
+    }
+  }
 
   const handleImportCloudProduct = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -125,10 +201,101 @@ export const CloudPresetWizard: React.FC<CloudPresetWizardProps> = ({
             接入常用阿里云产品（点一下即可自动填充）
           </CardTitle>
           <CardDescription className="text-xs">
-            记得先在「账号凭据」中保存阿里云 AccessKey，之后接入的阿里云服务会自动共用凭据。
+            支持在此直接保存阿里云 AccessKey，之后接入的阿里云服务会自动共用凭据。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {aliyunProfiles.length > 0 ? (
+            <div className="space-y-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-200">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    已就绪阿里云共享凭据：<strong>{aliyunProfiles[0].name}</strong>
+                    {aliyunProfiles.length > 1 ? ` 等 ${aliyunProfiles.length} 组` : ''}，接入后自动共用
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowInlineAliyunKey((v) => !v)}
+                  className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-300 cursor-pointer"
+                >
+                  {showInlineAliyunKey ? '收起' : '新增凭据'}
+                </button>
+              </div>
+              {showInlineAliyunKey && (
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-emerald-200/70 dark:border-emerald-900/60">
+                  <Input
+                    value={akName}
+                    onChange={(e) => setAkName(e.target.value)}
+                    placeholder="凭据名称"
+                    className="h-8 text-xs bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    value={akId}
+                    onChange={(e) => setAkId(e.target.value)}
+                    placeholder="AccessKey ID"
+                    className="h-8 text-xs font-mono bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="password"
+                    value={akSecret}
+                    onChange={(e) => setAkSecret(e.target.value)}
+                    placeholder="AccessKey Secret"
+                    className="h-8 text-xs font-mono bg-white dark:bg-slate-900"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={savingAk || !akId.trim() || !akSecret.trim()}
+                    onClick={() => void handleSaveInlineAliyunKey()}
+                    className="h-8 text-xs gap-1 bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                  >
+                    {savingAk ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Key className="h-3.5 w-3.5" />}
+                    <span>保存并启用凭据</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2.5 rounded-xl border border-amber-200/90 bg-amber-50/70 p-3 text-xs dark:border-amber-900/60 dark:bg-amber-950/30">
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>尚未配置阿里云 AccessKey，可直接在此保存，无需跳转：</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <Input
+                  value={akName}
+                  onChange={(e) => setAkName(e.target.value)}
+                  placeholder="凭据名称（默认：阿里云默认凭据）"
+                  className="h-8 text-xs bg-white dark:bg-slate-900"
+                />
+                <Input
+                  value={akId}
+                  onChange={(e) => setAkId(e.target.value)}
+                  placeholder="AccessKey ID"
+                  className="h-8 text-xs font-mono bg-white dark:bg-slate-900"
+                />
+                <Input
+                  type="password"
+                  value={akSecret}
+                  onChange={(e) => setAkSecret(e.target.value)}
+                  placeholder="AccessKey Secret"
+                  className="h-8 text-xs font-mono bg-white dark:bg-slate-900"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingAk || !akId.trim() || !akSecret.trim()}
+                  onClick={() => void handleSaveInlineAliyunKey()}
+                  className="h-8 text-xs gap-1 bg-amber-600 hover:bg-amber-500 text-white cursor-pointer"
+                >
+                  {savingAk ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Key className="h-3.5 w-3.5" />}
+                  <span>保存并启用凭据</span>
+                </Button>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             {aliyunPresets.map((preset) => {
               const selected = cloudProduct.toLowerCase() === preset.product.toLowerCase()

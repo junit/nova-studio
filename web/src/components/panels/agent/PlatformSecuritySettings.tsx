@@ -1,5 +1,5 @@
-import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
-import { ArrowDown, ArrowUp, Loader2, Plus, RotateCcw, Scale, ShieldAlert, Timer, X } from 'lucide-react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Loader2, Plus, RotateCcw, Scale, ShieldAlert, Timer, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { settingsRequest } from '@/lib/agent-settings'
 
@@ -127,6 +127,9 @@ export const PlatformSecuritySettings = forwardRef<
   const [permNotice, setPermNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [alwaysGrants, setAlwaysGrants] = useState<AlwaysAllowGrantItem[]>([])
   const [revokingRuleId, setRevokingRuleId] = useState<string | null>(null)
+  const [showKeywords, setShowKeywords] = useState(false)
+  const [showPermRules, setShowPermRules] = useState(false)
+  const initializedPermRulesRef = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -182,8 +185,15 @@ export const PlatformSecuritySettings = forwardRef<
         setPermDefault(nextPermDefault)
         setSavedPermRules(nextPermRules)
         setPermRules(nextPermRules)
+        const nextGrants = Array.isArray(alwaysRes?.grants) ? alwaysRes.grants : []
         setExplicitActions(nextExplicit)
-        setAlwaysGrants(Array.isArray(alwaysRes?.grants) ? alwaysRes.grants : [])
+        setAlwaysGrants(nextGrants)
+        if (!initializedPermRulesRef.current) {
+          initializedPermRulesRef.current = true
+          if (nextPermDefault !== 'allow' || nextPermRules.length > 0 || nextGrants.length > 0) {
+            setShowPermRules(true)
+          }
+        }
       })
       .catch((cause) => {
         if (!controller.signal.aborted) {
@@ -492,10 +502,14 @@ export const PlatformSecuritySettings = forwardRef<
         )}
       </section>
 
-      {/* 卡片 2: 高危破坏性接口拦截关键词 */}
+      {/* 卡片 2: 高危破坏性接口拦截关键词 (collapsible) */}
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <div className="flex items-start gap-2">
+        <div
+          className={`flex flex-wrap items-start justify-between gap-2 ${
+            showKeywords || keywordsDirty ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
             <div>
               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">高危接口拦截词</h4>
@@ -504,13 +518,35 @@ export const PlatformSecuritySettings = forwardRef<
               </p>
             </div>
           </div>
-          {keywordsDirty && (
-            <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
-              未保存修改
+          <div className="flex items-center gap-2 shrink-0">
+            {keywordsDirty && (
+              <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                未保存修改
+              </span>
+            )}
+            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              已配置 {keywords.length} 项
             </span>
-          )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-expanded={showKeywords || keywordsDirty}
+              onClick={() => setShowKeywords((v) => !v)}
+              className="h-7 px-2 text-[11px] gap-1 cursor-pointer"
+            >
+              <span>{showKeywords || keywordsDirty ? '收起' : '展开'}</span>
+              {showKeywords || keywordsDirty ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </Button>
+          </div>
         </div>
 
+        {(showKeywords || keywordsDirty) && (
+        <>
         <div className="flex flex-wrap gap-1.5">
           {keywords.length === 0 ? (
             <span className="text-xs text-slate-400 dark:text-slate-500">当前未设置任何高危关键词（建议点击“恢复默认”）</span>
@@ -593,12 +629,18 @@ export const PlatformSecuritySettings = forwardRef<
             )}
           </div>
         )}
+        </>
+        )}
       </section>
 
-      {/* 卡片 3: 跨工具声明式权限规则格 */}
+      {/* 卡片 3: 跨工具声明式权限规则格 (collapsible) */}
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <div className="flex items-start gap-2">
+        <div
+          className={`flex flex-wrap items-start justify-between gap-2 ${
+            showPermRules || permDirty ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
             <Scale className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
             <div>
               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">跨工具权限规则格</h4>
@@ -607,13 +649,35 @@ export const PlatformSecuritySettings = forwardRef<
               </p>
             </div>
           </div>
-          {permDirty && (
-            <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
-              未保存修改
+          <div className="flex items-center gap-2 shrink-0">
+            {permDirty && (
+              <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                未保存修改
+              </span>
+            )}
+            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              默认{EFFECT_LABEL[permDefault]} · {permRules.length} 条规则 · {alwaysGrants.length} 项授权
             </span>
-          )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-expanded={showPermRules || permDirty}
+              onClick={() => setShowPermRules((v) => !v)}
+              className="h-7 px-2 text-[11px] gap-1 cursor-pointer"
+            >
+              <span>{showPermRules || permDirty ? '收起' : '展开'}</span>
+              {showPermRules || permDirty ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </Button>
+          </div>
         </div>
 
+        {(showPermRules || permDirty) && (
+        <>
         <fieldset disabled={controlsDisabled} className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <label htmlFor="permission-default-effect" className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -843,6 +907,8 @@ export const PlatformSecuritySettings = forwardRef<
             </div>
           )}
         </div>
+        </>
+        )}
       </section>
     </div>
   )

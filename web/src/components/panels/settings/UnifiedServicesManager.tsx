@@ -339,6 +339,8 @@ export const UnifiedServicesManager: React.FC<UnifiedServicesManagerProps> = ({
                 <CloudPresetWizard
                   aliyunPresets={aliyunPresets}
                   servicePresets={servicePresets}
+                  profiles={unifiedProviderProfiles}
+                  onProfilesChanged={refreshAll}
                   onApplyPreset={(tpl) => { setEditingCustomData(null); setPresetDraft(tpl); setWizardCard('custom') }}
                   onCompleted={handleWizardCompleted}
                   setFeedback={setFeedback}
