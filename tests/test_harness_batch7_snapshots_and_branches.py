@@ -330,3 +330,172 @@ def test_snapshot_and_branch_http_endpoints(tmp_path: Path, monkeypatch) -> None
     # Delete inactive fork -> 200; delete again -> 404
     assert client.delete(f"/api/agent/bots/bot_1/branches/{fork_id}").status_code == 200
     assert client.delete(f"/api/agent/bots/bot_1/branches/{fork_id}").status_code == 404
+
+
+def test_cross_node_shadow_git_cloud_bundle_sync_diff_revert_and_prune(tmp_path: Path) -> None:
+    if not ShadowGitRepo.is_available():
+        pytest.skip("git not installed")
+
+    import time
+
+    from core.agent.agent_workspace import AgentWorkspaceService, reset_workspace_manifest_schema_cache
+    from core.agent.workspace_storage import DbWorkspaceStorage
+    from core.blob_store import reset_blob_store_schema_cache
+
+    db_path = _make_db(tmp_path)
+    reset_workspace_manifest_schema_cache()
+    reset_blob_store_schema_cache()
+    cloud_storage = DbWorkspaceStorage(db_path)
+
+    # Empty workspace bundle roundtrip
+    empty_wt = tmp_path / "empty_wt"
+    empty_git = tmp_path / "empty_git"
+    empty_wt.mkdir()
+    empty_repo = ShadowGitRepo(str(empty_wt), str(empty_git))
+    empty_tree = empty_repo.capture_tree()
+    empty_bundle = empty_repo.export_tree_bundle(empty_tree)
+    assert empty_bundle
+    empty_dst = ShadowGitRepo(str(tmp_path / "empty_wt2"), str(tmp_path / "empty_git2"))
+    assert empty_dst.import_tree_bundle(empty_tree, empty_bundle) is True
+    assert empty_dst.has_tree(empty_tree) is True
+
+    # Pod A and Pod B have completely separate local workspace & shadow-git directories
+    pod_a_wt = tmp_path / "pod_a" / "workspace"
+    pod_a_git = tmp_path / "pod_a" / ".shadow-git"
+    pod_b_wt = tmp_path / "pod_b" / "workspace"
+    pod_b_git = tmp_path / "pod_b" / ".shadow-git"
+    pod_a_wt.mkdir(parents=True)
+    pod_b_wt.mkdir(parents=True)
+
+    ws_a = AgentWorkspaceService(
+        str(pod_a_wt),
+        db_path=db_path,
+        bot_id="bot_cloud",
+        owner_subject="alice",
+        storage=cloud_storage,
+    )
+    ws_b = AgentWorkspaceService(
+        str(pod_b_wt),
+        db_path=db_path,
+        bot_id="bot_cloud",
+        owner_subject="alice",
+        storage=cloud_storage,
+    )
+    store = WorkspaceSnapshotStore(db_path, storage=cloud_storage)
+
+    # Pod A writes v1 files and captures snap1 (uploads bundle to shared DB blob store)
+    ws_a.write_file("notes/plan.md", "v1\nline2\n")
+    ws_a.write_file("drafts/temp.md", "keep\n")
+    snap1 = store.capture_snapshot(
+        str(pod_a_wt),
+        str(pod_a_git),
+        bot_id="bot_cloud",
+        label="v1 baseline",
+        owner_subject="alice",
+    )
+    assert snap1 is not None
+    assert snap1["summary"]["cloud_synced"] is True
+
+    # Pod A updates notes/plan.md -> v2 and adds drafts/extra.md
+    ws_a.write_file("notes/plan.md", "v2\nline2\nline3\n")
+    ws_a.write_file("drafts/extra.md", "extra content\n")
+
+    # Pod B (empty local disk + empty .shadow-git) diffs snap1 -> hydrates bundle & latest workspace
+    diff_b = store.diff_snapshot(
+        snap1["snapshot_id"],
+        str(pod_b_wt),
+        str(pod_b_git),
+        bot_id="bot_cloud",
+        owner_subject="alice",
+    )
+    assert diff_b["changed"] is True
+    by_path = {f["path"]: f for f in diff_b["files"]}
+    assert by_path["notes/plan.md"]["status"] == "M"
+    assert by_path["drafts/extra.md"]["status"] == "A"
+
+    # Pod B reverts to snap1 -> restores v1, removes extra.md, uploads backup bundle, reconciles cloud
+    reverted = store.revert_to_snapshot(
+        snap1["snapshot_id"],
+        str(pod_b_wt),
+        str(pod_b_git),
+        bot_id="bot_cloud",
+        owner_subject="alice",
+    )
+    assert (pod_b_wt / "notes" / "plan.md").read_text(encoding="utf-8") == "v1\nline2\n"
+    assert not (pod_b_wt / "drafts" / "extra.md").exists()
+    backup = reverted["backup_snapshot"]
+    assert backup is not None
+    assert backup["summary"]["cloud_synced"] is True
+
+    # Pod A sees reverted state after hydrating from cloud (and extra.md removed from manifest)
+    ws_a.hydrate_from_cloud()
+    assert (pod_a_wt / "notes" / "plan.md").read_text(encoding="utf-8") == "v1\nline2\n"
+    assert "drafts/extra.md" not in ws_a._list_manifest_rows()
+    pod_c_wt = tmp_path / "pod_c" / "workspace"
+    pod_c_wt.mkdir(parents=True)
+    ws_c = AgentWorkspaceService(
+        str(pod_c_wt),
+        db_path=db_path,
+        bot_id="bot_cloud",
+        owner_subject="alice",
+        storage=cloud_storage,
+    )
+    ws_c.hydrate_from_cloud()
+    assert (pod_c_wt / "notes" / "plan.md").read_text(encoding="utf-8") == "v1\nline2\n"
+    assert not (pod_c_wt / "drafts" / "extra.md").exists()
+
+    # Pod A undoes Pod B's revert by hydrating Pod B's backup snapshot bundle
+    store.revert_to_snapshot(
+        backup["snapshot_id"],
+        str(pod_a_wt),
+        str(pod_a_git),
+        bot_id="bot_cloud",
+        owner_subject="alice",
+    )
+    assert (pod_a_wt / "notes" / "plan.md").read_text(encoding="utf-8") == "v2\nline2\nline3\n"
+    assert (pod_a_wt / "drafts" / "extra.md").read_text(encoding="utf-8") == "extra content\n"
+
+    # prune_old deletes orphaned cloud bundle while preserving bundles still referenced by newer snapshots
+    old_snap = store._insert_snapshot_row(
+        bot_id="bot_cloud",
+        tree_id=empty_tree,
+        label="old_orphan",
+        owner_subject="alice",
+    )
+    shared_old_snap = store._insert_snapshot_row(
+        bot_id="bot_cloud",
+        tree_id=snap1["tree_id"],
+        label="old_shared",
+        owner_subject="alice",
+    )
+    orphan_key = store._bundle_key(bot_id="bot_cloud", tree_id=empty_tree, owner_subject="alice")
+    shared_key = store._bundle_key(bot_id="bot_cloud", tree_id=snap1["tree_id"], owner_subject="alice")
+    cloud_storage.put_bytes(orphan_key, empty_bundle, content_type="application/x-git-bundle")
+    # Age out old_snap & shared_old_snap past retention cutoff
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(db_path)
+    old_ts = time.time() - 40 * 86400
+    conn.execute(
+        "UPDATE agent_workspace_snapshots SET created_at = ? WHERE snapshot_id IN (?, ?)",
+        (old_ts, old_snap["snapshot_id"], shared_old_snap["snapshot_id"]),
+    )
+    conn.commit()
+    conn.close()
+
+    pruned = store.prune_old(max_age_seconds=30 * 86400)
+    assert pruned == 2
+    assert cloud_storage.get_bytes(orphan_key) is None
+    assert cloud_storage.get_bytes(shared_key) is not None
+
+    # Default local SQLite store stays purely local with zero cloud calls
+    local_store = WorkspaceSnapshotStore(db_path)
+    assert local_store._storage.is_cloud is False
+    snap_local = local_store.capture_snapshot(
+        str(pod_a_wt),
+        str(pod_a_git),
+        bot_id="bot_local",
+        owner_subject="alice",
+    )
+    assert snap_local is not None
+    assert "cloud_synced" not in snap_local["summary"]

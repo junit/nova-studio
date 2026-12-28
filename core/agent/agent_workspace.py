@@ -608,6 +608,136 @@ class AgentWorkspaceService:
             "skipped": skipped,
         }
 
+    def hydrate_from_cloud(self) -> dict[str, int]:
+        """Pull missing or newer cloud-backed workspace files onto local disk."""
+        if not self.storage.is_cloud:
+            return {"pulled": 0, "skipped": 0}
+        manifest_map = self._list_manifest_rows()
+        pulled = 0
+        skipped = 0
+        for rel, row in manifest_map.items():
+            try:
+                target = self._abs_path(rel)
+            except ValueError:
+                skipped += 1
+                continue
+            row_ts = float(row.get("updated_at") or 0.0)
+            if not os.path.isfile(target):
+                hydrated = self._hydrate_if_needed(rel)
+                if hydrated is not None or os.path.isfile(target):
+                    if row_ts > 0 and os.path.isfile(target):
+                        try:
+                            os.utime(target, (row_ts, row_ts))
+                        except OSError:
+                            pass
+                    pulled += 1
+                else:
+                    skipped += 1
+                continue
+            expected_sha = str(row.get("sha256") or "").strip().lower()
+            cloud_key = str(row.get("cloud_key") or "").strip()
+            if not expected_sha or not cloud_key:
+                skipped += 1
+                continue
+            try:
+                local_mtime = float(os.stat(target).st_mtime)
+            except OSError:
+                skipped += 1
+                continue
+            if row_ts <= local_mtime:
+                skipped += 1
+                continue
+            with open(target, "rb") as fh:
+                local_sha = hashlib.sha256(fh.read()).hexdigest().lower()
+            if local_sha == expected_sha:
+                skipped += 1
+                continue
+            blob = self.storage.get_bytes(cloud_key)
+            if blob is None:
+                skipped += 1
+                continue
+            actual_sha = hashlib.sha256(blob).hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise ValueError(f"云端工作区文件校验失败 (sha256 mismatch): {rel}")
+            self._write_local_atomic(rel, blob)
+            if row_ts > 0:
+                try:
+                    os.utime(target, (row_ts, row_ts))
+                except OSError:
+                    pass
+            pulled += 1
+        return {"pulled": pulled, "skipped": skipped}
+
+    def publish_local_state_to_cloud(self, *, writable_only: bool = True) -> dict[str, int]:
+        """Reconcile local workspace directory state back to cloud storage (push updates + prune deletes)."""
+        if not self.storage.is_cloud:
+            return {"pushed": 0, "deleted": 0}
+        target_areas = set(WRITABLE_WORKSPACE_AREAS if writable_only else WORKSPACE_AREAS)
+        manifest_map = self._list_manifest_rows()
+        local_rels: set[str] = set()
+        pushed = 0
+        deleted = 0
+        now = time.time()
+
+        if os.path.isdir(self.work_dir):
+            for dirpath, dirnames, filenames in os.walk(self.work_dir):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"]
+                for fn in filenames:
+                    if fn.startswith(".") or fn.endswith(".tmp"):
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue
+                    rel = os.path.relpath(full, self.work_dir).replace(os.sep, "/")
+                    top = rel.split("/", 1)[0]
+                    if top not in target_areas:
+                        continue
+                    local_rels.add(rel)
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                    digest = hashlib.sha256(data).hexdigest().lower()
+                    row = manifest_map.get(rel)
+                    if (
+                        row is not None
+                        and str(row.get("sha256") or "").strip().lower() == digest
+                        and str(row.get("cloud_key") or "").strip()
+                    ):
+                        continue
+                    ctype = _guess_content_type(rel)
+                    cloud_key = self.storage.object_key(self.scope_key, rel)
+                    self.storage.put_bytes(cloud_key, data, content_type=ctype, sha256=digest)
+                    prev_ts = float(row.get("updated_at") or 0.0) if row else 0.0
+                    eff_ts = max(now, prev_ts + 0.001)
+                    self._upsert_manifest(
+                        rel_path=rel,
+                        area=top,
+                        size_bytes=len(data),
+                        sha256=digest,
+                        content_type=ctype,
+                        cloud_key=cloud_key,
+                        updated_at=eff_ts,
+                    )
+                    try:
+                        os.utime(full, (eff_ts, eff_ts))
+                    except OSError:
+                        pass
+                    pushed += 1
+
+        for rel, row in list(manifest_map.items()):
+            row_area = str(row.get("area") or rel.split("/", 1)[0])
+            if row_area not in target_areas or rel in local_rels:
+                continue
+            cloud_key = str(row.get("cloud_key") or "").strip()
+            if cloud_key:
+                try:
+                    self.storage.delete_object(cloud_key)
+                except Exception:
+                    pass
+            self._delete_manifest(rel)
+            deleted += 1
+
+        return {"pushed": pushed, "deleted": deleted}
+
     def resolve_local_path(
         self,
         raw_path: str,

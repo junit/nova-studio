@@ -1080,7 +1080,17 @@ def switch_bot_branch(
         current_tree_id = ""
         if ShadowGitRepo.is_available() and os.path.isdir(work_tree):
             try:
-                current_tree_id = ShadowGitRepo(work_tree, git_dir).capture_tree()
+                cur_repo = ShadowGitRepo(work_tree, git_dir)
+                current_tree_id = cur_repo.capture_tree()
+                if db_path and current_tree_id:
+                    WorkspaceSnapshotStore(db_path).sync_tree_to_cloud(
+                        cur_repo,
+                        current_tree_id,
+                        bot_id=bot_id,
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                        owner_subject=user.subject,
+                    )
             except Exception:
                 current_tree_id = ""
         try:
@@ -1095,21 +1105,22 @@ def switch_bot_branch(
 
         target_tree_id = str(branch.get("workspace_tree_id") or "")
         if restore_ws and target_tree_id and ShadowGitRepo.is_available():
-            repo = ShadowGitRepo(work_tree, git_dir)
-            restore_res = repo.restore_tree(target_tree_id)
-            backup_snap = None
-            if db_path and restore_res["backup_tree_id"] != target_tree_id:
-                backup_snap = WorkspaceSnapshotStore(db_path)._insert_snapshot_row(
+            if db_path:
+                restored_info = WorkspaceSnapshotStore(db_path).restore_tree_by_id(
+                    target_tree_id,
+                    work_tree,
+                    git_dir,
                     bot_id=bot_id,
-                    tree_id=restore_res["backup_tree_id"],
-                    label=f"切分支前备份（切换至 {branch['name']}）",
-                    kind="pre_switch_backup",
-                    summary={"changed_files": len(restore_res["diff"]["files"])},
                     issuer=user.issuer,
                     tenant_id=user.tenant_id,
                     owner_subject=user.subject,
+                    backup_label=f"切分支前备份（切换至 {branch['name']}）",
+                    backup_kind="pre_switch_backup",
                 )
-            restored_info = {"backup_snapshot": backup_snap, "diff": restore_res["diff"]}
+            else:
+                repo = ShadowGitRepo(work_tree, git_dir)
+                restore_res = repo.restore_tree(target_tree_id)
+                restored_info = {"backup_snapshot": None, "diff": restore_res["diff"]}
     return {"success": True, "branch": branch, "workspace_restored": restored_info}
 
 

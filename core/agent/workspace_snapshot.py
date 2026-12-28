@@ -8,6 +8,7 @@ visible ``.git`` folder. Every index operation uses a unique temporary
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -22,13 +23,16 @@ from typing import Any
 from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
 from core.persistence import database_path, open_database
 
+from .agent_workspace import AgentWorkspaceService, _workspace_scope_key
 from .loop_hooks import AgentLoopHook, LoopHookContext
+from .workspace_storage import WorkspaceStorageBackend, build_workspace_storage
 
 logger = logging.getLogger("tim.agent.workspace_snapshot")
 
 _TREE_ID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _EXCLUDE_LINES = (".shadow-git/", ".history.lock", "inputs/", "*.tmp", "*.pyc", "__pycache__/")
 MAX_SNAPSHOT_FILE_BYTES = 5 * 1024 * 1024
+MAX_SNAPSHOT_BUNDLE_BYTES = 20 * 1024 * 1024
 WORKSPACE_MUTATING_TOOLS = frozenset(
     {
         "write_workspace_file",
@@ -241,6 +245,88 @@ class ShadowGitRepo:
                     continue
         return oversized
 
+    def has_tree(self, tree_id: str) -> bool:
+        clean = _validate_tree_id(tree_id)
+        if not os.path.exists(os.path.join(self.git_dir, "HEAD")):
+            return False
+        cmd = ["git", "--git-dir", self.git_dir, "cat-file", "-e", f"{clean}^{{tree}}"]
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_git_env(),
+            timeout=10.0,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def export_tree_bundle(self, tree_id: str) -> bytes:
+        clean = _validate_tree_id(tree_id)
+        self.ensure_initialized()
+        if not self.has_tree(clean):
+            raise FileNotFoundError(f"本地影子 Git 仓库缺少树对象: {clean}")
+        commit_env = {
+            "GIT_AUTHOR_NAME": "nova",
+            "GIT_AUTHOR_EMAIL": "nova@local",
+            "GIT_AUTHOR_DATE": "1970-01-01T00:00:00Z",
+            "GIT_COMMITTER_NAME": "nova",
+            "GIT_COMMITTER_EMAIL": "nova@local",
+            "GIT_COMMITTER_DATE": "1970-01-01T00:00:00Z",
+        }
+        commit_proc = self._run_git(
+            ["commit-tree", clean, "-m", "snapshot"],
+            env_extra=commit_env,
+        )
+        commit_id = _validate_tree_id(commit_proc.stdout.strip())
+        temp_ref = f"refs/nova-bundle/{uuid.uuid4().hex}"
+        temp_path = os.path.join(self.git_dir, f"bundle.{uuid.uuid4().hex}.tmp")
+        try:
+            self._run_git(["update-ref", temp_ref, commit_id])
+            self._run_git(["bundle", "create", temp_path, temp_ref], timeout=30.0)
+            with open(temp_path, "rb") as fh:
+                return fh.read()
+        finally:
+            try:
+                subprocess.run(
+                    ["git", "--git-dir", self.git_dir, "update-ref", "-d", temp_ref],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    env=_git_env(),
+                    timeout=10.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+
+    def import_tree_bundle(self, tree_id: str, bundle_bytes: bytes) -> bool:
+        clean = _validate_tree_id(tree_id)
+        if not bundle_bytes:
+            return False
+        self.ensure_initialized()
+        temp_path = os.path.join(self.git_dir, f"bundle.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(temp_path, "wb") as fh:
+                fh.write(bundle_bytes)
+                fh.flush()
+            self._run_git(["bundle", "unbundle", temp_path], timeout=30.0)
+            return self.has_tree(clean)
+        finally:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+
     def capture_tree(self) -> str:
         self.ensure_initialized()
         tmp_index = self._temp_index_path()
@@ -358,8 +444,113 @@ class ShadowGitRepo:
 class WorkspaceSnapshotStore:
     """SQLite/PostgreSQL metadata store for shadow Git workspace snapshots."""
 
-    def __init__(self, db_path: str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: str | None = None,
+        *,
+        storage: WorkspaceStorageBackend | None = None,
+    ) -> None:
         self.db_path = database_path(db_path)
+        self._storage = storage if storage is not None else build_workspace_storage(self.db_path)
+
+    def _bundle_key(
+        self,
+        *,
+        bot_id: str,
+        tree_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> str:
+        scope_key = _workspace_scope_key(issuer, tenant_id, owner_subject, bot_id)
+        clean_tree = _validate_tree_id(tree_id)
+        return self._storage.object_key(scope_key, f".shadow-git/trees/{clean_tree}.bundle")
+
+    def sync_tree_to_cloud(
+        self,
+        repo: ShadowGitRepo,
+        tree_id: str,
+        *,
+        bot_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> bool:
+        if not self._storage.is_cloud:
+            return False
+        try:
+            bundle = repo.export_tree_bundle(tree_id)
+            if len(bundle) > MAX_SNAPSHOT_BUNDLE_BYTES:
+                logger.warning(
+                    "Snapshot bundle %s (%d bytes) exceeds %d byte cap; skipping cloud sync",
+                    tree_id,
+                    len(bundle),
+                    MAX_SNAPSHOT_BUNDLE_BYTES,
+                )
+                return False
+            digest = hashlib.sha256(bundle).hexdigest().lower()
+            key = self._bundle_key(
+                bot_id=bot_id,
+                tree_id=tree_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+            )
+            self._storage.put_bytes(
+                key,
+                bundle,
+                content_type="application/x-git-bundle",
+                sha256=digest,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to sync shadow Git tree %s to cloud: %s", tree_id, exc)
+            return False
+
+    def ensure_tree_local(
+        self,
+        repo: ShadowGitRepo,
+        tree_id: str,
+        *,
+        bot_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> bool:
+        if repo.has_tree(tree_id):
+            return True
+        if not self._storage.is_cloud:
+            return False
+        key = self._bundle_key(
+            bot_id=bot_id,
+            tree_id=tree_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        data = self._storage.get_bytes(key)
+        if not data:
+            return False
+        return repo.import_tree_bundle(tree_id, data)
+
+    def _workspace_service(
+        self,
+        work_tree: str,
+        *,
+        bot_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+    ) -> AgentWorkspaceService:
+        return AgentWorkspaceService(
+            work_tree,
+            db_path=self.db_path,
+            bot_id=bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            storage=self._storage,
+        )
 
     def _insert_snapshot_row(
         self,
@@ -433,6 +624,14 @@ class WorkspaceSnapshotStore:
     ) -> dict[str, Any] | None:
         repo = ShadowGitRepo(work_tree, git_dir)
         tree_id = repo.capture_tree()
+        cloud_synced = self.sync_tree_to_cloud(
+            repo,
+            tree_id,
+            bot_id=bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
         latest_list = self.list_snapshots(
             bot_id,
             issuer=issuer,
@@ -447,10 +646,21 @@ class WorkspaceSnapshotStore:
         changed_files = 0
         if previous is not None:
             try:
-                diff = repo.diff_trees(previous["tree_id"], tree_id, max_patch_chars=0)
-                changed_files = len(diff["files"])
+                if self.ensure_tree_local(
+                    repo,
+                    previous["tree_id"],
+                    bot_id=bot_id,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                ):
+                    diff = repo.diff_trees(previous["tree_id"], tree_id, max_patch_chars=0)
+                    changed_files = len(diff["files"])
             except Exception:
                 changed_files = 0
+        summary: dict[str, Any] = {"changed_files": changed_files}
+        if self._storage.is_cloud:
+            summary["cloud_synced"] = cloud_synced
         return self._insert_snapshot_row(
             bot_id=bot_id,
             tree_id=tree_id,
@@ -458,7 +668,7 @@ class WorkspaceSnapshotStore:
             step_number=step_number,
             label=label,
             kind=kind,
-            summary={"changed_files": changed_files},
+            summary=summary,
             issuer=issuer,
             tenant_id=tenant_id,
             owner_subject=owner_subject,
@@ -557,7 +767,104 @@ class WorkspaceSnapshotStore:
             to_tree = other["tree_id"]
 
         repo = ShadowGitRepo(work_tree, git_dir)
+        eff_bot_id = bot_id or target["bot_id"]
+        eff_owner = owner_subject if owner_subject is not None else target["owner_subject"]
+        if not self.ensure_tree_local(
+            repo,
+            target["tree_id"],
+            bot_id=eff_bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=eff_owner,
+        ):
+            raise RuntimeError(f"无法获取快照对象 {target['tree_id']}（本地与云端均不存在）")
+        if to_tree is not None:
+            if not self.ensure_tree_local(
+                repo,
+                to_tree,
+                bot_id=eff_bot_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=eff_owner,
+            ):
+                raise RuntimeError(f"无法获取对比快照对象 {to_tree}（本地与云端均不存在）")
+        elif self._storage.is_cloud:
+            self._workspace_service(
+                work_tree,
+                bot_id=eff_bot_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=eff_owner,
+            ).hydrate_from_cloud()
         return repo.diff_trees(target["tree_id"], to_tree)
+
+    def restore_tree_by_id(
+        self,
+        tree_id: str,
+        work_tree: str,
+        git_dir: str,
+        *,
+        bot_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+        backup_label: str = "",
+        backup_kind: str = "pre_revert_backup",
+    ) -> dict[str, Any]:
+        clean_tree = _validate_tree_id(tree_id)
+        ws_svc = (
+            self._workspace_service(
+                work_tree,
+                bot_id=bot_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+            )
+            if self._storage.is_cloud
+            else None
+        )
+        if ws_svc is not None:
+            ws_svc.hydrate_from_cloud()
+        repo = ShadowGitRepo(work_tree, git_dir)
+        if not self.ensure_tree_local(
+            repo,
+            clean_tree,
+            bot_id=bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        ):
+            raise RuntimeError(f"无法获取快照对象 {clean_tree}（本地与云端均不存在）")
+        restore_res = repo.restore_tree(clean_tree)
+        backup_row: dict[str, Any] | None = None
+        if restore_res["backup_tree_id"] != clean_tree:
+            backup_synced = self.sync_tree_to_cloud(
+                repo,
+                restore_res["backup_tree_id"],
+                bot_id=bot_id,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+            )
+            backup_summary: dict[str, Any] = {"changed_files": len(restore_res["diff"]["files"])}
+            if self._storage.is_cloud:
+                backup_summary["cloud_synced"] = backup_synced
+            backup_row = self._insert_snapshot_row(
+                bot_id=bot_id,
+                tree_id=restore_res["backup_tree_id"],
+                label=backup_label or f"回退前备份（恢复至 {clean_tree[:12]}）",
+                kind=backup_kind,
+                summary=backup_summary,
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+            )
+        if ws_svc is not None:
+            ws_svc.publish_local_state_to_cloud(writable_only=True)
+        return {
+            "backup_snapshot": backup_row,
+            "diff": restore_res["diff"],
+        }
 
     def revert_to_snapshot(
         self,
@@ -580,41 +887,86 @@ class WorkspaceSnapshotStore:
         if target is None:
             raise KeyError(f"未找到指定的快照: {snapshot_id}")
 
-        repo = ShadowGitRepo(work_tree, git_dir)
-        restore_res = repo.restore_tree(target["tree_id"])
-        backup_row: dict[str, Any] | None = None
-        if restore_res["backup_tree_id"] != target["tree_id"]:
-            backup_row = self._insert_snapshot_row(
-                bot_id=bot_id,
-                tree_id=restore_res["backup_tree_id"],
-                label=f"回退前备份（恢复至 {target['snapshot_id']}）",
-                kind="pre_revert_backup",
-                summary={"changed_files": len(restore_res["diff"]["files"])},
-                issuer=issuer,
-                tenant_id=tenant_id,
-                owner_subject=owner_subject,
-            )
+        result = self.restore_tree_by_id(
+            target["tree_id"],
+            work_tree,
+            git_dir,
+            bot_id=bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            backup_label=f"回退前备份（恢复至 {target['snapshot_id']}）",
+            backup_kind="pre_revert_backup",
+        )
         return {
             "reverted_to": target,
-            "backup_snapshot": backup_row,
-            "diff": restore_res["diff"],
+            "backup_snapshot": result["backup_snapshot"],
+            "diff": result["diff"],
         }
 
     def prune_old(self, max_age_seconds: float = 30 * 86400) -> int:
         cutoff = time.time() - max(60.0, float(max_age_seconds))
         conn = _ensure_snapshot_schema(self.db_path)
+        expired_tuples: list[tuple[str, str, str, str, str]] = []
+        orphan_tuples: list[tuple[str, str, str, str, str]] = []
         try:
+            if self._storage.is_cloud:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT issuer, tenant_id, owner_subject, bot_id, tree_id
+                    FROM agent_workspace_snapshots
+                    WHERE created_at < ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                expired_tuples = [
+                    (
+                        str(r["issuer"] or ""),
+                        str(r["tenant_id"] or ""),
+                        str(r["owner_subject"] or "local"),
+                        str(r["bot_id"]),
+                        str(r["tree_id"]),
+                    )
+                    for r in rows
+                ]
             cursor = conn.execute(
                 "DELETE FROM agent_workspace_snapshots WHERE created_at < ?",
                 (cutoff,),
             )
+            deleted_count = int(getattr(cursor, "rowcount", 0) or 0)
+            if self._storage.is_cloud and expired_tuples:
+                for issuer, tenant_id, owner_subject, bot_id, tree_id in expired_tuples:
+                    still_used = conn.execute(
+                        """
+                        SELECT 1 FROM agent_workspace_snapshots
+                        WHERE issuer = ? AND tenant_id = ? AND owner_subject = ?
+                          AND bot_id = ? AND tree_id = ?
+                        LIMIT 1
+                        """,
+                        (issuer, tenant_id, owner_subject, bot_id, tree_id),
+                    ).fetchone()
+                    if still_used is None:
+                        orphan_tuples.append((issuer, tenant_id, owner_subject, bot_id, tree_id))
             commit_if_needed(conn)
-            return int(getattr(cursor, "rowcount", 0) or 0)
         except BaseException:
             rollback_if_needed(conn)
             raise
         finally:
             conn.close()
+
+        for issuer, tenant_id, owner_subject, bot_id, tree_id in orphan_tuples:
+            try:
+                key = self._bundle_key(
+                    bot_id=bot_id,
+                    tree_id=tree_id,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                )
+                self._storage.delete_object(key)
+            except Exception as exc:
+                logger.debug("Failed to delete orphaned snapshot bundle %s: %s", tree_id, exc)
+        return deleted_count
 
 
 class WorkspaceSnapshotHook(AgentLoopHook):
@@ -706,6 +1058,7 @@ class WorkspaceSnapshotHook(AgentLoopHook):
 
 
 __all__ = [
+    "MAX_SNAPSHOT_BUNDLE_BYTES",
     "MAX_SNAPSHOT_FILE_BYTES",
     "SHADOW_SNAPSHOT_SCHEMA_SQL",
     "ShadowGitRepo",
