@@ -113,4 +113,15 @@
   - `ImAccessTokenCache` 线程安全缓存企微 `access_token` / 飞书 `tenant_access_token`（提前 120 秒过期刷新，遇过期错误码自动单次失效重试）；
   - 企微支持 `message/send` 私聊（UTF-8 字节安全截断 ≤2000 字节）与 `appchat/send` 群聊（群失败自动回退私聊）；
   - 飞书支持 `im/v1/messages/{id}/reply` 交互式 Markdown 卡片精准回帖，无 `message_id` 时按 `open_id`/`user_id`/`chat_id` 发送私聊或群聊；
-  - 若 OpenAPI 调用失败且已配置 `reply_webhook_url`，自动优雅降级至群机器人 Webhook；自定义 `api_base_url` 经 SSRF 校验并走 DNS 固定传输。
+  - 若 OpenAPI 调用失败且已配置 `reply_webhook_url`，自动优雅降级至群机器人 Webhook；自定义 `api_base_url` 与告警 Webhook 统一复用部署级「内网例外与代理兼容」中的 `extension_private_origins`（仍死守云元数据地址），经 SSRF 校验并走 DNS 固定传输。
+
+## 12. 统一部署级网络例外（`network.deployment.v1`）
+
+核心模块：`core/network_settings.py`、`core/agent/model_url_guard.py`、`core/agent/im_notifier.py`、`core/extensions/network.py`
+
+- **单一配置入口**（「系统配置 → 网络访问 → 内网例外与代理兼容」，优先级 `环境变量 > network.toml > SQLite UI > 默认`）：
+  - `extension_private_origins`（`NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS`）：统一控制 OpenAPI、技能来源、MCP HTTP 与私有化 IM Webhook/OpenAPI 的精确内网来源；
+  - `private_model_hosts`（`NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS`，兼容旧名 `ALLOW_PRIVATE_MODEL_HOSTS`）：控制内网私有模型（vLLM/Ollama）、联网搜索（SearXNG）与链路追踪（OTLP/Langfuse）的准确 IP/CIDR/域名；
+  - `local_model_allowed_ports`、`web_private_origins`、`allow_proxy_fake_ip`：同源管理与锁状态展示；
+  - 云元数据地址（`169.254.169.254` 等）在所有模块中均为硬拦截，不可通过任何例外放开。
+- **直达报错引导**：MCP/扩展、模型与 IM 的网络策略拦截提示均附带精确来源与 UI 配置路径；扩展中心遇拦截时对管理员提供一键跳转按钮（`#network-settings`）。

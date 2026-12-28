@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 import tomllib
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from core.network_rules import CAPABILITY_POLICY_KEY, WebsiteRules
+from core.network_rules import (
+    CAPABILITY_POLICY_KEY,
+    WebsiteRules,
+    is_cloud_metadata_or_unusable,
+)
 from core.persistence import PROJECT_ROOT, SqliteAppSettingsStore
 from core.runtime_context import AuthScope, runtime_auth_scope
 
@@ -24,6 +31,7 @@ ENV_FIELDS = {
     "web_private_origins": "NOVA_STUDIO_WEB_PRIVATE_ORIGINS",
     "allow_proxy_fake_ip": "NOVA_STUDIO_ALLOW_PROXY_FAKE_IP",
     "local_model_allowed_ports": "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS",
+    "private_model_hosts": "NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS",
     "extension_proxy_url": "NOVA_STUDIO_EXTENSION_PROXY_URL",
     "extension_ca_file": "NOVA_STUDIO_EXTENSION_CA_FILE",
     "extension_client_cert": "NOVA_STUDIO_EXTENSION_CLIENT_CERT",
@@ -73,6 +81,78 @@ def normalize_local_model_allowed_ports(value: object) -> str:
         if len(ports) > 64:
             raise ValueError(err_msg)
     return ",".join(str(p) for p in sorted(ports))
+
+
+_PRIVATE_MODEL_HOSTS_ENV_FALLBACKS: tuple[str, ...] = (
+    "NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS",
+    "TC_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS",
+    "ALLOW_PRIVATE_MODEL_HOSTS",
+)
+_PRIVATE_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def normalize_private_model_host(value: object) -> str:
+    """Validate and canonicalize an exact private IP, CIDR, or DNS hostname."""
+    if not isinstance(value, str):
+        raise ValueError("内网模型与私有服务主机必须是字符串")
+    host = value.strip().lower().rstrip(".")
+    if (
+        not host
+        or len(host) > 253
+        or any(ch.isspace() for ch in host)
+        or "//" in host
+        or any(ch in host for ch in ("*", "%", "@", "?", "#", "\\"))
+    ):
+        raise ValueError("内网私有主机请填写准确 IP、CIDR 或域名（不含协议、端口、路径或通配符）")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "/" in host:
+        try:
+            net = ipaddress.ip_network(host, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"无效的内网 CIDR 网段: {value}") from exc
+        metadata_net = ipaddress.ip_network("169.254.0.0/16")
+        if (
+            net.is_loopback
+            or net.is_link_local
+            or net.is_multicast
+            or net.is_unspecified
+            or (isinstance(net, ipaddress.IPv4Network) and net.overlaps(metadata_net))
+        ):
+            raise ValueError("禁止将环回、链路本地、云元数据或保留网段加入内网私有主机列表")
+        return str(net)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        unwrapped = getattr(ip, "ipv4_mapped", None) or ip
+        if unwrapped.is_loopback:
+            raise ValueError("环回地址请使用「本地模型端口白名单」")
+        if unwrapped.is_link_local or is_cloud_metadata_or_unusable(unwrapped):
+            raise ValueError("禁止将云元数据、链路本地或保留地址加入内网私有主机列表")
+        return str(ip)
+    if ":" in host:
+        raise ValueError("内网私有主机不含端口，请仅填写 IP、CIDR 或域名")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("环回地址请使用「本地模型端口白名单」")
+    labels = host.split(".")
+    if any(not _PRIVATE_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError(f"无效的内网私有域名: {value}")
+    return host
+
+
+def _parse_private_model_hosts_env() -> tuple[str, list[str]] | None:
+    for var_name in _PRIVATE_MODEL_HOSTS_ENV_FALLBACKS:
+        if var_name in os.environ:
+            raw = os.environ[var_name]
+            tokens = [
+                item.strip()
+                for item in re.split(r"[\s,]+", str(raw or ""))
+                if item.strip()
+            ]
+            return var_name, tokens
+    return None
 
 
 def _parse_env_bool(value: str) -> bool:
@@ -131,11 +211,34 @@ class PrivateOrigins(BaseModel):
     web_private_origins: tuple[str, ...] = ()
     allow_proxy_fake_ip: bool = False
     local_model_allowed_ports: str = ""
+    private_model_hosts: tuple[str, ...] = ()
 
     @field_validator("local_model_allowed_ports", mode="before")
     @classmethod
     def validate_local_model_allowed_ports(cls, value):
         return normalize_local_model_allowed_ports(value)
+
+    @field_validator("private_model_hosts", mode="before")
+    @classmethod
+    def validate_private_model_hosts(cls, value):
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw_items: list[object] = [
+                item.strip()
+                for item in re.split(r"[\s,]+", value)
+                if item.strip()
+            ]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(value)
+        else:
+            raise ValueError("内网私有主机列表必须是数组或逗号/换行分隔字符串")
+        if len(raw_items) > 64:
+            raise ValueError("内网私有主机最多配置 64 项")
+        normalized = tuple(normalize_private_model_host(item) for item in raw_items)
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("内网私有主机不能重复")
+        return normalized
 
     @field_validator("extension_private_origins", "web_private_origins", mode="before")
     @classmethod
@@ -205,6 +308,17 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
         saved = PrivateOrigins.model_validate(row["value"] if row else {}).model_dump(mode="json")
         effective, sources = {}, {}
         for field, variable in ENV_FIELDS.items():
+            if field == "private_model_hosts":
+                env_hosts = _parse_private_model_hosts_env()
+                if env_hosts is not None:
+                    effective[field] = env_hosts[1]
+                    sources[field] = "environment"
+                elif field in file_values:
+                    effective[field], sources[field] = file_values[field], "file"
+                else:
+                    effective[field] = saved.get(field, ())
+                    sources[field] = "database" if row and field in saved else "default"
+                continue
             if variable in os.environ:
                 value = os.environ[variable]
                 if field == "allow_proxy_fake_ip":
@@ -241,6 +355,7 @@ def deployment_view(store: SqliteAppSettingsStore) -> dict:
         "web_private_origins",
         "allow_proxy_fake_ip",
         "local_model_allowed_ports",
+        "private_model_hosts",
     )
     values = {key: result["values"][key] for key in exposed_keys}
     proxy = result["values"]["extension_proxy_url"]
@@ -309,3 +424,12 @@ def configured_local_model_allowed_ports(path: str | None = None) -> str:
     if "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS" in os.environ:
         return normalize_local_model_allowed_ports(os.environ["NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS"])
     return str(deployment_network(network_store(path))["values"].get("local_model_allowed_ports", "") or "").strip()
+
+
+def configured_private_model_hosts(path: str | None = None) -> tuple[str, ...]:
+    """读取生效的内网私有模型/搜索/追踪主机列表（env > file > sqlite > ()）。"""
+    env_hosts = _parse_private_model_hosts_env()
+    if env_hosts is not None:
+        return tuple(normalize_private_model_host(item) for item in env_hosts[1])
+    raw = deployment_network(network_store(path))["values"].get("private_model_hosts", ())
+    return tuple(str(item) for item in (raw or ()) if str(item).strip())

@@ -193,6 +193,7 @@ def update_deployment_network(
             "web_origin_count": len(policy.web_private_origins),
             "allow_proxy_fake_ip": bool(policy.allow_proxy_fake_ip),
             "local_model_allowed_ports": policy.local_model_allowed_ports,
+            "private_model_host_count": len(policy.private_model_hosts),
         },
     )
     return result

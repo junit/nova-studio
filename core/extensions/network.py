@@ -49,6 +49,13 @@ class NetworkResolutionError(ValueError):
     """A safe DNS failure without resolver or local network details."""
 
 
+def _format_origin(key: tuple[str, str, int]) -> str:
+    scheme, host, port = key
+    host_display = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host_display}" + ("" if port == default_port else f":{port}")
+
+
 class NetworkPolicy:
     """Private HTTP requires a deployment allowlist; no browser user can grant it."""
 
@@ -96,7 +103,10 @@ class NetworkPolicy:
         approved, allow_fake_ip = self._approved_and_fake_ip()
         key = origin(url)
         if key[0] != "https" and key not in approved:
-            raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
+            raise NetworkPolicyError(
+                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
+                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+            )
         rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
         if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
             raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
@@ -132,21 +142,30 @@ class NetworkPolicy:
                         "或将该来源加入批准列表/代理跳过列表"
                     )
             else:
-                raise NetworkPolicyError("扩展网络禁止访问未经批准的内部地址")
+                raise NetworkPolicyError(
+                    "扩展网络禁止访问未经批准的内部地址"
+                    f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+                )
         if is_ipv6_transition_address(address, include_ipv4_mapped=False):
             raise NetworkPolicyError("扩展网络不支持地址转换隧道")
 
     def validate_url(self, url: str) -> tuple[str, str, int]:
         key = origin(url)
         if key[0] != "https" and key not in self.approved:
-            raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
+            raise NetworkPolicyError(
+                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
+                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+            )
         return key
 
     def _resolve_snapshot(self, url: str) -> tuple[tuple[str, str, int], set[tuple[str, str, int]], bool]:
         approved, allow_fake_ip = self._approved_and_fake_ip()
         key = origin(url)
         if key[0] != "https" and key not in approved:
-            raise NetworkPolicyError("扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源")
+            raise NetworkPolicyError(
+                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
+                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+            )
         rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
         if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
             raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")

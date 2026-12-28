@@ -40,18 +40,26 @@ class UnsafeModelUrlError(ValueError):
     """模型 Base URL 指向被禁止的网络位置时抛出。"""
 
 
-def _configured_private_model_hosts() -> tuple[set[str], tuple[ipaddress._BaseNetwork, ...]]:
-    """读取显式信任的私有模型主机。
+def _configured_private_model_hosts(
+    db_path: str | None = None,
+) -> tuple[set[str], tuple[ipaddress._BaseNetwork, ...]]:
+    """读取显式信任的私有模型/搜索/追踪主机（env > network.toml > SQLite UI）。
 
     The value is deliberately an exact host/IP (or CIDR) allowlist.  Wildcards
     are not supported because they would turn a typo in an internal DNS name
-    into a broad SSRF exception.  The setting is read for every validation so
-    deployments and tests can change it without a process restart.
+    into a broad SSRF exception.
     """
     hosts: set[str] = set()
     networks: list[ipaddress._BaseNetwork] = []
-    raw_hosts = get_env(PRIVATE_MODEL_HOSTS_ENV, default="") or ""
-    for raw_host in raw_hosts.split(","):
+    raw_entries: list[str]
+    try:
+        from core.network_settings import configured_private_model_hosts
+
+        raw_entries = list(configured_private_model_hosts(db_path))
+    except Exception:
+        raw_hosts = get_env(PRIVATE_MODEL_HOSTS_ENV, default="") or ""
+        raw_entries = [item.strip() for item in raw_hosts.split(",") if item.strip()]
+    for raw_host in raw_entries:
         host = raw_host.strip().lower().rstrip(".")
         if not host:
             continue
@@ -85,9 +93,14 @@ def _is_private_network_address(address: ipaddress._BaseAddress) -> bool:
     )
 
 
-def _is_configured_private_host(host: str, addresses: set[ipaddress._BaseAddress]) -> bool:
+def _is_configured_private_host(
+    host: str,
+    addresses: set[ipaddress._BaseAddress],
+    *,
+    db_path: str | None = None,
+) -> bool:
     """Check an explicit host/CIDR allowlist without allowing public DNS."""
-    configured_hosts, configured_networks = _configured_private_model_hosts()
+    configured_hosts, configured_networks = _configured_private_model_hosts(db_path=db_path)
     host_matches = host in configured_hosts
     if not host_matches:
         try:
@@ -260,14 +273,17 @@ def resolve_safe_model_target(base_url: str, *, db_path: str | None = None) -> t
     if not addresses:
         raise UnsafeModelUrlError("Base URL 域名无法安全解析")
 
-    if _is_configured_private_host(host, addresses):
+    if _is_configured_private_host(host, addresses, db_path=db_path):
         return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
     if _is_trusted_official_model_host(host, addresses):
         return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
     if any(_is_blocked_public_address(address) for address in addresses):
-        raise UnsafeModelUrlError("禁止访问内网、环回、链路本地或保留地址")
+        raise UnsafeModelUrlError(
+            "禁止访问内网、环回、链路本地或保留地址"
+            "（如需连接内网私有模型、联网搜索或追踪服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加「内网模型、联网搜索与链路追踪私有主机」）"
+        )
     return base_url.rstrip("/"), host, effective_port, str(ordered_addresses[0])
 
 
