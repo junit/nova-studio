@@ -19,9 +19,12 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -297,6 +300,181 @@ def verify_im_request(
         return False, "invalid_signature"
 
     return False, "unsupported_channel"
+
+
+def _strip_pkcs7(data: bytes, block_size: int) -> bytes:
+    if not data or len(data) % block_size != 0:
+        raise ValueError("无效的 PKCS#7 填充长度")
+    pad = data[-1]
+    if pad < 1 or pad > block_size:
+        raise ValueError("无效的 PKCS#7 填充字节")
+    if data[-pad:] != bytes([pad]) * pad:
+        raise ValueError("PKCS#7 填充校验失败")
+    return data[:-pad]
+
+
+def _add_pkcs7(data: bytes, block_size: int) -> bytes:
+    pad = block_size - (len(data) % block_size)
+    return data + bytes([pad]) * pad
+
+
+def parse_wecom_xml(xml_text: str) -> dict[str, str]:
+    """Safely parse a WeCom callback XML envelope, rejecting DOCTYPE/ENTITY (XXE)."""
+    raw = str(xml_text or "").strip()
+    if not raw:
+        raise ValueError("XML 内容为空")
+    upper = raw.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        raise ValueError("XML 不允许包含 DOCTYPE 或实体声明")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise ValueError(f"XML 解析失败: {exc}") from exc
+    return {str(child.tag): str(child.text or "") for child in list(root)}
+
+
+def _decode_wecom_aes_key(encoding_aes_key: str) -> bytes:
+    clean = str(encoding_aes_key or "").strip()
+    if not clean:
+        raise ValueError("缺少企业微信 EncodingAESKey")
+    padded = clean if clean.endswith("=") else f"{clean}="
+    try:
+        key = base64.b64decode(padded, validate=True)
+    except Exception as exc:
+        raise ValueError("EncodingAESKey Base64 格式非法") from exc
+    if len(key) != 32:
+        raise ValueError("EncodingAESKey 解码后必须为 32 字节")
+    return key
+
+
+def encrypt_wecom_payload(
+    plaintext: str,
+    encoding_aes_key: str,
+    *,
+    receive_id: str = "",
+) -> str:
+    """Encrypt plaintext using WeCom WXBizMsgCrypt AES-256-CBC framing."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    aes_key = _decode_wecom_aes_key(encoding_aes_key)
+    msg_bytes = str(plaintext or "").encode("utf-8")
+    rid_bytes = str(receive_id or "").encode("utf-8")
+    frame = secrets.token_bytes(16) + struct.pack(">I", len(msg_bytes)) + msg_bytes + rid_bytes
+    padded = _add_pkcs7(frame, 32)
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(aes_key[:16]))
+    encryptor = cipher.encryptor()
+    ct = encryptor.update(padded) + encryptor.finalize()
+    return base64.b64encode(ct).decode("ascii")
+
+
+def decrypt_wecom_payload(
+    encrypted_b64: str,
+    encoding_aes_key: str,
+    *,
+    expected_receive_id: str = "",
+) -> str:
+    """Decrypt a WeCom WXBizMsgCrypt AES-256-CBC ciphertext and verify receive_id."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    aes_key = _decode_wecom_aes_key(encoding_aes_key)
+    try:
+        raw_ct = base64.b64decode(str(encrypted_b64 or "").strip(), validate=True)
+    except Exception as exc:
+        raise ValueError("企业微信密文 Base64 格式非法") from exc
+    if not raw_ct or len(raw_ct) % 16 != 0:
+        raise ValueError("企业微信密文长度非法")
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(aes_key[:16]))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(raw_ct) + decryptor.finalize()
+    frame = _strip_pkcs7(padded, 32)
+    if len(frame) < 20:
+        raise ValueError("企业微信明文帧长度非法")
+    msg_len = struct.unpack(">I", frame[16:20])[0]
+    if 20 + msg_len > len(frame):
+        raise ValueError("企业微信明文长度字段越界")
+    msg_bytes = frame[20 : 20 + msg_len]
+    rid = frame[20 + msg_len :].decode("utf-8", errors="replace")
+    clean_expected = str(expected_receive_id or "").strip()
+    if clean_expected and not hmac.compare_digest(rid, clean_expected):
+        raise ValueError("企业微信 receive_id 校验不匹配")
+    return msg_bytes.decode("utf-8")
+
+
+def encrypt_feishu_payload(plaintext: str, encrypt_key: str) -> str:
+    """Encrypt plaintext using Feishu AES-256-CBC (key=SHA256(encrypt_key), random 16B IV)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    clean_key = str(encrypt_key or "").strip()
+    if not clean_key:
+        raise ValueError("缺少飞书 Encrypt Key")
+    aes_key = hashlib.sha256(clean_key.encode("utf-8")).digest()
+    iv = secrets.token_bytes(16)
+    padded = _add_pkcs7(str(plaintext or "").encode("utf-8"), 16)
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+    ct = encryptor.update(padded) + encryptor.finalize()
+    return base64.b64encode(iv + ct).decode("ascii")
+
+
+def decrypt_feishu_payload(encrypted_b64: str, encrypt_key: str) -> str:
+    """Decrypt a Feishu AES-256-CBC encrypted callback envelope."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    clean_key = str(encrypt_key or "").strip()
+    if not clean_key:
+        raise ValueError("缺少飞书 Encrypt Key")
+    aes_key = hashlib.sha256(clean_key.encode("utf-8")).digest()
+    try:
+        raw = base64.b64decode(str(encrypted_b64 or "").strip(), validate=True)
+    except Exception as exc:
+        raise ValueError("飞书密文 Base64 格式非法") from exc
+    if len(raw) < 32 or (len(raw) - 16) % 16 != 0:
+        raise ValueError("飞书密文长度非法")
+    iv, ct = raw[:16], raw[16:]
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(ct) + decryptor.finalize()
+    return _strip_pkcs7(padded, 16).decode("utf-8")
+
+
+class ImWebhookRateLimiter:
+    """Thread-safe per-binding sliding-window rate limiter for public IM webhooks."""
+
+    def __init__(self, *, max_requests: int | None = None, window_seconds: float = 60.0) -> None:
+        env_rpm = str(os.getenv("NOVA_STUDIO_IM_WEBHOOK_RPM") or "").strip()
+        default_max = 60
+        if env_rpm:
+            try:
+                default_max = max(1, min(6000, int(env_rpm)))
+            except ValueError:
+                default_max = 60
+        self.max_requests = max(1, int(max_requests if max_requests is not None else default_max))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, binding_id: str, *, now: float | None = None) -> bool:
+        key = str(binding_id or "").strip() or "_default"
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self.window_seconds
+        with self._lock:
+            dq = self._hits.get(key)
+            if dq is None:
+                dq = deque()
+                self._hits[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_requests:
+                return False
+            dq.append(ts)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+im_webhook_rate_limiter = ImWebhookRateLimiter()
 
 
 def _synth_event_id(channel: str, chat_id: str, sender_id: str, text: str) -> str:
@@ -600,6 +778,9 @@ class ImGatewayStore:
         channel: str,
         name: str = "",
         signing_secret: str = "",
+        encoding_aes_key: str = "",
+        encrypt_key: str = "",
+        receive_id: str = "",
         reply_webhook_url: str = "",
         reply_secret: str = "",
         allowed_senders: Sequence[str] = (),
@@ -632,6 +813,9 @@ class ImGatewayStore:
             record_id=binding_id,
             secret_dict={
                 "signing_secret": plain_signing,
+                "encoding_aes_key": str(encoding_aes_key or "").strip(),
+                "encrypt_key": str(encrypt_key or "").strip(),
+                "receive_id": str(receive_id or "").strip(),
                 "reply_webhook_url": clean_reply_url,
                 "reply_secret": str(reply_secret or "").strip(),
             },
@@ -720,7 +904,14 @@ class ImGatewayStore:
                 (str(binding_id),),
             ).fetchone()
             if row is None or not row["secrets_ciphertext"]:
-                return {"signing_secret": "", "reply_webhook_url": "", "reply_secret": ""}
+                return {
+                    "signing_secret": "",
+                    "encoding_aes_key": "",
+                    "encrypt_key": "",
+                    "receive_id": "",
+                    "reply_webhook_url": "",
+                    "reply_secret": "",
+                }
             unsealed = self._keyring().unseal_json(
                 self._scope(row["issuer"], row["tenant_id"], row["owner_subject"]),
                 visibility="personal",
@@ -731,6 +922,9 @@ class ImGatewayStore:
             )
             return {
                 "signing_secret": str(unsealed.get("signing_secret") or ""),
+                "encoding_aes_key": str(unsealed.get("encoding_aes_key") or ""),
+                "encrypt_key": str(unsealed.get("encrypt_key") or ""),
+                "receive_id": str(unsealed.get("receive_id") or ""),
                 "reply_webhook_url": str(unsealed.get("reply_webhook_url") or ""),
                 "reply_secret": str(unsealed.get("reply_secret") or ""),
             }
@@ -772,6 +966,9 @@ class ImGatewayStore:
         *,
         enabled: bool | None = None,
         name: str | None = None,
+        encoding_aes_key: str | None = None,
+        encrypt_key: str | None = None,
+        receive_id: str | None = None,
         reply_webhook_url: str | None = None,
         reply_secret: str | None = None,
         allowed_senders: Sequence[str] | None = None,
@@ -794,6 +991,15 @@ class ImGatewayStore:
         secrets_cfg = self.get_binding_secrets(binding_id)
         reseal = False
         next_masked = existing["reply_webhook_masked"]
+        if encoding_aes_key is not None:
+            secrets_cfg["encoding_aes_key"] = str(encoding_aes_key).strip()
+            reseal = True
+        if encrypt_key is not None:
+            secrets_cfg["encrypt_key"] = str(encrypt_key).strip()
+            reseal = True
+        if receive_id is not None:
+            secrets_cfg["receive_id"] = str(receive_id).strip()
+            reseal = True
         if reply_webhook_url is not None:
             if str(reply_webhook_url).strip():
                 clean_url = validate_notify_webhook_url(
@@ -1246,12 +1452,19 @@ __all__ = [
     "IM_GATEWAY_SCHEMA_SQL",
     "ImGatewayStore",
     "ImInboundEvent",
+    "ImWebhookRateLimiter",
     "MAX_IM_WEBHOOK_BODY_BYTES",
     "REPLAY_WINDOW_SECONDS",
     "SUPPORTED_IM_GATEWAY_CHANNELS",
+    "decrypt_feishu_payload",
+    "decrypt_wecom_payload",
     "dispatch_im_inbound_event",
+    "encrypt_feishu_payload",
+    "encrypt_wecom_payload",
+    "im_webhook_rate_limiter",
     "normalize_gateway_channel",
     "parse_im_inbound_event",
+    "parse_wecom_xml",
     "reset_im_gateway_schema_cache",
     "verify_im_request",
 ]

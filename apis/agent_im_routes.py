@@ -13,8 +13,12 @@ from starlette.concurrency import run_in_threadpool
 from core.agent.im_gateway import (
     MAX_IM_WEBHOOK_BODY_BYTES,
     ImGatewayStore,
+    decrypt_feishu_payload,
+    decrypt_wecom_payload,
     dispatch_im_inbound_event,
+    im_webhook_rate_limiter,
     parse_im_inbound_event,
+    parse_wecom_xml,
     verify_im_request,
 )
 from core.auth import CurrentUser, current_user
@@ -29,6 +33,9 @@ class CreateImBindingPayload(BaseModel):
     channel: str = Field(..., min_length=1, max_length=32)
     name: str = Field(default="", max_length=120)
     signing_secret: str = Field(default="", max_length=256)
+    encoding_aes_key: str = Field(default="", max_length=256)
+    encrypt_key: str = Field(default="", max_length=256)
+    receive_id: str = Field(default="", max_length=128)
     reply_webhook_url: str = Field(default="", max_length=2048)
     reply_secret: str = Field(default="", max_length=256)
     allowed_senders: list[str] = Field(default_factory=list, max_length=100)
@@ -39,6 +46,9 @@ class CreateImBindingPayload(BaseModel):
 class UpdateImBindingPayload(BaseModel):
     name: str | None = Field(default=None, max_length=120)
     enabled: bool | None = None
+    encoding_aes_key: str | None = Field(default=None, max_length=256)
+    encrypt_key: str | None = Field(default=None, max_length=256)
+    receive_id: str | None = Field(default=None, max_length=128)
     reply_webhook_url: str | None = Field(default=None, max_length=2048)
     reply_secret: str | None = Field(default=None, max_length=256)
     allowed_senders: list[str] | None = Field(default=None, max_length=100)
@@ -84,6 +94,9 @@ def create_bot_im_binding(
             channel=payload.channel,
             name=payload.name,
             signing_secret=payload.signing_secret,
+            encoding_aes_key=payload.encoding_aes_key,
+            encrypt_key=payload.encrypt_key or payload.encoding_aes_key,
+            receive_id=payload.receive_id,
             reply_webhook_url=payload.reply_webhook_url,
             reply_secret=payload.reply_secret,
             allowed_senders=payload.allowed_senders,
@@ -129,6 +142,9 @@ def update_bot_im_binding(
             binding_id,
             enabled=payload.enabled,
             name=payload.name,
+            encoding_aes_key=payload.encoding_aes_key,
+            encrypt_key=payload.encrypt_key,
+            receive_id=payload.receive_id,
             reply_webhook_url=payload.reply_webhook_url,
             reply_secret=payload.reply_secret,
             allowed_senders=payload.allowed_senders,
@@ -205,7 +221,9 @@ def list_bot_im_events(
 
 @router.get("/hooks/im/{binding_id}")
 async def verify_im_gateway_webhook(binding_id: str, request: Request):
-    """Public GET verification handshake (used by WeCom echostr)."""
+    """Public GET verification handshake (supports encrypted WeCom echostr)."""
+    if not im_webhook_rate_limiter.allow(binding_id):
+        raise HTTPException(status_code=429, detail="IM 回调请求过于频繁，请稍后重试")
     store = _im_store()
     binding = await run_in_threadpool(store.get_binding, binding_id)
     if binding is None:
@@ -226,12 +244,28 @@ async def verify_im_gateway_webhook(binding_id: str, request: Request):
         {},
         query_params=dict(request.query_params),
     )
-    return PlainTextResponse(event.challenge or "ok")
+    challenge_text = event.challenge or "ok"
+    if (
+        binding["channel"] == "wecom"
+        and event.challenge
+        and secrets_cfg.get("encoding_aes_key")
+    ):
+        try:
+            challenge_text = decrypt_wecom_payload(
+                event.challenge,
+                secrets_cfg["encoding_aes_key"],
+                expected_receive_id=secrets_cfg.get("receive_id", ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"企业微信 echostr 解密失败: {exc}") from None
+    return PlainTextResponse(challenge_text)
 
 
 @router.post("/hooks/im/{binding_id}")
 async def receive_im_gateway_event(binding_id: str, request: Request):
     """Public POST inbound IM event receiver authenticated by channel signature/token."""
+    if not im_webhook_rate_limiter.allow(binding_id):
+        raise HTTPException(status_code=429, detail="IM 回调请求过于频繁，请稍后重试")
     store = _im_store()
     binding = await run_in_threadpool(store.get_binding, binding_id)
     if binding is None:
@@ -249,7 +283,12 @@ async def receive_im_gateway_event(binding_id: str, request: Request):
     parsed_body: Any = {}
     if raw_body:
         text_body = raw_body.decode("utf-8", errors="replace").strip()
-        if text_body:
+        if text_body.startswith("<"):
+            try:
+                parsed_body = parse_wecom_xml(text_body)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"IM XML 回调解析失败: {exc}") from None
+        elif text_body:
             try:
                 parsed_body = json.loads(text_body)
             except ValueError:
@@ -266,6 +305,40 @@ async def receive_im_gateway_event(binding_id: str, request: Request):
     )
     if not ok:
         raise HTTPException(status_code=401, detail=f"IM 回调签名校验失败: {reason}")
+
+    if isinstance(parsed_body, dict):
+        if binding["channel"] == "wecom" and parsed_body.get("Encrypt"):
+            aes_key = secrets_cfg.get("encoding_aes_key", "")
+            if not aes_key:
+                raise HTTPException(status_code=400, detail="收到企业微信加密回调，但绑定未配置 EncodingAESKey")
+            try:
+                plain_text = decrypt_wecom_payload(
+                    str(parsed_body["Encrypt"]),
+                    aes_key,
+                    expected_receive_id=secrets_cfg.get("receive_id", ""),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"企业微信消息解密失败: {exc}") from None
+            stripped = plain_text.strip()
+            if stripped.startswith("<"):
+                try:
+                    parsed_body = parse_wecom_xml(stripped)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"企业微信内层 XML 解析失败: {exc}") from None
+            else:
+                try:
+                    parsed_body = json.loads(stripped)
+                except ValueError:
+                    parsed_body = {"content": stripped}
+        elif binding["channel"] == "feishu" and parsed_body.get("encrypt"):
+            enc_key = secrets_cfg.get("encrypt_key") or secrets_cfg.get("encoding_aes_key") or ""
+            if not enc_key:
+                raise HTTPException(status_code=400, detail="收到飞书加密回调，但绑定未配置 Encrypt Key")
+            try:
+                plain_text = decrypt_feishu_payload(str(parsed_body["encrypt"]), enc_key)
+                parsed_body = json.loads(plain_text)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"飞书消息解密失败: {exc}") from None
 
     event = parse_im_inbound_event(
         binding["channel"],
