@@ -10,6 +10,7 @@ contracts without touching the repository's ``data/`` or ``storage/``.
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import suppress
 import json
 import os
@@ -57,7 +58,7 @@ def _python_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _request_json(
+def _request_json_with_headers(
     client: httpx2.Client,
     base_url: str,
     path: str,
@@ -66,7 +67,7 @@ def _request_json(
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 30.0,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, dict[str, Any], dict[str, str]]:
     req_headers = {"Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -83,7 +84,30 @@ def _request_json(
         parsed = {"raw": resp.text}
     if not isinstance(parsed, dict):
         parsed = {"data": parsed}
-    return int(resp.status_code), parsed
+    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    return int(resp.status_code), parsed, resp_headers
+
+
+def _request_json(
+    client: httpx2.Client,
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    status, parsed, _ = _request_json_with_headers(
+        client,
+        base_url,
+        path,
+        method=method,
+        payload=payload,
+        headers=headers,
+        timeout=timeout,
+    )
+    return status, parsed
 
 
 def _wait_for_postgres(pg_url: str, timeout: float) -> None:
@@ -215,6 +239,7 @@ def _start_app_node(
     pg_url: str,
     shared_token: str,
     browser_image: str,
+    master_key_b64: str,
 ) -> subprocess.Popen[str]:
     storage_dir = node_dir / "storage"
     results_dir = storage_dir / "batch_results"
@@ -227,6 +252,7 @@ def _start_app_node(
         {
             "NOVA_STUDIO_APP_ENV": "development",
             "NOVA_STUDIO_AUTH_ENABLED": "false",
+            "NOVA_STUDIO_CREDENTIAL_MASTER_KEY": master_key_b64,
             "NOVA_STUDIO_DATABASE_URL": pg_url,
             "NOVA_STUDIO_CONFIG_PATH": str(config_path),
             "NOVA_STUDIO_DATA_DIR": str(data_dir),
@@ -316,6 +342,8 @@ def _run_acceptance(
     pg_port = ports[0] if not database_url else 0
     gw1_port, gw2_port, node_a_port, node_b_port = ports[-4:]
     shared_token = f"accept-tok-{secrets.token_hex(12)}"
+    shared_master_key = secrets.token_bytes(32)
+    shared_master_key_b64 = base64.urlsafe_b64encode(shared_master_key).decode("ascii")
 
     pg_container = ""
     pg_url = str(database_url or "").strip()
@@ -361,8 +389,12 @@ def _run_acceptance(
                 lambda body: body.get("status") == "ok" and body.get("gateway_id") == "gw-2",
             )
 
-            node_a_proc = _start_app_node(work_dir / "node_a", node_a_port, pg_url, shared_token, browser_image)
-            node_b_proc = _start_app_node(work_dir / "node_b", node_b_port, pg_url, shared_token, browser_image)
+            node_a_proc = _start_app_node(
+                work_dir / "node_a", node_a_port, pg_url, shared_token, browser_image, shared_master_key_b64
+            )
+            node_b_proc = _start_app_node(
+                work_dir / "node_b", node_b_port, pg_url, shared_token, browser_image, shared_master_key_b64
+            )
             _wait_for_http_ready(
                 client,
                 node_a_url,
@@ -871,6 +903,201 @@ def _run_acceptance(
                                 timeout=15.0,
                             )
 
+            # Check 9: Cross-node scoped API keys, PG rate limit counter, secure_form BYTEA secrets & strict rewind.
+            from core.agent.checkpoint_store import StepCheckpointStore
+            from core.agent.secure_forms import BotSecretVault
+            from core.persistence import SqliteBotMetadataStore
+            from core.runtime_context import AuthScope
+
+            status, ak_created = _request_json(
+                client,
+                node_a_url,
+                "/api/auth/api-keys",
+                method="POST",
+                payload={
+                    "name": f"pg-accept-{uuid.uuid4().hex[:6]}",
+                    "scopes": ["bots:read"],
+                    "rate_limit_rpm": 2,
+                },
+            )
+            assert status == 200 and ak_created.get("api_key"), f"create api key failed: {status} {ak_created}"
+            raw_ak = str(ak_created["api_key"])
+            ak_id = str((ak_created.get("key") or {}).get("key_id") or "")
+            ak_headers = {"X-API-Key": raw_ak}
+
+            st1, b1, h1 = _request_json_with_headers(client, node_b_url, "/api/agent/bots", headers=ak_headers)
+            assert st1 == 200 and h1.get("x-ratelimit-remaining") == "1", f"node-b api key GET #1: {st1} {h1} {b1}"
+
+            st_scope, b_scope = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{bot_id}/chat",
+                method="POST",
+                payload={"message": "should be denied"},
+                headers=ak_headers,
+            )
+            assert st_scope == 403 and b_scope.get("required_scope") == "chat", (
+                f"expected 403 chat scope error: {st_scope} {b_scope}"
+            )
+
+            st2, b2, h2 = _request_json_with_headers(client, node_a_url, "/api/agent/bots", headers=ak_headers)
+            assert st2 == 200 and h2.get("x-ratelimit-remaining") == "0", f"node-a api key GET #2: {st2} {h2} {b2}"
+
+            st3, b3, h3 = _request_json_with_headers(client, node_b_url, "/api/agent/bots", headers=ak_headers)
+            assert st3 == 429 and b3.get("bucket") == "api_key" and int(h3.get("retry-after", "0")) >= 1, (
+                f"expected 429 cross-node limit: {st3} {h3} {b3}"
+            )
+
+            st_rev, b_rev = _request_json(
+                client, node_b_url, f"/api/auth/api-keys/{ak_id}", method="DELETE"
+            )
+            assert st_rev == 200, f"node-b revoke api key failed: {st_rev} {b_rev}"
+
+            st_after, _ = _request_json(client, node_a_url, "/api/agent/bots", headers=ak_headers)
+            assert st_after == 401, f"expected 401 after cross-node revoke, got {st_after}"
+
+            # 9b: Cross-node secure_form + BotSecretVault PG BYTEA encryption
+            gov_bot_id = f"pg_gov_{uuid.uuid4().hex[:10]}"
+            status, body = _request_json(
+                client,
+                node_a_url,
+                "/api/agent/bots",
+                method="POST",
+                payload={
+                    "id": gov_bot_id,
+                    "name": "PG 治理验收助手",
+                    "avatar": "🔐",
+                    "description": "PG governance acceptance bot",
+                    "base_prompt": "governance test",
+                    "suggested_prompts": ["test"],
+                    "service_scope": "all",
+                },
+            )
+            assert status == 200, f"create gov bot failed: {status} {body}"
+
+            form_id = f"sform_pg_{uuid.uuid4().hex[:12]}"
+            secret_val = f"PG_BYTEA_SECRET_{uuid.uuid4().hex}"
+            StepCheckpointStore(pg_url).save_checkpoint(
+                run_id=f"run_pg_sf_{uuid.uuid4().hex[:8]}",
+                bot_id=gov_bot_id,
+                step_number=1,
+                boundary_kind="waiting_secure_form",
+                hitl_key=form_id,
+                owner_subject="local",
+                state={
+                    "task": "pg secure form check",
+                    "pending_hitl": {
+                        "form_id": form_id,
+                        "boundary_kind": "waiting_secure_form",
+                        "title": "PG 加密凭据表单",
+                        "target_kind": "bot_secret",
+                        "target_id": gov_bot_id,
+                        "fields": [
+                            {"name": "PG_DEPLOY_TOKEN", "label": "部署令牌", "required": True, "secret": True}
+                        ],
+                    },
+                },
+            )
+
+            st_sf_list, sf_list = _request_json(
+                client, node_b_url, f"/api/agent/bots/{gov_bot_id}/secure-forms"
+            )
+            assert st_sf_list == 200, f"node-b list secure-forms failed: {st_sf_list} {sf_list}"
+            assert any(item.get("form_id") == form_id for item in (sf_list.get("secure_forms") or [])), (
+                f"node-b did not see {form_id}: {sf_list}"
+            )
+
+            st_sf_sub, sf_sub = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/secure-forms/{form_id}",
+                method="POST",
+                payload={"action": "submit", "values": {"PG_DEPLOY_TOKEN": secret_val}},
+            )
+            assert st_sf_sub == 200 and sf_sub.get("saved_fields") == ["PG_DEPLOY_TOKEN"], (
+                f"node-a submit secure-form failed: {st_sf_sub} {sf_sub}"
+            )
+            assert secret_val not in json.dumps(sf_sub), "plaintext leaked in submit response"
+
+            with suppress(Exception):
+                _request_json(client, node_a_url, f"/api/agent/bots/{gov_bot_id}/stop", method="POST")
+
+            st_sec_list, sec_list = _request_json(
+                client, node_b_url, f"/api/agent/bots/{gov_bot_id}/secrets"
+            )
+            assert st_sec_list == 200, f"node-b list secrets failed: {st_sec_list} {sec_list}"
+            assert any(item.get("field_name") == "PG_DEPLOY_TOKEN" for item in (sec_list.get("secrets") or [])), (
+                f"node-b missing secret metadata: {sec_list}"
+            )
+            assert secret_val not in json.dumps(sec_list), "plaintext leaked in secrets listing"
+
+            decrypted = BotSecretVault(pg_url, key=shared_master_key).get_secret(
+                AuthScope("", "", "local"), gov_bot_id, "PG_DEPLOY_TOKEN"
+            )
+            assert decrypted == secret_val, "PG BYTEA secret round-trip mismatch"
+
+            with psycopg.connect(pg_url, connect_timeout=5) as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM agent_step_checkpoints WHERE state_json LIKE %s",
+                        (f"%{secret_val}%",),
+                    )
+                    assert cur.fetchone()[0] == 0, "plaintext leaked into agent_step_checkpoints"
+                    cur.execute(
+                        "SELECT COUNT(*) FROM audit_events WHERE metadata_json LIKE %s",
+                        (f"%{secret_val}%",),
+                    )
+                    assert cur.fetchone()[0] == 0, "plaintext leaked into audit_events"
+
+            st_sec_del, _ = _request_json(
+                client, node_a_url, f"/api/agent/bots/{gov_bot_id}/secrets/PG_DEPLOY_TOKEN", method="DELETE"
+            )
+            assert st_sec_del == 200, f"node-a delete secret failed: {st_sec_del}"
+            st_sec_after, sec_after = _request_json(
+                client, node_b_url, f"/api/agent/bots/{gov_bot_id}/secrets"
+            )
+            assert st_sec_after == 200 and (sec_after.get("secrets") or []) == [], (
+                f"node-b still sees deleted secret: {sec_after}"
+            )
+
+            # 9c: Strict /rewind on PG 16 rejects without deleting conversation when no snapshot exists
+            meta_store = SqliteBotMetadataStore(pg_url)
+            gov_bot = meta_store.get_bot(gov_bot_id) or {}
+            msg_owner = (
+                ""
+                if str(gov_bot.get("visibility") or "") == "public"
+                else str(gov_bot.get("owner_id") or "")
+            )
+            meta_store.append_message(
+                bot_id=gov_bot_id,
+                message={"role": "user", "content": "keep-strict-rewind-msg"},
+                issuer="",
+                tenant_id="",
+                owner_subject=msg_owner,
+            )
+            st_rew, rew_body = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/rewind",
+                method="POST",
+                payload={"turns": 1, "restore_workspace": True},
+            )
+            assert st_rew == 409, f"expected 409 on strict rewind without snapshot, got {st_rew}: {rew_body}"
+            st_hist, hist_body = _request_json(
+                client, node_a_url, f"/api/agent/bots/{gov_bot_id}/history"
+            )
+            assert st_hist == 200 and len(hist_body.get("history") or []) == 1, (
+                f"strict rewind mutated history on PG: {st_hist} {hist_body}"
+            )
+
+            checks["cross_node_api_keys_rate_limit_secure_secrets_and_strict_rewind"] = True
+            details["cross_node_api_keys_rate_limit_secure_secrets_and_strict_rewind"] = {
+                "api_key_id": ak_id,
+                "gov_bot_id": gov_bot_id,
+                "form_id": form_id,
+                "strict_rewind_status": st_rew,
+            }
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -890,7 +1117,7 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
-        expected_checks = 7 if skip_browser else 8
+        expected_checks = 8 if skip_browser else 9
         return {
             "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),

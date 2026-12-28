@@ -9,6 +9,7 @@ import {
   PlatformSecuritySettings,
   type PlatformSecuritySettingsHandle,
 } from './PlatformSecuritySettings'
+import { AuthGovernanceSettingsCard } from '../settings/AuthGovernanceSettingsCard'
 import { ModelManagementPanel } from '../settings/models/ModelManagementPanel'
 import { SettingsPageShell, SettingsStickyFooter } from '../settings/SettingsPageShell'
 import { SETTINGS_SECTION_META } from '../settings/settingsNavMeta'
@@ -311,6 +312,7 @@ function PlatformNetworkSecurityPanel({
                 managedByParent
                 onDirtyChange={setSecurityDirty}
               />
+              <AuthGovernanceSettingsCard />
             </>
           )}
         </div>

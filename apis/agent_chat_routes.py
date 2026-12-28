@@ -1800,6 +1800,61 @@ def submit_bot_secure_form(
 
 
 @router.get(
+    "/bots/{bot_id}/secrets",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_secrets(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前用户在该智能体下保存的加密密钥字段名与更新时间（不含明文）。"""
+    secrets_list = agent_dependencies.bot_manager.list_bot_secrets(
+        bot_id,
+        user_id=user.subject,
+    )
+    return {"success": True, "secrets": secrets_list}
+
+
+@router.delete(
+    "/bots/{bot_id}/secrets/{field_name}",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_bot_secret(
+    bot_id: str,
+    field_name: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """删除当前用户在该智能体下保存的指定加密密钥字段。"""
+    from core.persistence import SqliteAuditStore
+
+    deleted = agent_dependencies.bot_manager.delete_bot_secret(
+        bot_id,
+        field_name,
+        user_id=user.subject,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到指定的加密密钥字段")
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    if db_path:
+        try:
+            SqliteAuditStore(db_path).append(
+                action="agent.bot_secret.delete",
+                resource_type="bot_secret",
+                resource_id=f"{bot_id}:{field_name}",
+                outcome="SUCCESS",
+                actor_subject=user.subject,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                metadata={"bot_id": bot_id, "field_name": field_name},
+            )
+        except Exception:
+            pass
+    return {"success": True, "deleted": True, "field_name": field_name}
+
+
+@router.get(
     "/bots/{bot_id}/history/search",
     dependencies=[Depends(require_bot_access)],
 )
@@ -1832,6 +1887,7 @@ __all__ = [
     "chat_with_bot_stream",
     "create_bot_snapshot",
     "delete_bot_branch",
+    "delete_bot_secret",
     "diff_bot_snapshot",
     "fork_bot_branch",
     "get_bot_active_run",
@@ -1839,6 +1895,7 @@ __all__ = [
     "get_latest_bot_checkpoint",
     "list_all_active_runs",
     "list_bot_branches",
+    "list_bot_secrets",
     "list_bot_secure_forms",
     "list_bot_snapshots",
     "list_bot_subagents",

@@ -384,3 +384,68 @@ def test_secure_form_cancel_vault_failure_rollback_and_api_key_scope(
 
     assert client.get(f"/api/agent/bots/{bot.id}/secure-forms", headers={"X-API-Key": ro_key}).status_code == 403
     assert client.get(f"/api/agent/bots/{bot.id}/secure-forms", headers={"X-API-Key": chat_key}).status_code == 200
+
+
+def test_bot_secret_management_apis_isolation_and_scopes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    monkeypatch.setenv("NOVA_STUDIO_SQLITE_PATH", mgr.metadata_store.path)
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "development")
+    monkeypatch.setenv("NOVA_STUDIO_AUTH_ENABLED", "false")
+    monkeypatch.setenv("NOVA_STUDIO_API_RATE_LIMIT_ENABLED", "false")
+    auth.reload_auth_settings()
+
+    bot = mgr.create_bot("sec_mgmt_bot", "Secret Mgmt Bot", owner_id="alice")
+    alice_scope = AuthScope("", "", "alice")
+    BotSecretVault(mgr.metadata_store.path).put_secrets(
+        alice_scope,
+        bot.id,
+        {"OPENAPI_KEY": "sk-live-secret-never-return"},
+    )
+    assert mgr.get_bot_secret(bot.id, "OPENAPI_KEY", user_id="alice") == "sk-live-secret-never-return"
+    assert mgr.get_bot_secret(bot.id, "OPENAPI_KEY", user_id="bob") is None
+
+    key_store = ApiKeyStore(mgr.metadata_store.path)
+    read_key = key_store.create_key(
+        name="read-bots",
+        scopes=["bots:read"],
+        creator_subject="alice",
+        creator_roles=frozenset({"operator"}),
+    )["api_key"]
+    write_key = key_store.create_key(
+        name="write-bots",
+        scopes=["bots:write"],
+        creator_subject="alice",
+        creator_roles=frozenset({"operator"}),
+    )["api_key"]
+    chat_key = key_store.create_key(
+        name="chat-only",
+        scopes=["chat"],
+        creator_subject="alice",
+        creator_roles=frozenset({"operator"}),
+    )["api_key"]
+
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    app = FastAPI()
+    app.add_middleware(AuthenticationMiddleware)
+    app.include_router(agent_chat_routes.router, prefix="/api/agent")
+    client = TestClient(app)
+
+    # chat-only key denied on /secrets (requires bots:read / bots:write)
+    assert client.get(f"/api/agent/bots/{bot.id}/secrets", headers={"X-API-Key": chat_key}).status_code == 403
+    assert client.delete(f"/api/agent/bots/{bot.id}/secrets/OPENAPI_KEY", headers={"X-API-Key": chat_key}).status_code == 403
+
+    # bots:read key can list metadata only (never plaintext) and cannot delete
+    listed = client.get(f"/api/agent/bots/{bot.id}/secrets", headers={"X-API-Key": read_key})
+    assert listed.status_code == 200
+    assert listed.json()["secrets"][0]["field_name"] == "OPENAPI_KEY"
+    assert "sk-live-secret-never-return" not in listed.text
+    assert client.delete(f"/api/agent/bots/{bot.id}/secrets/OPENAPI_KEY", headers={"X-API-Key": read_key}).status_code == 403
+
+    # bots:write key can delete; repeat returns 404
+    deleted = client.delete(f"/api/agent/bots/{bot.id}/secrets/OPENAPI_KEY", headers={"X-API-Key": write_key})
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+    assert client.delete(f"/api/agent/bots/{bot.id}/secrets/OPENAPI_KEY", headers={"X-API-Key": write_key}).status_code == 404
+    assert mgr.get_bot_secret(bot.id, "OPENAPI_KEY", user_id="alice") is None

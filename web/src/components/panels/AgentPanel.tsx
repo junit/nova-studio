@@ -79,9 +79,11 @@ import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
 import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
 import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
+import { AgentSecureFormCard } from './agent/AgentSecureFormCard'
 import type { ScriptSkillDraft, SkillSecurityScanReport } from './agent/SkillSecurityReportView'
 import { AgentAssetDrawer, type AgentAssetTab } from './agent/AgentAssetDrawer'
 import { findPendingQuestion } from '@/lib/agent-questions'
+import { receiveSecureForm, type AgentSecureFormData } from '@/lib/agent-secure-forms'
 import {
   DEFAULT_SESSION_KB_OVERRIDE,
   buildChatKnowledgePayload,
@@ -262,6 +264,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   // 会话状态
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [durableApprovals, setDurableApprovals] = useState<ApprovalData[]>([])
+  const [pendingSecureForms, setPendingSecureForms] = useState<AgentSecureFormData[]>([])
   const [approvalHistory, setApprovalHistory] = useState<ApprovalData[]>([])
   const [showApprovalHistory, setShowApprovalHistory] = useState(false)
   const [loadingApprovalHistory, setLoadingApprovalHistory] = useState(false)
@@ -1335,6 +1338,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       bumpEntryFence(threadLedgerRef.current, activeBotId)
       setMessages([])
       setDurableApprovals([])
+      setPendingSecureForms([])
       approvalHistoryAbortRef.current?.abort()
       approvalHistoryAbortRef.current = null
       setApprovalHistory([])
@@ -1612,6 +1616,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     }
   }
 
+  const fetchPendingSecureForms = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
+    if (!isCurrentBotRequest(botId, requestEpoch)) return
+    const signal = botSwitchAbortRef.current?.signal
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/secure-forms`, { signal })
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch)) return
+      const items = Array.isArray(data?.secure_forms)
+        ? data.secure_forms
+            .map((entry: unknown) => receiveSecureForm(entry))
+            .filter((entry: AgentSecureFormData | null): entry is AgentSecureFormData => entry !== null)
+        : []
+      setPendingSecureForms(items)
+    } catch {
+      // ignore abort/transient errors during bot switch
+    }
+  }
+
   const fetchDurableApprovals = async (botId: string, requestEpoch = botRequestEpochRef.current) => {
     if (!isCurrentBotRequest(botId, requestEpoch)) return
     const signal = botSwitchAbortRef.current?.signal
@@ -1640,6 +1663,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         fetchBotFiles(botId, requestEpoch)
         fetchKnowledgeDocs(botId, requestEpoch)
         void fetchDurableApprovals(botId, requestEpoch)
+        void fetchPendingSecureForms(botId, requestEpoch)
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
@@ -1806,6 +1830,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       if (showApprovalHistory) {
         void fetchApprovalHistory(botId, botRequestEpochRef.current)
       }
+    },
+    onSecureFormSettled: (botId, formId) => {
+      setPendingSecureForms((previous) => previous.filter((item) => item.form_id !== formId))
+      void fetchPendingSecureForms(botId, botRequestEpochRef.current)
     },
     showToast,
   })
@@ -3994,6 +4022,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                   }}
                   onDecide={(decision, options) => handleApprovalDecision(item.approval_id, decision, options)}
                   isResolving={isStopping || isClearingHistory || isResolvingApproval === item.approval_id}
+                />
+              </div>
+            ))}
+          {pendingSecureForms
+            .filter(
+              (item) =>
+                item.status === 'pending'
+                && !messages.some((msg) => msg.secureFormCards?.some((card) => card.form_id === item.form_id)),
+            )
+            .map((item) => (
+              <div key={item.form_id} className={`${chatContainerWidthClass} mx-auto px-2 sm:px-4`}>
+                <AgentSecureFormCard
+                  form={item}
+                  onSubmit={(values) => handleSecureFormSubmit(item, 'submit', values)}
+                  onCancel={() => handleSecureFormSubmit(item, 'cancel')}
+                  isSubmitting={isStopping || isClearingHistory || submittingSecureFormId === item.form_id}
                 />
               </div>
             ))}

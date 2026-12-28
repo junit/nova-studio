@@ -2805,6 +2805,68 @@ class BotManager:
                 result["workspace_restore_error"] = workspace_restore_error
             return result
 
+    def _bot_secret_scope(self, bot_id: str, user_id: str | None = None) -> Any:
+        from ..runtime_context import AuthScope
+
+        scope = self._metadata_scope(bot_id, user_id=user_id)
+        owner = str(user_id if user_id is not None else runtime_user_id.get() or "local")
+        return AuthScope(scope["issuer"], scope["tenant_id"], owner)
+
+    def list_bot_secrets(
+        self,
+        bot_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出当前用户在该智能体下保存的加密密钥字段名与更新时间（不含明文/密文）。"""
+        from .secure_forms import BotSecretVault
+
+        db_path = getattr(self.metadata_store, "path", None)
+        if not (isinstance(db_path, str) and db_path.strip()):
+            return []
+        return BotSecretVault(db_path).list_secret_names(
+            self._bot_secret_scope(bot_id, user_id=user_id),
+            bot_id,
+        )
+
+    def get_bot_secret(
+        self,
+        bot_id: str,
+        field_name: str,
+        *,
+        user_id: str | None = None,
+    ) -> str | None:
+        """宿主侧受控解密读取指定密钥字段（严禁暴露给模型沙箱）。"""
+        from .secure_forms import BotSecretVault
+
+        db_path = getattr(self.metadata_store, "path", None)
+        if not (isinstance(db_path, str) and db_path.strip()):
+            return None
+        return BotSecretVault(db_path).get_secret(
+            self._bot_secret_scope(bot_id, user_id=user_id),
+            bot_id,
+            field_name,
+        )
+
+    def delete_bot_secret(
+        self,
+        bot_id: str,
+        field_name: str,
+        *,
+        user_id: str | None = None,
+    ) -> bool:
+        """删除当前用户在该智能体下的指定加密密钥字段。"""
+        from .secure_forms import BotSecretVault
+
+        db_path = getattr(self.metadata_store, "path", None)
+        if not (isinstance(db_path, str) and db_path.strip()):
+            return False
+        return BotSecretVault(db_path).delete_secret(
+            self._bot_secret_scope(bot_id, user_id=user_id),
+            bot_id,
+            field_name,
+        )
+
     def delete_history_turn(
         self,
         bot_id: str,

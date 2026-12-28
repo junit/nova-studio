@@ -32,6 +32,7 @@ interface UseAgentInteractionsOptions {
     approvalId: string,
     decision?: 'approve' | 'reject' | 'expired',
   ) => void
+  onSecureFormSettled?: (botId: string, formId: string) => void
   showToast: (
     toast: { type: 'success' | 'error' | 'info'; message: string },
     duration?: number,
@@ -50,6 +51,7 @@ export function useAgentInteractions({
   setMessages,
   attachResumedRun,
   onDurableDecisionSettled,
+  onSecureFormSettled,
   showToast,
 }: UseAgentInteractionsOptions) {
   const [isResolvingApproval, setIsResolvingApproval] = useState<string | null>(null)
@@ -319,6 +321,7 @@ export function useAgentInteractions({
           updateSecureFormCard(form.form_id, (current) =>
             current.status === 'pending' ? { ...current, status: 'closed' } : current
           )
+          onSecureFormSettled?.(botId, form.form_id)
         }
         throw new Error(
           typeof errorData.detail === 'string'
@@ -341,6 +344,7 @@ export function useAgentInteractions({
           saved_fields: savedFields,
         })
       )
+      onSecureFormSettled?.(botId, form.form_id)
       if (resumedRunId) {
         setMessages((previous) =>
           previous.map((message) =>

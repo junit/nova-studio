@@ -87,8 +87,8 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       {
         id: 'security',
         label: '安全策略',
-        description: '设置全局能力开关、高危接口拦截词与人工审批超时规则',
-        keywords: 'security approval keywords 能力权限 审批',
+        description: '设置全局能力开关、高危接口拦截词、人工审批超时规则、API Key 作用域与全站限流',
+        keywords: 'security approval keywords api key rate limit 能力权限 审批 限流 密钥 作用域',
         Icon: ShieldCheck,
       },
       {
