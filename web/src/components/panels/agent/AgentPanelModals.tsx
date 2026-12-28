@@ -9,6 +9,7 @@ import { AgentAutomationDialog } from './AgentAutomationDialog'
 import { AgentBranchSnapshotDialog } from './AgentBranchSnapshotDialog'
 import { AgentHistorySearchDialog } from './AgentHistorySearchDialog'
 import { AgentRewindDialog, type RewindDialogInitialSelection } from './AgentRewindDialog'
+import { AgentSubagentsDialog } from './AgentSubagentsDialog'
 import { ConsentGateCard, type ApprovalData } from './ConsentGateCard'
 import type { AttachmentData, ChatMessage } from './types'
 
@@ -53,6 +54,8 @@ export interface AgentPanelModalsProps {
   showBranchSnapshotDialog?: boolean
   branchSnapshotInitialTab?: 'workspace' | 'branches' | 'snapshots'
   onCloseBranchSnapshotDialog?: () => void
+  showSubagentsDialog?: boolean
+  onCloseSubagentsDialog?: () => void
   showRewindDialog?: boolean
   rewindDialogInitial?: RewindDialogInitialSelection | null
   messages?: ChatMessage[]
@@ -114,6 +117,8 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
   showBranchSnapshotDialog = false,
   branchSnapshotInitialTab = 'workspace',
   onCloseBranchSnapshotDialog,
+  showSubagentsDialog = false,
+  onCloseSubagentsDialog,
   showRewindDialog = false,
   rewindDialogInitial = null,
   messages = [],
@@ -342,6 +347,16 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
           onClose={onCloseBranchSnapshotDialog}
           onReloadHistory={onReloadHistory}
           onReloadFiles={onReloadFiles}
+          showToast={showToast}
+        />
+      )}
+
+      {activeBotId && onCloseSubagentsDialog && (
+        <AgentSubagentsDialog
+          isOpen={showSubagentsDialog}
+          activeBotId={activeBotId}
+          activeBotName={activeBotName}
+          onClose={onCloseSubagentsDialog}
           showToast={showToast}
         />
       )}

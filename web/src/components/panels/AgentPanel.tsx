@@ -809,6 +809,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [showHistorySearchDialog, setShowHistorySearchDialog] = useState<boolean>(false)
   const [showBranchSnapshotDialog, setShowBranchSnapshotDialog] = useState<boolean>(false)
   const [branchSnapshotInitialTab, setBranchSnapshotInitialTab] = useState<'workspace' | 'branches' | 'snapshots'>('workspace')
+  const [showSubagentsDialog, setShowSubagentsDialog] = useState<boolean>(false)
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
   const [rewindingMessageId, setRewindingMessageId] = useState<string | null>(null)
   const [showRewindDialog, setShowRewindDialog] = useState<boolean>(false)
@@ -2028,6 +2029,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   useEffect(() => {
     setShowRewindDialog(false)
     setRewindDialogInitial(null)
+    setShowSubagentsDialog(false)
     lastEscapeAtRef.current = 0
   }, [activeBotId])
 
@@ -2042,6 +2044,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         || Boolean(rewindingMessageId)
         || showRewindDialog
         || showBranchSnapshotDialog
+        || showSubagentsDialog
         || showHistorySearchDialog
         || showAutomationsDialog
         || showApprovalHistory
@@ -2093,6 +2096,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     rewindingMessageId,
     showRewindDialog,
     showBranchSnapshotDialog,
+    showSubagentsDialog,
     showHistorySearchDialog,
     showAutomationsDialog,
     showApprovalHistory,
@@ -3650,6 +3654,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
             setIsDrawerOpen(true)
           }}
           onOpenTopology={() => setShowTopologyModal(true)}
+          onOpenSubagents={() => setShowSubagentsDialog(true)}
           onOpenApprovalHistory={() => {
             setShowApprovalHistory(true)
             void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
@@ -4591,6 +4596,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         showBranchSnapshotDialog={showBranchSnapshotDialog}
         branchSnapshotInitialTab={branchSnapshotInitialTab}
         onCloseBranchSnapshotDialog={() => setShowBranchSnapshotDialog(false)}
+        showSubagentsDialog={showSubagentsDialog}
+        onCloseSubagentsDialog={() => setShowSubagentsDialog(false)}
         showRewindDialog={showRewindDialog}
         rewindDialogInitial={rewindDialogInitial}
         messages={messages}
