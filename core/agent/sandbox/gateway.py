@@ -12,12 +12,13 @@ import struct
 import subprocess
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
 from .docker_backend import (
     build_docker_run_command,
@@ -37,6 +38,8 @@ from .protocol import (
 logger = logging.getLogger("tim.agent.sandbox.gateway")
 
 DEFAULT_MAX_SANDBOX_SESSIONS = 16
+DEFAULT_SESSION_IDLE_TTL_SECONDS = 600.0
+MAX_SESSION_KEY_LENGTH = 160
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -60,14 +63,223 @@ def _resolve_max_sessions(explicit: int | None = None) -> int:
     return max(1, val)
 
 
-def _is_authorized(websocket: WebSocket, auth_token: str | None) -> bool:
+def _resolve_idle_ttl_seconds(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.05, float(explicit))
+    raw = (os.getenv("NOVA_STUDIO_SANDBOX_IDLE_TTL_SECONDS") or "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_SESSION_IDLE_TTL_SECONDS
+    except ValueError:
+        val = DEFAULT_SESSION_IDLE_TTL_SECONDS
+    return max(60.0, min(3600.0, val))
+
+
+def _sanitize_session_key(raw: str | None) -> str:
+    clean = str(raw or "").strip()
+    if not clean or len(clean) > MAX_SESSION_KEY_LENGTH:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return ""
+    return clean
+
+
+def _is_header_authorized(headers: Mapping[str, str], auth_token: str | None) -> bool:
     if not auth_token:
         return True
-    header = websocket.headers.get("authorization") or ""
+    header = headers.get("authorization") or ""
     if not header.lower().startswith("bearer "):
         return False
     provided = header[7:].strip()
     return hmac.compare_digest(provided, auth_token)
+
+
+def _is_authorized(websocket: WebSocket, auth_token: str | None) -> bool:
+    return _is_header_authorized(websocket.headers, auth_token)
+
+
+@dataclass
+class _GatewayPersistentSession:
+    session_key: str
+    container_name: str
+    proc: asyncio.subprocess.Process
+    ready_payload: bytes
+    attached: bool
+    evicted: bool
+    last_activity: float
+    disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]]
+
+
+class GatewaySessionRegistry:
+    """Asyncio LRU registry of detachable, cross-node reattachable sandbox containers."""
+
+    def __init__(self, *, idle_ttl_seconds: float) -> None:
+        self.idle_ttl_seconds = max(0.05, float(idle_ttl_seconds))
+        self._lock = asyncio.Lock()
+        self._sessions: OrderedDict[str, _GatewayPersistentSession] = OrderedDict()
+
+    @property
+    def total_count(self) -> int:
+        return len(self._sessions)
+
+    def stats(self) -> dict[str, int]:
+        total = len(self._sessions)
+        attached = sum(1 for item in self._sessions.values() if item.attached)
+        return {"total": total, "attached": attached, "idle": total - attached}
+
+    async def try_attach_existing(
+        self,
+        session_key: str,
+    ) -> tuple[_GatewayPersistentSession | None, bool]:
+        stale: _GatewayPersistentSession | None = None
+        async with self._lock:
+            entry = self._sessions.get(session_key)
+            if entry is None:
+                return None, False
+            if entry.proc.returncode is not None or entry.evicted:
+                self._sessions.pop(session_key, None)
+                entry.evicted = True
+                stale = entry
+            elif entry.attached:
+                return None, True
+            else:
+                entry.attached = True
+                entry.last_activity = time.monotonic()
+                self._sessions.move_to_end(session_key)
+                return entry, False
+        if stale is not None:
+            await stale.disposer(stale.container_name, stale.proc)
+        return None, False
+
+    async def register_attached(
+        self,
+        session_key: str,
+        container_name: str,
+        proc: asyncio.subprocess.Process,
+        ready_payload: bytes,
+        disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]],
+    ) -> _GatewayPersistentSession:
+        entry = _GatewayPersistentSession(
+            session_key=session_key,
+            container_name=container_name,
+            proc=proc,
+            ready_payload=ready_payload,
+            attached=True,
+            evicted=False,
+            last_activity=time.monotonic(),
+            disposer=disposer,
+        )
+        old: _GatewayPersistentSession | None = None
+        async with self._lock:
+            existing = self._sessions.get(session_key)
+            if existing is not None:
+                existing.evicted = True
+                old = existing
+            self._sessions[session_key] = entry
+            self._sessions.move_to_end(session_key)
+        if old is not None:
+            await old.disposer(old.container_name, old.proc)
+        return entry
+
+    async def detach_or_dispose(
+        self,
+        entry: _GatewayPersistentSession,
+        *,
+        keep_alive: bool,
+    ) -> bool:
+        dispose = False
+        async with self._lock:
+            current = self._sessions.get(entry.session_key)
+            if (
+                keep_alive
+                and current is entry
+                and not entry.evicted
+                and entry.proc.returncode is None
+            ):
+                entry.attached = False
+                entry.last_activity = time.monotonic()
+                self._sessions.move_to_end(entry.session_key)
+            else:
+                if current is entry:
+                    self._sessions.pop(entry.session_key, None)
+                entry.evicted = True
+                dispose = True
+        if dispose:
+            await entry.disposer(entry.container_name, entry.proc)
+            return False
+        return True
+
+    async def evict_one_idle(self) -> bool:
+        target: _GatewayPersistentSession | None = None
+        async with self._lock:
+            for key, entry in list(self._sessions.items()):
+                if not entry.attached:
+                    self._sessions.pop(key, None)
+                    entry.evicted = True
+                    target = entry
+                    break
+        if target is None:
+            return False
+        await target.disposer(target.container_name, target.proc)
+        return True
+
+    async def delete_session(self, session_key: str) -> bool:
+        async with self._lock:
+            entry = self._sessions.pop(session_key, None)
+            if entry is None:
+                return False
+            entry.evicted = True
+        await entry.disposer(entry.container_name, entry.proc)
+        return True
+
+    async def delete_prefix(self, prefix: str) -> int:
+        clean = str(prefix or "")
+        if not clean:
+            return 0
+        exact = clean[:-1] if clean.endswith(":") else clean
+        targets: list[_GatewayPersistentSession] = []
+        async with self._lock:
+            for key in list(self._sessions.keys()):
+                if key == exact or key.startswith(clean):
+                    entry = self._sessions.pop(key)
+                    entry.evicted = True
+                    targets.append(entry)
+        if targets:
+            await asyncio.gather(
+                *(entry.disposer(entry.container_name, entry.proc) for entry in targets),
+                return_exceptions=True,
+            )
+        return len(targets)
+
+    async def prune_idle(self) -> int:
+        now = time.monotonic()
+        stale: list[_GatewayPersistentSession] = []
+        async with self._lock:
+            for key, entry in list(self._sessions.items()):
+                if entry.attached:
+                    continue
+                if entry.proc.returncode is not None or (now - entry.last_activity) >= self.idle_ttl_seconds:
+                    self._sessions.pop(key, None)
+                    entry.evicted = True
+                    stale.append(entry)
+        if stale:
+            await asyncio.gather(
+                *(entry.disposer(entry.container_name, entry.proc) for entry in stale),
+                return_exceptions=True,
+            )
+        return len(stale)
+
+    async def close_all(self) -> int:
+        async with self._lock:
+            targets = list(self._sessions.values())
+            for entry in targets:
+                entry.evicted = True
+            self._sessions.clear()
+        if targets:
+            await asyncio.gather(
+                *(entry.disposer(entry.container_name, entry.proc) for entry in targets),
+                return_exceptions=True,
+            )
+        return len(targets)
 
 
 @dataclass
@@ -284,6 +496,9 @@ def create_sandbox_gateway_app(
     preimport_modules: tuple[str, ...] | None = None,
     bind_host: str = "127.0.0.1",
     max_sessions: int | None = None,
+    session_idle_ttl_seconds: float | None = None,
+    container_spawner: Callable[[], Awaitable[tuple[str, asyncio.subprocess.Process, bytes]]] | None = None,
+    container_disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]] | None = None,
 ) -> FastAPI:
     """Create a standalone FastAPI app that hosts hardened sandbox containers."""
     if not auth_token and not _is_loopback_host(bind_host):
@@ -292,8 +507,10 @@ def create_sandbox_gateway_app(
             "without NOVA_STUDIO_SANDBOX_GATEWAY_TOKEN configured."
         )
     effective_max_sessions = _resolve_max_sessions(max_sessions)
-    active_sessions = 0
+    effective_idle_ttl = _resolve_idle_ttl_seconds(session_idle_ttl_seconds)
+    active_ephemeral = 0
     active_lock = asyncio.Lock()
+    session_registry = GatewaySessionRegistry(idle_ttl_seconds=effective_idle_ttl)
 
     cfg = config or load_sandbox_config()
     if cfg.backend != "docker":
@@ -314,19 +531,78 @@ def create_sandbox_gateway_app(
         ttl_seconds=cfg.warm_pool_ttl_seconds,
     )
 
+    async def _default_disposer(name: str, proc: asyncio.subprocess.Process | None) -> None:
+        docker_bin = shutil.which("docker")
+        if container_disposer is not None:
+            await container_disposer(name, proc)
+            return
+        await _dispose_container(docker_bin or "docker", name, proc, env)
+
+    async def _read_ready_frame(proc: asyncio.subprocess.Process) -> bytes:
+        assert proc.stdout is not None
+        header = await asyncio.wait_for(proc.stdout.readexactly(4), timeout=25.0)
+        size = struct.unpack("!I", header)[0]
+        if size > MAX_IPC_BYTES:
+            raise RuntimeError("sandbox ready frame exceeds limit")
+        payload = await asyncio.wait_for(proc.stdout.readexactly(size), timeout=25.0)
+        msg = unpack_payload(payload)
+        if msg.get("kind") != "ready":
+            raise RuntimeError(f"unexpected sandbox startup frame: {msg.get('kind')}")
+        return payload
+
+    async def _spawn_container_with_ready(
+        docker_bin: str | None,
+    ) -> tuple[str, asyncio.subprocess.Process, bytes]:
+        if container_spawner is not None:
+            return await container_spawner()
+        warm = await pool.acquire()
+        if warm is not None:
+            return warm.container_name, warm.proc, warm.ready_payload
+        assert docker_bin is not None
+        name = f"nova-studio-sb-{uuid.uuid4().hex}"
+        cmd = build_docker_run_command(docker_bin, cfg, name)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ready_payload = await _read_ready_frame(proc)
+        except BaseException:
+            await _default_disposer(name, proc)
+            raise
+        return name, proc, ready_payload
+
+    async def _reaper_loop() -> None:
+        interval = max(0.05, min(30.0, effective_idle_ttl / 4.0))
+        while True:
+            await asyncio.sleep(interval)
+            with suppress(Exception):
+                await session_registry.prune_idle()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        validate_docker_runtime_policy(cfg)
-        await pool.start()
+        if container_spawner is None:
+            validate_docker_runtime_policy(cfg)
+            await pool.start()
+        reaper_task = asyncio.create_task(_reaper_loop(), name="GatewaySessionReaper")
         try:
             yield
         finally:
-            await pool.close()
+            reaper_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await reaper_task
+            await session_registry.close_all()
+            if container_spawner is None:
+                await pool.close()
 
-    app = FastAPI(title="Nova Studio Sandbox Gateway", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Nova Studio Sandbox Gateway", version="1.2.0", lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
+        pstats = session_registry.stats()
         return {
             "status": "ok",
             "backend": "docker",
@@ -334,65 +610,127 @@ def create_sandbox_gateway_app(
             "runtime": cfg.docker_runtime,
             "warm_pool_size": pool.target_size,
             "warm_pool_ready": pool.ready_count,
-            "active_sessions": active_sessions,
+            "active_sessions": active_ephemeral + pstats["attached"],
             "max_sessions": effective_max_sessions,
+            "persistent_sessions": pstats,
             "preimport": list(cfg.preimport_modules),
         }
 
+    @app.delete("/v1/sandbox/sessions/{session_key}")
+    async def delete_persistent_session(session_key: str, request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_key = _sanitize_session_key(session_key)
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        deleted = await session_registry.delete_session(clean_key)
+        return {"ok": True, "deleted": deleted, "session_key": clean_key}
+
+    @app.delete("/v1/sandbox/sessions")
+    async def delete_persistent_sessions_by_prefix(
+        request: Request,
+        prefix: str = Query(..., min_length=1, max_length=MAX_SESSION_KEY_LENGTH),
+    ) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_prefix = _sanitize_session_key(prefix)
+        if not clean_prefix:
+            raise HTTPException(status_code=400, detail="Invalid prefix")
+        deleted_count = await session_registry.delete_prefix(clean_prefix)
+        return {"ok": True, "deleted_count": deleted_count, "prefix": clean_prefix}
+
     @app.websocket("/v1/sandbox/sessions")
     async def sandbox_session(websocket: WebSocket) -> None:
-        nonlocal active_sessions
+        nonlocal active_ephemeral
         if not _is_authorized(websocket, auth_token):
             await websocket.close(code=1008, reason="Unauthorized")
             return
-        try:
-            validate_docker_runtime_policy(cfg)
-        except SandboxUnavailableError as exc:
-            await websocket.close(code=1011, reason=str(exc)[:120])
-            return
-        docker_bin = shutil.which("docker")
-        if not docker_bin:
-            await websocket.close(code=1011, reason="Docker unavailable")
-            return
-        try:
-            await asyncio.to_thread(verify_docker_image, docker_bin, cfg.image, env)
-        except SandboxUnavailableError as exc:
-            await websocket.close(code=1011, reason=str(exc)[:120])
-            return
-
-        async with active_lock:
-            if active_sessions >= effective_max_sessions:
-                await websocket.close(code=1013, reason="Sandbox capacity exceeded")
+        docker_bin: str | None = None
+        if container_spawner is None:
+            try:
+                validate_docker_runtime_policy(cfg)
+            except SandboxUnavailableError as exc:
+                await websocket.close(code=1011, reason=str(exc)[:120])
                 return
-            active_sessions += 1
+            docker_bin = shutil.which("docker")
+            if not docker_bin:
+                await websocket.close(code=1011, reason="Docker unavailable")
+                return
+            try:
+                await asyncio.to_thread(verify_docker_image, docker_bin, cfg.image, env)
+            except SandboxUnavailableError as exc:
+                await websocket.close(code=1011, reason=str(exc)[:120])
+                return
 
-        warm = None
+        raw_persistent = str(websocket.query_params.get("persistent") or "").strip().lower()
+        want_persistent = raw_persistent in {"1", "true", "yes"}
+        session_key = _sanitize_session_key(websocket.query_params.get("session_key")) if want_persistent else ""
+
+        managed_entry: _GatewayPersistentSession | None = None
+        ephemeral_counted = False
         proc: asyncio.subprocess.Process | None = None
         container_name: str | None = None
+        ready_payload: bytes | None = None
+        keep_alive = False
+
         try:
+            if session_key:
+                await session_registry.prune_idle()
+                existing, conflict_attached = await session_registry.try_attach_existing(session_key)
+                if existing is not None:
+                    managed_entry = existing
+                    container_name = existing.container_name
+                    proc = existing.proc
+                    ready_payload = existing.ready_payload
+                elif conflict_attached:
+                    # Same session currently attached elsewhere: isolate this concurrent run in an ephemeral container.
+                    session_key = ""
+
+            if managed_entry is None:
+                async with active_lock:
+                    if (active_ephemeral + session_registry.total_count) >= effective_max_sessions:
+                        evicted = await session_registry.evict_one_idle()
+                        if not evicted or (active_ephemeral + session_registry.total_count) >= effective_max_sessions:
+                            await websocket.close(code=1013, reason="Sandbox capacity exceeded")
+                            return
+                    if not session_key:
+                        active_ephemeral += 1
+                        ephemeral_counted = True
+
             await websocket.accept()
-            warm = await pool.acquire()
-            if warm is not None:
-                container_name = warm.container_name
-                proc = warm.proc
-                await websocket.send_bytes(warm.ready_payload)
-            else:
-                container_name = f"nova-studio-sb-{uuid.uuid4().hex}"
-                cmd = build_docker_run_command(docker_bin, cfg, container_name)
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    env=env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
+            if managed_entry is None:
+                container_name, proc, ready_payload = await _spawn_container_with_ready(docker_bin)
+                if session_key:
+                    managed_entry = await session_registry.register_attached(
+                        session_key,
+                        container_name,
+                        proc,
+                        ready_payload,
+                        _default_disposer,
+                    )
+            assert proc is not None and ready_payload is not None
+            await websocket.send_bytes(ready_payload)
 
             async def _ws_to_container() -> None:
+                nonlocal keep_alive
                 assert proc is not None and proc.stdin is not None
                 try:
                     while True:
                         payload = await websocket.receive_bytes()
                         if len(payload) > MAX_IPC_BYTES:
+                            return
+                        kind = ""
+                        with suppress(Exception):
+                            msg = unpack_payload(payload)
+                            if isinstance(msg, dict):
+                                kind = str(msg.get("kind") or "")
+                        if kind == "detach" and managed_entry is not None:
+                            keep_alive = True
+                            return
+                        if kind == "close":
+                            keep_alive = False
+                            proc.stdin.write(struct.pack("!I", len(payload)) + payload)
+                            await proc.stdin.drain()
                             return
                         proc.stdin.write(struct.pack("!I", len(payload)) + payload)
                         await proc.stdin.drain()
@@ -421,14 +759,17 @@ def create_sandbox_gateway_app(
                 with suppress(asyncio.CancelledError, Exception):
                     await task
         finally:
-            async with active_lock:
-                active_sessions = max(0, active_sessions - 1)
-            if container_name is not None:
-                await _dispose_container(docker_bin, container_name, proc, env)
+            if ephemeral_counted:
+                async with active_lock:
+                    active_ephemeral = max(0, active_ephemeral - 1)
+            if managed_entry is not None:
+                await session_registry.detach_or_dispose(managed_entry, keep_alive=keep_alive)
+            elif container_name is not None:
+                await _default_disposer(container_name, proc)
             with suppress(Exception):
                 await websocket.close()
 
     return app
 
 
-__all__ = ["SandboxWarmPool", "create_sandbox_gateway_app"]
+__all__ = ["GatewaySessionRegistry", "SandboxWarmPool", "create_sandbox_gateway_app"]

@@ -20,7 +20,11 @@ from .protocol import (
     SandboxUnavailableError,
     load_sandbox_config,
 )
-from .remote_backend import RemoteSandboxExecutor
+from .remote_backend import (
+    RemoteSandboxExecutor,
+    close_remote_sandbox_prefix,
+    close_remote_sandbox_session,
+)
 from .session_pool import (
     PersistentSandboxPool,
     is_persistent_sandbox_enabled,
@@ -46,6 +50,8 @@ def create_sandbox_executor(
     max_print_outputs_length: int | None = None,
     timeout_seconds: float | None = DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
     config: SandboxConfig | None = None,
+    session_key: str | None = None,
+    persistent_session: bool = False,
 ) -> BaseRpcSandboxExecutor:
     """Instantiate the configured sandbox backend (docker or remote)."""
     cfg = config or load_sandbox_config()
@@ -60,6 +66,8 @@ def create_sandbox_executor(
             config=cfg,
             max_print_outputs_length=max_print_outputs_length,
             timeout_seconds=timeout_seconds,
+            session_key=session_key,
+            persistent_session=persistent_session,
         )
     raise SandboxUnavailableError(f"不支持的沙箱后端 '{cfg.backend}'")
 
@@ -88,6 +96,8 @@ __all__ = [
     "SandboxConfig",
     "SandboxRuntimeSettings",
     "SandboxUnavailableError",
+    "close_remote_sandbox_prefix",
+    "close_remote_sandbox_session",
     "create_sandbox_executor",
     "effective_sandbox_config",
     "is_persistent_sandbox_enabled",

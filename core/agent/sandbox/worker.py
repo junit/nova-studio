@@ -601,6 +601,7 @@ class _SandboxSession:
         self.tools: dict[str, Any] = {}
         self.functions: dict[str, Any] = {}
         self.max_logs = DEFAULT_MAX_LEN_OUTPUT
+        self._work_dir = os.environ.get("NOVA_STUDIO_SANDBOX_WORK_DIR") or "/work"
         self._bg_lock = threading.RLock()
         self._bg_jobs: dict[str, _BackgroundShellJob] = {}
 

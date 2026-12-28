@@ -300,3 +300,292 @@ def test_sandbox_shell_tool_bg_actions_and_publish_guards() -> None:
     no_exec_tool = SandboxShellTool("b1", SimpleNamespace(), executor_getter=lambda: None, generated_files=fake_files)
     res_missing = no_exec_tool.forward("sleep 5", action="start_bg")
     assert res_missing["ok"] is False and "会话沙箱" in res_missing["error"]
+
+
+# ---------------------------------------------------------------------------
+# Multi-instance stateless remote sandbox gateway tests (zero Docker needed)
+# ---------------------------------------------------------------------------
+
+
+def _make_worker_spawner_and_disposer(tmp_path: Path):
+    import asyncio
+    import os
+    import struct
+    import subprocess
+    import sys
+    from contextlib import suppress
+
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES, unpack_payload
+
+    counter = {"n": 0}
+    disposed: list[str] = []
+    live_procs: dict[str, asyncio.subprocess.Process] = {}
+
+    async def spawner():
+        counter["n"] += 1
+        idx = counter["n"]
+        name = f"fake-ctr-{idx}"
+        work_dir = tmp_path / f"work_{idx}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["NOVA_STUDIO_SANDBOX_WORK_DIR"] = str(work_dir)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "core.agent.sandbox.worker",
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        header = await asyncio.wait_for(proc.stdout.readexactly(4), timeout=10.0)
+        size = struct.unpack("!I", header)[0]
+        assert size <= MAX_IPC_BYTES
+        ready_payload = await asyncio.wait_for(proc.stdout.readexactly(size), timeout=10.0)
+        assert unpack_payload(ready_payload).get("kind") == "ready"
+        live_procs[name] = proc
+        return name, proc, ready_payload
+
+    async def disposer(name: str, proc: asyncio.subprocess.Process | None) -> None:
+        disposed.append(name)
+        live_procs.pop(name, None)
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, Exception):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+
+    return spawner, disposer, disposed, live_procs
+
+
+def _ws_rpc(ws, payload: dict[str, Any]) -> dict[str, Any]:
+    from core.agent.executor_transport import decode_message, encode_message
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES
+
+    ws.send_bytes(encode_message(payload, MAX_IPC_BYTES))
+    return decode_message(ws.receive_bytes(), MAX_IPC_BYTES)
+
+
+def _ws_init(ws) -> None:
+    from core.agent.executor_transport import decode_message
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES
+
+    ready = decode_message(ws.receive_bytes(), MAX_IPC_BYTES)
+    assert ready.get("kind") == "ready"
+    ack = _ws_rpc(ws, {"kind": "init", "tool_names": [], "function_names": []})
+    assert ack.get("kind") == "initialized"
+
+
+def test_gateway_multi_instance_attach_detach_state_files_bg_shell_and_isolation(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from core.agent.executor_transport import encode_message
+    from core.agent.sandbox.gateway import create_sandbox_gateway_app
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES
+
+    spawner, disposer, disposed, _live = _make_worker_spawner_and_disposer(tmp_path)
+    token = "gw-secret-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    app = create_sandbox_gateway_app(
+        auth_token=token,
+        max_sessions=4,
+        session_idle_ttl_seconds=60.0,
+        container_spawner=spawner,
+        container_disposer=disposer,
+    )
+
+    with TestClient(app) as client:
+        # 1. Pod A starts persistent session, sets Python state, writes /work/note.txt, starts bg job, detaches
+        with client.websocket_connect(
+            "/v1/sandbox/sessions?session_key=bot1%3Aalice&persistent=1",
+            headers=headers,
+        ) as ws_a:
+            _ws_init(ws_a)
+            res = _ws_rpc(ws_a, {"kind": "execute", "code": "counter = 41\ncounter + 1"})
+            assert res["kind"] == "result" and res["output"] == 42
+
+            sh = _ws_rpc(ws_a, {"kind": "execute_shell", "command": "printf 'from-pod-a' > note.txt"})
+            assert sh["ok"] is True
+
+            bg = _ws_rpc(ws_a, {"kind": "shell_bg_start", "command": "sleep 30"})
+            assert bg["ok"] is True
+            bg_job_id = bg["job_id"]
+
+            ws_a.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+
+        health = client.get("/healthz").json()
+        assert health["persistent_sessions"] == {"total": 1, "attached": 0, "idle": 1}
+
+        # 2. Pod B reattaches to same session_key -> state, file, and bg job all persist!
+        with client.websocket_connect(
+            "/v1/sandbox/sessions?session_key=bot1%3Aalice&persistent=1",
+            headers=headers,
+        ) as ws_b:
+            _ws_init(ws_b)
+            res_b = _ws_rpc(ws_b, {"kind": "execute", "code": "counter"})
+            assert res_b["kind"] == "result" and res_b["output"] == 41
+
+            sh_b = _ws_rpc(ws_b, {"kind": "execute_shell", "command": "cat note.txt"})
+            assert sh_b["ok"] is True and sh_b["output"] == "from-pod-a"
+
+            listed = _ws_rpc(ws_b, {"kind": "shell_bg_list"})
+            assert any(j["job_id"] == bg_job_id and j["status"] == "running" for j in listed["jobs"])
+            stopped = _ws_rpc(ws_b, {"kind": "shell_bg_stop", "job_id": bg_job_id})
+            assert stopped["ok"] is True and stopped["status"] == "killed"
+
+            # 3. Concurrent Pod C on same session_key gets an isolated ephemeral worker
+            with client.websocket_connect(
+                "/v1/sandbox/sessions?session_key=bot1%3Aalice&persistent=1",
+                headers=headers,
+            ) as ws_c:
+                _ws_init(ws_c)
+                res_c = _ws_rpc(ws_c, {"kind": "execute", "code": "'counter' in globals()"})
+                assert res_c["kind"] == "result" and res_c["output"] is False
+
+            # 4. Different user/bot session is isolated
+            with client.websocket_connect(
+                "/v1/sandbox/sessions?session_key=bot2%3Abob&persistent=1",
+                headers=headers,
+            ) as ws_bob:
+                _ws_init(ws_bob)
+                res_bob = _ws_rpc(ws_bob, {"kind": "execute", "code": "'counter' in globals()"})
+                assert res_bob["kind"] == "result" and res_bob["output"] is False
+                ws_bob.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+
+            ws_b.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+
+        # 5. Auth-protected DELETE endpoints destroy matching remote session(s)
+        assert client.delete("/v1/sandbox/sessions/bot1%3Aalice").status_code == 401
+        del_one = client.delete("/v1/sandbox/sessions/bot1%3Aalice", headers=headers)
+        assert del_one.status_code == 200 and del_one.json()["deleted"] is True
+
+        # Reconnecting after DELETE yields a brand-new clean worker
+        with client.websocket_connect(
+            "/v1/sandbox/sessions?session_key=bot1%3Aalice&persistent=1",
+            headers=headers,
+        ) as ws_fresh:
+            _ws_init(ws_fresh)
+            res_fresh = _ws_rpc(ws_fresh, {"kind": "execute", "code": "'counter' in globals()"})
+            assert res_fresh["kind"] == "result" and res_fresh["output"] is False
+            ws_fresh.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+
+        # Unexpected disconnect WITHOUT detach disposes the container instead of parking dirty state
+        with client.websocket_connect(
+            "/v1/sandbox/sessions?session_key=bot1%3Acrash&persistent=1",
+            headers=headers,
+        ) as ws_crash:
+            _ws_init(ws_crash)
+            _ws_rpc(ws_crash, {"kind": "execute", "code": "dirty = 1"})
+        assert "bot1:crash" not in client.get("/healthz").text
+
+        del_prefix = client.delete("/v1/sandbox/sessions", params={"prefix": "bot1:"}, headers=headers)
+        assert del_prefix.status_code == 200 and del_prefix.json()["deleted_count"] == 1
+        assert client.get("/healthz").json()["persistent_sessions"] == {"total": 1, "attached": 0, "idle": 1}
+        del_bob = client.delete("/v1/sandbox/sessions/bot2%3Abob", headers=headers)
+        assert del_bob.status_code == 200 and del_bob.json()["deleted"] is True
+        assert client.get("/healthz").json()["persistent_sessions"] == {"total": 0, "attached": 0, "idle": 0}
+
+    assert len(disposed) >= 5
+
+
+def test_gateway_persistent_session_idle_ttl_and_lru_eviction(tmp_path: Path) -> None:
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from core.agent.executor_transport import encode_message
+    from core.agent.sandbox.gateway import create_sandbox_gateway_app
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES
+
+    spawner, disposer, disposed, _live = _make_worker_spawner_and_disposer(tmp_path)
+    app = create_sandbox_gateway_app(
+        auth_token=None,
+        max_sessions=2,
+        session_idle_ttl_seconds=0.35,
+        container_spawner=spawner,
+        container_disposer=disposer,
+    )
+
+    with TestClient(app) as client:
+        for key in ("s1", "s2"):
+            with client.websocket_connect(f"/v1/sandbox/sessions?session_key={key}&persistent=1") as ws:
+                _ws_init(ws)
+                ws.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+        assert client.get("/healthz").json()["persistent_sessions"]["idle"] == 2
+
+        # Opening s3 evicts LRU idle session s1
+        with client.websocket_connect("/v1/sandbox/sessions?session_key=s3&persistent=1") as ws:
+            _ws_init(ws)
+            ws.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+        assert len(disposed) == 1
+        assert client.get("/healthz").json()["persistent_sessions"]["total"] == 2
+
+        # Idle TTL reaps remaining sessions
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get("/healthz").json()["persistent_sessions"]["total"] == 0:
+                break
+            time.sleep(0.05)
+        assert client.get("/healthz").json()["persistent_sessions"]["total"] == 0
+
+
+def test_remote_backend_url_detach_and_engine_remote_clear_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.agent.sandbox.remote_backend import (
+        RemoteSandboxExecutor,
+        _build_remote_ws_url,
+        _derive_remote_http_base,
+    )
+
+    assert (
+        _build_remote_ws_url(
+            "wss://gw.example.com/proxy/v1/sandbox/sessions",
+            session_key="bot1:alice",
+            persistent_session=True,
+        )
+        == "wss://gw.example.com/proxy/v1/sandbox/sessions?session_key=bot1%3Aalice&persistent=1"
+    )
+    assert (
+        _derive_remote_http_base("wss://gw.example.com/proxy/v1/sandbox/sessions")
+        == "https://gw.example.com/proxy"
+    )
+
+    sent_frames: list[dict[str, Any]] = []
+    closed = {"ws": False}
+    ex = RemoteSandboxExecutor(
+        config=SandboxConfig(backend="remote", remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions"),
+        session_key="bot1:alice",
+        persistent_session=True,
+    )
+    ex._ws = SimpleNamespace(close=lambda: closed.__setitem__("ws", True))
+    ex._send_message = lambda msg: sent_frames.append(msg)  # type: ignore[method-assign]
+    assert ex.detach_remote() is True
+    assert sent_frames == [{"kind": "detach"}]
+    assert closed["ws"] is True and ex._closed is True
+
+    # AgentEngine.clear_sandbox / clear_bot_sandboxes notify remote gateway when backend == "remote"
+    calls: list[tuple[str, str]] = []
+    remote_cfg = SandboxConfig(
+        backend="remote",
+        remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions",
+        remote_token="tok",
+    )
+    monkeypatch.setattr("core.agent.sandbox.load_sandbox_config", lambda: remote_cfg)
+    monkeypatch.setattr(
+        "core.agent.sandbox.close_remote_sandbox_session",
+        lambda _cfg, key: (calls.append(("session", key)), True)[1],
+    )
+    monkeypatch.setattr(
+        "core.agent.sandbox.close_remote_sandbox_prefix",
+        lambda _cfg, pref: (calls.append(("prefix", pref)), 1)[1],
+    )
+    mgr = BotManager(data_dir=str(tmp_path / "remote_clear"))
+    bot = mgr.create_bot("rem_bot", "Remote Bot", owner_id="local")
+    engine = AgentEngine(mgr)
+    engine.clear_sandbox(bot.id)
+    engine.clear_bot_sandboxes(bot.id)
+    assert ("session", engine._sandbox_key(bot.id)) in calls
+    assert ("prefix", f"{bot.id}:") in calls

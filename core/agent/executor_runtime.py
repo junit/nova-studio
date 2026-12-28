@@ -59,6 +59,8 @@ def _create_code_executor(
     max_print_outputs_length: int | None = None,
     timeout_seconds: float | None = DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
     config: SandboxConfig | None = None,
+    session_key: str | None = None,
+    persistent_session: bool = False,
 ) -> BaseRpcSandboxExecutor:
     """Instantiate the configured container/remote sandbox backend.
 
@@ -70,6 +72,8 @@ def _create_code_executor(
         max_print_outputs_length=max_print_outputs_length,
         timeout_seconds=timeout_seconds,
         config=config,
+        session_key=session_key,
+        persistent_session=persistent_session,
     )
 
 

@@ -211,17 +211,24 @@ class AgentEngine:
             return dict(state) if state else {}
 
     def clear_sandbox(self, bot_id: str, user_id: str | None = None):
-        """清空指定智能体与用户的跨轮沙箱变量缓存与持久化容器会话"""
+        """清空指定智能体与用户的跨轮沙箱变量缓存与持久化容器会话（含远程网关）"""
         sandbox_key = self._sandbox_key(bot_id, user_id)
         with self._sandbox_lock:
             self._bot_sandbox_states.pop(sandbox_key, None)
         with suppress(Exception):
-            from .sandbox import persistent_sandbox_pool
+            from .sandbox import (
+                close_remote_sandbox_session,
+                load_sandbox_config,
+                persistent_sandbox_pool,
+            )
 
             persistent_sandbox_pool.close_session(sandbox_key)
+            cfg = load_sandbox_config()
+            if cfg.backend == "remote" and (cfg.remote_url or "").strip():
+                close_remote_sandbox_session(cfg, sandbox_key)
 
     def clear_bot_sandboxes(self, bot_id: str) -> None:
-        """删除智能体时清掉该智能体的全部用户沙箱，避免其他用户的状态残留。"""
+        """删除智能体时清掉该智能体的全部用户沙箱，避免其他用户的状态残留（含远程网关）。"""
         prefix = f"{bot_id}:"
         with self._sandbox_lock:
             stale_keys = [
@@ -231,9 +238,16 @@ class AgentEngine:
             for key in stale_keys:
                 self._bot_sandbox_states.pop(key, None)
         with suppress(Exception):
-            from .sandbox import persistent_sandbox_pool
+            from .sandbox import (
+                close_remote_sandbox_prefix,
+                load_sandbox_config,
+                persistent_sandbox_pool,
+            )
 
             persistent_sandbox_pool.close_prefix(prefix)
+            cfg = load_sandbox_config()
+            if cfg.backend == "remote" and (cfg.remote_url or "").strip():
+                close_remote_sandbox_prefix(cfg, prefix)
 
     def get_effective_llm_config(self, bot: BotConfig) -> LLMConfig:
         """获取智能体生效的 LLM 配置（智能体级别覆盖 > 全局配置）"""
@@ -714,6 +728,7 @@ class AgentEngine:
         sandbox_key = self._sandbox_key(bot_id)
         keep_sandbox_alive = {"ok": True}
         managed_sandbox = False
+        is_remote_persistent = False
         executor: Any = None
         if use_sandbox:
             from .sandbox import (
@@ -732,15 +747,33 @@ class AgentEngine:
             except Exception:
                 sandbox_cfg = None
 
+            persistent_enabled = is_persistent_sandbox_enabled()
+            is_remote_persistent = bool(
+                persistent_enabled
+                and sandbox_cfg is not None
+                and sandbox_cfg.backend == "remote"
+                and (sandbox_cfg.remote_url or "").strip()
+            )
+
             def _make_executor() -> Any:
+                extra_kwargs: dict[str, Any] = {}
+                if sandbox_cfg is not None:
+                    extra_kwargs["config"] = sandbox_cfg
+                if is_remote_persistent:
+                    extra_kwargs["session_key"] = sandbox_key
+                    extra_kwargs["persistent_session"] = True
                 return _executor_runtime._create_code_executor(
                     AUTHORIZED_IMPORTS,
                     max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
                     timeout_seconds=code_timeout,
-                    **({"config": sandbox_cfg} if sandbox_cfg is not None else {}),
+                    **extra_kwargs,
                 )
 
-            if is_persistent_sandbox_enabled():
+            if is_remote_persistent:
+                # Stateless multi-instance mode: let the remote gateway own container lifetime.
+                executor = _make_executor()
+                managed_sandbox = False
+            elif persistent_enabled:
                 executor, managed_sandbox = persistent_sandbox_pool.acquire(
                     sandbox_key,
                     fingerprint=sandbox_config_fingerprint(sandbox_cfg),
@@ -758,7 +791,16 @@ class AgentEngine:
 
         if executor is not None:
             def _release_sandbox() -> None:
-                if managed_sandbox:
+                if is_remote_persistent:
+                    reusable = False
+                    if keep_sandbox_alive["ok"] and callable(getattr(executor, "is_reusable", None)):
+                        with suppress(Exception):
+                            reusable = bool(executor.is_reusable())
+                    if reusable and callable(getattr(executor, "detach_remote", None)):
+                        executor.detach_remote()
+                    else:
+                        executor.close()
+                elif managed_sandbox:
                     from .sandbox import persistent_sandbox_pool as _pool
 
                     _pool.release(
