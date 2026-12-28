@@ -993,3 +993,86 @@ def test_p1_checkpoint_and_background_subagent_schemas_translate_to_postgres():
     assert "idx_agent_mem_tomb_scope" in mem_joined
     assert "AUTOINCREMENT" not in mem_joined.upper()
     assert "PRAGMA" not in mem_joined.upper()
+
+
+def test_postgres_ddl_advisory_locks_serialize_executescript_and_standalone_ddl():
+    class _LockTrackingRaw:
+        def __init__(self, *, fail_on: str | None = None):
+            self.calls: list[tuple[str, tuple | None]] = []
+            self.fail_on = fail_on
+
+        def execute(self, sql: str, params=None):
+            self.calls.append((sql, tuple(params) if params is not None else None))
+            if self.fail_on and self.fail_on in sql:
+                raise RuntimeError("boom during ddl")
+
+            class _Empty:
+                rowcount = 0
+                description = None
+
+                def fetchone(self):
+                    return None
+
+                def fetchall(self):
+                    return []
+
+            return _Empty()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    # executescript with leading comment + multiple DDL statements acquires once & unlocks once
+    raw = _LockTrackingRaw()
+    pg = PostgresConnection("postgresql://test@localhost/db", raw_conn=raw, use_ddl_advisory_lock=True)
+    pg.executescript(
+        "-- leading comment\n"
+        "CREATE TABLE IF NOT EXISTS t_ddl (id INT PRIMARY KEY);\n"
+        "CREATE INDEX IF NOT EXISTS idx_t_ddl ON t_ddl(id);\n"
+    )
+    sqls = [sql for sql, _ in raw.calls]
+    assert sqls.count("SELECT pg_advisory_lock(%s)") == 1
+    assert sqls.count("SELECT pg_advisory_unlock(%s)") == 1
+    assert sqls[0] == "SELECT pg_advisory_lock(%s)"
+    assert sqls[-1] == "SELECT pg_advisory_unlock(%s)"
+
+    # standalone SELECT skips advisory lock; standalone ALTER TABLE acquires & unlocks
+    raw2 = _LockTrackingRaw()
+    pg2 = PostgresConnection("postgresql://test@localhost/db", raw_conn=raw2, use_ddl_advisory_lock=True)
+    pg2.execute("SELECT 1")
+    assert raw2.calls == [("SELECT 1", None)]
+    pg2.execute("ALTER TABLE t_ddl ADD COLUMN IF NOT EXISTS note TEXT")
+    sqls2 = [sql for sql, _ in raw2.calls]
+    assert sqls2 == [
+        "SELECT 1",
+        "SELECT pg_advisory_lock(%s)",
+        "ALTER TABLE t_ddl ADD COLUMN IF NOT EXISTS note TEXT",
+        "SELECT pg_advisory_unlock(%s)",
+    ]
+
+    # inside BEGIN transaction, DDL uses pg_advisory_xact_lock and never calls pg_advisory_unlock
+    raw3 = _LockTrackingRaw()
+    pg3 = PostgresConnection("postgresql://test@localhost/db", raw_conn=raw3, use_ddl_advisory_lock=True)
+    pg3.execute("BEGIN")
+    pg3.execute("CREATE TABLE IF NOT EXISTS t_tx (id INT)")
+    sqls3 = [sql for sql, _ in raw3.calls]
+    assert "SELECT pg_advisory_xact_lock(%s)" in sqls3
+    assert "SELECT pg_advisory_lock(%s)" not in sqls3
+    assert "SELECT pg_advisory_unlock(%s)" not in sqls3
+
+    # failed DDL inside executescript still releases session advisory lock
+    raw4 = _LockTrackingRaw(fail_on="CREATE INDEX")
+    pg4 = PostgresConnection("postgresql://test@localhost/db", raw_conn=raw4, use_ddl_advisory_lock=True)
+    with pytest.raises(RuntimeError, match="boom during ddl"):
+        pg4.executescript(
+            "CREATE TABLE IF NOT EXISTS t_err (id INT);\n"
+            "CREATE INDEX IF NOT EXISTS idx_t_err ON t_err(id);\n"
+        )
+    sqls4 = [sql for sql, _ in raw4.calls]
+    assert sqls4.count("SELECT pg_advisory_lock(%s)") == 1
+    assert sqls4.count("SELECT pg_advisory_unlock(%s)") == 1

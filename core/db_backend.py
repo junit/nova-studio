@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import importlib
 import os
 import re
@@ -44,6 +44,18 @@ _SQLITE_MASTER_TABLE_RE = re.compile(
 )
 _BEGIN_VARIANT_RE = re.compile(r"^\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE|DEFERRED)\s*;?\s*$", re.IGNORECASE)
 _INSERT_OR_IGNORE_HEAD_RE = re.compile(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
+_PG_DDL_ADVISORY_LOCK_KEY = 6_492_081_743_219_001
+_PG_DDL_START_RE = re.compile(r"^(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+
+
+def _is_pg_ddl_statement(sql: str) -> bool:
+    for kind, text in _scan_sql_tokens(sql):
+        if kind != "code":
+            continue
+        stripped = text.lstrip()
+        if stripped:
+            return bool(_PG_DDL_START_RE.match(stripped))
+    return False
 
 
 class DbError(Exception):
@@ -469,6 +481,7 @@ class PostgresConnection:
         *,
         raw_conn: Any | None = None,
         pool: Any | None = None,
+        use_ddl_advisory_lock: bool | None = None,
     ) -> None:
         self.dsn = normalize_postgres_url(dsn)
         self._pool = pool
@@ -476,8 +489,58 @@ class PostgresConnection:
             self._conn = raw_conn
         else:
             self._conn, self._pool = _acquire_pg_connection(self.dsn)
+        self._supports_advisory_lock = (
+            bool(use_ddl_advisory_lock)
+            if use_ddl_advisory_lock is not None
+            else (raw_conn is None or hasattr(self._conn, "pgconn"))
+        )
+        self._ddl_lock_depth = 0
         self._in_explicit_tx = False
         self._closed = False
+
+    @contextmanager
+    def _ddl_advisory_lock(self) -> Iterator[None]:
+        if not self._supports_advisory_lock:
+            yield
+            return
+        if self._ddl_lock_depth > 0:
+            self._ddl_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._ddl_lock_depth -= 1
+            return
+        if self.in_transaction:
+            self._conn.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (_PG_DDL_ADVISORY_LOCK_KEY,),
+            )
+            self._ddl_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._ddl_lock_depth -= 1
+            return
+        self._conn.execute(
+            "SELECT pg_advisory_lock(%s)",
+            (_PG_DDL_ADVISORY_LOCK_KEY,),
+        )
+        self._ddl_lock_depth += 1
+        try:
+            yield
+        finally:
+            self._ddl_lock_depth -= 1
+            info = getattr(self._conn, "info", None)
+            status = getattr(info, "transaction_status", None) if info is not None else None
+            if status is not None and int(status) == 3:
+                with suppress(Exception):
+                    self._conn.execute("ROLLBACK")
+                self._in_explicit_tx = False
+            with suppress(Exception):
+                self._conn.execute(
+                    "SELECT pg_advisory_unlock(%s)",
+                    (_PG_DDL_ADVISORY_LOCK_KEY,),
+                )
 
     @property
     def in_transaction(self) -> bool:
@@ -540,7 +603,18 @@ class PostgresConnection:
             return _NoOpCursor()
 
         try:
-            if pg_params_tuple is not None:
+            need_ddl_lock = (
+                self._supports_advisory_lock
+                and self._ddl_lock_depth == 0
+                and _is_pg_ddl_statement(translated)
+            )
+            if need_ddl_lock:
+                with self._ddl_advisory_lock():
+                    if pg_params_tuple is not None:
+                        cur = self._conn.execute(translated, pg_params_tuple)
+                    else:
+                        cur = self._conn.execute(translated)
+            elif pg_params_tuple is not None:
                 cur = self._conn.execute(translated, pg_params_tuple)
             else:
                 cur = self._conn.execute(translated)
@@ -575,7 +649,13 @@ class PostgresConnection:
             raise
 
     def executescript(self, script: str) -> None:
-        for stmt in split_sql_statements(script):
+        statements = split_sql_statements(script)
+        if any(_is_pg_ddl_statement(stmt) for stmt in statements):
+            with self._ddl_advisory_lock():
+                for stmt in statements:
+                    self.execute(stmt)
+            return
+        for stmt in statements:
             self.execute(stmt)
 
     def commit(self) -> None:
