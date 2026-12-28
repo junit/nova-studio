@@ -27,7 +27,17 @@ from .loop_hooks import AgentLoopHook, LoopHookContext
 logger = logging.getLogger("tim.agent.workspace_snapshot")
 
 _TREE_ID_RE = re.compile(r"^[0-9a-f]{40,64}$")
-_EXCLUDE_LINES = (".shadow-git/", ".history.lock")
+_EXCLUDE_LINES = (".shadow-git/", ".history.lock", "inputs/", "*.tmp", "*.pyc", "__pycache__/")
+MAX_SNAPSHOT_FILE_BYTES = 5 * 1024 * 1024
+WORKSPACE_MUTATING_TOOLS = frozenset(
+    {
+        "write_workspace_file",
+        "edit_workspace_file",
+        "delete_workspace_file",
+        "run_python",
+        "sandbox_shell",
+    }
+)
 
 SHADOW_SNAPSHOT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_workspace_snapshots (
@@ -213,12 +223,35 @@ class ShadowGitRepo:
             except OSError:
                 pass
 
+    def _oversized_rel_paths(self) -> list[str]:
+        oversized: list[str] = []
+        if not os.path.isdir(self.work_tree):
+            return oversized
+        for dirpath, dirnames, filenames in os.walk(self.work_tree):
+            dirnames[:] = [d for d in dirnames if d not in {".shadow-git", "inputs", "__pycache__"}]
+            for fn in filenames:
+                if fn.endswith((".tmp", ".pyc")) or fn == ".history.lock":
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    if os.path.getsize(full) > MAX_SNAPSHOT_FILE_BYTES:
+                        rel = os.path.relpath(full, self.work_tree).replace(os.sep, "/")
+                        oversized.append(rel)
+                except OSError:
+                    continue
+        return oversized
+
     def capture_tree(self) -> str:
         self.ensure_initialized()
         tmp_index = self._temp_index_path()
         try:
             env = {"GIT_INDEX_FILE": tmp_index}
-            self._run_git(["add", "-A"], env_extra=env)
+            oversized = self._oversized_rel_paths()
+            if oversized:
+                pathspecs = [".", *(f":(exclude){p}" for p in oversized)]
+                self._run_git(["add", "-A", "--", *pathspecs], env_extra=env)
+            else:
+                self._run_git(["add", "-A"], env_extra=env)
             tree_proc = self._run_git(["write-tree"], env_extra=env)
             return _validate_tree_id(tree_proc.stdout.strip())
         finally:
@@ -621,7 +654,7 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         mutates_state: bool = False,
     ) -> None:
         del call_id
-        if not mutates_state:
+        if not mutates_state or tool_name not in WORKSPACE_MUTATING_TOOLS:
             return
         self._step_mutated = True
         if self._baseline_captured or not os.path.isdir(self._work_tree):
@@ -673,8 +706,10 @@ class WorkspaceSnapshotHook(AgentLoopHook):
 
 
 __all__ = [
+    "MAX_SNAPSHOT_FILE_BYTES",
     "SHADOW_SNAPSHOT_SCHEMA_SQL",
     "ShadowGitRepo",
+    "WORKSPACE_MUTATING_TOOLS",
     "WorkspaceSnapshotHook",
     "WorkspaceSnapshotStore",
     "reset_workspace_snapshot_schema_cache",

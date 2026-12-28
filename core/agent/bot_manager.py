@@ -912,6 +912,12 @@ class BotManager:
     def get_uploads_dir(self, bot_id: str, user_id: str | None = None) -> str:
         return self._uploads_dir(bot_id, user_id=user_id)
 
+    def get_workspace_dir(self, bot_id: str, user_id: str | None = None) -> str:
+        """Return persistent unified Agent Workspace directory (notes/drafts/scripts/outputs/inputs)."""
+        ws_dir = os.path.join(self._runtime_dir(bot_id, user_id), "workspace")
+        os.makedirs(ws_dir, exist_ok=True)
+        return ws_dir
+
     def get_shadow_git_dir(self, bot_id: str, user_id: str | None = None) -> str:
         """Return isolated bare shadow Git directory stored outside uploads/."""
         return os.path.join(self._runtime_dir(bot_id, user_id), ".shadow-git")

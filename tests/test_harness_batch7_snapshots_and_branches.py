@@ -257,9 +257,9 @@ def test_snapshot_and_branch_http_endpoints(tmp_path: Path, monkeypatch) -> None
         "owner_subject": str(user_id or "alice"),
     }
 
-    uploads_dir = Path(mgr.get_uploads_dir("bot_1", user_id="alice"))
-    uploads_dir.mkdir(parents=True, exist_ok=True)
-    (uploads_dir / "note.txt").write_text("before fork", encoding="utf-8")
+    ws_dir = Path(mgr.get_workspace_dir("bot_1", user_id="alice"))
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "note.txt").write_text("before fork", encoding="utf-8")
 
     # Seed conversation history
     for mid, role, content in (
@@ -292,14 +292,14 @@ def test_snapshot_and_branch_http_endpoints(tmp_path: Path, monkeypatch) -> None
     snap_id = r_snap.json()["snapshot"]["snapshot_id"]
     assert len(client.get("/api/agent/bots/bot_1/snapshots").json()["snapshots"]) == 1
 
-    (uploads_dir / "note.txt").write_text("after change", encoding="utf-8")
+    (ws_dir / "note.txt").write_text("after change", encoding="utf-8")
     r_diff = client.get(f"/api/agent/bots/bot_1/snapshots/{snap_id}/diff")
     assert r_diff.status_code == 200
     assert r_diff.json()["diff"]["changed"] is True
 
     r_rev = client.post(f"/api/agent/bots/bot_1/snapshots/{snap_id}/revert")
     assert r_rev.status_code == 200
-    assert (uploads_dir / "note.txt").read_text(encoding="utf-8") == "before fork"
+    assert (ws_dir / "note.txt").read_text(encoding="utf-8") == "before fork"
 
     # Branch endpoints: lazy main -> fork -> switch back -> delete fork
     r_list0 = client.get("/api/agent/bots/bot_1/branches")
@@ -318,7 +318,7 @@ def test_snapshot_and_branch_http_endpoints(tmp_path: Path, monkeypatch) -> None
     assert client.delete(f"/api/agent/bots/bot_1/branches/{fork_id}").status_code == 409
 
     # Modify workspace on fork, then switch back to main with restore_workspace=True
-    (uploads_dir / "note.txt").write_text("fork experiment", encoding="utf-8")
+    (ws_dir / "note.txt").write_text("fork experiment", encoding="utf-8")
     main_id = next(
         b["branch_id"] for b in client.get("/api/agent/bots/bot_1/branches").json()["branches"] if b["name"] == "main"
     )
@@ -328,7 +328,7 @@ def test_snapshot_and_branch_http_endpoints(tmp_path: Path, monkeypatch) -> None
     )
     assert r_switch.status_code == 200
     assert [m["id"] for m in mgr.get_history("bot_1", limit=20, user_id="alice")] == ["u1", "a1", "u2", "a2"]
-    assert (uploads_dir / "note.txt").read_text(encoding="utf-8") == "before fork"
+    assert (ws_dir / "note.txt").read_text(encoding="utf-8") == "before fork"
 
     # Delete inactive fork -> 200; delete again -> 404
     assert client.delete(f"/api/agent/bots/bot_1/branches/{fork_id}").status_code == 200

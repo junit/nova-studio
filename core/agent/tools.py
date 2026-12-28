@@ -1677,6 +1677,27 @@ class ReadFileTool(Tool):
         else:
             start_offset = offset
 
+        if isinstance(file_path, str) and file_path.strip().lower().startswith("workspace://"):
+            from .tool_workspace import _build_workspace_service_for_tool
+
+            try:
+                svc = _build_workspace_service_for_tool(
+                    _get_tool_dep(self, "bot_id"),
+                    _get_tool_dep(self, "bot_manager"),
+                )
+                res = svc.read_file(file_path.strip(), max_chars=limit, offset=start_offset)
+                content = str(res.get("content") or "")
+                if res.get("truncated"):
+                    end_pos = int(res.get("offset") or 0) + len(content)
+                    total = int(res.get("total_chars") or 0)
+                    return (
+                        f"{content}\n\n[... 工作区文件已读取第 {res.get('offset')}~{end_pos} 字符（共 {total} 字符），"
+                        f"可传 offset={end_pos} 继续分页读取]"
+                    )
+                return content
+            except (FileNotFoundError, ValueError, PermissionError) as exc:
+                return f"❌ 读取工作区文件失败: {exc}"
+
         if isinstance(file_path, str) and file_path.strip().startswith("skill://"):
             skill_run = _get_tool_dep(self, "skill_package_run", None)
             if skill_run is None:
@@ -1795,7 +1816,7 @@ class ListFilesTool(Tool):
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         files = bot_manager.list_bot_files(bot_id)
-        return [
+        result = [
             {
                 key: item[key]
                 for key in (
@@ -1812,6 +1833,25 @@ class ListFilesTool(Tool):
             }
             for item in files
         ]
+        try:
+            from .tool_workspace import _build_workspace_service_for_tool
+
+            ws_svc = _build_workspace_service_for_tool(bot_id, bot_manager)
+            for item in ws_svc.list_files():
+                result.append(
+                    {
+                        "name": item["uri"],
+                        "original_name": item["path"],
+                        "size": item["size_bytes"],
+                        "category": f"workspace:{item['area']}",
+                        "type": item["content_type"],
+                        "created_at": item["updated_at"],
+                        "cloud_synced": item["cloud_synced"],
+                    }
+                )
+        except Exception:
+            pass
+        return result
 
 
 class SearchKnowledgeTool(Tool):

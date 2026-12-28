@@ -779,3 +779,11 @@ class TracingTestPayload(BaseModel):
     langfuse_public_key: str = Field(default="", max_length=512)
     langfuse_secret_key: Optional[str] = Field(default=None, max_length=512)
     clear_langfuse_secret: bool = False
+
+
+class WorkspaceFileWriteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(..., min_length=1, max_length=512)
+    content: str = Field(default="", max_length=10_000_000)
+    area: Optional[Literal["notes", "drafts", "scripts", "outputs"]] = Field(default="notes")

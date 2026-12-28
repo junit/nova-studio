@@ -544,4 +544,131 @@ class SandboxShellTool(Tool):
                     executor.close()
 
 
-__all__ = ["GrepFilesTool", "ReadFileLinesTool", "SandboxShellTool", "_safe_workspace_file"]
+def _build_workspace_service_for_tool(bot_id: str, bot_manager: Any):
+    from ..runtime_context import runtime_auth_scope, runtime_user_id
+    from .agent_workspace import AgentWorkspaceService
+
+    scope = runtime_auth_scope.get()
+    user_id = runtime_user_id.get() or scope.subject or "local"
+    ws_dir = (
+        bot_manager.get_workspace_dir(bot_id, user_id=user_id)
+        if hasattr(bot_manager, "get_workspace_dir")
+        else os.path.join(bot_manager._runtime_dir(bot_id, user_id), "workspace")
+    )
+    db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+    return AgentWorkspaceService(
+        ws_dir,
+        db_path=db_path if isinstance(db_path, str) else None,
+        bot_id=bot_id,
+        issuer=scope.issuer,
+        tenant_id=scope.tenant_id,
+        owner_subject=user_id,
+    )
+
+
+class WriteWorkspaceFileTool(Tool):
+    name = "write_workspace_file"
+    mutates_state = True
+    description = (
+        "在智能体持久化工作区（workspace/）中写入或覆盖文件，用于沉淀调研笔记（notes/）、"
+        "多轮草稿（drafts/）、分析脚本（scripts/）或结构化产出（outputs/）。inputs/ 为只读区禁止写入。"
+    )
+    inputs = {
+        "path": {"type": "string", "description": "工作区相对路径，如 notes/summary.md、drafts/report.md、scripts/check.py。"},
+        "content": {"type": "string", "description": "UTF-8 文本内容。"},
+        "area": {"type": "string", "description": "可选：未指定分区前缀时的默认分区（notes/drafts/scripts/outputs，默认 notes）。", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, bot_id: str, bot_manager: Any):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(self, path: str, content: str, area: str | None = "notes") -> dict[str, Any]:
+        from ..runtime_context import is_read_only_mode, is_untrusted_web_tainted
+        from .agent_workspace import normalize_workspace_rel_path
+
+        if is_read_only_mode():
+            return {"ok": False, "blocked": True, "error": "当前会话处于只读安全模式，禁止写入工作区文件。"}
+        default_area = str(area or "notes").strip().lower() or "notes"
+        resolved_area, _rel = normalize_workspace_rel_path(path, default_area=default_area)
+        if is_untrusted_web_tainted() and resolved_area == "scripts":
+            return {
+                "ok": False,
+                "blocked": True,
+                "taint_blocked": True,
+                "error": "当前上下文包含未受信网页内容，已阻止向 scripts/ 分区写入可执行脚本。",
+            }
+        svc = _build_workspace_service_for_tool(_get_tool_dep(self, "bot_id"), _get_tool_dep(self, "bot_manager"))
+        saved = svc.write_file(path, content, default_area=default_area)
+        return {"ok": True, "file": saved}
+
+
+class EditWorkspaceFileTool(Tool):
+    name = "edit_workspace_file"
+    mutates_state = True
+    description = "在智能体持久化工作区中精确替换文本片段（支持 replace_all），自动同步云端存储。"
+    inputs = {
+        "path": {"type": "string", "description": "工作区相对路径（支持 workspace:// 前缀）。"},
+        "old_text": {"type": "string", "description": "要替换的原始文本片段。"},
+        "new_text": {"type": "string", "description": "替换后的新文本片段。"},
+        "replace_all": {"type": "boolean", "description": "是否替换全部匹配项（默认 false）。", "nullable": True},
+    }
+    output_type = "string"
+
+    def __init__(self, bot_id: str, bot_manager: Any):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(self, path: str, old_text: str, new_text: str, replace_all: bool | None = False) -> dict[str, Any]:
+        from ..runtime_context import is_read_only_mode, is_untrusted_web_tainted
+        from .agent_workspace import normalize_workspace_rel_path
+
+        if is_read_only_mode():
+            return {"ok": False, "blocked": True, "error": "当前会话处于只读安全模式，禁止编辑工作区文件。"}
+        resolved_area, _rel = normalize_workspace_rel_path(path, default_area=None)
+        if is_untrusted_web_tainted() and resolved_area == "scripts":
+            return {
+                "ok": False,
+                "blocked": True,
+                "taint_blocked": True,
+                "error": "当前上下文包含未受信网页内容，已阻止修改 scripts/ 分区可执行脚本。",
+            }
+        svc = _build_workspace_service_for_tool(_get_tool_dep(self, "bot_id"), _get_tool_dep(self, "bot_manager"))
+        saved = svc.edit_file(path, old_text, new_text, replace_all=bool(replace_all))
+        return {"ok": True, "file": saved}
+
+
+class DeleteWorkspaceFileTool(Tool):
+    name = "delete_workspace_file"
+    mutates_state = True
+    description = "删除智能体持久化工作区中的文件（禁止删除只读的 inputs/ 分区文件）。"
+    inputs = {
+        "path": {"type": "string", "description": "工作区相对路径（支持 workspace:// 前缀）。"},
+    }
+    output_type = "string"
+
+    def __init__(self, bot_id: str, bot_manager: Any):
+        super().__init__()
+        _register_tool_deps(self, bot_id=bot_id, bot_manager=bot_manager)
+
+    def forward(self, path: str) -> dict[str, Any]:
+        from ..runtime_context import is_read_only_mode
+
+        if is_read_only_mode():
+            return {"ok": False, "blocked": True, "error": "当前会话处于只读安全模式，禁止删除工作区文件。"}
+        svc = _build_workspace_service_for_tool(_get_tool_dep(self, "bot_id"), _get_tool_dep(self, "bot_manager"))
+        deleted = svc.delete_file(path)
+        return {"ok": True, "deleted": deleted, "path": path}
+
+
+__all__ = [
+    "DeleteWorkspaceFileTool",
+    "EditWorkspaceFileTool",
+    "GrepFilesTool",
+    "ReadFileLinesTool",
+    "SandboxShellTool",
+    "WriteWorkspaceFileTool",
+    "_build_workspace_service_for_tool",
+    "_safe_workspace_file",
+]

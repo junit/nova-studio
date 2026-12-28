@@ -1,0 +1,634 @@
+"""Unified Agent Workspace service (local cache + cloud SSoT sync).
+
+Standard layout per ``(issuer, tenant_id, owner_subject, bot_id)``:
+- ``inputs/``   : read-only user input files (protected from agent edits)
+- ``notes/``    : persistent research notes, decisions, and intermediate memos
+- ``drafts/``   : working Markdown/text/JSON drafts across turns
+- ``scripts/``  : reusable analysis scripts (protected under untrusted web taint)
+- ``outputs/``  : final deliverables synced alongside formal artifacts
+"""
+
+from __future__ import annotations
+
+import hashlib
+import mimetypes
+import os
+import posixpath
+import threading
+import time
+import uuid
+from typing import Any
+
+from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
+from core.persistence import database_path, open_database
+
+from .workspace_storage import (
+    WorkspaceStorageBackend,
+    build_workspace_storage,
+)
+
+WORKSPACE_AREAS = ("inputs", "notes", "drafts", "scripts", "outputs")
+WRITABLE_WORKSPACE_AREAS = ("notes", "drafts", "scripts", "outputs")
+MAX_WORKSPACE_FILE_BYTES = 20 * 1024 * 1024
+MAX_WORKSPACE_FILES = 500
+MAX_WORKSPACE_TOTAL_BYTES = 256 * 1024 * 1024
+
+WORKSPACE_MANIFEST_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS agent_workspace_files (
+    scope_key TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    area TEXT NOT NULL DEFAULT 'notes',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    storage_backend TEXT NOT NULL DEFAULT 'local',
+    cloud_key TEXT NOT NULL DEFAULT '',
+    updated_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (scope_key, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_ws_files_bot
+    ON agent_workspace_files(issuer, tenant_id, owner_subject, bot_id, updated_at DESC);
+"""
+
+_schema_lock = threading.RLock()
+_INITIALIZED_SCHEMAS: set[tuple[str, int, int]] = set()
+
+
+def reset_workspace_manifest_schema_cache() -> None:
+    with _schema_lock:
+        _INITIALIZED_SCHEMAS.clear()
+
+
+def _ensure_manifest_schema(db_path: str) -> Any:
+    connection = open_database(db_path)
+    try:
+        if is_postgres_url(db_path):
+            stamp: tuple[str, int, int] = (f"pg::{db_path}", 0, 0)
+        else:
+            resolved = os.path.abspath(db_path)
+            st = os.stat(resolved)
+            stamp = (resolved, st.st_dev, st.st_ino)
+        with _schema_lock:
+            if stamp not in _INITIALIZED_SCHEMAS:
+                connection.executescript(WORKSPACE_MANIFEST_SCHEMA_SQL)
+                commit_if_needed(connection)
+                _INITIALIZED_SCHEMAS.add(stamp)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _workspace_scope_key(issuer: str, tenant_id: str, owner_subject: str, bot_id: str) -> str:
+    raw = "\0".join((str(issuer or ""), str(tenant_id or ""), str(owner_subject or "local"), str(bot_id)))
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"{bot_id}/{digest}"
+
+
+def normalize_workspace_rel_path(
+    raw_path: str,
+    *,
+    default_area: str | None = None,
+) -> tuple[str, str]:
+    """Validate and normalize a workspace relative path into ``(area, rel_path)``."""
+    text = str(raw_path or "").strip()
+    if text.lower().startswith("workspace://"):
+        text = text[len("workspace://"):]
+    text = text.replace("\\", "/").strip()
+    if not text or "\x00" in text:
+        raise ValueError("工作区路径不能为空或包含非法字符")
+    if text.startswith("/"):
+        raise ValueError("工作区路径必须是相对路径")
+    parts = [p for p in text.split("/") if p]
+    if not parts:
+        raise ValueError("工作区路径不能为空")
+    for part in parts:
+        if part in {".", ".."} or part.startswith(".shadow-git") or part == ".history.lock":
+            raise ValueError(f"工作区路径包含非法目录段: {part}")
+    if parts[0].startswith("."):
+        raise ValueError("不允许访问工作区隐藏目录或点文件")
+
+    norm = posixpath.normpath("/".join(parts))
+    norm_parts = norm.split("/")
+    if any(p in {"", ".", ".."} for p in norm_parts):
+        raise ValueError("非法工作区路径")
+
+    if norm_parts[0] in WORKSPACE_AREAS:
+        area = norm_parts[0]
+        if len(norm_parts) < 2:
+            raise ValueError(f"请在分区 '{area}/' 下指定文件名")
+        return area, norm
+
+    if default_area is not None:
+        clean_area = str(default_area).strip().lower()
+        if clean_area not in WORKSPACE_AREAS:
+            raise ValueError(f"未知工作区分区 '{default_area}'，可选：{', '.join(WORKSPACE_AREAS)}")
+        return clean_area, f"{clean_area}/{norm}"
+
+    return "drafts", f"drafts/{norm}"
+
+
+def _guess_content_type(rel_path: str) -> str:
+    ctype, _ = mimetypes.guess_type(rel_path)
+    if ctype:
+        return ctype
+    if rel_path.lower().endswith((".md", ".markdown")):
+        return "text/markdown; charset=utf-8"
+    if rel_path.lower().endswith((".py", ".sql", ".yaml", ".yml", ".toml", ".log")):
+        return "text/plain; charset=utf-8"
+    return "application/octet-stream"
+
+
+def _is_text_like(data: bytes, content_type: str) -> bool:
+    if b"\x00" in data[:4096]:
+        return False
+    if content_type.startswith("text/") or "json" in content_type or "xml" in content_type:
+        return True
+    try:
+        data[:4096].decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+class AgentWorkspaceService:
+    """Unified workspace file manager with optional cloud SSoT write-through & lazy hydrate."""
+
+    def __init__(
+        self,
+        work_dir: str,
+        *,
+        db_path: str | None = None,
+        bot_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "local",
+        storage: WorkspaceStorageBackend | None = None,
+    ) -> None:
+        self.work_dir = os.path.abspath(str(work_dir))
+        self.db_path = database_path(db_path) if db_path else None
+        self.bot_id = str(bot_id)
+        self.issuer = str(issuer or "")
+        self.tenant_id = str(tenant_id or "")
+        self.owner_subject = str(owner_subject or "local")
+        self.scope_key = _workspace_scope_key(self.issuer, self.tenant_id, self.owner_subject, self.bot_id)
+        self.storage = storage if storage is not None else build_workspace_storage(self.db_path)
+
+    def ensure_layout(self) -> None:
+        os.makedirs(self.work_dir, exist_ok=True)
+        for area in WORKSPACE_AREAS:
+            os.makedirs(os.path.join(self.work_dir, area), exist_ok=True)
+
+    def _abs_path(self, rel_path: str) -> str:
+        candidate = os.path.realpath(os.path.join(self.work_dir, rel_path))
+        root = os.path.realpath(self.work_dir)
+        if candidate == root or not candidate.startswith(root + os.sep):
+            raise ValueError("工作区路径越界")
+        return candidate
+
+    def _write_local_atomic(self, rel_path: str, data: bytes) -> str:
+        target = self._abs_path(rel_path)
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{target}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with open(tmp_path, "wb") as fh:
+                os.chmod(tmp_path, 0o600)
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            return target
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _upsert_manifest(
+        self,
+        *,
+        rel_path: str,
+        area: str,
+        size_bytes: int,
+        sha256: str,
+        content_type: str,
+        cloud_key: str,
+        updated_at: float,
+    ) -> None:
+        if not self.db_path:
+            return
+        conn = _ensure_manifest_schema(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO agent_workspace_files (
+                    scope_key, rel_path, bot_id, issuer, tenant_id, owner_subject,
+                    area, size_bytes, sha256, content_type, storage_backend, cloud_key, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key, rel_path) DO UPDATE SET
+                    area = excluded.area,
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    content_type = excluded.content_type,
+                    storage_backend = excluded.storage_backend,
+                    cloud_key = excluded.cloud_key,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    self.scope_key,
+                    rel_path,
+                    self.bot_id,
+                    self.issuer,
+                    self.tenant_id,
+                    self.owner_subject,
+                    area,
+                    int(size_bytes),
+                    sha256,
+                    content_type,
+                    self.storage.backend_name,
+                    cloud_key,
+                    float(updated_at),
+                ),
+            )
+            commit_if_needed(conn)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def _delete_manifest(self, rel_path: str) -> dict[str, Any] | None:
+        if not self.db_path:
+            return None
+        conn = _ensure_manifest_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_files WHERE scope_key = ? AND rel_path = ? LIMIT 1",
+                (self.scope_key, rel_path),
+            ).fetchone()
+            conn.execute(
+                "DELETE FROM agent_workspace_files WHERE scope_key = ? AND rel_path = ?",
+                (self.scope_key, rel_path),
+            )
+            commit_if_needed(conn)
+            return dict(row) if row is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def _get_manifest_row(self, rel_path: str) -> dict[str, Any] | None:
+        if not self.db_path:
+            return None
+        conn = _ensure_manifest_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_workspace_files WHERE scope_key = ? AND rel_path = ? LIMIT 1",
+                (self.scope_key, rel_path),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def _list_manifest_rows(self) -> dict[str, dict[str, Any]]:
+        if not self.db_path:
+            return {}
+        conn = _ensure_manifest_schema(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM agent_workspace_files WHERE scope_key = ? ORDER BY updated_at DESC",
+                (self.scope_key,),
+            ).fetchall()
+            return {str(r["rel_path"]): dict(r) for r in rows}
+        finally:
+            conn.close()
+
+    def _check_quotas(self, rel_path: str, new_size: int) -> None:
+        if new_size > MAX_WORKSPACE_FILE_BYTES:
+            raise ValueError(f"单个工作区文件不能超过 {MAX_WORKSPACE_FILE_BYTES // (1024 * 1024)} MiB")
+        existing = self.list_files()
+        count = len(existing)
+        total = sum(int(f["size_bytes"]) for f in existing if f["path"] != rel_path)
+        is_new = not any(f["path"] == rel_path for f in existing)
+        if is_new and count + 1 > MAX_WORKSPACE_FILES:
+            raise ValueError(f"工作区文件数量已达上限（{MAX_WORKSPACE_FILES}）")
+        if total + new_size > MAX_WORKSPACE_TOTAL_BYTES:
+            raise ValueError(f"工作区总容量已达上限（{MAX_WORKSPACE_TOTAL_BYTES // (1024 * 1024)} MiB）")
+
+    def write_file(
+        self,
+        raw_path: str,
+        content: str | bytes,
+        *,
+        default_area: str = "notes",
+        allow_inputs: bool = False,
+    ) -> dict[str, Any]:
+        area, rel_path = normalize_workspace_rel_path(raw_path, default_area=default_area)
+        if area == "inputs" and not allow_inputs:
+            raise PermissionError("inputs/ 分区为只读原始资料，禁止写入或覆盖。")
+        payload = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        self._check_quotas(rel_path, len(payload))
+        digest = hashlib.sha256(payload).hexdigest()
+        ctype = _guess_content_type(rel_path)
+        now = time.time()
+
+        self.ensure_layout()
+        self._write_local_atomic(rel_path, payload)
+
+        cloud_key = ""
+        if self.storage.is_cloud:
+            cloud_key = self.storage.object_key(self.scope_key, rel_path)
+            self.storage.put_bytes(cloud_key, payload, content_type=ctype, sha256=digest)
+
+        self._upsert_manifest(
+            rel_path=rel_path,
+            area=area,
+            size_bytes=len(payload),
+            sha256=digest,
+            content_type=ctype,
+            cloud_key=cloud_key,
+            updated_at=now,
+        )
+        return {
+            "path": rel_path,
+            "uri": f"workspace://{rel_path}",
+            "area": area,
+            "size_bytes": len(payload),
+            "sha256": digest,
+            "content_type": ctype,
+            "storage_backend": self.storage.backend_name,
+            "cloud_synced": bool(cloud_key),
+            "updated_at": now,
+        }
+
+    def _hydrate_if_needed(self, rel_path: str) -> dict[str, Any] | None:
+        target = self._abs_path(rel_path)
+        if os.path.isfile(target):
+            return self._get_manifest_row(rel_path)
+        manifest = self._get_manifest_row(rel_path)
+        if not self.storage.is_cloud:
+            return None
+        cloud_key = str((manifest or {}).get("cloud_key") or self.storage.object_key(self.scope_key, rel_path))
+        blob = self.storage.get_bytes(cloud_key)
+        if blob is None:
+            return None
+        expected_sha = str((manifest or {}).get("sha256") or "").strip().lower()
+        actual_sha = hashlib.sha256(blob).hexdigest().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError(f"云端工作区文件校验失败 (sha256 mismatch): {rel_path}")
+        self._write_local_atomic(rel_path, blob)
+        return manifest
+
+    def read_file(
+        self,
+        raw_path: str,
+        *,
+        max_chars: int = 8000,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        area, rel_path = normalize_workspace_rel_path(raw_path, default_area=None)
+        target = self._abs_path(rel_path)
+        manifest = None
+        if not os.path.isfile(target):
+            # Also try exact unprefixed path for direct legacy compatibility.
+            clean_direct = str(raw_path or "").strip()
+            if clean_direct.lower().startswith("workspace://"):
+                clean_direct = clean_direct[len("workspace://"):]
+            manifest = self._hydrate_if_needed(rel_path)
+        else:
+            manifest = self._get_manifest_row(rel_path)
+        if not os.path.isfile(target):
+            raise FileNotFoundError(f"工作区文件不存在: {rel_path}")
+
+        with open(target, "rb") as fh:
+            data = fh.read()
+        digest = hashlib.sha256(data).hexdigest()
+        ctype = _guess_content_type(rel_path)
+        st = os.stat(target)
+        if not _is_text_like(data, ctype):
+            return {
+                "path": rel_path,
+                "uri": f"workspace://{rel_path}",
+                "area": area,
+                "is_text": False,
+                "content": f"[二进制文件，大小 {len(data)} 字节，类型 {ctype}]",
+                "size_bytes": len(data),
+                "sha256": digest,
+                "content_type": ctype,
+                "total_chars": 0,
+                "offset": 0,
+                "truncated": False,
+                "cloud_synced": bool(manifest and manifest.get("cloud_key")),
+                "updated_at": float(st.st_mtime),
+            }
+        text = data.decode("utf-8", errors="replace")
+        start = max(0, int(offset or 0))
+        limit = max(1, min(100_000, int(max_chars or 8000)))
+        snippet = text[start : start + limit]
+        return {
+            "path": rel_path,
+            "uri": f"workspace://{rel_path}",
+            "area": area,
+            "is_text": True,
+            "content": snippet,
+            "size_bytes": len(data),
+            "sha256": digest,
+            "content_type": ctype,
+            "total_chars": len(text),
+            "offset": start,
+            "truncated": (start + limit) < len(text),
+            "cloud_synced": bool(manifest and manifest.get("cloud_key")),
+            "updated_at": float(st.st_mtime),
+        }
+
+    def edit_file(
+        self,
+        raw_path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        replace_all: bool = False,
+    ) -> dict[str, Any]:
+        area, rel_path = normalize_workspace_rel_path(raw_path, default_area=None)
+        if area == "inputs":
+            raise PermissionError("inputs/ 分区为只读原始资料，禁止编辑。")
+        if not old_text:
+            raise ValueError("old_text 不能为空")
+        cur = self.read_file(rel_path, max_chars=100_000, offset=0)
+        if not cur.get("is_text"):
+            raise ValueError("不能对二进制工作区文件执行文本编辑")
+        full_text = self._read_full_text(rel_path)
+        count = full_text.count(old_text)
+        if count == 0:
+            raise ValueError(f"在 {rel_path} 中未找到要替换的目标片段")
+        if count > 1 and not replace_all:
+            raise ValueError(f"目标片段在 {rel_path} 中出现 {count} 次，请补充上下文使其唯一或设置 replace_all=true")
+        updated = full_text.replace(old_text, new_text) if replace_all else full_text.replace(old_text, new_text, 1)
+        result = self.write_file(rel_path, updated, default_area=area)
+        result["replacements"] = count if replace_all else 1
+        return result
+
+    def _read_full_text(self, rel_path: str) -> str:
+        target = self._abs_path(rel_path)
+        with open(target, "rb") as fh:
+            return fh.read().decode("utf-8", errors="replace")
+
+    def delete_file(self, raw_path: str, *, allow_inputs: bool = False) -> bool:
+        area, rel_path = normalize_workspace_rel_path(raw_path, default_area=None)
+        if area == "inputs" and not allow_inputs:
+            raise PermissionError("inputs/ 分区为只读原始资料，禁止删除。")
+        target = self._abs_path(rel_path)
+        existed_local = os.path.isfile(target)
+        if existed_local:
+            os.remove(target)
+        manifest = self._delete_manifest(rel_path)
+        existed_remote = False
+        if self.storage.is_cloud:
+            cloud_key = str((manifest or {}).get("cloud_key") or "")
+            if cloud_key:
+                try:
+                    self.storage.delete_object(cloud_key)
+                    existed_remote = True
+                except Exception:
+                    pass
+        return bool(existed_local or manifest or existed_remote)
+
+    def list_files(self, *, area: str | None = None) -> list[dict[str, Any]]:
+        clean_area = str(area or "").strip().lower() if area else ""
+        manifest_map = self._list_manifest_rows()
+        merged: dict[str, dict[str, Any]] = {}
+
+        if os.path.isdir(self.work_dir):
+            for dirpath, dirnames, filenames in os.walk(self.work_dir):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"]
+                for fn in filenames:
+                    if fn.startswith(".") or fn.endswith(".tmp"):
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, self.work_dir).replace(os.sep, "/")
+                    top = rel.split("/", 1)[0]
+                    if top not in WORKSPACE_AREAS:
+                        continue
+                    if clean_area and top != clean_area:
+                        continue
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue
+                    row = manifest_map.get(rel)
+                    merged[rel] = {
+                        "path": rel,
+                        "uri": f"workspace://{rel}",
+                        "area": top,
+                        "size_bytes": int(st.st_size),
+                        "sha256": str(row["sha256"]) if row else "",
+                        "content_type": _guess_content_type(rel),
+                        "storage_backend": str(row["storage_backend"]) if row else self.storage.backend_name,
+                        "cloud_synced": bool(row and row.get("cloud_key")),
+                        "hydrated": True,
+                        "updated_at": float(st.st_mtime),
+                    }
+
+        for rel, row in manifest_map.items():
+            if rel in merged:
+                continue
+            row_area = str(row.get("area") or rel.split("/", 1)[0])
+            if clean_area and row_area != clean_area:
+                continue
+            merged[rel] = {
+                "path": rel,
+                "uri": f"workspace://{rel}",
+                "area": row_area,
+                "size_bytes": int(row.get("size_bytes") or 0),
+                "sha256": str(row.get("sha256") or ""),
+                "content_type": str(row.get("content_type") or _guess_content_type(rel)),
+                "storage_backend": str(row.get("storage_backend") or self.storage.backend_name),
+                "cloud_synced": bool(row.get("cloud_key")),
+                "hydrated": False,
+                "updated_at": float(row.get("updated_at") or 0.0),
+            }
+
+        items = list(merged.values())
+        items.sort(key=lambda x: (-float(x["updated_at"]), x["path"]))
+        return items
+
+    def sync_with_cloud(self) -> dict[str, Any]:
+        """Bidirectionally reconcile local cache with configured cloud storage backend."""
+        if not self.storage.is_cloud:
+            return {"backend": self.storage.backend_name, "is_cloud": False, "pushed": 0, "pulled": 0, "skipped": 0}
+        manifest_map = self._list_manifest_rows()
+        local_items = {f["path"]: f for f in self.list_files() if f["hydrated"]}
+        pushed = 0
+        pulled = 0
+        skipped = 0
+
+        for rel, item in local_items.items():
+            row = manifest_map.get(rel)
+            if row and row.get("cloud_key") and float(item["updated_at"]) <= float(row.get("updated_at") or 0.0):
+                skipped += 1
+                continue
+            target = self._abs_path(rel)
+            with open(target, "rb") as fh:
+                data = fh.read()
+            digest = hashlib.sha256(data).hexdigest()
+            ctype = _guess_content_type(rel)
+            cloud_key = self.storage.object_key(self.scope_key, rel)
+            self.storage.put_bytes(cloud_key, data, content_type=ctype, sha256=digest)
+            self._upsert_manifest(
+                rel_path=rel,
+                area=item["area"],
+                size_bytes=len(data),
+                sha256=digest,
+                content_type=ctype,
+                cloud_key=cloud_key,
+                updated_at=float(item["updated_at"]),
+            )
+            pushed += 1
+
+        for rel in manifest_map:
+            if rel in local_items:
+                continue
+            hydrated = self._hydrate_if_needed(rel)
+            if hydrated is not None or os.path.isfile(self._abs_path(rel)):
+                pulled += 1
+
+        return {
+            "backend": self.storage.backend_name,
+            "is_cloud": True,
+            "pushed": pushed,
+            "pulled": pulled,
+            "skipped": skipped,
+        }
+
+    def storage_status(self) -> dict[str, Any]:
+        files = self.list_files()
+        area_counts = {area: 0 for area in WORKSPACE_AREAS}
+        for f in files:
+            if f["area"] in area_counts:
+                area_counts[f["area"]] += 1
+        return {
+            **self.storage.public_summary(),
+            "file_count": len(files),
+            "total_bytes": sum(int(f["size_bytes"]) for f in files),
+            "areas": area_counts,
+        }
+
+
+__all__ = [
+    "AgentWorkspaceService",
+    "MAX_WORKSPACE_FILES",
+    "MAX_WORKSPACE_FILE_BYTES",
+    "MAX_WORKSPACE_TOTAL_BYTES",
+    "WORKSPACE_AREAS",
+    "WRITABLE_WORKSPACE_AREAS",
+    "normalize_workspace_rel_path",
+    "reset_workspace_manifest_schema_cache",
+]

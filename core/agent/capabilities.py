@@ -813,12 +813,21 @@ def _delegation_tools(c):
 
 def _read_tools(c):
     from .tool_table import QueryTableTool
-    from .tool_workspace import GrepFilesTool, ReadFileLinesTool
+    from .tool_workspace import (
+        DeleteWorkspaceFileTool,
+        EditWorkspaceFileTool,
+        GrepFilesTool,
+        ReadFileLinesTool,
+        WriteWorkspaceFileTool,
+    )
     from .tools import ListFilesTool, ReadFileTool
     from .vision_bridge import InspectImageTool
     return [
         ReadFileTool(c.bot_id, c.manager),
         ListFilesTool(c.bot_id, c.manager),
+        WriteWorkspaceFileTool(c.bot_id, c.manager),
+        EditWorkspaceFileTool(c.bot_id, c.manager),
+        DeleteWorkspaceFileTool(c.bot_id, c.manager),
         QueryTableTool(c.bot_id, c.manager),
         GrepFilesTool(c.bot_id, c.manager),
         ReadFileLinesTool(c.bot_id, c.manager),
@@ -1048,7 +1057,7 @@ def _builtin_catalog():
                              ("list_mcp_connections", "use_mcp_connection"), contexts=("agent", "delegate"), tools=_mcp_tools),
         CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务（call_agent 统一支持同步/并行、后台异步、临时子角色与 delegation_id 续聊；manage_subagents 查看团队名单与后台任务）；子任务继承能力策略。",
                              ("call_agent", "manage_subagents"), tools=_delegation_tools),
-        CapabilityDefinition("files", "文件读写与发布", "受限工作区、行号读取、全文检索、看图解析、表格 SQL 分析与用户级产物发布。", ("read_file", "list_files", "query_table", "grep_files", "read_file_lines", "inspect_image"),
+        CapabilityDefinition("files", "文件读写与发布", "统一持久化工作区（inputs/notes/drafts/scripts/outputs，支持本地/DB/S3 云存储）、行号读取、全文检索、看图解析、表格 SQL 分析与用户级产物发布。", ("read_file", "list_files", "write_workspace_file", "edit_workspace_file", "delete_workspace_file", "query_table", "grep_files", "read_file_lines", "inspect_image"),
                              ("open", "save_file", "publish_file", "OUTPUT_DIR", "WORKSPACE_DIR"), all_contexts,
                              tools=_read_tools, scope=_file_scope),
         CapabilityDefinition("sandbox_shell", "沙箱工作区 Shell", "在隔离容器 /work 内执行受控非交互式 Shell 命令（无外网、只读根文件系统）。",

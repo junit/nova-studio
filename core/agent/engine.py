@@ -942,10 +942,15 @@ class AgentEngine:
         ):
             from .workspace_snapshot import WorkspaceSnapshotHook, WorkspaceSnapshotStore
 
+            ws_tree = (
+                self.manager.get_workspace_dir(bot_id)
+                if hasattr(self.manager, "get_workspace_dir")
+                else capabilities.uploads_dir
+            )
             agent_hooks.append(
                 WorkspaceSnapshotHook(
                     WorkspaceSnapshotStore(ckpt_db_path),
-                    work_tree=capabilities.uploads_dir,
+                    work_tree=ws_tree,
                     git_dir=self.manager.get_shadow_git_dir(bot_id),
                     run_id=str(run_id),
                     bot_id=bot_id,

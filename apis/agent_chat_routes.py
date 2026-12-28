@@ -41,6 +41,7 @@ from .agent_schemas import (
     QuestionResponsePayload,
     SwitchBranchPayload,
     TruncateHistoryPayload,
+    WorkspaceFileWriteRequest,
 )
 
 
@@ -577,7 +578,7 @@ def create_bot_snapshot(
     db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
     if not db_path:
         raise HTTPException(status_code=503, detail="当前环境未启用持久化存储")
-    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    work_tree = agent_dependencies.bot_manager.get_workspace_dir(bot_id, user_id=user.subject)
     git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
     snap = WorkspaceSnapshotStore(db_path).capture_snapshot(
         work_tree,
@@ -610,7 +611,7 @@ def diff_bot_snapshot(
     db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
     if not db_path:
         raise HTTPException(status_code=404, detail="未找到指定的快照")
-    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    work_tree = agent_dependencies.bot_manager.get_workspace_dir(bot_id, user_id=user.subject)
     git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
     try:
         diff = WorkspaceSnapshotStore(db_path).diff_snapshot(
@@ -645,7 +646,7 @@ def revert_bot_snapshot(
     db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
     if not db_path:
         raise HTTPException(status_code=404, detail="未找到指定的快照")
-    work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+    work_tree = agent_dependencies.bot_manager.get_workspace_dir(bot_id, user_id=user.subject)
     git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
     with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
         agent_dependencies.agent_run_manager.stop_run(
@@ -805,7 +806,7 @@ def fork_bot_branch(
         )
         db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
         if payload.capture_workspace and db_path and ShadowGitRepo.is_available():
-            work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+            work_tree = agent_dependencies.bot_manager.get_workspace_dir(bot_id, user_id=user.subject)
             git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
             snap = WorkspaceSnapshotStore(db_path).capture_snapshot(
                 work_tree,
@@ -832,6 +833,123 @@ def fork_bot_branch(
     return {"success": True, "branch": branch, "workspace_snapshot": snap}
 
 
+def _workspace_service_for_route(bot_id: str, user: CurrentUser):
+    from core.agent.agent_workspace import AgentWorkspaceService
+
+    mgr = agent_dependencies.bot_manager
+    work_dir = mgr.get_workspace_dir(bot_id, user_id=user.subject)
+    db_path = getattr(getattr(mgr, "metadata_store", None), "path", None)
+    return AgentWorkspaceService(
+        work_dir,
+        db_path=db_path if isinstance(db_path, str) else None,
+        bot_id=bot_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+
+
+@router.get(
+    "/bots/{bot_id}/workspace",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_workspace_files(
+    bot_id: str,
+    area: str | None = Query(default=None, max_length=32),
+    user: CurrentUser = Depends(current_user),
+):
+    """列举当前智能体持久化工作区文件及存储后端状态（local/db/s3）。"""
+    svc = _workspace_service_for_route(bot_id, user)
+    return {
+        "success": True,
+        "files": svc.list_files(area=area),
+        "storage": svc.storage_status(),
+    }
+
+
+@router.get(
+    "/bots/{bot_id}/workspace/file",
+    dependencies=[Depends(require_bot_access)],
+)
+def read_bot_workspace_file(
+    bot_id: str,
+    path: str = Query(..., min_length=1, max_length=512),
+    max_chars: int = Query(default=20000, ge=1, le=100000),
+    offset: int = Query(default=0, ge=0),
+    user: CurrentUser = Depends(current_user),
+):
+    """读取工作区文件内容（云端后端下自动按需水合）。"""
+    svc = _workspace_service_for_route(bot_id, user)
+    try:
+        file_obj = svc.read_file(path, max_chars=max_chars, offset=offset)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"success": True, "file": file_obj}
+
+
+@router.put(
+    "/bots/{bot_id}/workspace/file",
+    dependencies=[Depends(require_bot_access)],
+)
+def write_bot_workspace_file(
+    bot_id: str,
+    payload: WorkspaceFileWriteRequest,
+    user: CurrentUser = Depends(current_user),
+):
+    """写入或更新工作区文件（写穿同步至云端后端）。"""
+    svc = _workspace_service_for_route(bot_id, user)
+    try:
+        file_obj = svc.write_file(payload.path, payload.content, default_area=payload.area or "notes")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"success": True, "file": file_obj}
+
+
+@router.delete(
+    "/bots/{bot_id}/workspace/file",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_bot_workspace_file(
+    bot_id: str,
+    path: str = Query(..., min_length=1, max_length=512),
+    user: CurrentUser = Depends(current_user),
+):
+    """删除工作区文件（禁止删除只读的 inputs/ 分区文件）。"""
+    svc = _workspace_service_for_route(bot_id, user)
+    try:
+        deleted = svc.delete_file(path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"success": True, "deleted": deleted, "path": path}
+
+
+@router.post(
+    "/bots/{bot_id}/workspace/sync",
+    dependencies=[Depends(require_bot_access)],
+)
+def sync_bot_workspace(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """手动触发工作区与云端存储（DB / S3）的双向同步。"""
+    svc = _workspace_service_for_route(bot_id, user)
+    try:
+        sync_res = svc.sync_with_cloud()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"云端工作区同步失败: {exc}") from None
+    return {
+        "success": True,
+        "sync": sync_res,
+        "storage": svc.storage_status(),
+    }
+
+
 @router.post(
     "/bots/{bot_id}/branches/{branch_id}/switch",
     dependencies=[Depends(require_bot_access)],
@@ -855,7 +973,7 @@ def switch_bot_branch(
             user.tenant_id,
         )
         db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
-        work_tree = agent_dependencies.bot_manager.get_uploads_dir(bot_id, user_id=user.subject)
+        work_tree = agent_dependencies.bot_manager.get_workspace_dir(bot_id, user_id=user.subject)
         git_dir = agent_dependencies.bot_manager.get_shadow_git_dir(bot_id, user_id=user.subject)
         current_tree_id = ""
         if ShadowGitRepo.is_available() and os.path.isdir(work_tree):
