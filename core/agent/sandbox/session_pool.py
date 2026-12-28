@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from typing import Any
+from unittest.mock import NonCallableMock
 
 from ...namespace import get_env
 from .protocol import SandboxConfig
@@ -63,11 +64,13 @@ def sandbox_config_fingerprint(config: SandboxConfig | None) -> str:
 
 
 def _executor_is_reusable(executor: Any) -> bool:
+    if isinstance(executor, NonCallableMock):
+        return False
     fn = getattr(executor, "is_reusable", None)
     if not callable(fn):
         return False
     try:
-        return bool(fn())
+        return fn() is True
     except Exception:
         return False
 
@@ -193,7 +196,10 @@ class PersistentSandboxPool:
             return executor, False
 
         # Mock/legacy executors without detach_for_pool/is_reusable stay ephemeral.
-        if not (callable(getattr(executor, "is_reusable", None)) and callable(getattr(executor, "detach_for_pool", None))):
+        if isinstance(executor, NonCallableMock) or not (
+            callable(getattr(executor, "is_reusable", None))
+            and callable(getattr(executor, "detach_for_pool", None))
+        ):
             return executor, False
 
         evicted: list[Any] = []

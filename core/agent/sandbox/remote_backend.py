@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from contextlib import ExitStack, suppress
 import hashlib
-import json
 import logging
 import random
 from typing import Any
 import urllib.parse
-import urllib.request
 
+import httpx2
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
@@ -162,19 +161,19 @@ def close_remote_sandbox_session(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     deleted_any = False
-    for remote_url in candidates:
-        base = _derive_remote_http_base(remote_url)
-        if not base:
-            continue
-        url = f"{base}/v1/sandbox/sessions/{urllib.parse.quote(clean_key, safe='')}"
-        req = urllib.request.Request(url, method="DELETE", headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8") or "{}")
-                if payload.get("deleted"):
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for remote_url in candidates:
+            base = _derive_remote_http_base(remote_url)
+            if not base:
+                continue
+            url = f"{base}/v1/sandbox/sessions/{urllib.parse.quote(clean_key, safe='')}"
+            try:
+                resp = client.delete(url, headers=headers)
+                payload = resp.json() if resp.content else {}
+                if isinstance(payload, dict) and payload.get("deleted"):
                     deleted_any = True
-        except Exception as exc:
-            logger.debug("Failed to close remote sandbox session %s on %s: %s", clean_key, remote_url, exc)
+            except Exception as exc:
+                logger.debug("Failed to close remote sandbox session %s on %s: %s", clean_key, remote_url, exc)
     if store is not None:
         with suppress(Exception):
             store.delete_route("code", clean_key)
@@ -206,18 +205,19 @@ def close_remote_sandbox_prefix(
         headers["Authorization"] = f"Bearer {token}"
     total_deleted = 0
     query = urllib.parse.urlencode({"prefix": clean_prefix})
-    for remote_url in urls:
-        base = _derive_remote_http_base(remote_url)
-        if not base:
-            continue
-        url = f"{base}/v1/sandbox/sessions?{query}"
-        req = urllib.request.Request(url, method="DELETE", headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8") or "{}")
-                total_deleted += int(payload.get("deleted_count") or 0)
-        except Exception as exc:
-            logger.debug("Failed to close remote sandbox prefix %s on %s: %s", clean_prefix, remote_url, exc)
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for remote_url in urls:
+            base = _derive_remote_http_base(remote_url)
+            if not base:
+                continue
+            url = f"{base}/v1/sandbox/sessions?{query}"
+            try:
+                resp = client.delete(url, headers=headers)
+                payload = resp.json() if resp.content else {}
+                if isinstance(payload, dict):
+                    total_deleted += int(payload.get("deleted_count") or 0)
+            except Exception as exc:
+                logger.debug("Failed to close remote sandbox prefix %s on %s: %s", clean_prefix, remote_url, exc)
     if store is not None:
         with suppress(Exception):
             store.delete_routes_by_prefix("code", clean_prefix)

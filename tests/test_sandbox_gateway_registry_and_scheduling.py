@@ -238,12 +238,9 @@ def test_anti_flip_flop_failover_and_delete_fanout_with_registry(
     store.bind_route("code", "botA:bob", gateway_id="gw1", base_url="http://gw1:8765")
     seen_deletes: list[str] = []
 
-    class _FakeResp:
-        def __init__(self, body: dict[str, Any]) -> None:
-            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
-
-        def read(self) -> bytes:
-            return self._buf.read()
+    class _FakeDeleteClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
 
         def __enter__(self):
             return self
@@ -251,13 +248,13 @@ def test_anti_flip_flop_failover_and_delete_fanout_with_registry(
         def __exit__(self, *_a: Any) -> bool:
             return False
 
-    monkeypatch.setattr(
-        "core.agent.sandbox.remote_backend.urllib.request.urlopen",
-        lambda req, timeout=5.0: (
-            seen_deletes.append(req.full_url),
-            _FakeResp({"deleted": True, "deleted_count": 1}),
-        )[1],
-    )
+        def delete(self, url: str, headers: dict[str, str] | None = None):
+            del headers
+            seen_deletes.append(url)
+            body = {"deleted": True, "deleted_count": 1}
+            return SimpleNamespace(content=b'{"deleted": true}', json=lambda b=body: b)
+
+    monkeypatch.setattr("core.agent.sandbox.remote_backend.httpx2.Client", _FakeDeleteClient)
     assert close_remote_sandbox_session(cfg, "botA:alice", registry_store=store) is True
     assert store.get_route("code", "botA:alice") is None
     assert any("gw1:8765" in u for u in seen_deletes)

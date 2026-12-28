@@ -664,12 +664,9 @@ def test_multi_gateway_hrw_sharding_failover_fanout_and_health_aggregation(
     # DELETE fan-out across all gateways (tolerating one gateway error)
     seen_deletes: list[tuple[str, str]] = []
 
-    class _FakeHttpResp:
-        def __init__(self, body: dict[str, Any]) -> None:
-            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
-
-        def read(self) -> bytes:
-            return self._buf.read()
+    class _FakeDeleteClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
 
         def __enter__(self):
             return self
@@ -677,16 +674,15 @@ def test_multi_gateway_hrw_sharding_failover_fanout_and_health_aggregation(
         def __exit__(self, *_args: Any) -> bool:
             return False
 
-    def _fake_urlopen(req: Any, timeout: float = 5.0):
-        del timeout
-        seen_deletes.append((req.method, req.full_url))
-        if "gw1:8765" in req.full_url and "prefix=" not in req.full_url:
-            raise OSError("gw1 unreachable")
-        if "prefix=" in req.full_url:
-            return _FakeHttpResp({"deleted_count": 2 if "gw1" in req.full_url else 3})
-        return _FakeHttpResp({"deleted": True})
+        def delete(self, url: str, headers: dict[str, str] | None = None):
+            del headers
+            seen_deletes.append(("DELETE", url))
+            if "gw1:8765" in url and "prefix=" not in url:
+                raise OSError("gw1 unreachable")
+            body = {"deleted_count": 2 if "gw1" in url else 3} if "prefix=" in url else {"deleted": True}
+            return SimpleNamespace(content=json.dumps(body).encode("utf-8"), json=lambda b=body: b)
 
-    monkeypatch.setattr("core.agent.sandbox.remote_backend.urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr("core.agent.sandbox.remote_backend.httpx2.Client", _FakeDeleteClient)
     cfg_multi = SandboxConfig(backend="remote", remote_url=raw_two, remote_token="tok")
     assert close_remote_sandbox_session(cfg_multi, "botA:alice") is True
     assert close_remote_sandbox_prefix(cfg_multi, "botA:") == 5
