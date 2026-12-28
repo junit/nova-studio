@@ -996,7 +996,41 @@ def _eval_failover_error_classifier(inp: dict[str, Any], exp: dict[str, Any]) ->
 
 def _eval_sandbox_eval_gate_replay(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
     del inp, exp
-    from core.agent.evolution.eval_gate import build_sandbox_eval_replay_fn, evaluate_skill_proposal
+    from core.agent.evolution.eval_gate import (
+        build_sandbox_eval_replay_fn,
+        evaluate_skill_proposal,
+        run_skill_in_sandbox,
+    )
+    from core.agent.sandbox import SandboxUnavailableError
+
+    closed_flags: list[bool] = []
+
+    class _FakeSandboxExecutor:
+        def __init__(self, *, timeout_seconds: float | None = None) -> None:
+            self.timeout_seconds = timeout_seconds
+            self.additional_functions: dict[str, Any] = {}
+
+        def execute_skill(
+            self,
+            code: str,
+            args: dict[str, Any],
+            *,
+            timeout_seconds: float | None = None,
+        ) -> dict[str, Any]:
+            del timeout_seconds
+            if not {"cloud_call", "im_call", "live_call"}.issubset(self.additional_functions):
+                return {"kind": "skill_result", "ok": False, "error": "missing mock stubs"}
+            ns: dict[str, Any] = dict(self.additional_functions)
+            exec(compile(code, "<eval_fake_sandbox>", "exec"), ns, ns)
+            return {
+                "kind": "skill_result",
+                "ok": True,
+                "value": ns["execute"](**args),
+                "logs": "ok",
+            }
+
+        def close(self) -> None:
+            closed_flags.append(True)
 
     bundle = {
         "draft": {
@@ -1014,9 +1048,52 @@ def _eval_sandbox_eval_gate_replay(inp: dict[str, Any], exp: dict[str, Any]) -> 
             "baseline_metrics": {"passed": True, "steps": 2},
         }
     ]
-    decision = evaluate_skill_proposal(bundle, eval_cases=cases, replay_fn=build_sandbox_eval_replay_fn(bundle))
-    ok = decision.passed and decision.mode == "static_and_sandbox_eval"
-    return ok, f"passed={decision.passed}, mode={decision.mode}"
+    decision = evaluate_skill_proposal(
+        bundle,
+        eval_cases=cases,
+        replay_fn=build_sandbox_eval_replay_fn(
+            bundle,
+            executor_factory=lambda **kw: _FakeSandboxExecutor(**kw),
+        ),
+    )
+
+    def _raise_unavailable(**_kw: Any) -> Any:
+        raise SandboxUnavailableError("sandbox offline")
+
+    dec_unavail = evaluate_skill_proposal(
+        bundle,
+        eval_cases=cases,
+        replay_fn=build_sandbox_eval_replay_fn(
+            bundle,
+            executor_factory=_raise_unavailable,
+        ),
+    )
+
+    launch_count = [0]
+
+    def _count_factory(**kw: Any) -> _FakeSandboxExecutor:
+        launch_count[0] += 1
+        return _FakeSandboxExecutor(**kw)
+
+    blocked = run_skill_in_sandbox(
+        "import os\ndef run():\n    return os.listdir('.')\n",
+        executor_factory=_count_factory,
+    )
+
+    ok = (
+        decision.passed
+        and decision.mode == "static_and_sandbox_eval"
+        and bool(closed_flags)
+        and (not dec_unavail.passed)
+        and (not blocked["ok"])
+        and launch_count[0] == 0
+    )
+    return (
+        ok,
+        f"passed={decision.passed}, mode={decision.mode}, "
+        f"unavail_passed={dec_unavail.passed}, blocked_ok={blocked['ok']}, "
+        f"blocked_launches={launch_count[0]}",
+    )
 
 
 _HANDLERS = {

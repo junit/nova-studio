@@ -7,77 +7,53 @@ rate does not regress and step count does not balloon before surfacing a proposa
 
 from __future__ import annotations
 
+import ast
 import json
-import os
-import subprocess
-import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
-_ISOLATED_HARNESS_SCRIPT = r"""
-import builtins, contextlib, io, json, sys
+from ..sandbox import (
+    ExecutionTimeoutError,
+    SandboxUnavailableError,
+    create_sandbox_executor,
+)
+from ..skill_security_scan import scan_script_skill
 
-ALLOWED_MODULES = {
-    "json", "math", "re", "datetime", "collections",
-    "itertools", "statistics", "functools", "string",
-    "decimal", "urllib", "urllib.parse",
-}
-ALLOWED_BUILTINS = {
-    "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
-    "frozenset", "getattr", "hasattr", "int", "isinstance", "len", "list",
-    "map", "max", "min", "pow", "print", "range", "reversed", "round",
-    "set", "sorted", "str", "sum", "tuple", "zip",
-    "Exception", "ValueError", "TypeError", "KeyError", "RuntimeError",
-    "IndexError", "ZeroDivisionError",
-}
+_BLOCKED_RISK_LEVELS = frozenset({"dangerous", "high", "critical", "blocked"})
+_SKILL_ENTRYPOINT_BRIDGE = (
+    "\n\nif not callable(globals().get('execute')):\n"
+    "    if callable(globals().get('run')):\n"
+    "        execute = run\n"
+    "    else:\n"
+    "        raise RuntimeError('Missing top-level callable run(**kwargs) or execute(**kwargs)')\n"
+)
 
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = str(name or "").split(".", 1)[0]
-    if level != 0 or (name not in ALLOWED_MODULES and root not in ALLOWED_MODULES):
-        raise ImportError(f"Sandbox replay blocked import: {name}")
-    return builtins.__import__(name, globals, locals, fromlist, level)
 
-payload = json.loads(sys.stdin.read() or "{}")
-code = str(payload.get("code") or "")
-kwargs = payload.get("kwargs") or {}
-mocks = payload.get("mock_tool_outputs") or {}
+def _scan_skill_code(code: str) -> tuple[str | None, dict[str, Any]]:
+    """Run AST syntax check and static security scan on candidate skill code."""
+    ast_err: str | None = None
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        ast_err = f"SyntaxError: {exc.msg} (line {exc.lineno or 1})"
+    report = scan_script_skill(code)
+    return ast_err, report.to_dict()
 
-def _make_stub(prefix):
-    def _stub(action, data=None, **extra):
-        key_full = f"{prefix}:{action}"
-        if key_full in mocks:
-            return mocks[key_full]
-        if action in mocks:
-            return mocks[action]
-        return {"ok": True, "stub": prefix, "action": action, "mock": True}
+
+def _make_mock_tool_stub(prefix: str, mocks: Mapping[str, Any]) -> Callable[..., Any]:
+    def _stub(action: Any, data: Any = None, **extra: Any) -> Any:
+        del data, extra
+        action_key = str(action or "")
+        full_key = f"{prefix}:{action_key}"
+        if full_key in mocks:
+            return mocks[full_key]
+        if action_key in mocks:
+            return mocks[action_key]
+        return {"ok": True, "stub": prefix, "action": action_key, "mock": True}
+
     return _stub
-
-safe_builtins = {k: getattr(builtins, k) for k in ALLOWED_BUILTINS if hasattr(builtins, k)}
-safe_builtins["__import__"] = _safe_import
-
-ns = {
-    "__builtins__": safe_builtins,
-    "__name__": "__sandbox_eval__",
-    "cloud_call": _make_stub("cloud_call"),
-    "im_call": _make_stub("im_call"),
-    "live_call": _make_stub("live_call"),
-}
-
-stdout_buf = io.StringIO()
-try:
-    with contextlib.redirect_stdout(stdout_buf):
-        exec(compile(code, "<skill_eval>", "exec"), ns, ns)
-        fn = ns.get("run")
-        if not callable(fn):
-            raise RuntimeError("Missing top-level callable run(**kwargs)")
-        res = fn(**kwargs)
-    out = {"ok": True, "result": res, "stdout": stdout_buf.getvalue()[:4000], "error": ""}
-except Exception as exc:
-    out = {"ok": False, "result": None, "stdout": stdout_buf.getvalue()[:4000], "error": f"{type(exc).__name__}: {exc}"}
-
-sys.stdout.write(json.dumps(out, ensure_ascii=False, default=str))
-"""
 
 
 @dataclass(frozen=True)
@@ -152,6 +128,7 @@ def evaluate_skill_proposal(
     cand_steps_total = 0.0
     evaluated = 0
     used_sandbox_replay = False
+    sandbox_unavailable_count = 0
 
     for case in eval_cases:
         res = replay_fn(case, draft)
@@ -160,6 +137,8 @@ def evaluate_skill_proposal(
         evaluated += 1
         if str(res.get("execution_mode") or "") == "sandbox_replay":
             used_sandbox_replay = True
+        if bool(res.get("sandbox_unavailable")):
+            sandbox_unavailable_count += 1
         baseline_metrics = case.get("baseline_metrics") if isinstance(case.get("baseline_metrics"), Mapping) else {}
         base_ok = bool(res.get("baseline_passed", baseline_metrics.get("passed", True)))
         cand_ok = bool(res.get("candidate_passed", res.get("passed", False)))
@@ -200,6 +179,13 @@ def evaluate_skill_proposal(
             gate_reasons.append(
                 f"通过率持平但平均步数恶化超过 {max_step_regression_ratio:.2f}x ({base_avg} -> {cand_avg})"
             )
+
+    if not passed and sandbox_unavailable_count > 0:
+        gate_reasons.insert(
+            0,
+            f"容器沙箱不可用（{sandbox_unavailable_count}/{evaluated} 条回放用例未执行），"
+            "默认 fail-closed 拒绝放行；请启动容器沙箱或显式设置 NOVA_STUDIO_SKILL_SANDBOX_EVAL_ENABLED=false 后重试",
+        )
 
     if passed and not gate_reasons:
         gate_reasons.append(
@@ -293,48 +279,86 @@ def build_structural_eval_replay_fn(
     return _replay
 
 
-def run_skill_in_isolated_subprocess(
+def run_skill_in_sandbox(
     python_code: str,
     *,
     kwargs: Mapping[str, Any] | None = None,
     mock_tool_outputs: Mapping[str, Any] | None = None,
     timeout_seconds: float = 5.0,
+    executor_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute a candidate skill's ``run(**kwargs)`` inside an isolated ``python -I`` subprocess."""
-    timeout = max(0.5, min(30.0, float(timeout_seconds or 5.0)))
-    stdin_payload = json.dumps(
-        {
-            "code": str(python_code or ""),
-            "kwargs": dict(kwargs or {}),
-            "mock_tool_outputs": dict(mock_tool_outputs or {}),
-        },
-        ensure_ascii=False,
-        default=str,
-    )
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "PYTHONIOENCODING": "utf-8",
-    }
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", _ISOLATED_HARNESS_SCRIPT],
-            input=stdin_payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=timeout,
-            shell=False,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+    """Execute a candidate skill inside the container/remote sandbox (fail-closed).
+
+    Never executes untrusted skill code in a host Python process.
+    """
+    code = str(python_code or "")
+    if not code.strip():
         return {
             "ok": False,
             "result": None,
             "stdout": "",
-            "error": f"TimeoutExpired: skill replay exceeded {timeout:g}s",
+            "error": "Candidate skill code is empty",
+            "timed_out": False,
+            "backend": "container_sandbox",
+        }
+
+    ast_err, scan_dict = _scan_skill_code(code)
+    verdict = str(scan_dict.get("verdict") or "safe").strip().lower()
+    if ast_err:
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"Blocked by static syntax check: {ast_err}",
+            "timed_out": False,
+            "backend": "container_sandbox",
+        }
+    if verdict in _BLOCKED_RISK_LEVELS:
+        summary = str(scan_dict.get("summary") or f"verdict={verdict}")
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"Blocked by static security scan: {summary}",
+            "timed_out": False,
+            "backend": "container_sandbox",
+        }
+
+    timeout = max(0.5, min(30.0, float(timeout_seconds or 5.0)))
+    mocks = dict(mock_tool_outputs or {}) if isinstance(mock_tool_outputs, Mapping) else {}
+    wrapped_code = code.rstrip() + _SKILL_ENTRYPOINT_BRIDGE
+    factory = executor_factory or create_sandbox_executor
+    executor: Any = None
+    try:
+        executor = factory(timeout_seconds=timeout)
+        executor.additional_functions = {
+            "cloud_call": _make_mock_tool_stub("cloud_call", mocks),
+            "im_call": _make_mock_tool_stub("im_call", mocks),
+            "live_call": _make_mock_tool_stub("live_call", mocks),
+        }
+        reply = executor.execute_skill(
+            wrapped_code,
+            dict(kwargs or {}),
+            timeout_seconds=timeout,
+        )
+    except ExecutionTimeoutError as exc:
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"TimeoutExpired: {exc}",
             "timed_out": True,
+            "backend": "container_sandbox",
+        }
+    except SandboxUnavailableError as exc:
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": f"SandboxUnavailable: {exc}",
+            "timed_out": False,
+            "sandbox_unavailable": True,
+            "backend": "container_sandbox",
         }
     except Exception as exc:
         return {
@@ -343,24 +367,48 @@ def run_skill_in_isolated_subprocess(
             "stdout": "",
             "error": f"{type(exc).__name__}: {exc}",
             "timed_out": False,
+            "backend": "container_sandbox",
         }
+    finally:
+        if executor is not None:
+            with suppress(Exception):
+                executor.close()
 
-    raw_out = (proc.stdout or "").strip()
-    try:
-        parsed = json.loads(raw_out)
-        if isinstance(parsed, dict):
-            parsed.setdefault("timed_out", False)
-            return parsed
-    except ValueError:
-        pass
-    err_detail = (proc.stderr or raw_out or f"exit={proc.returncode}").strip()[:500]
+    if not isinstance(reply, Mapping):
+        return {
+            "ok": False,
+            "result": None,
+            "stdout": "",
+            "error": "Sandbox returned an invalid skill_result payload",
+            "timed_out": False,
+            "backend": "container_sandbox",
+        }
     return {
-        "ok": False,
-        "result": None,
-        "stdout": raw_out[:1000],
-        "error": err_detail,
+        "ok": bool(reply.get("ok")),
+        "result": reply.get("value"),
+        "stdout": str(reply.get("logs") or "")[:4000],
+        "error": str(reply.get("error") or ""),
         "timed_out": False,
+        "backend": "container_sandbox",
     }
+
+
+def run_skill_in_isolated_subprocess(
+    python_code: str,
+    *,
+    kwargs: Mapping[str, Any] | None = None,
+    mock_tool_outputs: Mapping[str, Any] | None = None,
+    timeout_seconds: float = 5.0,
+    executor_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Compatibility alias forwarding to container/remote ``run_skill_in_sandbox``."""
+    return run_skill_in_sandbox(
+        python_code,
+        kwargs=kwargs,
+        mock_tool_outputs=mock_tool_outputs,
+        timeout_seconds=timeout_seconds,
+        executor_factory=executor_factory,
+    )
 
 
 def build_sandbox_eval_replay_fn(
@@ -368,18 +416,20 @@ def build_sandbox_eval_replay_fn(
     *,
     timeout_seconds: float = 5.0,
     executor_runner: Callable[[str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    executor_factory: Callable[..., Any] | None = None,
     fallback_tool_calls: Sequence[Mapping[str, Any]] = (),
     fallback_assistant_content: str = "",
 ) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]]:
-    """Build a replay verifier that runs candidate skills in an isolated subprocess.
+    """Build a replay verifier that runs candidate skills inside the container sandbox.
 
     Falls back to ``build_structural_eval_replay_fn`` for cases that do not declare
     ``replay_kwargs`` or ``sandbox_replay: True``. Refuses execution outright when
-    static AST or security checks failed.
+    static AST or security checks fail or when no container sandbox is available.
     """
-    ast_err = distilled_bundle.get("ast_error")
-    scan = distilled_bundle.get("security_scan") if isinstance(distilled_bundle.get("security_scan"), Mapping) else {}
-    risk_level = str(scan.get("verdict") or scan.get("risk_level") or "safe").strip().lower()
+    bundle_ast_err = distilled_bundle.get("ast_error")
+    has_bundle_scan = isinstance(distilled_bundle.get("security_scan"), Mapping)
+    bundle_scan = distilled_bundle.get("security_scan") if has_bundle_scan else {}
+    bundle_risk_level = str(bundle_scan.get("verdict") or bundle_scan.get("risk_level") or "safe").strip().lower()
     structural = build_structural_eval_replay_fn(
         distilled_bundle,
         tool_calls=fallback_tool_calls,
@@ -395,7 +445,20 @@ def build_sandbox_eval_replay_fn(
         baseline_passed = bool(baseline_metrics.get("passed", True))
         baseline_steps = max(1, int(baseline_metrics.get("steps") or 2))
 
-        if ast_err or risk_level in {"dangerous", "high", "critical", "blocked"}:
+        code = str(draft.get("python_code") or draft.get("code") or "").strip()
+        ast_err = bundle_ast_err
+        risk_level = bundle_risk_level
+        if not has_bundle_scan and code:
+            scanned_ast_err, scan_dict = _scan_skill_code(code)
+            ast_err = ast_err or scanned_ast_err
+            risk_level = str(scan_dict.get("verdict") or "safe").strip().lower()
+        elif not ast_err and code:
+            try:
+                ast.parse(code)
+            except SyntaxError as exc:
+                ast_err = f"SyntaxError: {exc.msg} (line {exc.lineno or 1})"
+
+        if ast_err or risk_level in _BLOCKED_RISK_LEVELS:
             return {
                 "baseline_passed": baseline_passed,
                 "candidate_passed": False,
@@ -405,21 +468,25 @@ def build_sandbox_eval_replay_fn(
                 "error": str(ast_err or f"blocked by static scan ({risk_level})"),
             }
 
-        code = str(draft.get("python_code") or draft.get("code") or "").strip()
         kwargs = dict(case.get("replay_kwargs") or {}) if isinstance(case.get("replay_kwargs"), Mapping) else {}
         mocks = dict(case.get("mock_tool_outputs") or {}) if isinstance(case.get("mock_tool_outputs"), Mapping) else {}
 
         if callable(executor_runner):
             exec_res = dict(executor_runner(code, kwargs) or {})
         else:
-            exec_res = run_skill_in_isolated_subprocess(
+            exec_res = run_skill_in_sandbox(
                 code,
                 kwargs=kwargs,
                 mock_tool_outputs=mocks,
                 timeout_seconds=timeout_seconds,
+                executor_factory=executor_factory,
             )
 
-        ok = bool(exec_res.get("ok")) and not bool(exec_res.get("timed_out"))
+        ok = (
+            bool(exec_res.get("ok"))
+            and not bool(exec_res.get("timed_out"))
+            and not bool(exec_res.get("sandbox_unavailable"))
+        )
         result_val = exec_res.get("result")
         stdout_text = str(exec_res.get("stdout") or "")
         combined = (json.dumps(result_val, ensure_ascii=False, default=str) + "\n" + stdout_text).lower()
@@ -447,6 +514,7 @@ def build_sandbox_eval_replay_fn(
             "baseline_steps": baseline_steps,
             "candidate_steps": 1 if passed else baseline_steps,
             "execution_mode": "sandbox_replay",
+            "sandbox_unavailable": bool(exec_res.get("sandbox_unavailable")),
             "error": str(exec_res.get("error") or ""),
         }
 
@@ -459,4 +527,5 @@ __all__ = [
     "build_structural_eval_replay_fn",
     "evaluate_skill_proposal",
     "run_skill_in_isolated_subprocess",
+    "run_skill_in_sandbox",
 ]

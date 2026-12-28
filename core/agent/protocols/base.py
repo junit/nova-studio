@@ -31,6 +31,7 @@ from ..model_streaming import (
     NativeStreamDelta,
     _StreamStallWatchdog,
     _has_repetition_loop,
+    _resolve_default_max_stream_duration,
     _resolve_default_stall_timeout,
     check_model_cancellation,
 )
@@ -275,7 +276,7 @@ class BaseNativeProtocolModel(ABC):
         cache_retention: str = "short",
         http_client: httpx2.Client | None = None,
         stream_stall_timeout_seconds: float | None = None,
-        max_stream_duration_seconds: float = DEFAULT_MAX_STREAM_DURATION_SECONDS,
+        max_stream_duration_seconds: float | None = None,
         max_reasoning_chars: int = DEFAULT_MAX_REASONING_CHARS,
         max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS,
         max_tool_args_chars: int = DEFAULT_MAX_TOOL_ARGS_CHARS,
@@ -295,7 +296,11 @@ class BaseNativeProtocolModel(ABC):
             if stream_stall_timeout_seconds is None
             else max(0.0, float(stream_stall_timeout_seconds))
         )
-        self._max_stream_duration_seconds = float(max_stream_duration_seconds or 0.0)
+        self._max_stream_duration_seconds = (
+            _resolve_default_max_stream_duration()
+            if max_stream_duration_seconds is None
+            else max(0.0, float(max_stream_duration_seconds))
+        )
         self._max_reasoning_chars = int(max_reasoning_chars or 0)
         self._max_content_chars = int(max_content_chars or 0)
         self._max_tool_args_chars = int(max_tool_args_chars or 0)

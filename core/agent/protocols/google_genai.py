@@ -256,6 +256,7 @@ class GoogleGenAIModel(BaseNativeProtocolModel):
         del on_chunk
         next_tool_idx = 0
         last_usage: TokenUsage | None = None
+        last_finish_reason: str | None = None
 
         for _event_name, raw_data in events:
             try:
@@ -274,7 +275,11 @@ class GoogleGenAIModel(BaseNativeProtocolModel):
             candidates = data.get("candidates") or []
             if not candidates:
                 continue
-            parts = ((candidates[0] or {}).get("content") or {}).get("parts") or []
+            cand0 = candidates[0] or {}
+            cand_finish = str(cand0.get("finishReason") or "").strip()
+            if cand_finish:
+                last_finish_reason = cand_finish
+            parts = (cand0.get("content") or {}).get("parts") or []
             for part in parts:
                 if not isinstance(part, dict):
                     continue
@@ -307,8 +312,11 @@ class GoogleGenAIModel(BaseNativeProtocolModel):
                             provider_metadata=({_METADATA_THOUGHT_SIG: sig} if sig else None),
                         )
 
-        if last_usage is not None:
-            yield NativeStreamDelta(token_usage=last_usage)
+        if last_usage is not None or last_finish_reason is not None:
+            yield NativeStreamDelta(
+                token_usage=last_usage,
+                finish_reason=last_finish_reason,
+            )
 
     def parse_sync_response(self, data: dict[str, Any]) -> NativeModelResponse:
         reasoning_parts: list[str] = []
@@ -340,6 +348,11 @@ class GoogleGenAIModel(BaseNativeProtocolModel):
                     msg_sig = sig
 
         usage = data.get("usageMetadata") or {}
+        cand_finish = (
+            str((candidates[0] or {}).get("finishReason") or "").strip() or None
+            if candidates
+            else None
+        )
         return NativeModelResponse(
             content="".join(content_parts),
             reasoning="".join(reasoning_parts),
@@ -350,6 +363,7 @@ class GoogleGenAIModel(BaseNativeProtocolModel):
                 cached_input_tokens=int(usage.get("cachedContentTokenCount") or 0),
             ),
             provider_metadata=({_METADATA_THOUGHT_SIG: msg_sig} if msg_sig else None),
+            finish_reason=cand_finish,
         )
 
 

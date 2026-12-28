@@ -184,18 +184,35 @@ def schedule_after_turn_evolution(
         use_sandbox_eval = (
             os.getenv("NOVA_STUDIO_SKILL_SANDBOX_EVAL_ENABLED", "true").lower() == "true"
         )
+        def _build_checked_bundle(draft: Mapping[str, Any]) -> dict[str, Any]:
+            import ast as _ast
+            from .skill_security_scan import scan_script_skill
+
+            code_text = str(draft.get("python_code") or draft.get("code") or "")
+            ast_err: str | None = None
+            try:
+                _ast.parse(code_text)
+            except SyntaxError as exc:
+                ast_err = f"SyntaxError: {exc.msg} (line {exc.lineno or 1})"
+            scan = scan_script_skill(code_text, high_risk_keywords=evo_high_risk)
+            return {
+                "draft": draft,
+                "ast_error": ast_err,
+                "security_scan": scan.to_dict(),
+            }
+
         replay_fn = (
             (
                 lambda case, draft: (
                     build_sandbox_eval_replay_fn(
-                        {"draft": draft},
+                        _build_checked_bundle(draft),
                         timeout_seconds=10.0,
                         fallback_tool_calls=evo_calls,
                         fallback_assistant_content=evo_answer,
                     )(case, draft)
                     if use_sandbox_eval
                     else build_structural_eval_replay_fn(
-                        {"draft": draft},
+                        _build_checked_bundle(draft),
                         tool_calls=evo_calls,
                         assistant_content=evo_answer,
                     )(case, draft)

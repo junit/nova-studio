@@ -10,7 +10,9 @@ from core.agent.evolution.eval_gate import (
     build_sandbox_eval_replay_fn,
     evaluate_skill_proposal,
     run_skill_in_isolated_subprocess,
+    run_skill_in_sandbox,
 )
+from core.agent.sandbox import ExecutionTimeoutError, SandboxUnavailableError
 from evals.runner import build_llm_judge_fn, run_multiturn_eval, run_offline_evals
 
 
@@ -62,7 +64,38 @@ def test_failover_error_classifier_and_checkpoint_parity() -> None:
 
 
 def test_isolated_sandbox_eval_gate_replay() -> None:
-    # 1. Clean skill using mocked cloud_call passes real subprocess execution
+    created: list[object] = []
+
+    class _FakeSandboxExecutor:
+        def __init__(self, *, timeout_seconds: float | None = None) -> None:
+            self.timeout_seconds = timeout_seconds
+            self.additional_functions: dict = {}
+            self.closed = False
+            self.received_code = ""
+            self.received_kwargs: dict = {}
+            created.append(self)
+
+        def execute_skill(self, code: str, args: dict, *, timeout_seconds: float | None = None) -> dict:
+            self.received_code = code
+            self.received_kwargs = dict(args)
+            ns: dict = dict(self.additional_functions)
+            exec(compile(code, "<fake_container_skill>", "exec"), ns, ns)
+            fn = ns["execute"]
+            val = fn(**args)
+            return {
+                "kind": "skill_result",
+                "ok": True,
+                "value": val,
+                "logs": f"checked {args.get('group_id', '')}",
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _factory(*, timeout_seconds: float | None = None) -> _FakeSandboxExecutor:
+        return _FakeSandboxExecutor(timeout_seconds=timeout_seconds)
+
+    # 1. Clean skill using mocked cloud_call passes container sandbox contract
     good_code = (
         "def run(group_id=''):\n"
         "    info = cloud_call('GetGroupInfo', {'GroupId': group_id})\n"
@@ -86,11 +119,20 @@ def test_isolated_sandbox_eval_gate_replay() -> None:
     decision = evaluate_skill_proposal(
         bundle,
         eval_cases=cases,
-        replay_fn=build_sandbox_eval_replay_fn(bundle, timeout_seconds=5.0),
+        replay_fn=build_sandbox_eval_replay_fn(
+            bundle,
+            timeout_seconds=5.0,
+            executor_factory=_factory,
+        ),
     )
     assert decision.passed is True
     assert decision.mode == "static_and_sandbox_eval"
     assert decision.cases_evaluated == 1
+    assert len(created) == 1
+    fake = created[0]
+    assert set(fake.additional_functions.keys()) == {"cloud_call", "im_call", "live_call"}
+    assert "execute = run" in fake.received_code
+    assert fake.closed is True
 
     # 2. Missing expected output key fails gate
     bad_cases = [
@@ -103,25 +145,60 @@ def test_isolated_sandbox_eval_gate_replay() -> None:
     dec_fail = evaluate_skill_proposal(
         bundle,
         eval_cases=bad_cases,
-        replay_fn=build_sandbox_eval_replay_fn(bundle, timeout_seconds=5.0),
+        replay_fn=build_sandbox_eval_replay_fn(
+            bundle,
+            timeout_seconds=5.0,
+            executor_factory=_factory,
+        ),
     )
     assert dec_fail.passed is False
 
-    # 3. Dangerous import blocked inside isolated subprocess
+    # 3. Dangerous import blocked BEFORE launching sandbox
+    sandbox_called = {"n": 0}
+
+    def _never_called_factory(**_kw):
+        sandbox_called["n"] += 1
+        return _FakeSandboxExecutor(**_kw)
+
     escape = run_skill_in_isolated_subprocess(
         "import os\ndef run():\n    return os.listdir('.')\n",
         timeout_seconds=3.0,
+        executor_factory=_never_called_factory,
     )
     assert escape["ok"] is False
-    assert "blocked import" in escape["error"].lower()
+    assert "static security scan" in escape["error"].lower()
+    assert sandbox_called["n"] == 0
 
-    # 4. Infinite loop terminated by timeout
-    loop_res = run_skill_in_isolated_subprocess(
-        "def run():\n    while True:\n        pass\n",
+    # 4. Sandbox execution timeout surfaces as timed_out=True and closes executor
+    timed_out_execs: list[object] = []
+
+    class _TimeoutExecutor(_FakeSandboxExecutor):
+        def execute_skill(self, code: str, args: dict, *, timeout_seconds: float | None = None) -> dict:
+            timed_out_execs.append(self)
+            raise ExecutionTimeoutError("exceeded deadline")
+
+    loop_res = run_skill_in_sandbox(
+        "def run():\n    return 1\n",
         timeout_seconds=0.6,
+        executor_factory=lambda **kw: _TimeoutExecutor(**kw),
     )
     assert loop_res["ok"] is False
     assert loop_res["timed_out"] is True
+    assert loop_res["backend"] == "container_sandbox"
+    assert len(timed_out_execs) == 1 and timed_out_execs[0].closed is True
+
+    # 5. SandboxUnavailableError fails closed (never falls back to host execution)
+    def _unavailable_factory(**_kw):
+        raise SandboxUnavailableError("docker daemon unavailable")
+
+    unavail = run_skill_in_sandbox(
+        good_code,
+        kwargs={"group_id": "@TGS#1"},
+        executor_factory=_unavailable_factory,
+    )
+    assert unavail["ok"] is False
+    assert unavail["sandbox_unavailable"] is True
+    assert unavail["backend"] == "container_sandbox"
 
 
 def test_multiturn_eval_and_llm_judge() -> None:

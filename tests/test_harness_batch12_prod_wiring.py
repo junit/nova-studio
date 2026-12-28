@@ -104,9 +104,24 @@ def test_retrier_and_failover_delegate_to_error_classifier(monkeypatch: pytest.M
 def test_engine_post_run_wires_sandbox_eval_gate(tmp_path, monkeypatch: pytest.MonkeyPatch):
     from core.agent import eval_store as eval_store_mod
     from core.agent import evolution as evolution_mod
+    from core.agent.evolution import eval_gate as eval_gate_mod
 
     db_path = str(tmp_path / "evo.db")
     captured_replay_modes: list[str] = []
+    sandbox_calls: list[dict[str, object]] = []
+
+    def _fake_run_skill_in_sandbox(python_code, *, kwargs=None, **_rest):
+        sandbox_calls.append({"code": python_code, "kwargs": dict(kwargs or {})})
+        return {
+            "ok": True,
+            "result": {"doubled": 42},
+            "stdout": '{"doubled": 42}',
+            "error": "",
+            "timed_out": False,
+            "backend": "container_sandbox",
+        }
+
+    monkeypatch.setattr(eval_gate_mod, "run_skill_in_sandbox", _fake_run_skill_in_sandbox)
 
     fake_case = {
         "id": "case-sandbox-1",
@@ -157,6 +172,8 @@ def test_engine_post_run_wires_sandbox_eval_gate(tmp_path, monkeypatch: pytest.M
         accumulated_code_blocks=[],
     )
     assert captured_replay_modes == ["sandbox_replay"]
+    assert len(sandbox_calls) == 1
+    assert sandbox_calls[0]["kwargs"] == {"x": 21}
 
     # Disable env flag -> falls back to structural replay (no sandbox_replay mode)
     captured_modes_fallback: list[str] = []
@@ -178,6 +195,7 @@ def test_engine_post_run_wires_sandbox_eval_gate(tmp_path, monkeypatch: pytest.M
         accumulated_tool_calls=tool_calls,
         accumulated_code_blocks=[],
     )
+    assert len(sandbox_calls) == 1
     assert captured_modes_fallback != ["sandbox_replay"]
 
 

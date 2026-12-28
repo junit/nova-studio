@@ -332,6 +332,7 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
         output_tokens = 0
         cached_input_tokens = 0
         cache_creation_tokens = 0
+        stop_reason: str | None = None
 
         emitted_any = False
 
@@ -436,6 +437,9 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
                     thinking_blocks.append(blk)
 
             elif etype == "message_delta":
+                delta = data.get("delta")
+                if isinstance(delta, dict) and delta.get("stop_reason"):
+                    stop_reason = str(delta.get("stop_reason")).strip() or stop_reason
                 usage = data.get("usage") or {}
                 if "output_tokens" in usage:
                     output_tokens = int(usage.get("output_tokens") or 0)
@@ -453,10 +457,18 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
                         cached_input_tokens=cached_input_tokens,
                     ),
                     provider_metadata=meta or None,
+                    finish_reason=stop_reason,
                 )
                 return
 
-        if input_tokens or output_tokens or cached_input_tokens or cache_creation_tokens or thinking_blocks:
+        if (
+            input_tokens
+            or output_tokens
+            or cached_input_tokens
+            or cache_creation_tokens
+            or thinking_blocks
+            or stop_reason
+        ):
             meta = {}
             if thinking_blocks:
                 meta[_METADATA_THINKING_BLOCKS] = thinking_blocks
@@ -469,6 +481,7 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
                     cached_input_tokens=cached_input_tokens,
                 ),
                 provider_metadata=meta or None,
+                finish_reason=stop_reason,
             )
 
     def parse_sync_response(self, data: dict[str, Any]) -> NativeModelResponse:
@@ -532,6 +545,7 @@ class AnthropicMessagesModel(BaseNativeProtocolModel):
                 cached_input_tokens=cached,
             ),
             provider_metadata=meta or None,
+            finish_reason=(str(data.get("stop_reason") or "").strip() or None),
         )
 
 

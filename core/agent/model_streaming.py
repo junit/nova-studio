@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -46,9 +47,20 @@ logger = logging.getLogger("tim.agent.model_streaming")
 DEFAULT_MAX_REASONING_CHARS = 24_000
 DEFAULT_MAX_CONTENT_CHARS = 64_000
 DEFAULT_MAX_TOOL_ARGS_CHARS = 64_000
-DEFAULT_MAX_STREAM_DURATION_SECONDS = 300.0
+DEFAULT_MAX_STREAM_DURATION_SECONDS = 1800.0
 DEFAULT_STREAM_STALL_TIMEOUT_SECONDS = 60.0
 DEFAULT_REPEAT_WINDOW_CHARS = 4_096
+
+
+def _resolve_default_max_stream_duration() -> float:
+    raw = os.environ.get("NOVA_STUDIO_MAX_STREAM_DURATION_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_STREAM_DURATION_SECONDS
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0 else DEFAULT_MAX_STREAM_DURATION_SECONDS
+    except ValueError:
+        return DEFAULT_MAX_STREAM_DURATION_SECONDS
 
 
 def _resolve_default_stall_timeout() -> float:
@@ -379,6 +391,7 @@ class NativeStreamDelta:
     tool_calls: list[NativeToolCallDelta] | None = None
     token_usage: TokenUsage | None = None
     provider_metadata: dict[str, Any] | None = None
+    finish_reason: str | None = None
 
 
 @dataclass
@@ -390,6 +403,18 @@ class NativeModelResponse:
     tool_calls: list[NativeToolCall] = field(default_factory=list)
     token_usage: TokenUsage = field(default_factory=lambda: TokenUsage(0, 0))
     provider_metadata: dict[str, Any] | None = None
+    finish_reason: str | None = None
+
+
+_LENGTH_FINISH_REASONS = frozenset(
+    {"length", "max_tokens", "max_output_tokens", "incomplete"}
+)
+
+
+def is_length_finish_reason(reason: str | None) -> bool:
+    """Return True when a provider finish/stop reason indicates output truncation."""
+    norm = str(reason or "").strip().lower()
+    return norm in _LENGTH_FINISH_REASONS
 
 
 class _StopSequenceFilter:
@@ -850,8 +875,11 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
         self._max_tool_args_chars = int(
             kwargs.pop("max_tool_args_chars", DEFAULT_MAX_TOOL_ARGS_CHARS)
         )
-        self._max_stream_duration_seconds = float(
-            kwargs.pop("max_stream_duration_seconds", DEFAULT_MAX_STREAM_DURATION_SECONDS)
+        raw_max_duration = kwargs.pop("max_stream_duration_seconds", None)
+        self._max_stream_duration_seconds = (
+            _resolve_default_max_stream_duration()
+            if raw_max_duration is None
+            else max(0.0, float(raw_max_duration))
         )
         raw_stall = kwargs.pop("stream_stall_timeout_seconds", None)
         self._stream_stall_timeout_seconds = (
@@ -1194,6 +1222,7 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
         inline_r, visible_c = splitter.feed(getattr(message, "content", None) or "")
         rem_r, rem_c = splitter.flush()
         usage = getattr(response, "usage", None)
+        choice_finish = str(getattr(choices[0], "finish_reason", None) or "").strip() or None
         return NativeModelResponse(
             content=visible_c + rem_c,
             reasoning=raw_reasoning + inline_r + rem_r,
@@ -1201,6 +1230,7 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
                 getattr(message, "tool_calls", None)
             ),
             token_usage=_extract_token_usage(usage),
+            finish_reason=choice_finish,
         )
 
     def generate_native_stream(
@@ -1393,8 +1423,12 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
                     choices = getattr(event, "choices", None)
                     if not choices:
                         continue
-                    delta = choices[0].delta
+                    choice = choices[0]
+                    choice_finish = str(getattr(choice, "finish_reason", None) or "").strip() or None
+                    delta = getattr(choice, "delta", None)
                     if not delta:
+                        if choice_finish:
+                            yield NativeStreamDelta(finish_reason=choice_finish)
                         continue
                     caps = self._get_capabilities()
                     reasoning = _extract_delta_reasoning(delta, caps.reasoning_fields)
@@ -1456,6 +1490,9 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
                         if rem_r:
                             yield NativeStreamDelta(reasoning=rem_r)
                         yield NativeStreamDelta(tool_calls=tool_call_deltas)
+
+                    if choice_finish:
+                        yield NativeStreamDelta(finish_reason=choice_finish)
             except Exception as exc:
                 if watchdog.stalled.is_set() and not self._cancelled.is_set():
                     raise TimeoutError(
@@ -1468,7 +1505,9 @@ class RobustStreamingOpenAIServerModel(OpenAICompatModel):
                     f"模型流式响应空闲超时（连续 {self._stream_stall_timeout_seconds:g} 秒无输出），已自动熔断"
                 )
 
-            if not aborted_early:
+            if aborted_early:
+                yield NativeStreamDelta(finish_reason="length")
+            else:
                 rem_r = tag_filter.flush()
                 inline_rem_r, rem_c = think_splitter.flush()
                 if rem_r or inline_rem_r or rem_c:
@@ -2122,6 +2161,7 @@ class FallbackModelProxy:
 __all__ = [
     "DEFAULT_MAX_CONTENT_CHARS",
     "DEFAULT_MAX_REASONING_CHARS",
+    "DEFAULT_MAX_STREAM_DURATION_SECONDS",
     "DEFAULT_STREAM_STALL_TIMEOUT_SECONDS",
     "FallbackModelProxy",
     "NativeModelResponse",
@@ -2134,5 +2174,6 @@ __all__ = [
     "check_model_cancellation",
     "build_reasoning_request_params",
     "is_failover_eligible_error",
+    "is_length_finish_reason",
     "normalize_reasoning_effort",
 ]

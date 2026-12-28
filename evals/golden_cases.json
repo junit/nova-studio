@@ -720,7 +720,7 @@
     {
       "id": "eval-hh-28",
       "category": "skill_guard",
-      "title": "eval_gate 支持隔离 subprocess 真实回放校验",
+      "title": "eval_gate 支持容器沙箱回放与 fail-closed 门禁校验",
       "kind": "sandbox_eval_gate_replay",
       "tags": ["eval_gate", "sandbox"],
       "input": {},

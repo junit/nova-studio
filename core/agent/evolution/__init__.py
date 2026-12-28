@@ -15,6 +15,7 @@ from .eval_gate import (
     build_structural_eval_replay_fn,
     evaluate_skill_proposal,
     run_skill_in_isolated_subprocess,
+    run_skill_in_sandbox,
 )
 from .memory_sleep import (
     DEFAULT_READD_GUARD_DAYS,
@@ -66,6 +67,7 @@ __all__ = [
     "reset_consolidation_history_schema_cache",
     "reset_evolution_schema_cache",
     "run_skill_in_isolated_subprocess",
+    "run_skill_in_sandbox",
     "sleep_backoff_tracker",
     "sweep_due_memory_sleep",
     "undo_sleep_consolidation",

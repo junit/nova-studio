@@ -418,6 +418,26 @@ class WebSearchTool(BaseTool):
         try:
             result = execute_web_search(query, config=cfg, max_results=max_results)
             outcome = "SUCCESS"
+            items = result.get("results")
+            if (
+                isinstance(items, list)
+                and items
+                and sum(len(str(item.get("snippet") or "")) for item in items if isinstance(item, dict)) > 8_000
+            ):
+                from .output_budget import apply_fair_item_budgets
+
+                raw_snippets = [
+                    str(item.get("snippet") or "") if isinstance(item, dict) else ""
+                    for item in items
+                ]
+                budgeted_snippets = apply_fair_item_budgets(raw_snippets, total_chars=8_000)
+                result = {
+                    **result,
+                    "results": [
+                        ({**item, "snippet": snip} if isinstance(item, dict) else item)
+                        for item, snip in zip(items, budgeted_snippets)
+                    ],
+                }
             result_count = int(result.get("count") or 0)
             return result
         finally:

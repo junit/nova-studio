@@ -32,6 +32,11 @@ from .memory_flush import (
     PreCompactionMemoryFlusher,
     build_pre_compaction_snapshot,
 )
+from .prepare import (
+    compute_summarizer_input_budget,
+    fit_summarizer_input,
+    split_turn_prefix,
+)
 from .tool_clear import (
     CLEARED_PLACEHOLDER,
     KEEP_LAST_TOOL_RESULTS,
@@ -62,12 +67,15 @@ __all__ = [
     "build_pre_compaction_snapshot",
     "check_summary_gaps",
     "clear_old_tool_outputs",
+    "compute_summarizer_input_budget",
     "extract_critical_identifiers",
     "extract_file_ops_from_rounds",
+    "fit_summarizer_input",
     "is_safe_cut_point",
     "render_file_ops_xml",
     "repair_summary_with_gaps",
     "select_cut_point",
     "should_keep_cache_warm",
+    "split_turn_prefix",
     "summarize_run_cache_economics",
 ]

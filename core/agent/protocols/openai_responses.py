@@ -24,6 +24,23 @@ def _responses_url(api_base: str) -> str:
     return f"{clean}/responses"
 
 
+def _responses_finish_reason(event_type: str, resp: dict[str, Any]) -> str | None:
+    status = str(resp.get("status") or "").strip().lower()
+    if event_type == "response.incomplete" or status == "incomplete":
+        details = resp.get("incomplete_details")
+        reason = (
+            str(details.get("reason") or "").strip().lower()
+            if isinstance(details, dict)
+            else ""
+        )
+        if reason in {"", "max_output_tokens", "max_tokens", "length"}:
+            return "length"
+        return reason
+    if status == "completed":
+        return "stop"
+    return None
+
+
 class OpenAIResponsesModel(BaseNativeProtocolModel):
     """Direct OpenAI Responses API client with encrypted reasoning item replay."""
 
@@ -255,7 +272,7 @@ class OpenAIResponsesModel(BaseNativeProtocolModel):
                 if item.get("type") == "reasoning":
                     reasoning_items.append(dict(item))
 
-            elif etype == "response.completed":
+            elif etype in {"response.completed", "response.incomplete"}:
                 resp = data.get("response") or {}
                 usage = resp.get("usage") or {}
                 details = usage.get("input_tokens_details") or {}
@@ -268,6 +285,7 @@ class OpenAIResponsesModel(BaseNativeProtocolModel):
                     provider_metadata=(
                         {_METADATA_REASONING_ITEMS: reasoning_items} if reasoning_items else None
                     ),
+                    finish_reason=_responses_finish_reason(etype, resp),
                 )
                 return
 
@@ -320,6 +338,7 @@ class OpenAIResponsesModel(BaseNativeProtocolModel):
             provider_metadata=(
                 {_METADATA_REASONING_ITEMS: reasoning_items} if reasoning_items else None
             ),
+            finish_reason=_responses_finish_reason("", data),
         )
 
 

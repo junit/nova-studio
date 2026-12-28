@@ -19,7 +19,13 @@ from .secret_redaction import redact_secrets
 logger = logging.getLogger("tim.agent.tool_dispatch")
 
 MAX_SPILLED_TOOL_OUTPUT_CHARS = 2_000_000
+TRUNCATED_ARGUMENTS_ERROR = (
+    "工具调用未执行：模型输出在参数序列化完成前被截断，参数不完整。"
+    "请重新发起调用并提供完整 JSON 对象；若内容过长，请拆分为多次较小调用。"
+)
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+_VALID_JSON_ESCAPE_CHARS = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def _strip_code_fences(code: str) -> str:
@@ -115,6 +121,119 @@ def _format_tool_display_code(tool_name: str, arguments: dict[str, Any]) -> str:
     return f"# 调用工具: {tool_name}\n{tool_name}({', '.join(rendered_args)})"
 
 
+def _fix_invalid_json_escapes(text: str) -> str:
+    """Escape invalid backslash sequences inside JSON strings (e.g. regex ``\\d+``)."""
+    if "\\" not in text:
+        return text
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_string = False
+            i += 1
+            continue
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt in _VALID_JSON_ESCAPE_CHARS:
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        if nxt == "u" and i + 5 < n and all(c in _HEX_CHARS for c in text[i + 2 : i + 6]):
+            out.append(text[i : i + 6])
+            i += 6
+            continue
+        out.append("\\\\")
+        out.append(nxt)
+        i += 2
+    return "".join(out)
+
+
+def _trim_after_top_level_value(text: str) -> str:
+    """Trim stray trailing tokens after the first complete top-level JSON object/array."""
+    start = -1
+    for idx, ch in enumerate(text):
+        if ch in {"{", "["}:
+            start = idx
+            break
+    if start < 0:
+        return text
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in {"{", "["}:
+            depth += 1
+        elif ch in {"}", "]"}:
+            depth -= 1
+            if depth == 0:
+                end = idx + 1
+                if text[end:].strip():
+                    return text[:end]
+                return text
+    return text
+
+
+def _balance_json_brackets_detail(text: str, *, max_missing: int = 8) -> tuple[str, bool]:
+    """Close unterminated string/brackets and report whether closing was required."""
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in {"}", "]"} and stack and stack[-1] == ch:
+            stack.pop()
+    if in_string:
+        base = text[:-1] if escaped and text.endswith("\\") else text
+        return base + '"' + "".join(reversed(stack)), True
+    if 0 < len(stack) <= max_missing:
+        return text + "".join(reversed(stack)), True
+    return text, False
+
+
 def _balance_json_brackets(text: str, *, max_missing: int = 4) -> str:
     """Append missing closing braces/brackets (outside double-quoted strings)."""
     stack: list[str] = []
@@ -143,43 +262,60 @@ def _balance_json_brackets(text: str, *, max_missing: int = 4) -> str:
     return text
 
 
-def repair_tool_arguments_json(raw: str | None) -> tuple[dict[str, Any], str | None]:
-    """Parse tool-call JSON arguments with safe recovery for common LLM formatting glitches."""
+def repair_tool_arguments_json_detail(raw: str | None) -> tuple[dict[str, Any], str | None, bool]:
+    """Parse tool-call JSON arguments, distinguishing format glitches from truncation.
+
+    Returns ``(parsed_dict, error_message, was_truncated)``. Ordinary formatting
+    repairs (code fences, invalid regex escapes, trailing garbage, trailing commas,
+    single-quoted dicts) yield ``was_truncated=False``; payloads that needed an
+    unterminated string or bracket closed yield ``was_truncated=True``.
+    """
     text = str(raw or "").strip()
     if not text:
-        return {}, None
+        return {}, None, False
     try:
         parsed = json.loads(text)
     except ValueError as first_exc:
         candidate = _strip_code_fences(text).strip()
-        if "{" in candidate and "}" in candidate:
+        if "{" in candidate and not candidate.startswith("{"):
             start = candidate.find("{")
-            end = candidate.rfind("}")
-            if start >= 0 and end > start:
-                candidate = candidate[start : end + 1]
-        elif candidate.startswith("{"):
-            candidate = _balance_json_brackets(candidate)
+            if start >= 0:
+                candidate = candidate[start:]
+        candidate = _fix_invalid_json_escapes(candidate)
+        candidate = _trim_after_top_level_value(candidate)
         candidate = _TRAILING_COMMA_RE.sub(r"\1", candidate)
-        repaired_candidates = [candidate, _balance_json_brackets(candidate)]
+
+        # Stage 1: non-truncation format repairs.
         parsed = None
-        recovered = False
-        for cand in repaired_candidates:
+        for loader in (json.loads, ast.literal_eval):
             try:
-                parsed = json.loads(cand)
-                recovered = True
-                break
-            except ValueError:
-                continue
-        if not recovered:
-            try:
-                parsed = ast.literal_eval(candidate)
-                recovered = True
+                parsed = loader(candidate)
+                if not isinstance(parsed, dict):
+                    return {}, "工具参数必须是 JSON 对象", False
+                return parsed, None, False
             except (ValueError, SyntaxError):
-                return {}, f"JSON 参数解析失败: {first_exc}"
+                continue
+
+        # Stage 2: truncation detection and closing attempt.
+        balanced, was_closed = _balance_json_brackets_detail(candidate)
+        balanced_clean = _TRAILING_COMMA_RE.sub(r"\1", balanced)
+        try:
+            parsed = json.loads(balanced_clean)
+        except ValueError:
+            return {}, f"JSON 参数解析失败: {first_exc}", False
+        if not isinstance(parsed, dict):
+            return {}, "工具参数必须是 JSON 对象", False
+        return parsed, None, was_closed
 
     if not isinstance(parsed, dict):
-        return {}, "工具参数必须是 JSON 对象"
-    return parsed, None
+        return {}, "工具参数必须是 JSON 对象", False
+    return parsed, None, False
+
+
+def repair_tool_arguments_json(raw: str | None) -> tuple[dict[str, Any], str | None]:
+    """Parse tool-call JSON arguments with safe recovery for common LLM formatting glitches."""
+    parsed, err, _was_truncated = repair_tool_arguments_json_detail(raw)
+    return parsed, err
 
 
 def _try_parse_json_value(raw: str) -> tuple[Any, bool]:
@@ -350,6 +486,10 @@ def _run_tool_call_in_worker(
         )
         return output_text, False, None
     except Exception as exc:
+        from .native_events import HITLSuspendException
+
+        if isinstance(exc, HITLSuspendException):
+            return "", False, exc
         check_model_cancellation()
         return f"工具执行异常 ({type(exc).__name__}): {exc}", True, exc
     finally:
@@ -373,6 +513,7 @@ def partition_tool_call_batches(
 
 __all__ = [
     "MAX_SPILLED_TOOL_OUTPUT_CHARS",
+    "TRUNCATED_ARGUMENTS_ERROR",
     "_balance_json_brackets",
     "_canonical_action_signature",
     "_coerce_tool_arguments",
@@ -385,4 +526,5 @@ __all__ = [
     "_try_parse_json_value",
     "partition_tool_call_batches",
     "repair_tool_arguments_json",
+    "repair_tool_arguments_json_detail",
 ]
