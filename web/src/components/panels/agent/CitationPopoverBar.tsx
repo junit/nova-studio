@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { BookOpen, FileText, X } from 'lucide-react'
+import { BookOpen, ExternalLink, FileText, X } from 'lucide-react'
 import type { CitationItem } from './types'
 
 interface CitationPopoverBarProps {
   citations?: CitationItem[]
   content?: string
+  onOpenSourceDoc?: (citation: CitationItem) => void
 }
 
-export function CitationPopoverBar({ citations, content }: CitationPopoverBarProps) {
+export function CitationPopoverBar({ citations, content, onOpenSourceDoc }: CitationPopoverBarProps) {
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -82,6 +83,11 @@ export function CitationPopoverBar({ citations, content }: CitationPopoverBarPro
                 <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
                   #{activeCitation.chunk_index ?? 0}
                 </span>
+                {activeCitation.kb_name && (
+                  <span className="px-1.5 py-0.2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                    {activeCitation.kb_name}
+                  </span>
+                )}
                 {typeof activeCitation.score === 'number' && (
                   <span className="px-1.5 py-0.2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-[10px] text-slate-500">
                     相关度 {activeCitation.score.toFixed(3)}
@@ -99,14 +105,26 @@ export function CitationPopoverBar({ citations, content }: CitationPopoverBarPro
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setActiveCitation(null)}
-              aria-label="关闭引用原文"
-              className="p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              {onOpenSourceDoc && activeCitation.doc_id && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSourceDoc(activeCitation)}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-300/80 bg-white px-2 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/60 cursor-pointer"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>查看原文切片</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveCitation(null)}
+                aria-label="关闭引用原文"
+                className="p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
           <div className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-800 p-2.5 text-[11px] leading-relaxed text-slate-700 dark:text-slate-200 select-text">
             {activeCitation.content}

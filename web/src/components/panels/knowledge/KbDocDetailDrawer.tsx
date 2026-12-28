@@ -27,6 +27,8 @@ interface KbDocDetailDrawerProps {
   kbId: string
   docId: string | null
   apiBase?: string
+  initialTab?: 'chunks' | 'content'
+  highlightChunkIndex?: number | null
   onClose: () => void
   onChanged: () => Promise<void>
   showToast: (toast: { type: 'success' | 'error' | 'info'; message: string }, duration?: number) => void
@@ -37,6 +39,8 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
   kbId,
   docId,
   apiBase,
+  initialTab,
+  highlightChunkIndex = null,
   onClose,
   onChanged,
   showToast,
@@ -49,6 +53,8 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
   const [chunkFilter, setChunkFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [reparsing, setReparsing] = useState(false)
   const initializedTabDocRef = useRef<string | null>(null)
+  const chunkRefs = useRef<Map<number, HTMLElement>>(new Map())
+  const scrolledHighlightRef = useRef<string | null>(null)
   const loadSeqRef = useRef(0)
   const loadAbortRef = useRef<AbortController | null>(null)
 
@@ -86,7 +92,8 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
       setEditDocContent(String(data?.content || ''))
       if (initializedTabDocRef.current !== targetDocId) {
         initializedTabDocRef.current = targetDocId
-        setTab(data?.editable ? 'content' : 'chunks')
+        const preferredTab = initialTab ?? (highlightChunkIndex !== null ? 'chunks' : undefined)
+        setTab(preferredTab ?? (data?.editable ? 'content' : 'chunks'))
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || controller.signal.aborted || seq !== loadSeqRef.current) return
@@ -96,11 +103,13 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
         setLoading(false)
       }
     }
-  }, [resolvedApiBase, kbId, docId, showToast])
+  }, [resolvedApiBase, kbId, docId, initialTab, highlightChunkIndex, showToast])
 
   useEffect(() => {
     if (!open || !docId) return
     initializedTabDocRef.current = null
+    scrolledHighlightRef.current = null
+    chunkRefs.current.clear()
     setDetail(null)
     setChunkQuery('')
     setChunkFilter('all')
@@ -110,6 +119,17 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
       loadAbortRef.current?.abort()
     }
   }, [open, docId, loadDetail])
+
+  useEffect(() => {
+    if (!open || loading || tab !== 'chunks' || highlightChunkIndex === null || !docId) return
+    if (!detail?.chunks?.length) return
+    const highlightKey = `${docId}:${highlightChunkIndex}`
+    if (scrolledHighlightRef.current === highlightKey) return
+    const target = chunkRefs.current.get(highlightChunkIndex)
+    if (!target) return
+    scrolledHighlightRef.current = highlightKey
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [open, loading, tab, highlightChunkIndex, docId, detail?.chunks])
 
   useEffect(() => {
     if (!open) return
@@ -418,11 +438,22 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
                 {filteredChunks.map((chunk) => {
                   const isEditing = editingIndex === chunk.chunk_index
                   const isBusy = savingChunkIndex === chunk.chunk_index
+                  const isHighlighted =
+                    highlightChunkIndex !== null && chunk.chunk_index === highlightChunkIndex
                   return (
                     <article
                       key={chunk.chunk_id}
+                      ref={(el) => {
+                        if (el) {
+                          chunkRefs.current.set(chunk.chunk_index, el)
+                        } else {
+                          chunkRefs.current.delete(chunk.chunk_index)
+                        }
+                      }}
                       className={`rounded-xl border p-3.5 transition-colors ${
-                        chunk.enabled
+                        isHighlighted
+                          ? 'border-emerald-400 bg-emerald-50/35 ring-2 ring-emerald-200/70 dark:border-emerald-600 dark:bg-emerald-950/20 dark:ring-emerald-900/60'
+                          : chunk.enabled
                           ? 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/80'
                           : 'border-dashed border-slate-200 bg-slate-50/70 opacity-75 dark:border-slate-800 dark:bg-slate-950/60'
                       }`}
@@ -432,6 +463,11 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
                           <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                             #{chunk.chunk_index + 1}
                           </span>
+                          {isHighlighted && (
+                            <Badge variant="outline" className="shrink-0 border-emerald-400 bg-emerald-50 text-[9px] text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              引用命中
+                            </Badge>
+                          )}
                           <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
                             {chunk.title || '无标题'}
                           </span>

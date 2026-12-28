@@ -698,6 +698,10 @@ class BatchDeleteKnowledgePayload(BaseModel):
     doc_ids: List[str] = Field(..., min_length=1, max_length=100)
 
 
+class BatchReparseDocsPayload(BaseModel):
+    doc_ids: Optional[List[str]] = Field(default=None, max_length=500)
+
+
 class BatchDeleteFilesPayload(BaseModel):
     filenames: List[str] = Field(..., min_length=1, max_length=100)
 

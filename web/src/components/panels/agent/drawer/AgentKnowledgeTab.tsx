@@ -52,6 +52,8 @@ interface AgentKnowledgeTabProps {
   onTestSearchKnowledge: () => void
   isReindexingKnowledge?: boolean
   onReindexKnowledge?: () => void
+  isReparsingKnowledge?: boolean
+  onBatchReparseKnowledge?: (docIds?: string[]) => Promise<boolean> | void
   onRefreshKnowledge?: () => Promise<void> | void
   onSharedKbsChanged?: () => void
 }
@@ -91,6 +93,8 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   onTestSearchKnowledge,
   isReindexingKnowledge = false,
   onReindexKnowledge,
+  isReparsingKnowledge = false,
+  onBatchReparseKnowledge,
   onRefreshKnowledge,
   onSharedKbsChanged,
 }) => {
@@ -428,6 +432,22 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
               >
                 批量停用
               </Button>
+              {onBatchReparseKnowledge && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isBatchUpdating || isReparsingKnowledge}
+                  onClick={() => {
+                    void Promise.resolve(onBatchReparseKnowledge([...selectedDocIds])).then((ok) => {
+                      if (ok) setSelectedDocIds([])
+                    })
+                  }}
+                  className="h-7 px-2 text-xs text-slate-700 dark:text-slate-200 gap-1 cursor-pointer"
+                >
+                  {isReparsingKnowledge ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+                  <span>批量重解析</span>
+                </Button>
+              )}
             </>
           )}
           {selectedDocIds.length > 0 && onBatchDeleteKnowledgeDocs && (
@@ -440,6 +460,20 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             >
               {isBatchDeleting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
               <span>批量删除 ({selectedDocIds.length})</span>
+            </Button>
+          )}
+
+          {knowledgeDocs.length > 0 && onBatchReparseKnowledge && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isReparsingKnowledge}
+              onClick={() => void onBatchReparseKnowledge()}
+              className="h-7 px-2 text-xs text-slate-700 border-slate-200 hover:bg-slate-100 dark:text-slate-200 dark:border-slate-700 dark:hover:bg-slate-800 gap-1 cursor-pointer"
+              title="按最新解析与切片策略从原文件重新解析全部文档"
+            >
+              {isReparsingKnowledge ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+              <span>{isReparsingKnowledge ? '重解析中...' : '全部重解析'}</span>
             </Button>
           )}
 

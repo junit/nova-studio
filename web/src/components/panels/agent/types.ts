@@ -91,6 +91,10 @@ export interface CitationItem {
   content: string
   score?: number
   retrieval_mode?: string
+  doc_id?: string
+  kb_scope?: 'private' | 'shared' | string
+  kb_id?: string
+  kb_name?: string
 }
 
 export interface ChatMetadata {

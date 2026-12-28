@@ -564,3 +564,153 @@ def test_embedding_model_mismatch_warnings_and_clear_on_reindex(tmp_path: Path, 
     assert client.get(f"/api/agent/bots/{bot.id}/knowledge/docs").json()["retrieval_status"]["stale_vector_docs_count"] == 0
     assert client.get("/api/agent/knowledge-bases").json()["knowledge_bases"][0]["stale_vector_docs_count"] == 0
     assert client.post(f"/api/agent/bots/{bot.id}/knowledge/search", json={"query": "vec_alpha_key"}).json()["warnings"] == []
+
+
+def test_batch_reparse_private_and_shared_kbs(monkeypatch, tmp_path: Path):
+    import os
+
+    app_module, manager, rag = _setup_app(monkeypatch, tmp_path)
+    bot = manager.create_bot("reparse_bot", "Reparse Bot", avatar="🤖", description="d", base_prompt="p", service_scope="all")
+    client = TestClient(app_module.app)
+
+    # --- Private KB ---
+    d1 = rag.add_document(bot.id, "p1.md", "# 私有1\n内容 ALPHA_P1。\n".encode("utf-8"))
+    d2 = rag.add_document(bot.id, "p2.md", "# 私有2\n内容 BETA_P2。\n".encode("utf-8"))
+    d_idx = rag.add_document(bot.id, "p_idx.md", "# 索引中\n内容 GAMMA。\n".encode("utf-8"))
+
+    # Mark d_idx as indexing so batch reparse skips it
+    scope = rag._metadata_scope(bot.id)
+    idx_meta = rag.metadata_store.get_rag_document(bot.id, d_idx["id"], **scope)
+    idx_meta["index_status"] = "indexing"
+    idx_meta["status"] = "INDEXING"
+    idx_chunks = [
+        c for c in rag.metadata_store.list_rag_chunks(bot.id, enabled_only=False, **scope)
+        if c.get("doc_id") == d_idx["id"]
+    ]
+    rag.metadata_store.replace_rag_document(
+        bot_id=bot.id,
+        document=idx_meta,
+        chunks=idx_chunks,
+        blob_uri=idx_meta.get("blob_uri") or "",
+        **scope,
+    )
+
+    # Remove d2's original file to trigger isolated per-doc failure
+    d2_path = rag._safe_document_file_path(bot.id, d2["stored_name"])
+    assert d2_path and os.path.isfile(d2_path)
+    os.remove(d2_path)
+
+    # Subset reparse (only p1 + p2)
+    r_sub = client.post(
+        f"/api/agent/bots/{bot.id}/knowledge/reparse-all",
+        json={"doc_ids": [d1["id"], d2["id"], d1["id"]]},
+    )
+    assert r_sub.status_code == 200
+    body_sub = r_sub.json()
+    assert body_sub["success"] is True
+    assert body_sub["total_docs"] == 2
+    assert body_sub["reparsed_docs"] == 1
+    assert body_sub["skipped_docs"] == 0
+    assert len(body_sub["failed_docs"]) == 1
+    assert body_sub["failed_docs"][0]["doc_id"] == d2["id"]
+    assert body_sub["reparsed_chunks"] >= 1
+
+    # Full reparse (no body): p1 reparsed, p2 failed, p_idx skipped
+    r_full = client.post(f"/api/agent/bots/{bot.id}/knowledge/reparse-all")
+    assert r_full.status_code == 200
+    body_full = r_full.json()
+    assert body_full["total_docs"] == 3
+    assert body_full["reparsed_docs"] == 1
+    assert body_full["skipped_docs"] == 1
+    assert len(body_full["failed_docs"]) == 1
+    assert body_full["failed_docs"][0]["doc_id"] == d2["id"]
+
+    # --- Shared KB ---
+    assert client.post("/api/agent/knowledge-bases/nonexistent-kb/reparse-all").status_code == 404
+
+    kb = client.post("/api/agent/knowledge-bases", json={"name": "批量重解析共享库"}).json()["knowledge_base"]
+    kb_id = kb["kb_id"]
+    s1 = client.post(
+        f"/api/agent/knowledge-bases/{kb_id}/upload",
+        files={"file": ("s1.md", "# 共享1\nSHARED_ONE。\n".encode("utf-8"), "text/markdown")},
+    ).json()["doc"]
+    s2 = client.post(
+        f"/api/agent/knowledge-bases/{kb_id}/upload",
+        files={"file": ("s2.md", "# 共享2\nSHARED_TWO。\n".encode("utf-8"), "text/markdown")},
+    ).json()["doc"]
+    s_svc = SharedKnowledgeService(rag)
+    s2_fp = s_svc.get_document_file_path(kb_id, s2["id"])
+    assert s2_fp is not None
+    os.remove(s2_fp[0])
+
+    # Shared subset reparse
+    sr_sub = client.post(
+        f"/api/agent/knowledge-bases/{kb_id}/reparse-all",
+        json={"doc_ids": [s1["id"]]},
+    )
+    assert sr_sub.status_code == 200
+    assert sr_sub.json()["reparsed_docs"] == 1
+    assert sr_sub.json()["failed_docs"] == []
+
+    # Shared full reparse: s1 succeeds, s2 fails gracefully (missing file returns None -> skipped)
+    sr_full = client.post(f"/api/agent/knowledge-bases/{kb_id}/reparse-all")
+    assert sr_full.status_code == 200
+    s_body = sr_full.json()
+    assert s_body["success"] is True
+    assert s_body["total_docs"] == 2
+    assert s_body["reparsed_docs"] == 1
+    assert s_body["skipped_docs"] + len(s_body["failed_docs"]) == 1
+
+
+def test_record_citations_preserves_source_metadata_for_private_and_shared(tmp_path: Path):
+    data_dir = str(tmp_path / "data")
+    manager = BotManager(data_dir=data_dir)
+    rag = RagManager(data_root=str(tmp_path / "data" / "bots"))
+    shared = SharedKnowledgeService(rag)
+
+    scope = AuthScope("", "", "local")
+    t1 = runtime_auth_scope.set(scope)
+    t2 = runtime_user_id.set("local")
+    try:
+        bot = manager.create_bot("cite_meta_bot", "Cite Bot", avatar="🤖", description="d", base_prompt="p", service_scope="all")
+        p_doc = rag.add_document(
+            bot.id,
+            "priv_meta.md",
+            "# 私有标题\n独特关键字 PRIV_KEY_71。\n".encode("utf-8"),
+        )
+        kb = shared.create_kb("共享元数据库", owner_subject="local")
+        s_doc = shared.add_document(
+            kb["kb_id"],
+            "shared_meta.md",
+            "# 共享标题\n独特关键字 SHARE_KEY_82。\n".encode("utf-8"),
+            owner_subject="local",
+        )
+        shared.link_kb_to_bot(bot.id, kb["kb_id"], issuer="", tenant_id="", owner_subject="")
+
+        search_tool = SearchKnowledgeTool(bot.id, rag_mgr=rag)
+        with citation_collector_scope() as collected:
+            search_tool.forward("PRIV_KEY_71")
+            search_tool.forward("SHARE_KEY_82")
+        by_doc = {c["doc_name"]: c for c in collected}
+        assert by_doc["priv_meta.md"]["doc_id"] == p_doc["id"]
+        assert by_doc["priv_meta.md"]["kb_scope"] == "private"
+        assert by_doc["priv_meta.md"]["kb_name"] == "私有知识库"
+        assert by_doc["shared_meta.md"]["doc_id"] == s_doc["id"]
+        assert by_doc["shared_meta.md"]["kb_scope"] == "shared"
+        assert by_doc["shared_meta.md"]["kb_id"] == kb["kb_id"]
+        assert by_doc["shared_meta.md"]["kb_name"] == "共享元数据库"
+
+        read_tool = ReadKnowledgeDocTool(bot.id, rag_mgr=rag)
+        with citation_collector_scope() as read_collected:
+            read_tool.forward(p_doc["id"], kb_scope="private")
+            read_tool.forward(s_doc["id"], kb_scope="shared", kb_id=kb["kb_id"])
+        r_by_doc = {c["doc_name"]: c for c in read_collected}
+        assert r_by_doc["priv_meta.md"]["doc_id"] == p_doc["id"]
+        assert r_by_doc["priv_meta.md"]["kb_scope"] == "private"
+        assert r_by_doc["shared_meta.md"]["doc_id"] == s_doc["id"]
+        assert r_by_doc["shared_meta.md"]["kb_scope"] == "shared"
+        assert r_by_doc["shared_meta.md"]["kb_id"] == kb["kb_id"]
+        assert r_by_doc["shared_meta.md"]["kb_name"] == "共享元数据库"
+    finally:
+        runtime_user_id.reset(t2)
+        runtime_auth_scope.reset(t1)

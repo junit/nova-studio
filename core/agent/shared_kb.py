@@ -1405,6 +1405,68 @@ class SharedKnowledgeService:
             finally:
                 conn.close()
 
+    def reparse_documents_batch(
+        self,
+        kb_id: str,
+        doc_ids: list[str] | None = None,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """批量或全量从原文件重新解析、切片并更新共享知识库索引。"""
+        kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
+        if kb is None:
+            raise LookupError("共享知识库不存在")
+        all_docs = self.list_documents(kb_id, issuer=issuer, tenant_id=tenant_id)
+        if doc_ids is not None:
+            requested = list(
+                dict.fromkeys(str(d or "").strip() for d in doc_ids if str(d or "").strip())
+            )
+            docs_by_id = {str(d.get("id") or ""): d for d in all_docs}
+            targets = [docs_by_id[did] for did in requested if did in docs_by_id]
+        else:
+            targets = list(all_docs)
+
+        reparsed_docs = 0
+        skipped_docs = 0
+        reparsed_chunks = 0
+        failed_docs: list[dict[str, str]] = []
+
+        for doc in targets:
+            doc_id = str(doc.get("id") or "")
+            doc_name = str(doc.get("name") or doc_id)
+            if (
+                str(doc.get("index_status") or "").lower() == "indexing"
+                or str(doc.get("status") or "").upper() == "INDEXING"
+            ):
+                skipped_docs += 1
+                continue
+            try:
+                updated = self.reparse_document(
+                    kb_id,
+                    doc_id,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                )
+            except Exception as exc:
+                failed_docs.append(
+                    {"doc_id": doc_id, "name": doc_name, "error": str(exc)[:300]}
+                )
+                continue
+            if updated is None:
+                skipped_docs += 1
+                continue
+            reparsed_docs += 1
+            reparsed_chunks += int(updated.get("chunks_count") or 0)
+
+        return {
+            "total_docs": len(targets),
+            "reparsed_docs": reparsed_docs,
+            "skipped_docs": skipped_docs,
+            "failed_docs": failed_docs,
+            "reparsed_chunks": reparsed_chunks,
+        }
+
     def toggle_document(self, kb_id: str, doc_id: str, enabled: bool, *, issuer: str | None = None, tenant_id: str | None = None) -> dict[str, Any] | None:
         iss, ten = _scope_pair(issuer, tenant_id)
         with self._kb_lock(kb_id):

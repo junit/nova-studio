@@ -115,6 +115,10 @@ def record_citations(chunks: list[dict]) -> None:
                 "content": str(raw.get("content") or "")[:1200],
                 "score": raw.get("score"),
                 "retrieval_mode": str(raw.get("retrieval_mode") or "bm25"),
+                "doc_id": str(raw.get("doc_id") or ""),
+                "kb_scope": str(raw.get("kb_scope") or "private"),
+                "kb_id": str(raw.get("kb_id") or ""),
+                "kb_name": str(raw.get("kb_name") or ""),
             }
         )
 

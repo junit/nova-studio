@@ -26,6 +26,7 @@ export function useAgentKnowledge({
   const [isLoadingKnowledge, setIsLoadingKnowledge] = useState(false)
   const [isUploadingKnowledge, setIsUploadingKnowledge] = useState(false)
   const [isReindexingKnowledge, setIsReindexingKnowledge] = useState(false)
+  const [isReparsingKnowledge, setIsReparsingKnowledge] = useState(false)
   const [knowledgeSearchQuery, setKnowledgeSearchQuery] = useState('')
   const [knowledgeSearchResults, setKnowledgeSearchResults] = useState<any[]>([])
   const [knowledgeSearchWarnings, setKnowledgeSearchWarnings] = useState<string[]>([])
@@ -47,6 +48,7 @@ export function useAgentKnowledge({
     searchEpochRef.current += 1
     setIsSearchingKnowledge(false)
     setIsReindexingKnowledge(false)
+    setIsReparsingKnowledge(false)
     setIsUploadingKnowledge(false)
     return () => {
       searchAbortRef.current?.abort()
@@ -332,6 +334,57 @@ export function useAgentKnowledge({
     }
   }
 
+  const handleBatchReparseKnowledge = async (docIds?: string[]): Promise<boolean> => {
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (!botId || isReparsingKnowledge) return false
+    const uniqueIds = docIds ? Array.from(new Set(docIds.filter(Boolean))) : undefined
+    if (uniqueIds && uniqueIds.length === 0) return false
+    const count = uniqueIds ? uniqueIds.length : knowledgeDocs.length
+    if (confirmAction) {
+      const ok = await confirmAction({
+        title: uniqueIds ? `重解析选中的 ${count} 份文档？` : `重解析全部 ${count} 份文档？`,
+        description: '将按最新解析与切片策略从原文件重新构建切片并刷新索引；正在建索引的文档会自动跳过，单篇失败不会中断其他文档。',
+        confirmLabel: '开始重解析',
+      })
+      if (!ok || !isCurrentBotRequest(botId, requestEpoch)) return false
+    }
+    try {
+      setIsReparsingKnowledge(true)
+      const response = await fetch(`/api/agent/bots/${botId}/knowledge/reparse-all`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(uniqueIds ? { doc_ids: uniqueIds } : {}),
+      })
+      if (response.ok) {
+        const data = await response.json()
+        if (isCurrentBotRequest(botId, requestEpoch)) {
+          const reparsedDocs = Number(data.reparsed_docs || 0)
+          const skippedDocs = Number(data.skipped_docs || 0)
+          const failedCount = Array.isArray(data.failed_docs) ? data.failed_docs.length : 0
+          const parts = [`已重解析 ${reparsedDocs} 份`]
+          if (failedCount > 0) parts.push(`失败 ${failedCount} 份`)
+          if (skippedDocs > 0) parts.push(`跳过 ${skippedDocs} 份`)
+          showToast?.({
+            type: failedCount > 0 ? 'error' : reparsedDocs > 0 ? 'success' : 'info',
+            message: parts.join('，'),
+          })
+          await fetchKnowledgeDocs(botId, requestEpoch)
+        }
+        return true
+      }
+      showToast?.({ type: 'error', message: await extractApiError(response, '批量重解析文档失败') })
+    } catch (error) {
+      console.error('Batch reparse knowledge error:', error)
+      showToast?.({ type: 'error', message: '批量重解析文档异常' })
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        setIsReparsingKnowledge(false)
+      }
+    }
+    return false
+  }
+
   const handleTestSearchKnowledge = async () => {
     const query = knowledgeSearchQuery.trim()
     if (!query || !activeBotId) return
@@ -388,6 +441,7 @@ export function useAgentKnowledge({
     isUploadingKnowledge,
     setIsUploadingKnowledge,
     isReindexingKnowledge,
+    isReparsingKnowledge,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -406,6 +460,7 @@ export function useAgentKnowledge({
     handleRetryKnowledgeDoc,
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
+    handleBatchReparseKnowledge,
     handleTestSearchKnowledge,
   }
 }

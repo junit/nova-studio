@@ -58,6 +58,8 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [batchBusy, setBatchBusy] = useState(false)
 
   const [reindexing, setReindexing] = useState(false)
+  const [reparsingAll, setReparsingAll] = useState(false)
+  const [confirmReparse, setConfirmReparse] = useState<{ docIds?: string[]; count: number } | null>(null)
   const [searchQ, setSearchQ] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
   const [searchWarnings, setSearchWarnings] = useState<string[]>([])
@@ -399,6 +401,41 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     }
   }
 
+  const handleConfirmReparse = async () => {
+    if (!selectedKb || !confirmReparse || reparsingAll) return
+    const targetDocIds = confirmReparse.docIds
+    setConfirmReparse(null)
+    setReparsingAll(true)
+    try {
+      const res = await fetch(
+        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/reparse-all`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(targetDocIds ? { doc_ids: targetDocIds } : {}),
+        },
+      )
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '批量重解析失败')
+      const reparsed = Number(data?.reparsed_docs || 0)
+      const skipped = Number(data?.skipped_docs || 0)
+      const failedCount = Array.isArray(data?.failed_docs) ? data.failed_docs.length : 0
+      const parts = [`已重解析 ${reparsed} 篇`]
+      if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
+      if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
+      showToast({
+        type: failedCount > 0 ? 'error' : reparsed > 0 ? 'success' : 'info',
+        message: parts.join('，'),
+      })
+      if (targetDocIds) setSelectedDocIds([])
+      await Promise.all([loadDocs(selectedKb.kb_id), loadKbs()])
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setReparsingAll(false)
+    }
+  }
+
   const handleSearch = async () => {
     if (!selectedKb || !searchQ.trim() || searching) return
     setSearching(true)
@@ -510,17 +547,30 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 库设置
               </Button>
               {docs.length > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={reindexing}
-                  onClick={() => void handleReindex()}
-                  className="h-8 text-xs cursor-pointer"
-                >
-                  <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reindexing ? 'animate-spin' : ''}`} />
-                  重建向量
-                </Button>
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={reparsingAll}
+                    onClick={() => setConfirmReparse({ count: docs.length })}
+                    className="h-8 text-xs cursor-pointer"
+                  >
+                    <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reparsingAll ? 'animate-spin' : ''}`} />
+                    {reparsingAll ? '重解析中…' : '全部重解析'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={reindexing}
+                    onClick={() => void handleReindex()}
+                    className="h-8 text-xs cursor-pointer"
+                  >
+                    <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reindexing ? 'animate-spin' : ''}`} />
+                    重建向量
+                  </Button>
+                </>
               )}
               <Button
                 type="button"
@@ -817,10 +867,21 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                   <span className="font-medium text-blue-800 dark:text-blue-200">
                     已选 {selectedDocIds.length} 项
                   </span>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Button type="button" size="sm" variant="outline" disabled={batchBusy} onClick={() => setMoveFolderOpen(true)} className="h-7 gap-1 text-[11px] cursor-pointer">
                       <FolderInput className="h-3 w-3" />
                       移动到目录
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchBusy || reparsingAll}
+                      onClick={() => setConfirmReparse({ docIds: [...selectedDocIds], count: selectedDocIds.length })}
+                      className="h-7 gap-1 text-[11px] cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${reparsingAll ? 'animate-spin' : ''}`} />
+                      批量重解析
                     </Button>
                     <Button type="button" size="sm" variant="outline" disabled={batchBusy} onClick={() => void handleBatchToggle(true)} className="h-7 text-[11px] cursor-pointer">
                       批量启用
@@ -1148,6 +1209,16 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
           destructive
           onCancel={() => setConfirmBatchDelete(false)}
           onConfirm={() => void handleBatchDelete()}
+        />
+      )}
+
+      {confirmReparse && (
+        <ConfirmationDialog
+          title={confirmReparse.docIds ? `重解析选中的 ${confirmReparse.count} 篇文档？` : `重解析全部 ${confirmReparse.count} 篇文档？`}
+          description="将按最新解析与切片策略从原文件重新构建切片并刷新索引；正在建索引的文档会自动跳过，单篇失败不会中断其他文档。"
+          confirmLabel="开始重解析"
+          onCancel={() => setConfirmReparse(null)}
+          onConfirm={() => void handleConfirmReparse()}
         />
       )}
 

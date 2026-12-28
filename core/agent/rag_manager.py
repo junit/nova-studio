@@ -1668,6 +1668,60 @@ class RagManager:
             )
             return new_doc
 
+    def reparse_documents_batch(
+        self,
+        bot_id: str,
+        doc_ids: list[str] | None = None,
+    ) -> Dict[str, Any]:
+        """批量或全量从原文件重新解析、切片并更新索引。"""
+        if not self._bot_scope_matches_runtime(bot_id):
+            raise PermissionError("当前认证范围无权访问该智能体的知识库")
+        scope = self._metadata_scope(bot_id)
+        all_docs = self.metadata_store.list_rag_documents(bot_id, **scope)
+        if doc_ids is not None:
+            requested = list(
+                dict.fromkeys(str(d or "").strip() for d in doc_ids if str(d or "").strip())
+            )
+            docs_by_id = {str(d.get("id") or ""): d for d in all_docs}
+            targets = [docs_by_id[did] for did in requested if did in docs_by_id]
+        else:
+            targets = list(all_docs)
+
+        reparsed_docs = 0
+        skipped_docs = 0
+        reparsed_chunks = 0
+        failed_docs: list[dict[str, str]] = []
+
+        for doc in targets:
+            doc_id = str(doc.get("id") or "")
+            doc_name = str(doc.get("name") or doc_id)
+            if (
+                str(doc.get("index_status") or "").lower() == "indexing"
+                or str(doc.get("status") or "").upper() == "INDEXING"
+            ):
+                skipped_docs += 1
+                continue
+            try:
+                updated = self.reparse_document(bot_id, doc_id)
+            except Exception as exc:
+                failed_docs.append(
+                    {"doc_id": doc_id, "name": doc_name, "error": str(exc)[:300]}
+                )
+                continue
+            if updated is None:
+                skipped_docs += 1
+                continue
+            reparsed_docs += 1
+            reparsed_chunks += int(updated.get("chunks_count") or 0)
+
+        return {
+            "total_docs": len(targets),
+            "reparsed_docs": reparsed_docs,
+            "skipped_docs": skipped_docs,
+            "failed_docs": failed_docs,
+            "reparsed_chunks": reparsed_chunks,
+        }
+
     def search(
         self,
         bot_id: str,

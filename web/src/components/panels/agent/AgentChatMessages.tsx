@@ -20,7 +20,7 @@ import { isPreviewableArtifact, type PreviewableArtifactFile } from './ArtifactP
 import { ConsentGateCard } from './ConsentGateCard'
 import { McpActivityInbox } from './McpActivityInbox'
 import type { BotSummary } from './drawer/types'
-import type { ActiveRunSummary, ChatMessage, ResumableCheckpoint } from './types'
+import type { ActiveRunSummary, ChatMessage, CitationItem, ResumableCheckpoint } from './types'
 
 interface AgentChatMessagesProps {
   messages: ChatMessage[]
@@ -47,6 +47,7 @@ interface AgentChatMessagesProps {
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
   onPreviewArtifact?: (file: PreviewableArtifactFile) => void
+  onOpenCitationDoc?: (citation: CitationItem) => void
   onOpenLiveDesktop?: (sessionId: string) => void
   activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
@@ -129,6 +130,7 @@ interface AgentMessageRowProps {
   getAttachmentIcon: (category?: string, type?: string) => ReactNode
   setPreviewImage: (image: { url: string; name: string }) => void
   onPreviewArtifact?: (file: PreviewableArtifactFile) => void
+  onOpenCitationDoc?: (citation: CitationItem) => void
   onOpenLiveDesktop?: (sessionId: string) => void
   activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
@@ -177,6 +179,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   getAttachmentIcon,
   setPreviewImage,
   onPreviewArtifact,
+  onOpenCitationDoc,
   onOpenLiveDesktop,
   activeLiveSessionId,
   handleEditUserMessage,
@@ -437,7 +440,11 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             )}
 
             {/* 知识库来源引用气泡条 */}
-            <CitationPopoverBar citations={msg.citations} content={msg.content} />
+            <CitationPopoverBar
+              citations={msg.citations}
+              content={msg.content}
+              onOpenSourceDoc={onOpenCitationDoc}
+            />
 
             {/* 产出物与生成文件一键下载中心 (Artifacts & Output Files Hub) */}
             {msg.attachments && msg.attachments.length > 0 && (
@@ -915,7 +922,7 @@ export function AgentChatMessages({
   isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId,
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
-  getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
+  getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
   handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
@@ -985,6 +992,7 @@ export function AgentChatMessages({
             getAttachmentIcon={getAttachmentIcon}
             setPreviewImage={setPreviewImage}
             onPreviewArtifact={onPreviewArtifact}
+            onOpenCitationDoc={onOpenCitationDoc}
             onOpenLiveDesktop={onOpenLiveDesktop}
             activeLiveSessionId={activeLiveSessionId}
             handleEditUserMessage={handleEditUserMessage}

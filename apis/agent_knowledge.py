@@ -12,6 +12,7 @@ from . import agent_dependencies
 from .agent_dependencies import require_bot_access
 from .agent_schemas import (
     BatchDeleteKnowledgePayload,
+    BatchReparseDocsPayload,
     SearchKnowledgePayload,
     ToggleKnowledgePayload,
 )
@@ -253,6 +254,29 @@ def reindex_bot_knowledge_embeddings(bot_id: str):
     """为当前智能体已启用文档补建/重建向量索引"""
     try:
         summary = agent_dependencies.rag_manager.reindex_embeddings(bot_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"success": True, **summary}
+
+
+@router.post(
+    "/bots/{bot_id}/knowledge/reparse-all",
+    dependencies=[Depends(require_bot_access)],
+)
+async def reparse_bot_knowledge_docs_batch(
+    bot_id: str,
+    payload: BatchReparseDocsPayload | None = None,
+):
+    """批量或全量从原文件重新解析当前智能体知识库文档"""
+    doc_ids = payload.doc_ids if payload is not None else None
+    try:
+        summary = await run_in_threadpool(
+            agent_dependencies.rag_manager.reparse_documents_batch,
+            bot_id,
+            doc_ids,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -864,6 +888,27 @@ def search_shared_kb_docs(kb_id: str, payload: SearchKnowledgePayload, _user: Cu
 def reindex_shared_kb_docs(kb_id: str, _user: CurrentUser = Depends(current_user)):
     try:
         summary = _shared_kb_svc().reindex_kb_embeddings(kb_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"success": True, **summary}
+
+
+@router.post("/knowledge-bases/{kb_id}/reparse-all")
+async def reparse_shared_kb_docs_batch(
+    kb_id: str,
+    payload: BatchReparseDocsPayload | None = None,
+    _user: CurrentUser = Depends(current_user),
+):
+    """批量或全量从原文件重新解析共享知识库文档"""
+    doc_ids = payload.doc_ids if payload is not None else None
+    try:
+        summary = await run_in_threadpool(
+            _shared_kb_svc().reparse_documents_batch,
+            kb_id,
+            doc_ids,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"success": True, **summary}

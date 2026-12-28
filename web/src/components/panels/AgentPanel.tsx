@@ -74,6 +74,7 @@ import { AgentBotDialogs } from './agent/AgentBotDialogs'
 import { AgentPanelModals } from './agent/AgentPanelModals'
 import { ExperienceDistillDialog, type ExperienceDistillResult } from './agent/ExperienceDistillDialog'
 import { ArtifactPreviewDrawer, type PreviewableArtifactFile } from './agent/ArtifactPreviewDrawer'
+import { KbDocDetailDrawer } from './knowledge/KbDocDetailDrawer'
 import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
 import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
 import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
@@ -104,6 +105,7 @@ import type {
   ActiveRunSummary,
   AttachmentData,
   ChatMessage,
+  CitationItem,
   EvolutionProposalItem,
   MemoryConsolidationHistoryItem,
   MemoryConsolidationReport,
@@ -628,6 +630,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [isMobileListOpen, setIsMobileListOpen] = useState<boolean>(false)
 
   const [previewArtifact, setPreviewArtifact] = useState<PreviewableArtifactFile | null>(null)
+  const [citationDrawerTarget, setCitationDrawerTarget] = useState<{
+    kbId: string
+    docId: string
+    apiBase?: string
+    chunkIndex: number | null
+  } | null>(null)
   const {
     activeLiveBrowser,
     setActiveLiveBrowser,
@@ -1257,6 +1265,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       setIsEditProfileModalOpen(false)
       setPreviewImage(null)
       setPreviewArtifact(null)
+      setCitationDrawerTarget(null)
       loadBotDetails(activeBotId, requestEpoch)
       loadBotHistory(activeBotId, requestEpoch)
     }
@@ -1571,6 +1580,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     isUploadingKnowledge,
     setIsUploadingKnowledge,
     isReindexingKnowledge,
+    isReparsingKnowledge,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -1589,6 +1599,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     handleRetryKnowledgeDoc,
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
+    handleBatchReparseKnowledge,
     handleTestSearchKnowledge,
   } = useAgentKnowledge({
     activeBotId,
@@ -3497,6 +3508,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 getAttachmentIcon={getAttachmentIcon}
                 setPreviewImage={setPreviewImage}
                 onPreviewArtifact={setPreviewArtifact}
+                onOpenCitationDoc={(citation: CitationItem) => {
+                  if (!citation.doc_id) return
+                  if (citation.kb_scope === 'shared' && citation.kb_id) {
+                    setCitationDrawerTarget({
+                      kbId: citation.kb_id,
+                      docId: citation.doc_id,
+                      chunkIndex: typeof citation.chunk_index === 'number' ? citation.chunk_index : null,
+                    })
+                    return
+                  }
+                  if (!activeBotId) return
+                  setCitationDrawerTarget({
+                    kbId: activeBotId,
+                    docId: citation.doc_id,
+                    apiBase: `/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge`,
+                    chunkIndex: typeof citation.chunk_index === 'number' ? citation.chunk_index : null,
+                  })
+                }}
                 onOpenLiveDesktop={(sid) => {
                   setLiveBrowserSessionId(sid)
                   setBrowserViewMode('expanded')
@@ -3892,6 +3921,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           isLoadingKnowledge,
           isUploadingKnowledge,
           isReindexingKnowledge,
+          isReparsingKnowledge,
           isSearchingKnowledge,
           knowledgeSearchQuery,
           setKnowledgeSearchQuery,
@@ -3906,6 +3936,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           onRetryKnowledgeDoc: handleRetryKnowledgeDoc,
           onBatchDeleteKnowledgeDocs: handleBatchDeleteKnowledgeDocs,
           onReindexKnowledge: handleReindexKnowledge,
+          onBatchReparseKnowledge: handleBatchReparseKnowledge,
           onTestSearchKnowledge: handleTestSearchKnowledge,
           onRefreshKnowledge: () => void fetchKnowledgeDocs(activeBotId),
           onSharedKbsChanged: () => setSharedKbsRefresh((v) => v + 1),
@@ -4178,6 +4209,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         file={previewArtifact}
         onClose={() => setPreviewArtifact(null)}
       />
+
+      {citationDrawerTarget && (
+        <KbDocDetailDrawer
+          open
+          kbId={citationDrawerTarget.kbId}
+          docId={citationDrawerTarget.docId}
+          apiBase={citationDrawerTarget.apiBase}
+          initialTab="chunks"
+          highlightChunkIndex={citationDrawerTarget.chunkIndex}
+          onClose={() => setCitationDrawerTarget(null)}
+          onChanged={async () => {
+            if (activeBotId) {
+              await fetchKnowledgeDocs(activeBotId)
+            }
+          }}
+          showToast={(toast, duration) => showToast(toast, duration)}
+        />
+      )}
     </div>
   )
 }
