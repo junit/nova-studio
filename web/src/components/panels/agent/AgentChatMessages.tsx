@@ -15,6 +15,8 @@ import {
 import { AgentExecutionRun, buildAgentRunFromMessage } from './AgentMessageCards'
 import { AgentPlanCard } from './AgentPlanCard'
 import { AgentQuestionCard } from './AgentQuestionCard'
+import { AgentSecureFormCard } from './AgentSecureFormCard'
+import type { AgentSecureFormData } from '@/lib/agent-secure-forms'
 import { BrowserActivityCard } from './BrowserActivityCard'
 import { CitationPopoverBar } from './CitationPopoverBar'
 import { isPreviewableArtifact, type PreviewableArtifactFile } from './ArtifactPreviewDrawer'
@@ -36,6 +38,7 @@ interface AgentChatMessagesProps {
   isClearingHistory: boolean
   isResolvingApproval: string | null
   submittingQuestionId: string | null
+  submittingSecureFormId?: string | null
   copiedCodeId: string | null
   copyToClipboard: (text: string, id: string) => Promise<void>
   canDistillSkill?: boolean
@@ -71,6 +74,11 @@ interface AgentChatMessagesProps {
     question: AgentQuestionData,
     action: 'answer' | 'skip',
     body?: { answers: AgentQuestionAnswer[] },
+  ) => Promise<boolean>
+  handleSecureFormSubmit?: (
+    form: AgentSecureFormData,
+    action: 'submit' | 'cancel',
+    values?: Record<string, string>,
   ) => Promise<boolean>
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
@@ -136,6 +144,7 @@ interface AgentMessageRowProps {
   isClearingHistory: boolean
   isResolvingApproval: string | null
   submittingQuestionId: string | null
+  submittingSecureFormId?: string | null
   copiedCodeId: string | null
   followupReplies: ChatMessage[]
   copyToClipboard: (text: string, id: string) => Promise<void>
@@ -173,6 +182,11 @@ interface AgentMessageRowProps {
     action: 'answer' | 'skip',
     body?: { answers: AgentQuestionAnswer[] },
   ) => Promise<boolean>
+  handleSecureFormSubmit?: (
+    form: AgentSecureFormData,
+    action: 'submit' | 'cancel',
+    values?: Record<string, string>,
+  ) => Promise<boolean>
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
   onToggleActionMenu?: (msgId: string | null) => void
@@ -207,6 +221,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   isClearingHistory,
   isResolvingApproval,
   submittingQuestionId,
+  submittingSecureFormId = null,
   copiedCodeId,
   followupReplies,
   copyToClipboard,
@@ -250,6 +265,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   onSelectBot,
   handleApprovalDecision,
   handleQuestionResponse,
+  handleSecureFormSubmit,
   handleSendMessage,
   isActionMenuOpen = false,
   onToggleActionMenu,
@@ -680,6 +696,16 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
           })}
           canAnswerLater={!isBotBusy && !isClearingHistory && isLastAssistantMessage}
           isSubmitting={isStopping || isClearingHistory || submittingQuestionId === question.question_id}
+        />
+      ))}
+
+      {(msg.secureFormCards ?? []).map((form) => (
+        <AgentSecureFormCard
+          key={form.form_id}
+          form={form}
+          onSubmit={handleSecureFormSubmit ? (values) => handleSecureFormSubmit(form, 'submit', values) : undefined}
+          onCancel={handleSecureFormSubmit ? () => handleSecureFormSubmit(form, 'cancel') : undefined}
+          isSubmitting={isStopping || isClearingHistory || submittingSecureFormId === form.form_id}
         />
       ))}
 
@@ -1360,13 +1386,13 @@ const EMPTY_FOLLOWUP_REPLIES: ChatMessage[] = []
 
 export function AgentChatMessages({
   messages, bots, activeBotId, activeRun, modelName, containerWidthClass = 'max-w-4xl', lastAssistantMessageId,
-  isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId,
+  isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId, submittingSecureFormId = null,
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
   getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId,
   onEditAndResend, onOpenRewindTimeline, onInlineEditStateChange,
   handleRegenerate, onRewindToMessage, onDeleteTurn, rewindingMessageId = null, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
-  handleQuestionResponse, handleSendMessage,
+  handleQuestionResponse, handleSecureFormSubmit, handleSendMessage,
 }: AgentChatMessagesProps) {
   const [openActionMsgId, setOpenActionMsgId] = useState<string | null>(null)
   const [openMetricsMsgId, setOpenMetricsMsgId] = useState<string | null>(null)
@@ -1503,6 +1529,7 @@ export function AgentChatMessages({
             isClearingHistory={isClearingHistory}
             isResolvingApproval={isResolvingApproval}
             submittingQuestionId={submittingQuestionId}
+            submittingSecureFormId={submittingSecureFormId}
             copiedCodeId={copiedCodeId}
             followupReplies={followupsByMessageId.get(targetId) ?? EMPTY_FOLLOWUP_REPLIES}
             copyToClipboard={copyToClipboard}
@@ -1546,6 +1573,7 @@ export function AgentChatMessages({
             onSelectBot={onSelectBot}
             handleApprovalDecision={handleApprovalDecision}
             handleQuestionResponse={handleQuestionResponse}
+            handleSecureFormSubmit={handleSecureFormSubmit}
             handleSendMessage={handleSendMessage}
             isActionMenuOpen={openActionMsgId === msg.id}
             onToggleActionMenu={(id) => {

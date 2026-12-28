@@ -228,6 +228,33 @@ def execute_tool_batches(
                 resolved_map[tc.id] = saved_resp
             return tool, coerced, None, None, "approve"
 
+        if resume_boundary_kind == "waiting_secure_form":
+            f_resp = resume_hitl.get("secure_form_response") if isinstance(resume_hitl, Mapping) else None
+            if not isinstance(f_resp, Mapping):
+                from .secure_forms import build_secure_form_tool_result
+
+                cancelled_json = json.dumps(build_secure_form_tool_result("cancelled"), ensure_ascii=False)
+                return None, None, cancelled_json, None, None
+            if tc.name not in agent.tools:
+                msg = f"错误: 工具 `{tc.name}` 不存在或当前未启用。"
+                return None, None, msg, ValueError(msg), None
+            tool = agent.tools[tc.name]
+            agent._activate_tool(tc.name)
+            effective_raw = dict(resume_blocked_args if resume_blocked_args is not None else parsed_args)
+            try:
+                coerced = _coerce_tool_arguments(tool, effective_raw)
+            except Exception as exc:
+                msg = f"恢复加密表单参数校验失败 ({type(exc).__name__}): {exc}"
+                return None, None, msg, exc, None
+            resolved_sf_map = getattr(agent, "_resolved_secure_form_responses", None)
+            if isinstance(resolved_sf_map, dict):
+                saved_sf = dict(f_resp)
+                orig_fid = str(resume_hitl.get("form_id") or "").strip()
+                if orig_fid and not saved_sf.get("form_id"):
+                    saved_sf["form_id"] = orig_fid
+                resolved_sf_map[tc.id] = saved_sf
+            return tool, coerced, None, None, "approve"
+
         decision = str(resume_resolution.get("decision") or "").strip().lower()
         feedback = str(resume_resolution.get("feedback") or "").strip()
         if decision in {"reject", "cancelled", "expired"}:

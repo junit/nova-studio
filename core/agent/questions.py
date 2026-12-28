@@ -108,7 +108,7 @@ def normalize_questions(raw: Any) -> list[dict[str, Any]]:
         seen_questions.add(question)
         if any(sensitive.search(_TOKEN_BUCKET_TERM.sub("", unicodedata.normalize("NFKC", text))) for text in (question, header)):
             raise QuestionValidationError(
-                "不能通过提问收集密码、令牌、密钥或其他凭据；请让用户通过平台的授权或凭据配置完成"
+                "不能通过提问收集密码、令牌、密钥或其他凭据；请改用 request_secure_form 加密凭据表单，或让用户通过平台的授权或凭据配置完成"
             )
         options_raw = item.get("options")
         if not isinstance(options_raw, list) or not MIN_OPTIONS <= len(options_raw) <= MAX_OPTIONS:
@@ -132,7 +132,7 @@ def normalize_questions(raw: Any) -> list[dict[str, Any]]:
             )
             if any(sensitive.search(_TOKEN_BUCKET_TERM.sub("", unicodedata.normalize("NFKC", text))) for text in (label, description)):
                 raise QuestionValidationError(
-                    "不能通过提问收集密码、令牌、密钥或其他凭据；请让用户通过平台的授权或凭据配置完成"
+                    "不能通过提问收集密码、令牌、密钥或其他凭据；请改用 request_secure_form 加密凭据表单，或让用户通过平台的授权或凭据配置完成"
                 )
             recommended = _flag(option.get("recommended"), "recommended", False)
             recommended_count += int(recommended)

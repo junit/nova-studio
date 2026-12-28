@@ -1759,9 +1759,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const {
     isResolvingApproval,
     submittingQuestionId,
+    submittingSecureFormId,
     invalidateInteractionRequests,
     handleApprovalDecision,
     handleQuestionResponse,
+    handleSecureFormSubmit,
   } = useAgentInteractions({
     activeBotId,
     requestEpochRef: botRequestEpochRef,
@@ -3899,6 +3901,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 isClearingHistory={isClearingHistory}
                 isResolvingApproval={isResolvingApproval}
                 submittingQuestionId={submittingQuestionId}
+                submittingSecureFormId={submittingSecureFormId}
                 copiedCodeId={copiedCodeId}
                 copyToClipboard={copyToClipboard}
                 canDistillSkill={!isLightweightMode}
@@ -3968,6 +3971,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 }}
                 handleApprovalDecision={handleApprovalDecision}
                 handleQuestionResponse={handleQuestionResponse}
+                handleSecureFormSubmit={handleSecureFormSubmit}
                 handleSendMessage={handleSendMessage}
               />
             </>

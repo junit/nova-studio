@@ -18,6 +18,11 @@ import {
   resolveQuestionInList,
   upsertQuestion,
 } from '@/lib/agent-questions'
+import {
+  closePendingSecureForms,
+  receiveSecureForm,
+  upsertSecureForm,
+} from '@/lib/agent-secure-forms'
 import type {
   ActiveRunSummary,
   ChatMessage,
@@ -328,6 +333,12 @@ export function useAgentRun({
             if (currentEvent === 'question_resolved') {
               return { ...prev, [botId]: { ...run, stream_status: 'executing', pending_question: undefined } }
             }
+            if (currentEvent === 'secure_form_required') {
+              return { ...prev, [botId]: { ...run, stream_status: 'waiting_input' } }
+            }
+            if (currentEvent === 'secure_form_resolved') {
+              return { ...prev, [botId]: { ...run, stream_status: 'executing' } }
+            }
             if (currentEvent === 'answer_start') {
               return { ...prev, [botId]: { ...run, stream_status: 'answering' } }
             }
@@ -388,6 +399,7 @@ export function useAgentRun({
                   )
                 } else if (run.pending_question === null) {
                   updated.questionCards = closePendingQuestions(updated.questionCards)
+                updated.secureFormCards = closePendingSecureForms(updated.secureFormCards)
                 }
                 if (run.status === 'done' || run.status === 'error' || run.status === 'stopped') {
                   updated.isStreaming = false
@@ -520,7 +532,7 @@ export function useAgentRun({
                     : 'waiting_approval'
               } else if (currentEvent === 'suspended') {
                 const waitStatus =
-                  payload?.boundary_kind === 'waiting_human_help'
+                  payload?.boundary_kind === 'waiting_human_help' || payload?.boundary_kind === 'waiting_secure_form'
                     ? 'waiting_input'
                     : payload?.boundary_kind === 'waiting_oauth'
                       ? 'waiting_oauth'
@@ -549,6 +561,26 @@ export function useAgentRun({
                 }
               } else if (currentEvent === 'question_resolved') {
                 updated.questionCards = resolveQuestionInList(updated.questionCards, payload)
+                updated.streamStatus = 'executing'
+              } else if (currentEvent === 'secure_form_required') {
+                const form = receiveSecureForm(payload)
+                if (form) {
+                  updated.secureFormCards = upsertSecureForm(updated.secureFormCards, form)
+                  updated.streamStatus = 'waiting_input'
+                }
+              } else if (currentEvent === 'secure_form_resolved') {
+                const formId = typeof payload?.form_id === 'string' ? payload.form_id : ''
+                if (formId && updated.secureFormCards) {
+                  updated.secureFormCards = updated.secureFormCards.map((item) =>
+                    item.form_id === formId
+                      ? {
+                          ...item,
+                          status: payload.status === 'cancelled' ? 'cancelled' : 'submitted',
+                          saved_fields: Array.isArray(payload.saved_fields) ? payload.saved_fields : item.saved_fields,
+                        }
+                      : item,
+                  )
+                }
                 updated.streamStatus = 'executing'
               } else if (currentEvent === 'orchestration') {
                 updated.orchestrations = upsertOrchestration(updated.orchestrations || [], payload)
@@ -604,7 +636,8 @@ export function useAgentRun({
                 if (typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)) {
                   updated.timestamp = new Date(payload.timestamp * 1000).toISOString()
                 }
-                const isSuspendedQuestionDone = payload.status === 'waiting_human_help'
+                const isSuspendedQuestionDone =
+                  payload.status === 'waiting_human_help' || payload.status === 'waiting_secure_form'
                 const isSuspendedDone =
                   payload.status === 'waiting_approval' || payload.status === 'waiting_oauth'
                 updated.streamStatus =
@@ -618,9 +651,15 @@ export function useAgentRun({
                 if (isSuspendedDone && updated.pendingApproval && !updated.pendingApproval.decision) {
                   updated.pendingApproval = { ...updated.pendingApproval, decision: 'suspended' }
                 }
-                if (!isSuspendedQuestionDone) {
+                if (payload.status !== 'waiting_human_help') {
                   updated.questionCards = closePendingQuestions(
                     updated.questionCards,
+                    currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
+                  )
+                }
+                if (payload.status !== 'waiting_secure_form') {
+                  updated.secureFormCards = closePendingSecureForms(
+                    updated.secureFormCards,
                     currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
                   )
                 }
@@ -663,6 +702,7 @@ export function useAgentRun({
                 }
                 updated.content = `❌ **执行遇到错误**: ${payload.error || '未知异常'}`
                 updated.questionCards = closePendingQuestions(updated.questionCards)
+                updated.secureFormCards = closePendingSecureForms(updated.secureFormCards)
               }
 
               return updated

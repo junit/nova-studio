@@ -20,6 +20,7 @@ import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import { compileComponent } from '../scripts/test-mcp-observation.mjs'
 import * as questionHelpers from '../src/lib/agent-questions.ts'
+import * as secureFormHelpers from '../src/lib/agent-secure-forms.ts'
 import * as threadLedgerHelpers from '../src/lib/threadLedger.ts'
 
 const compiled = Object.fromEntries(await Promise.all([
@@ -516,6 +517,7 @@ async function exerciseSSEConsumer(script, { events = [], failure = false }) {
   const modules = new Map([
     ['@/lib/auth', { getAccessToken: () => 'synthetic-identity' }],
     ['@/lib/agent-questions', questionHelpers],
+    ['@/lib/agent-secure-forms', secureFormHelpers],
     ['@/lib/threadLedger', threadLedgerHelpers],
     ['@/lib/sse', { async *readSSEEvents() {
       yield* events

@@ -713,6 +713,23 @@ CREATE TABLE IF NOT EXISTS api_rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_api_rate_limits_window
     ON api_rate_limits(window_start);
+
+CREATE TABLE IF NOT EXISTS bot_secure_secrets (
+    secret_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL DEFAULT 'local',
+    bot_id TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    ciphertext BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (issuer, tenant_id, owner_subject, bot_id, field_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_secure_secrets_scope
+    ON bot_secure_secrets(issuer, tenant_id, owner_subject, bot_id);
 """
 
 

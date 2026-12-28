@@ -589,6 +589,13 @@ class DeleteTurnPayload(BaseModel):
     message_id: str = Field(..., min_length=1, max_length=128, description="要删除的该轮对话中的任意消息 ID")
 
 
+class SecureFormSubmitPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["submit", "cancel"] = Field(default="submit", description="submit=加密保存并继续，cancel=取消")
+    values: dict[str, str] = Field(default_factory=dict, description="用户直填的敏感凭据键值（直入加密库，不经过大模型）")
+
+
 class MemoryPayload(BaseModel):
     key: str = Field(..., max_length=MAX_MEMORY_KEY_CHARS, description="记忆标识")
     content: str = Field(..., max_length=MAX_MEMORY_CONTENT_CHARS, description="记忆事实详情")

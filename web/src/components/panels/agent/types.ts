@@ -1,5 +1,6 @@
 import type { ResolvedCommand } from '@/lib/slash-commands'
 import type { AgentQuestionData } from '@/lib/agent-questions'
+import type { AgentSecureFormData } from '@/lib/agent-secure-forms'
 import type { OrchestrationEvent } from '@/components/agent/AgentTopologyViewer'
 import type { ApprovalData } from './ConsentGateCard'
 
@@ -140,6 +141,7 @@ export interface ChatMessage {
   }>
   pendingApproval?: ApprovalData
   questionCards?: AgentQuestionData[]
+  secureFormCards?: AgentSecureFormData[]
   toolCalls?: Array<{ step: number; output: string }>
   orchestrations?: any[]
   browserEvents?: BrowserEventItem[]

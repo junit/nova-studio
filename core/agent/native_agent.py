@@ -176,6 +176,8 @@ class NativeToolCallingAgent:
         self._oauth_resumed_call_ids: set[str] = set()
         self._resolved_question_responses: dict[str, dict[str, Any]] = {}
         self._question_count: int = 0
+        self._resolved_secure_form_responses: dict[str, dict[str, Any]] = {}
+        self._secure_form_count: int = 0
         self._pending_hitl_resume: dict[str, Any] | None = None
         if isinstance(handle_registry, SessionHandleRegistry):
             self._handle_registry = handle_registry
@@ -1779,6 +1781,8 @@ class NativeToolCallingAgent:
             self._auto_resume_attempts = max(0, int(state.get("auto_resume_attempts") or 0))
         if "question_count" in state:
             self._question_count = max(0, int(state.get("question_count") or 0))
+        if "secure_form_count" in state:
+            self._secure_form_count = max(0, int(state.get("secure_form_count") or 0))
         if state.get("force_context_compaction"):
             self._overflow_compaction_level = max(
                 int(getattr(self, "_overflow_compaction_level", 0) or 0),

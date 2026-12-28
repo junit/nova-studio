@@ -78,6 +78,7 @@ __all__ = [
     "ListAgentsTool",
     "ManageSubagentsTool",
     "ListFilesTool",
+    "RequestSecureFormTool",
     "ListLearnedGuidelinesTool",
     "ListScriptSkillsTool",
     "MAX_READ_FILE_CHARS",
@@ -2383,6 +2384,125 @@ class AskUserTool(Tool):
         return result
 
 
+class RequestSecureFormTool(Tool):
+    name = "request_secure_form"
+    description = (
+        "当需要用户填写 API Key、Token、密码、客户端密钥或技能环境变量等敏感凭据时，调用此工具挂起当前任务并展示加密表单。"
+        "用户填写的明文值会直接加密写入系统凭据库，绝不会进入对话历史、检查点或大模型上下文；"
+        "工具只会返回 saved_fields（已保存字段名）和 secret_refs（不透明引用 ID）。"
+        "绝不要在普通聊天或 ask_user 中索要明文密码或密钥。"
+        "target_kind 支持：'bot_secret'（当前智能体用户级加密密钥）、'skill_env'（需传 target_id 为技能资产 ID）、"
+        "'mcp_secret'（需传 target_id 为当前用户的个人 MCP 连接 ID，字段名仅支持 token/api_key/client_secret 或 header.<Name>）。"
+    )
+    inputs = {
+        "title": {
+            "type": "string",
+            "description": "加密表单标题（不超过 120 字）",
+        },
+        "target_kind": {
+            "type": "string",
+            "description": "存储目标类型：bot_secret / skill_env / mcp_secret",
+        },
+        "fields": {
+            "type": "array",
+            "description": (
+                "1-8 个字段定义列表，每项为 {'name': 字段名, 'label': 展示标签, "
+                "'description': 可选说明, 'placeholder': 可选占位提示, 'required': 可选布尔(默认 true), 'secret': 可选布尔(默认 true)}"
+            ),
+        },
+        "target_id": {
+            "type": "string",
+            "nullable": True,
+            "description": "目标资产 ID（skill_env 与 mcp_secret 必填；bot_secret 可留空默认当前智能体）",
+        },
+        "description": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选的表单说明（不超过 400 字）",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, secure_form_requester: Any | None = None, interaction_recorder: Any | None = None):
+        super().__init__()
+        _register_tool_deps(
+            self,
+            secure_form_requester=secure_form_requester,
+            interaction_recorder=interaction_recorder,
+        )
+
+    def forward(
+        self,
+        title: str,
+        target_kind: str,
+        fields: Any,
+        target_id: str | None = None,
+        description: str | None = None,
+    ) -> dict:
+        from .secure_forms import (
+            DEFAULT_SECURE_FORM_TIMEOUT_SECONDS,
+            build_secure_form_tool_result,
+            new_secure_form_id,
+            normalize_secure_form,
+        )
+
+        if isinstance(fields, str):
+            with suppress(ValueError):
+                fields = json.loads(fields)
+        spec = normalize_secure_form(
+            title=title,
+            target_kind=target_kind,
+            target_id=target_id or "",
+            description=description or "",
+            fields=fields,
+        )
+        requester = _get_tool_dep(self, "secure_form_requester")
+        if not requester:
+            return build_secure_form_tool_result(
+                "unavailable",
+                target_kind=spec["target_kind"],
+                target_id=spec["target_id"],
+            )
+        form_id = new_secure_form_id()
+        response = requester({
+            "form_id": form_id,
+            **spec,
+            "timeout_seconds": DEFAULT_SECURE_FORM_TIMEOUT_SECONDS,
+        }) or {}
+        status = response.get("status") if isinstance(response, dict) else None
+        if status not in {"submitted", "cancelled", "expired", "unavailable"}:
+            status = "unavailable"
+        result = build_secure_form_tool_result(
+            status,
+            target_kind=str((response.get("target_kind") if isinstance(response, dict) else "") or spec["target_kind"]),
+            target_id=str((response.get("target_id") if isinstance(response, dict) else "") or spec["target_id"]),
+            saved_fields=response.get("saved_fields") if isinstance(response, dict) else None,
+            secret_refs=response.get("secret_refs") if isinstance(response, dict) else None,
+            message=response.get("message") if isinstance(response, dict) else None,
+        )
+        recorder = _get_tool_dep(self, "interaction_recorder")
+        if recorder and status != "unavailable":
+            recorded_fid = (
+                str(response.get("form_id") or "").strip()
+                if isinstance(response, dict)
+                else ""
+            ) or form_id
+            with suppress(Exception):
+                recorder({
+                    "kind": "secure_form",
+                    "form_id": recorded_fid,
+                    "title": spec["title"],
+                    "description": spec["description"],
+                    "target_kind": result["target_kind"],
+                    "target_id": result["target_id"],
+                    "fields": spec["fields"],
+                    "status": status,
+                    "saved_fields": result["saved_fields"],
+                    "resolved_at": time.time(),
+                })
+        return result
+
+
 def build_bot_tools(
     bot_id: str,
     bot_manager: BotManager,
@@ -2397,6 +2517,7 @@ def build_bot_tools(
     capability_snapshot=None,
     capability_context: str = "agent",
     question_requester: Any | None = None,
+    secure_form_requester: Any | None = None,
     interaction_recorder: Any | None = None,
     plan_recorder: Any | None = None,
 ) -> list[Tool]:
@@ -2409,6 +2530,8 @@ def build_bot_tools(
         orchestration_recorder=orchestration_recorder,
         include_knowledge_tool=include_knowledge_tool,
         kind=capability_context, snapshot=capability_snapshot,
-        question_requester=question_requester, interaction_recorder=interaction_recorder,
+        question_requester=question_requester,
+        secure_form_requester=secure_form_requester,
+        interaction_recorder=interaction_recorder,
         plan_recorder=plan_recorder,
     ))

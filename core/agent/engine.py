@@ -935,11 +935,51 @@ class AgentEngine:
                     return {"status": "unavailable"}
                 return question_requester(request)
 
+        def _hitl_secure_form_requester(req: dict[str, Any]) -> dict[str, Any]:
+            from ..runtime_context import runtime_tool_call_id as _rt_call_id
+            from .secure_forms import DEFAULT_SECURE_FORM_TIMEOUT_SECONDS, MAX_SECURE_FORMS_PER_RUN
+
+            active_call_id = _rt_call_id.get()
+            active_agent = agent_holder[0] if agent_holder else None
+            if active_agent is not None and active_call_id:
+                resolved_sf_map = getattr(active_agent, "_resolved_secure_form_responses", None)
+                if isinstance(resolved_sf_map, dict) and active_call_id in resolved_sf_map:
+                    return resolved_sf_map.pop(active_call_id)
+            if active_agent is not None:
+                sf_count = int(getattr(active_agent, "_secure_form_count", 0) or 0)
+                if sf_count >= MAX_SECURE_FORMS_PER_RUN:
+                    return {
+                        "status": "unavailable",
+                        "message": (
+                            f"本轮加密凭据表单请求已达上限（{MAX_SECURE_FORMS_PER_RUN} 次）。"
+                            "请引导用户前往对应配置页面填写，切勿要求用户在普通聊天中粘贴明文密钥。"
+                        ),
+                    }
+                active_agent._secure_form_count = sf_count + 1
+            now_ts = time.time()
+            timeout_sec = float((req or {}).get("timeout_seconds") or DEFAULT_SECURE_FORM_TIMEOUT_SECONDS)
+            enriched_form = {
+                **dict(req or {}),
+                "kind": "secure_form",
+                "asked_at": now_ts,
+                "expires_at": now_ts + timeout_sec,
+                "timeout_seconds": timeout_sec,
+            }
+            raise HITLSuspendException(request=enriched_form, boundary_kind="waiting_secure_form")
+
+        tool_secure_form_requester = None
+        if use_hitl_suspend:
+            def tool_secure_form_requester(request: dict[str, Any]) -> dict[str, Any]:
+                if executor is not None and getattr(executor, "_in_worker", False):
+                    return {"status": "unavailable"}
+                return _hitl_secure_form_requester(request)
+
         capabilities = CapabilitySession(CapabilityContext(
             bot_id, self.manager, self.tim_client, cloud_client=self.cloud_client,
             engine=self, approval_requester=tool_approval_requester,
             orchestration_recorder=tool_orchestration_recorder, snapshot=snapshot,
             question_requester=tool_question_requester,
+            secure_form_requester=tool_secure_form_requester,
             interaction_recorder=accumulated_interactions.append,
             plan_recorder=_record_plan,
             allowed_services=bot_allowed_services(bot),
@@ -1204,7 +1244,11 @@ class AgentEngine:
             checkpoint_saver=_save_context_checkpoint,
             initial_checkpoint=None,
             hitl_suspend_enabled=bool(
-                use_hitl_suspend and (approval_requester is not None or use_question_suspend)
+                use_hitl_suspend and (
+                    approval_requester is not None
+                    or use_question_suspend
+                    or tool_secure_form_requester is not None
+                )
             ),
         )
         agent_holder.append(agent)
@@ -1831,6 +1875,7 @@ class AgentEngine:
                         StepCheckpointStore,
                         checkpoint_to_approval_card,
                         checkpoint_to_question_card,
+                        checkpoint_to_secure_form_card,
                     )
 
                     req_payload = dict(step.request or {})
@@ -1852,6 +1897,7 @@ class AgentEngine:
                         "plan": _get_latest_plan(),
                         "auto_resume_attempts": int(getattr(agent, "_auto_resume_attempts", 0) or 0),
                         "question_count": int(getattr(agent, "_question_count", 0) or 0),
+                        "secure_form_count": int(getattr(agent, "_secure_form_count", 0) or 0),
                         "command": dict(command) if isinstance(command, dict) else None,
                     }
 
@@ -1910,6 +1956,70 @@ class AgentEngine:
                                 "status": "waiting_human_help",
                                 "checkpoint_id": saved_ckpt["checkpoint_id"],
                                 "question_id": question_id,
+                            },
+                        }
+                        keep_sandbox_alive["ok"] = False
+                        return
+
+                    if step.boundary_kind == "waiting_secure_form":
+                        from .secure_forms import DEFAULT_SECURE_FORM_TIMEOUT_SECONDS, new_secure_form_id
+
+                        form_id = str(req_payload.get("form_id") or "").strip() or new_secure_form_id()
+                        now_ts = float(req_payload.get("asked_at") or time.time())
+                        timeout_sec = float(req_payload.get("timeout_seconds") or DEFAULT_SECURE_FORM_TIMEOUT_SECONDS)
+                        expires_at = float(req_payload.get("expires_at") or (now_ts + timeout_sec))
+                        req_payload["form_id"] = form_id
+                        req_payload["asked_at"] = now_ts
+                        req_payload["expires_at"] = expires_at
+                        req_payload["timeout_seconds"] = timeout_sec
+                        pending_hitl = {
+                            "form_id": form_id,
+                            "boundary_kind": "waiting_secure_form",
+                            "step_number": int(step.step_number),
+                            "blocked_index": int(step.blocked_index),
+                            "blocked_call_id": str(step.blocked_call_id),
+                            "blocked_tool_name": str(step.blocked_tool_name),
+                            "blocked_args": dict(step.blocked_args or {}),
+                            "assistant_message": step.assistant_message,
+                            "completed_tool_messages": list(step.completed_tool_messages or []),
+                            "title": str(req_payload.get("title") or "安全凭据填写"),
+                            "description": str(req_payload.get("description") or ""),
+                            "target_kind": str(req_payload.get("target_kind") or "bot_secret"),
+                            "target_id": str(req_payload.get("target_id") or ""),
+                            "fields": list(req_payload.get("fields") or []),
+                            "asked_at": now_ts,
+                            "expires_at": expires_at,
+                            "timeout_seconds": timeout_sec,
+                            "request": req_payload,
+                        }
+                        saved_ckpt = StepCheckpointStore(ckpt_db_path).save_checkpoint(
+                            run_id=str(run_id),
+                            bot_id=bot_id,
+                            step_number=int(step.step_number),
+                            boundary_kind="waiting_secure_form",
+                            resume_action=ResumeAction.WAIT_INPUT,
+                            hitl_key=form_id,
+                            issuer=ckpt_scope.issuer,
+                            tenant_id=ckpt_scope.tenant_id,
+                            owner_subject=ckpt_user,
+                            state={**base_state, "pending_hitl": pending_hitl},
+                        )
+                        yield {"event": "secure_form_required", "data": checkpoint_to_secure_form_card(saved_ckpt)}
+                        yield {
+                            "event": "suspended",
+                            "data": {
+                                "checkpoint_id": saved_ckpt["checkpoint_id"],
+                                "form_id": form_id,
+                                "boundary_kind": "waiting_secure_form",
+                                "blocked_index": int(step.blocked_index),
+                            },
+                        }
+                        yield {
+                            "event": "done",
+                            "data": {
+                                "status": "waiting_secure_form",
+                                "checkpoint_id": saved_ckpt["checkpoint_id"],
+                                "form_id": form_id,
                             },
                         }
                         keep_sandbox_alive["ok"] = False

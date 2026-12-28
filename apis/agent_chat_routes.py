@@ -20,6 +20,7 @@ from core.agent.checkpoint_store import (
     UncertainExecutionError,
     checkpoint_public_summary,
     checkpoint_to_approval_card,
+    checkpoint_to_secure_form_card,
 )
 from core.agent.commands import command_catalog, resolve_command
 from core.agent.questions import QuestionValidationError, resolve_question_followup
@@ -43,6 +44,7 @@ from .agent_schemas import (
     ForkBranchPayload,
     QuestionResponsePayload,
     RewindHistoryPayload,
+    SecureFormSubmitPayload,
     SwitchBranchPayload,
     TruncateHistoryPayload,
     WorkspaceFileWriteRequest,
@@ -1662,6 +1664,142 @@ def resolve_bot_question(
 
 
 @router.get(
+    "/bots/{bot_id}/secure-forms",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_bot_secure_forms(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """列出当前用户在该智能体下待填写的加密凭据表单（不含任何明文值）。"""
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    if not db_path:
+        return {"success": True, "secure_forms": []}
+    rows = StepCheckpointStore(db_path).list_active_secure_forms_for_bot(
+        bot_id,
+        owner_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+    )
+    return {
+        "success": True,
+        "secure_forms": [checkpoint_to_secure_form_card(row) for row in rows],
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/secure-forms/{form_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def submit_bot_secure_form(
+    bot_id: str,
+    form_id: str,
+    payload: SecureFormSubmitPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """加密提交（或取消）HITL 凭据表单，明文直写加密库不经过大模型，并恢复挂起检查点。"""
+    from core.agent.secure_forms import (
+        SecureFormValidationError,
+        persist_secure_form_values,
+    )
+    from core.extensions.secrets import SecretConfigurationError
+    from core.persistence import SqliteAuditStore
+
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    if not db_path:
+        raise HTTPException(status_code=503, detail="持久化存储未就绪")
+
+    def _save_values(target_kind: str, target_id: str, values: dict[str, str]) -> list[str]:
+        return persist_secure_form_values(
+            bot_manager=agent_dependencies.bot_manager,
+            scope=user.auth_scope,
+            bot_id=bot_id,
+            target_kind=target_kind,
+            target_id=target_id,
+            values=values,
+        )
+
+    try:
+        ckpt_outcome, claimed = StepCheckpointStore(db_path).resolve_secure_form_atomic(
+            form_id,
+            bot_id=bot_id,
+            action=payload.action,
+            values=payload.values,
+            save_callback=_save_values,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except (SecureFormValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (ExtensionPermissionError, PermissionError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ExtensionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except SecretConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+    if ckpt_outcome == "not_found":
+        raise HTTPException(status_code=404, detail="未找到对应的加密凭据表单")
+    if ckpt_outcome == "forbidden":
+        raise HTTPException(status_code=403, detail="只有发起本轮对话的用户可以提交该加密表单")
+    if ckpt_outcome in {"conflict", "expired"}:
+        raise HTTPException(status_code=409, detail="该加密表单已提交、已超时或已取消")
+    if claimed is None:
+        raise HTTPException(status_code=500, detail="加密表单恢复状态异常")
+
+    pending = (
+        (claimed.get("state") or {}).get("pending_hitl")
+        if isinstance(claimed.get("state"), dict)
+        else {}
+    )
+    f_resp = pending.get("secure_form_response") if isinstance(pending, dict) else {}
+    saved_fields = list((f_resp or {}).get("saved_fields") or [])
+    target_kind = str((f_resp or {}).get("target_kind") or "")
+    target_id = str((f_resp or {}).get("target_id") or "")
+
+    # Audit ONLY non-secret metadata — never include values.
+    try:
+        SqliteAuditStore(db_path).append(
+            action=f"agent.secure_form.{payload.action}",
+            resource_type="secure_form",
+            resource_id=form_id,
+            outcome="SUCCESS",
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            metadata={
+                "bot_id": bot_id,
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "saved_fields": saved_fields,
+            },
+        )
+    except Exception:
+        pass
+
+    resumed = agent_dependencies.agent_run_manager.resume_checkpoint_run(
+        claimed,
+        agent_dependencies.agent_engine,
+        agent_dependencies.bot_manager,
+        user_id=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+    )
+    return {
+        "success": True,
+        "form_id": form_id,
+        "action": payload.action,
+        "saved_fields": saved_fields,
+        "resumed_run_id": resumed.run_id,
+    }
+
+
+@router.get(
     "/bots/{bot_id}/history/search",
     dependencies=[Depends(require_bot_access)],
 )
@@ -1701,6 +1839,7 @@ __all__ = [
     "get_latest_bot_checkpoint",
     "list_all_active_runs",
     "list_bot_branches",
+    "list_bot_secure_forms",
     "list_bot_snapshots",
     "list_bot_subagents",
     "regenerate_bot_stream",
@@ -1711,6 +1850,7 @@ __all__ = [
     "revert_bot_snapshot",
     "search_bot_history",
     "stop_bot_chat",
+    "submit_bot_secure_form",
     "switch_bot_branch",
     "truncate_bot_history",
 ]

@@ -151,7 +151,7 @@ def required_scope_for_request(method: str, path: str) -> str | None:
     ):
         return "knowledge:read" if is_read else "knowledge:write"
     if re.match(
-        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|subagents|checkpoints|snapshots|workspace|browser)(?:/|$)",
+        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|secure-forms|subagents|checkpoints|snapshots|workspace|browser)(?:/|$)",
         p,
     ) or p.startswith("/api/agent/runs"):
         return "chat"

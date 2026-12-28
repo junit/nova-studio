@@ -35,6 +35,7 @@ SAFE_BOUNDARY_KINDS = frozenset(
         "waiting_approval",
         "waiting_oauth",
         "waiting_human_help",
+        "waiting_secure_form",
         "waiting_delegation",
     }
 )
@@ -1111,6 +1112,210 @@ class StepCheckpointStore:
             )
         return "resolved", updated_record
 
+    def list_active_secure_forms_for_bot(
+        self,
+        bot_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = [
+                "bot_id = ?",
+                "issuer = ?",
+                "tenant_id = ?",
+                "boundary_kind = 'waiting_secure_form'",
+                "status = 'active'",
+            ]
+            params: list[Any] = [str(bot_id), str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            params.append(max(1, min(int(limit or 20), 100)))
+            rows = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [_decode_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def resolve_secure_form_atomic(
+        self,
+        form_id: str,
+        *,
+        bot_id: str | None = None,
+        action: str,
+        values: Any = None,
+        save_callback: Any = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        from .secure_forms import (
+            SECURE_FORM_ACTIONS,
+            SecureFormValidationError,
+            validate_secure_form_submission,
+        )
+
+        key = str(form_id or "").strip()
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action not in SECURE_FORM_ACTIONS:
+            raise SecureFormValidationError("action 必须是 submit 或 cancel")
+        if not key:
+            return "not_found", None
+
+        now = time.time()
+        # Phase 1: read-only validation without holding a SQLite write lock across save_callback.
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE hitl_key = ? ORDER BY version DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return "not_found", None
+            decoded = _decode_row(row)
+            if decoded["boundary_kind"] != "waiting_secure_form":
+                return "not_found", None
+            if bot_id and decoded["bot_id"] != str(bot_id):
+                return "not_found", None
+            if (
+                decoded["issuer"] != str(issuer or "")
+                or decoded["tenant_id"] != str(tenant_id or "")
+                or (owner_subject is not None and decoded["owner_subject"] != str(owner_subject or "local"))
+            ):
+                return "forbidden", None
+            if decoded["status"] != "active":
+                return "conflict", decoded
+
+            state = copy.deepcopy(decoded["state"])
+            pending = dict(state.get("pending_hitl") or {}) if isinstance(state.get("pending_hitl"), Mapping) else {}
+            req = dict(pending.get("request") or {}) if isinstance(pending.get("request"), Mapping) else {}
+            raw_exp = pending.get("expires_at") or req.get("expires_at") or 0.0
+            try:
+                expires_at = float(raw_exp or 0.0)
+            except (TypeError, ValueError):
+                expires_at = 0.0
+            if expires_at > 0 and now > expires_at:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE agent_step_checkpoints SET status = 'expired', version = version + 1, updated_at = ? "
+                    "WHERE checkpoint_id = ? AND version = ? AND status = 'active'",
+                    (now, decoded["checkpoint_id"], int(decoded["version"])),
+                )
+                commit_if_needed(conn)
+                return "expired", decoded
+
+            checkpoint_id = decoded["checkpoint_id"]
+            expected_version = int(decoded["version"])
+            target_kind = str(pending.get("target_kind") or req.get("target_kind") or "")
+            target_id = str(pending.get("target_id") or req.get("target_id") or "")
+            fields = pending.get("fields") if isinstance(pending.get("fields"), list) else list(req.get("fields") or [])
+        finally:
+            conn.close()
+
+        # Phase 2: validate and persist secrets into their encrypted vault outside the checkpoint tx.
+        # On failure, the checkpoint stays 'active'.
+        if normalized_action == "submit":
+            validated_values = validate_secure_form_submission(fields, values)
+            saved_fields = sorted(validated_values.keys())
+            secret_refs = (
+                list(save_callback(target_kind, target_id, validated_values) or [])
+                if callable(save_callback)
+                else []
+            )
+            # NEVER store plaintext credential values in checkpoint state.
+            response_meta = {
+                "status": "submitted",
+                "form_id": key,
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "saved_fields": saved_fields,
+                "secret_refs": [str(r) for r in secret_refs],
+                "resolved_at": now,
+            }
+        else:
+            response_meta = {
+                "status": "cancelled",
+                "form_id": key,
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "saved_fields": [],
+                "secret_refs": [],
+                "resolved_at": now,
+            }
+
+        # Phase 3: atomic CAS transition to 'resumed' storing metadata only.
+        updated_record: dict[str, Any] | None = None
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+            if row is None:
+                rollback_if_needed(conn)
+                return "not_found", None
+            latest = _decode_row(row)
+            if latest["status"] != "active" or int(latest["version"]) != expected_version:
+                rollback_if_needed(conn)
+                return "conflict", latest
+
+            latest_state = copy.deepcopy(latest["state"])
+            latest_pending = (
+                dict(latest_state.get("pending_hitl") or {})
+                if isinstance(latest_state.get("pending_hitl"), Mapping)
+                else {}
+            )
+            latest_pending["secure_form_response"] = response_meta
+            latest_state["pending_hitl"] = latest_pending
+            cur = conn.execute(
+                """
+                UPDATE agent_step_checkpoints
+                SET status = 'resumed', state_json = ?, version = version + 1, updated_at = ?
+                WHERE checkpoint_id = ? AND version = ? AND status = 'active'
+                """,
+                (
+                    json.dumps(redact_structured(latest_state), ensure_ascii=False, default=str),
+                    now,
+                    checkpoint_id,
+                    expected_version,
+                ),
+            )
+            if int(getattr(cur, "rowcount", 0) or 0) == 0:
+                rollback_if_needed(conn)
+                return "conflict", latest
+            commit_if_needed(conn)
+            refreshed = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+            updated_record = _decode_row(refreshed) if refreshed is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+        if updated_record is not None:
+            publish_notification(
+                self.db_path,
+                CHANNEL_RUN_COMMANDS,
+                {
+                    "run_id": updated_record["run_id"],
+                    "cmd": "secure_form_resolved",
+                    "hitl_key": key,
+                    "action": normalized_action,
+                },
+            )
+        return "resolved", updated_record
+
     def cancel_active_hitl_for_bot(
         self,
         bot_id: str,
@@ -1127,7 +1332,7 @@ class StepCheckpointStore:
                 "issuer = ?",
                 "tenant_id = ?",
                 "status = 'active'",
-                "boundary_kind IN ('waiting_approval', 'waiting_oauth', 'waiting_human_help')",
+                "boundary_kind IN ('waiting_approval', 'waiting_oauth', 'waiting_human_help', 'waiting_secure_form')",
             ]
             params: list[Any] = [now, str(bot_id), str(issuer or ""), str(tenant_id or "")]
             if owner_subject is not None:
@@ -1452,6 +1657,45 @@ def checkpoint_to_question_card(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def checkpoint_to_secure_form_card(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Map a waiting_secure_form checkpoint row to the browser card contract (never includes secret values)."""
+    state = row.get("state") if isinstance(row.get("state"), Mapping) else {}
+    pending = state.get("pending_hitl") if isinstance(state.get("pending_hitl"), Mapping) else {}
+    req = pending.get("request") if isinstance(pending.get("request"), Mapping) else {}
+    f_resp = pending.get("secure_form_response") if isinstance(pending.get("secure_form_response"), Mapping) else {}
+    raw_status = str(row.get("status") or "active").lower()
+    if raw_status == "active":
+        card_status = "pending"
+    elif raw_status == "expired":
+        card_status = "expired"
+    elif raw_status == "cancelled":
+        card_status = "cancelled"
+    else:
+        card_status = str(f_resp.get("status") or "submitted")
+    asked_at = float(pending.get("asked_at") or req.get("asked_at") or row.get("created_at") or time.time())
+    raw_exp = pending.get("expires_at") or req.get("expires_at")
+    expires_at = float(raw_exp) if raw_exp else None
+    raw_timeout = pending.get("timeout_seconds") or req.get("timeout_seconds")
+    timeout_sec = float(raw_timeout) if raw_timeout else None
+    fields = pending.get("fields") if isinstance(pending.get("fields"), list) else list(req.get("fields") or [])
+    return {
+        "form_id": str(row.get("hitl_key") or pending.get("form_id") or req.get("form_id") or ""),
+        "run_id": str(row.get("run_id") or ""),
+        "checkpoint_id": str(row.get("checkpoint_id") or ""),
+        "title": str(pending.get("title") or req.get("title") or "安全凭据填写"),
+        "description": str(pending.get("description") or req.get("description") or ""),
+        "target_kind": str(pending.get("target_kind") or req.get("target_kind") or "bot_secret"),
+        "target_id": str(pending.get("target_id") or req.get("target_id") or ""),
+        "fields": fields,
+        "status": card_status,
+        "saved_fields": list(f_resp.get("saved_fields") or []),
+        "asked_at": asked_at,
+        "expires_at": expires_at,
+        "timeout_seconds": timeout_sec,
+        "durable": True,
+    }
+
+
 __all__ = [
     "CHECKPOINT_INDEX_SQL",
     "CHECKPOINT_SCHEMA_SQL",
@@ -1466,6 +1710,7 @@ __all__ = [
     "checkpoint_public_summary",
     "checkpoint_to_approval_card",
     "checkpoint_to_question_card",
+    "checkpoint_to_secure_form_card",
     "classify_resume_action",
     "repair_checkpoint_state_for_resume",
     "reset_checkpoint_schema_cache",

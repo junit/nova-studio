@@ -6,6 +6,8 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionData,
 } from '@/lib/agent-questions'
+import { applySecureFormResolution } from '@/lib/agent-secure-forms'
+import type { AgentSecureFormData } from '@/lib/agent-secure-forms'
 import type { ApprovalDecisionOptions } from './ConsentGateCard'
 import type {
   ActiveRunSummary,
@@ -52,6 +54,7 @@ export function useAgentInteractions({
 }: UseAgentInteractionsOptions) {
   const [isResolvingApproval, setIsResolvingApproval] = useState<string | null>(null)
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null)
+  const [submittingSecureFormId, setSubmittingSecureFormId] = useState<string | null>(null)
 
   const invalidateInteractionRequests = () => {
     questionSubmissionRef.current?.abort()
@@ -59,6 +62,7 @@ export function useAgentInteractions({
     approvalSubmissionRef.current?.abort()
     approvalSubmissionRef.current = null
     setSubmittingQuestionId(null)
+    setSubmittingSecureFormId(null)
     setIsResolvingApproval(null)
   }
 
@@ -267,11 +271,104 @@ export function useAgentInteractions({
     }
   }
 
+  const updateSecureFormCard = (
+    formId: string,
+    update: (form: AgentSecureFormData) => AgentSecureFormData,
+  ) => {
+    setMessages((previous) =>
+      previous.map((message) =>
+        message.secureFormCards?.some((form) => form.form_id === formId)
+          ? {
+              ...message,
+              secureFormCards: message.secureFormCards.map((form) =>
+                form.form_id === formId ? update(form) : form
+              ),
+            }
+          : message
+      )
+    )
+  }
+
+  const handleSecureFormSubmit = async (
+    form: AgentSecureFormData,
+    action: 'submit' | 'cancel',
+    values: Record<string, string> = {},
+  ): Promise<boolean> => {
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (!isCurrentBotRequest(botId, requestEpoch) || isStopping
+      || historyDeleteControllerRef.current || submittingSecureFormId
+      || form.status !== 'pending' || !botId) return false
+    try {
+      setSubmittingSecureFormId(form.form_id)
+      const response = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/secure-forms/${encodeURIComponent(form.form_id)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action,
+            values: action === 'submit' ? values : {},
+          }),
+        },
+      )
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        if (!isCurrentBotRequest(botId, requestEpoch)) return false
+        if (response.status === 404 || response.status === 409) {
+          updateSecureFormCard(form.form_id, (current) =>
+            current.status === 'pending' ? { ...current, status: 'closed' } : current
+          )
+        }
+        throw new Error(
+          typeof errorData.detail === 'string'
+            ? errorData.detail
+            : '提交加密表单失败，请检查后重试',
+        )
+      }
+      const resultData = await response.json().catch(() => ({}))
+      if (!isCurrentBotRequest(botId, requestEpoch)) return false
+      const savedFields = Array.isArray(resultData?.saved_fields)
+        ? resultData.saved_fields.filter((item: unknown): item is string => typeof item === 'string')
+        : []
+      const resumedRunId =
+        typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id
+          ? resultData.resumed_run_id
+          : ''
+      updateSecureFormCard(form.form_id, (current) =>
+        applySecureFormResolution(current, {
+          status: action === 'submit' ? 'submitted' : 'cancelled',
+          saved_fields: savedFields,
+        })
+      )
+      if (resumedRunId) {
+        setMessages((previous) =>
+          previous.map((message) =>
+            message.secureFormCards?.some((item) => item.form_id === form.form_id)
+              ? { ...message, streamStatus: 'executing' }
+              : message
+          )
+        )
+        attachResumedRun?.(botId, resumedRunId)
+      }
+      return true
+    } catch (error: any) {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        showToast({ type: 'error', message: error?.message || '提交加密表单失败' })
+      }
+      return false
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) setSubmittingSecureFormId(null)
+    }
+  }
+
   return {
     isResolvingApproval,
     submittingQuestionId,
+    submittingSecureFormId,
     invalidateInteractionRequests,
     handleApprovalDecision,
     handleQuestionResponse,
+    handleSecureFormSubmit,
   }
 }
