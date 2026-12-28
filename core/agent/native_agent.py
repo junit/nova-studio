@@ -303,9 +303,12 @@ class NativeToolCallingAgent:
             elif deferred_active and self._initial_deferred_names and fn.get("name") == "search_tools":
                 # Keep search_tools description frozen to the initial catalog so activating
                 # deferred tools never mutates the leading tool schema prefix.
+                preview = self._initial_deferred_names[:40]
+                more = len(self._initial_deferred_names) - len(preview)
+                suffix = f" 等共 {len(self._initial_deferred_names)} 项" if more > 0 else ""
                 fn["description"] = (
                     f"{fn.get('description', '')}\n"
-                    f"可按需展开的扩展工具（{len(self._initial_deferred_names)} 项）：{', '.join(self._initial_deferred_names)}。"
+                    f"可按需展开的扩展工具（{len(self._initial_deferred_names)} 项）：{', '.join(preview)}{suffix}。"
                 )
         return schemas
 

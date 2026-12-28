@@ -1053,7 +1053,7 @@ def _builtin_catalog():
         CapabilityDefinition("skill_package_scripts", "技能包脚本", "在已批准的技能包运行时中执行包内脚本；受技能包能力和平台策略约束。",
                              contexts=("agent", "delegate"), requires=("skill_packages",)),
         CapabilityDefinition("mcp", "MCP 连接", "使用已配置的外部 MCP 工具、资源和提示；凭据只由宿主进程持有。",
-                             ("list_mcp_connections", "use_mcp_connection"), contexts=("agent", "delegate"), tools=_mcp_tools),
+                             ("list_mcp_connections", "use_mcp_connection", "discover_mcp_tools"), contexts=("agent", "delegate"), tools=_mcp_tools),
         CapabilityDefinition("delegation", "智能体协同", "在同一用户范围内委派任务（call_agent 统一支持同步/并行、后台异步、临时子角色与 delegation_id 续聊；manage_subagents 查看团队名单与后台任务）；子任务继承能力策略。",
                              ("call_agent", "manage_subagents"), tools=_delegation_tools),
         CapabilityDefinition("files", "文件读写与发布", "统一持久化工作区（inputs/notes/drafts/scripts/outputs，支持本地/DB/S3 云存储）、行号读取、全文检索、看图解析、表格 SQL 分析与用户级产物发布。", ("read_file", "list_files", "write_workspace_file", "edit_workspace_file", "delete_workspace_file", "query_table", "grep_files", "read_file_lines", "inspect_image"),

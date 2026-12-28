@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Search, X, ChevronDown } from 'lucide-react'
+import { Search, X, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 
 export type ToolPolicy = { enabled?: boolean; risk?: string; require_approval?: boolean; schema_digest?: string }
@@ -43,6 +43,18 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
   // Policy edits must not reset search, pagination or the open details.
   const definitionKey = JSON.stringify(tools.map(tool => [tool.name, tool.schema_digest]))
   useEffect(() => { setPage(1); setOpen('') }, [definitionKey])
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        setOpen('')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open])
+
   const needle = query.trim().toLocaleLowerCase()
   const filtered = tools.filter(tool => (!needle || [tool.name, tool.title, tool.description].some(value => value?.toLocaleLowerCase().includes(needle)))
     && (filter === 'all' || filter === 'enabled' && tool.policy?.enabled || filter === 'disabled' && !tool.policy?.enabled || filter === 'review' && tool.needs_review))
@@ -51,6 +63,11 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
   const start = (currentPage - 1) * pageSize
   const visible = filtered.slice(start, start + pageSize)
   const selected = tools.filter(tool => tool.policy?.enabled).length
+  const activeTool = open ? tools.find(tool => tool.name === open) || null : null
+  const activeParameters = activeTool && detailTab === 'parameters' ? schemaParameters(activeTool.inputSchema) : []
+  const activeRisk = activeTool?.policy?.risk || 'write'
+  const activeApproval = activeRisk !== 'read' || (activeTool?.policy?.require_approval ?? true)
+
   useEffect(() => {
     if (!pageNavigation.current) return
     pageNavigation.current = false
@@ -97,15 +114,14 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
         <Button type="button" size="sm" variant="outline" onClick={clearFilters}>显示全部工具</Button>
       </div> : <>
         <div key={`${query}:${filter}:${currentPage}`} role="region" aria-label="MCP 工具目录" className="rounded-md border border-slate-200 dark:border-slate-700">
-          <div aria-hidden="true" className={'grid grid-cols-[minmax(0,1fr)_2.75rem_3.25rem] gap-1 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 ' + muted}><span>名称与描述</span><span className="text-center">使用</span><span className="text-center">详情</span></div>
+          <div aria-hidden="true" className={'grid grid-cols-[minmax(0,1fr)_2.75rem_3.75rem] gap-1 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 ' + muted}><span>名称与描述</span><span className="text-center">使用</span><span className="text-center">详情</span></div>
           <ul className="divide-y divide-slate-200 dark:divide-slate-800">
             {visible.map(tool => {
               const expanded = open === tool.name
-              const parameters = expanded && detailTab === 'parameters' ? schemaParameters(tool.inputSchema) : []
               const risk = tool.policy?.risk || 'write'
               const approval = risk !== 'read' || (tool.policy?.require_approval ?? true)
               return <li key={tool.name} data-mcp-tool={tool.name} className="min-w-0">
-                <div className="grid grid-cols-[minmax(0,1fr)_2.75rem_3.25rem] items-start gap-1 px-3 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-900/60">
+                <div className={`grid grid-cols-[minmax(0,1fr)_2.75rem_3.75rem] items-start gap-1 px-3 py-2.5 transition-colors hover:bg-slate-50 dark:hover:bg-slate-900/60 ${expanded ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''}`}>
                   <div className="min-w-0 pr-1">
                     <p title={tool.title || tool.name} className="line-clamp-2 break-words text-[13px] font-medium leading-5 [overflow-wrap:anywhere]">{tool.title || tool.name}</p>
                     {tool.title && tool.title !== tool.name && <p className={'truncate font-mono text-[11px] leading-4 ' + muted} title={tool.name}>{tool.name}</p>}
@@ -115,33 +131,8 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
                   <label className="flex min-h-8 cursor-pointer items-center justify-center has-disabled:cursor-default">
                     <input type="checkbox" aria-label={`启用工具 ${tool.name}`} className="h-4 w-4 cursor-pointer accent-blue-600 disabled:cursor-default" disabled={disabled} checked={!!tool.policy?.enabled} onChange={event => { if (!disabled) onPolicyChange(tool.name, { enabled: event.target.checked }) }} />
                   </label>
-                  <Button type="button" variant="ghost" size="sm" aria-label={`查看工具 ${tool.name} 详情`} aria-expanded={expanded} aria-controls={expanded ? `mcp-tool-detail-${encodeURIComponent(tool.name)}` : undefined} className="h-8 gap-0 px-1 text-xs" onClick={() => showDetails(tool.name)}>详情<ChevronDown aria-hidden="true" className={`ml-0.5 h-3 w-3 ${expanded ? 'rotate-180' : ''}`} /></Button>
+                  <Button type="button" variant={expanded ? 'secondary' : 'ghost'} size="sm" aria-label={`查看工具 ${tool.name} 详情`} aria-expanded={expanded} aria-haspopup="dialog" className="h-8 gap-0.5 px-1.5 text-xs" onClick={() => showDetails(tool.name)}>详情<ChevronRight aria-hidden="true" className="h-3 w-3" /></Button>
                 </div>
-                {expanded && <div id={`mcp-tool-detail-${encodeURIComponent(tool.name)}`} className="space-y-3 border-t border-slate-200 bg-slate-50/70 px-3 pb-3 dark:border-slate-800 dark:bg-slate-900/40">
-                  <div role="tablist" aria-label={`${tool.name} 工具详情`} className="flex gap-4 border-b border-slate-200 dark:border-slate-700">
-                    {detailTabs.map(([key, label]) => <button key={key} type="button" role="tab" id={`mcp-tool-${encodeURIComponent(tool.name)}-${key}`} aria-controls={`mcp-tool-body-${encodeURIComponent(tool.name)}`} aria-selected={detailTab === key} tabIndex={detailTab === key ? 0 : -1} className={`min-h-9 cursor-pointer border-b-2 text-xs focus-visible:outline-2 focus-visible:outline-blue-500 ${detailTab === key ? 'border-blue-600 text-blue-700 dark:border-blue-400 dark:text-blue-300' : 'border-transparent ' + muted}`} onClick={() => setDetailTab(key)} onKeyDown={event => {
-                      const direction = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 0
-                      if (!direction && !['Home', 'End'].includes(event.key)) return
-                      event.preventDefault()
-                      const index = event.key === 'Home' ? 0 : event.key === 'End' ? detailTabs.length - 1 : (detailTabs.findIndex(([tab]) => tab === key) + direction + detailTabs.length) % detailTabs.length
-                      setDetailTab(detailTabs[index][0]); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=tab]')[index]?.focus()
-                    }}>{label}</button>)}
-                  </div>
-                  <div role="tabpanel" id={`mcp-tool-body-${encodeURIComponent(tool.name)}`} aria-labelledby={`mcp-tool-${encodeURIComponent(tool.name)}-${detailTab}`} className="min-w-0 text-xs leading-5">
-                    {detailTab === 'description' && <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{tool.description || '服务商未提供说明，请在启用前核对用途。'}</p>}
-                    {detailTab === 'parameters' && (parameters.length ? <dl className="divide-y divide-slate-200 dark:divide-slate-700">{parameters.map(parameter => <div key={parameter.name} className="py-2 first:pt-0">
-                      <dt className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><code className="break-all font-medium">{parameter.name}</code><span className={'break-all ' + muted}>{parameter.type}</span><span className={parameter.required ? 'text-rose-700 dark:text-rose-400' : muted}>{parameter.required ? '必填' : '可选'}</span></dt>
-                      {parameter.description && <dd className={'mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] ' + muted}>{parameter.description}</dd>}
-                      {parameter.hasDefault && <dd className={'mt-1 break-all ' + muted}>默认值：<code>{JSON.stringify(parameter.defaultValue)}</code></dd>}
-                      {parameter.choices && <dd className={'mt-1 break-all ' + muted}>可选值：<code>{JSON.stringify(parameter.choices)}</code></dd>}
-                    </div>)}</dl> : <p className={muted}>未声明顶层参数；引用、组合类型或其它约束请查看完整定义。</p>)}
-                    {detailTab === 'schema' && <div className="space-y-3"><p className={'break-all font-mono ' + muted}>{tool.name}</p><h5 className="font-medium">输入定义</h5><pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-5">{JSON.stringify(tool.inputSchema ?? {}, null, 2)}</pre>{tool.outputSchema !== undefined && <><h5 className="font-medium">输出定义</h5><pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-5">{JSON.stringify(tool.outputSchema, null, 2)}</pre></>}</div>}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-slate-200 pt-3 text-xs dark:border-slate-700">
-                    <label className="flex flex-wrap items-center gap-2">调用权限<select aria-label={`${tool.name} 风险级别`} className={control + ' h-8 cursor-pointer disabled:cursor-default'} disabled={disabled} value={risk} onChange={event => { if (!disabled) onPolicyChange(tool.name, { risk: event.target.value, require_approval: true }) }}><option value="read">已确认只读</option><option value="write">可能写入</option><option value="destructive">破坏性操作</option></select></label>
-                    <label className="flex min-h-8 cursor-pointer items-center gap-2 has-disabled:cursor-default"><input type="checkbox" aria-label={`${tool.name} 逐次确认`} className="accent-blue-600" checked={approval} disabled={disabled || risk !== 'read'} onChange={event => { if (!disabled && risk === 'read') onPolicyChange(tool.name, { require_approval: event.target.checked }) }} />逐次确认</label>
-                  </div>
-                </div>}
               </li>
             })}
           </ul>
@@ -155,5 +146,63 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
           </nav>}
         </div>
       </>}
+
+    {/* Floating Tool Detail Dialog (never jumps list rows) */}
+    {activeTool && (
+      <div
+        className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-[1px]"
+        onClick={() => setOpen('')}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${activeTool.name} 工具详情`}
+          id={`mcp-tool-detail-${encodeURIComponent(activeTool.name)}`}
+          className="flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          onClick={event => event.stopPropagation()}
+        >
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+            <div className="min-w-0">
+              <h5 className="break-words text-sm font-semibold text-slate-900 dark:text-slate-100">{activeTool.title || activeTool.name}</h5>
+              <p className={'mt-0.5 break-all font-mono text-[11px] ' + muted}>{activeTool.name}</p>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭工具详情"
+              onClick={() => setOpen('')}
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div role="tablist" aria-label={`${activeTool.name} 工具详情`} className="flex shrink-0 gap-4 border-b border-slate-200 px-4 dark:border-slate-800">
+            {detailTabs.map(([key, label]) => <button key={key} type="button" role="tab" id={`mcp-tool-${encodeURIComponent(activeTool.name)}-${key}`} aria-controls={`mcp-tool-body-${encodeURIComponent(activeTool.name)}`} aria-selected={detailTab === key} tabIndex={detailTab === key ? 0 : -1} className={`min-h-10 cursor-pointer border-b-2 text-xs font-medium focus-visible:outline-2 focus-visible:outline-blue-500 ${detailTab === key ? 'border-blue-600 text-blue-700 dark:border-blue-400 dark:text-blue-300' : 'border-transparent ' + muted}`} onClick={() => setDetailTab(key)} onKeyDown={event => {
+              const direction = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 0
+              if (!direction && !['Home', 'End'].includes(event.key)) return
+              event.preventDefault()
+              const index = event.key === 'Home' ? 0 : event.key === 'End' ? detailTabs.length - 1 : (detailTabs.findIndex(([tab]) => tab === key) + direction + detailTabs.length) % detailTabs.length
+              setDetailTab(detailTabs[index][0]); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=tab]')[index]?.focus()
+            }}>{label}</button>)}
+          </div>
+          <div role="tabpanel" id={`mcp-tool-body-${encodeURIComponent(activeTool.name)}`} aria-labelledby={`mcp-tool-${encodeURIComponent(activeTool.name)}-${detailTab}`} className="min-h-[160px] flex-1 overflow-y-auto p-4 text-xs leading-5">
+            {detailTab === 'description' && <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{activeTool.description || '服务商未提供说明，请在启用前核对用途。'}</p>}
+            {detailTab === 'parameters' && (activeParameters.length ? <dl className="divide-y divide-slate-200 dark:divide-slate-800">{activeParameters.map(parameter => <div key={parameter.name} className="py-2 first:pt-0">
+              <dt className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><code className="break-all font-medium">{parameter.name}</code><span className={'break-all ' + muted}>{parameter.type}</span><span className={parameter.required ? 'text-rose-700 dark:text-rose-400' : muted}>{parameter.required ? '必填' : '可选'}</span></dt>
+              {parameter.description && <dd className={'mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] ' + muted}>{parameter.description}</dd>}
+              {parameter.hasDefault && <dd className={'mt-1 break-all ' + muted}>默认值：<code>{JSON.stringify(parameter.defaultValue)}</code></dd>}
+              {parameter.choices && <dd className={'mt-1 break-all ' + muted}>可选值：<code>{JSON.stringify(parameter.choices)}</code></dd>}
+            </div>)}</dl> : <p className={muted}>未声明顶层参数；引用、组合类型或其它约束请查看完整定义。</p>)}
+            {detailTab === 'schema' && <div className="space-y-3"><h6 className="font-medium">输入定义</h6><pre className="whitespace-pre-wrap break-all rounded-lg bg-slate-50 p-3 font-mono text-[11px] leading-5 dark:bg-slate-950">{JSON.stringify(activeTool.inputSchema ?? {}, null, 2)}</pre>{activeTool.outputSchema !== undefined && <><h6 className="font-medium">输出定义</h6><pre className="whitespace-pre-wrap break-all rounded-lg bg-slate-50 p-3 font-mono text-[11px] leading-5 dark:bg-slate-950">{JSON.stringify(activeTool.outputSchema, null, 2)}</pre></>}</div>}
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/70 px-4 py-3 text-xs dark:border-slate-800 dark:bg-slate-950/40">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <label className="flex flex-wrap items-center gap-2">调用权限<select aria-label={`${activeTool.name} 风险级别`} className={control + ' h-8 cursor-pointer disabled:cursor-default'} disabled={disabled} value={activeRisk} onChange={event => { if (!disabled) onPolicyChange(activeTool.name, { risk: event.target.value, require_approval: true }) }}><option value="read">已确认只读</option><option value="write">可能写入</option><option value="destructive">破坏性操作</option></select></label>
+              <label className="flex min-h-8 cursor-pointer items-center gap-2 has-disabled:cursor-default"><input type="checkbox" aria-label={`${activeTool.name} 逐次确认`} className="accent-blue-600" checked={activeApproval} disabled={disabled || activeRisk !== 'read'} onChange={event => { if (!disabled && activeRisk === 'read') onPolicyChange(activeTool.name, { require_approval: event.target.checked }) }} />逐次确认</label>
+            </div>
+            <Button type="button" size="sm" variant="outline" onClick={() => setOpen('')}>完成</Button>
+          </div>
+        </div>
+      </div>
+    )}
   </section>
 }

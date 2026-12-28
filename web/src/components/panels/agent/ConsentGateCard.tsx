@@ -13,6 +13,8 @@ import {
   Monitor,
   Hand,
   Users,
+  Lock,
+  ExternalLink,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -60,6 +62,34 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   const [copyError, setCopyError] = useState('')
   const copyEpoch = useRef(0)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const [oauthAuthorizing, setOauthAuthorizing] = useState(false)
+  const [oauthError, setOauthError] = useState('')
+  const [oauthFallbackUrl, setOauthFallbackUrl] = useState('')
+  const [oauthNow, setOauthNow] = useState(() => Date.now())
+  const oauthPollRef = useRef<number | null>(null)
+  const oauthPopupRef = useRef<Window | null>(null)
+  const oauthRequestedAtRef = useRef<number>(
+    typeof approval.payload?.requested_at === 'number' ? approval.payload.requested_at * 1000 : Date.now(),
+  )
+
+  const stopOAuthPoll = () => {
+    if (oauthPollRef.current !== null) {
+      window.clearInterval(oauthPollRef.current)
+      oauthPollRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    if (approval.kind !== 'mcp_oauth' || approval.decision) {
+      stopOAuthPoll()
+      return
+    }
+    const tick = window.setInterval(() => setOauthNow(Date.now()), 1000)
+    return () => {
+      window.clearInterval(tick)
+      stopOAuthPoll()
+    }
+  }, [approval.kind, approval.decision, approval.approval_id])
 
   useEffect(() => {
     copyEpoch.current++
@@ -306,14 +336,167 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   }
 
   if (approval.kind === 'mcp_oauth') {
-    return <div className="my-3 space-y-3 rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900">
-      <p className="font-medium">{approval.decision ? approval.decision === 'approve' ? '已继续检查个人授权' : '个人授权已取消' : `${approval.target_summary || 'MCP 连接'}需要个人授权`}</p>
-      {!approval.decision && <><p className="text-slate-500">{approval.warning}</p><div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onOpenExtensions?.(approval.connection_id || '')}>打开我的扩展</Button>
-        <Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')}>已授权，继续</Button>
-        <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')}>取消</Button>
-      </div></>}
-    </div>
+    const connId = String(approval.connection_id || '').trim()
+    const isSharedTemplate = approval.payload?.visibility === 'shared'
+    const authType = String(approval.payload?.auth_type || '')
+    const canPopupAuthorize = Boolean(connId) && !isSharedTemplate && (!authType || authType === 'oauth')
+    const timeoutSec = typeof approval.timeout_seconds === 'number' && approval.timeout_seconds > 0 ? approval.timeout_seconds : 300
+    const deadlineMs = oauthRequestedAtRef.current + timeoutSec * 1000
+    const secondsLeft = Math.max(0, Math.floor((deadlineMs - oauthNow) / 1000))
+    const timerTone = secondsLeft <= 30 ? 'text-rose-600 dark:text-rose-400' : secondsLeft <= 120 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'
+    const formatTimer = (s: number) => (s < 60 ? `${s} 秒` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`)
+
+    const startPopupOAuth = async () => {
+      if (!connId || oauthAuthorizing || approval.decision) return
+      setOauthAuthorizing(true)
+      setOauthError('')
+      setOauthFallbackUrl('')
+      stopOAuthPoll()
+      try {
+        const res = await fetch(`/api/extensions/mcp/${encodeURIComponent(connId)}/oauth/authorize`, {
+          method: 'POST',
+          cache: 'no-store',
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          const msg = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || `发起授权失败（HTTP ${res.status}）`
+          setOauthError(msg)
+          setOauthAuthorizing(false)
+          return
+        }
+        if (data?.authorized) {
+          setOauthAuthorizing(false)
+          void fetch(`/api/extensions/mcp/${encodeURIComponent(connId)}/catalog/refresh`, { method: 'POST' }).catch(() => undefined)
+          onDecide('approve')
+          return
+        }
+        const authUrl = String(data?.authorization_url || '')
+        if (!authUrl) {
+          setOauthError('未返回有效授权地址，请打开扩展设置重试。')
+          setOauthAuthorizing(false)
+          return
+        }
+        setOauthFallbackUrl(authUrl)
+        const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - 600) / 2))
+        const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - 720) / 2))
+        const popup = window.open(authUrl, 'nova_mcp_oauth', `width=600,height=720,left=${left},top=${top},resizable=yes,scrollbars=yes`)
+        oauthPopupRef.current = popup
+        const startedAt = Date.now()
+        const checkAuthorized = async (): Promise<boolean> => {
+          try {
+            const stRes = await fetch(`/api/extensions/mcp/${encodeURIComponent(connId)}/oauth/status`, { cache: 'no-store' })
+            if (!stRes.ok) return false
+            const st = await stRes.json().catch(() => ({}))
+            return Boolean(st?.authorized)
+          } catch {
+            return false
+          }
+        }
+        oauthPollRef.current = window.setInterval(() => {
+          void (async () => {
+            const ok = await checkAuthorized()
+            if (ok) {
+              stopOAuthPoll()
+              try { oauthPopupRef.current?.close() } catch { /* ignore cross-origin close errors */ }
+              oauthPopupRef.current = null
+              setOauthFallbackUrl('')
+              setOauthAuthorizing(false)
+              try {
+                await fetch(`/api/extensions/mcp/${encodeURIComponent(connId)}/catalog/refresh`, { method: 'POST' })
+              } catch { /* non-blocking */ }
+              onDecide('approve')
+              return
+            }
+            const expired = Date.now() - startedAt > timeoutSec * 1000
+            const closed = Boolean(oauthPopupRef.current?.closed)
+            if (closed || expired) {
+              stopOAuthPoll()
+              setOauthAuthorizing(false)
+              if (closed) {
+                const finalOk = await checkAuthorized()
+                if (finalOk) {
+                  setOauthFallbackUrl('')
+                  onDecide('approve')
+                }
+              }
+            }
+          })()
+        }, 1500)
+      } catch (err: any) {
+        setOauthError(String(err?.message || err))
+        setOauthAuthorizing(false)
+      }
+    }
+
+    const decidedOk = approval.decision === 'approve'
+    return (
+      <div className="my-3 space-y-3 rounded-xl border border-blue-200 bg-blue-50/40 p-4 text-xs shadow-xs dark:border-blue-800/80 dark:bg-blue-950/25">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-100 text-blue-600 dark:bg-blue-900/60 dark:text-blue-300">
+              {decidedOk ? <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> : <Lock className="h-4 w-4" />}
+            </span>
+            <span>
+              {approval.decision
+                ? decidedOk
+                  ? `${approval.target_summary || 'MCP 连接'}已授权，继续执行`
+                  : `${approval.target_summary || 'MCP 连接'}授权已取消`
+                : `${approval.target_summary || 'MCP 连接'}需要个人授权`}
+            </span>
+          </div>
+          {!approval.decision && (
+            <span className={`font-mono text-[11px] tabular-nums ${timerTone}`}>
+              剩余 {formatTimer(secondsLeft)}
+            </span>
+          )}
+        </div>
+        {!approval.decision && (
+          <>
+            <p className="leading-5 text-slate-600 dark:text-slate-300">
+              {approval.warning || '请在授权窗口完成第三方登录授权，成功后将自动关闭弹窗并继续当前对话。'}
+            </p>
+            {oauthError && (
+              <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+                {oauthError}
+              </p>
+            )}
+            {oauthFallbackUrl && (
+              <p className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-2 text-[11px] text-blue-700 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-300">
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  正在等待授权完成…如弹窗未出现，请{' '}
+                  <a href={oauthFallbackUrl} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
+                    点击此处打开授权页
+                  </a>
+                </span>
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {canPopupAuthorize && (
+                <Button
+                  size="sm"
+                  disabled={isResolving || oauthAuthorizing}
+                  onClick={() => void startPopupOAuth()}
+                  className="h-8 gap-1.5 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer"
+                >
+                  {oauthAuthorizing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {oauthAuthorizing ? '等待授权完成…' : '立即前往授权'}
+                </Button>
+              )}
+              <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onOpenExtensions?.(connId)} className="h-8 text-xs cursor-pointer">
+                打开扩展设置
+              </Button>
+              <Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('approve')} className="h-8 text-xs cursor-pointer">
+                已授权，继续
+              </Button>
+              <Button size="sm" variant="ghost" disabled={isResolving} onClick={() => { stopOAuthPoll(); onDecide('reject') }} className="h-8 text-xs cursor-pointer">
+                取消
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    )
   }
 
   const payloadString = approval.payload

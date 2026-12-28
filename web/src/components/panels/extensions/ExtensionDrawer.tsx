@@ -20,14 +20,39 @@ import { MarkdownEditor } from '@/components/common/MarkdownEditor'
 import { downloadWithAuth } from '@/lib/auth'
 import { parseMcpJsonConfig } from '@/lib/mcp-json-parser'
 import { McpToolList, type McpTool, type ToolPolicy } from '../agent/McpToolList'
-import { SkillPackagePanel } from '../agent/SkillPackagePanel'
+import { SkillPackagePanel, type SkillVersion } from '../agent/SkillPackagePanel'
 import {
   McpAuthSection,
   type CustomHeaderRow,
   type McpAuthType,
   type OAuthStatusState,
 } from './McpAuthSection'
+import { SkillEnvSection } from './SkillEnvSection'
+import { SkillFilesDrawer } from './SkillFilesDrawer'
 import { type ExtAsset, ExtRequestError, extRequest } from './types'
+
+const DRAWER_WIDTH_STORAGE_KEY = 'nova_extension_drawer_width'
+const DEFAULT_DRAWER_WIDTH = 680
+const MIN_DRAWER_WIDTH = 540
+const MAX_DRAWER_WIDTH = 1040
+
+function readInitialDrawerWidth(): number {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_DRAWER_WIDTH
+    const raw = Number(localStorage.getItem(DRAWER_WIDTH_STORAGE_KEY))
+    if (Number.isFinite(raw) && raw >= MIN_DRAWER_WIDTH && raw <= MAX_DRAWER_WIDTH) return raw
+  } catch {
+    // Ignore storage access errors.
+  }
+  return DEFAULT_DRAWER_WIDTH
+}
+
+interface McpDiagnosisResult {
+  diagnosis: string
+  likely_causes: string[]
+  suggested_actions: string[]
+  source: 'llm' | 'heuristic'
+}
 
 const INPUT =
   'h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100'
@@ -99,7 +124,17 @@ export const ExtensionDrawer: React.FC<Props> = ({
   showToast,
 }) => {
   const [addSkillTab, setAddSkillTab] = useState<'upload' | 'markdown'>('upload')
-  const [editSkillTab, setEditSkillTab] = useState<'overview' | 'edit-md' | 'upload-zip'>('overview')
+  const [editSkillTab, setEditSkillTab] = useState<'overview' | 'edit-md' | 'upload-zip' | 'env'>('overview')
+  const [drawerWidth, setDrawerWidth] = useState<number>(readInitialDrawerWidth)
+  const [isResizingDrawer, setIsResizingDrawer] = useState(false)
+  const [wideFilesVersion, setWideFilesVersion] = useState<SkillVersion | null>(null)
+  const [showServerDocs, setShowServerDocs] = useState(false)
+  const [catalogServer, setCatalogServer] = useState<{ name?: string; version?: string } | null>(null)
+  const [catalogInstructions, setCatalogInstructions] = useState('')
+  const [catalogSyncedAt, setCatalogSyncedAt] = useState<string | number | null>(null)
+  const [savingCredentialsOnly, setSavingCredentialsOnly] = useState(false)
+  const [diagnosing, setDiagnosing] = useState(false)
+  const [diagnosisResult, setDiagnosisResult] = useState<McpDiagnosisResult | null>(null)
   const [step, setStep] = useState<1 | 2>(initialStep)
   const [showJsonQuickFill, setShowJsonQuickFill] = useState(false)
   const [quickJsonText, setQuickJsonText] = useState('')
@@ -181,6 +216,50 @@ export const ExtensionDrawer: React.FC<Props> = ({
   const catalogReqEpochRef = useRef(0)
   const oauthReqEpochRef = useRef(0)
   const oauthWindowOpenedRef = useRef(false)
+  const oauthPollTimerRef = useRef<number | null>(null)
+  const oauthPopupRef = useRef<Window | null>(null)
+
+  const stopOAuthPolling = useCallback(() => {
+    if (oauthPollTimerRef.current !== null) {
+      window.clearInterval(oauthPollTimerRef.current)
+      oauthPollTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      stopOAuthPolling()
+    }
+  }, [stopOAuthPolling])
+
+  const clampDrawerWidth = useCallback((next: number) => {
+    const viewportCap = typeof window !== 'undefined' ? Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 48) : MAX_DRAWER_WIDTH
+    return Math.round(Math.min(Math.min(MAX_DRAWER_WIDTH, viewportCap), Math.max(MIN_DRAWER_WIDTH, next)))
+  }, [])
+
+  const startDrawerResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const startX = event.clientX
+    const startWidth = drawerWidth
+    setIsResizingDrawer(true)
+    const onMove = (moveEvent: PointerEvent) => {
+      setDrawerWidth(clampDrawerWidth(startWidth + (startX - moveEvent.clientX)))
+    }
+    const onUp = (upEvent: PointerEvent) => {
+      const finalWidth = clampDrawerWidth(startWidth + (startX - upEvent.clientX))
+      setDrawerWidth(finalWidth)
+      setIsResizingDrawer(false)
+      try {
+        localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(finalWidth))
+      } catch {
+        // Ignore storage errors.
+      }
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
 
   const isStdioAsset = mode === 'edit-mcp' && asset?.config?.transport === 'stdio'
   const isSharedAsset = Boolean(asset && asset.visibility === 'shared')
@@ -235,10 +314,21 @@ export const ExtensionDrawer: React.FC<Props> = ({
     try {
       const cat = await extRequest<{
         stale: boolean
-        catalog: { tools: McpTool[]; resources?: any[]; resource_templates?: any[]; prompts?: any[] } | null
+        synced_at?: string | number | null
+        catalog: {
+          server?: { name?: string; version?: string } | null
+          instructions?: string
+          tools: McpTool[]
+          resources?: any[]
+          resource_templates?: any[]
+          prompts?: any[]
+        } | null
       }>(`/mcp/${assetId}/catalog`, { cache: 'no-store' })
       if (reqEpoch !== catalogReqEpochRef.current) return null
       setCatalogStale(Boolean(cat?.stale))
+      setCatalogSyncedAt(cat?.synced_at ?? null)
+      setCatalogServer(cat?.catalog?.server && typeof cat.catalog.server === 'object' ? cat.catalog.server : null)
+      setCatalogInstructions(String(cat?.catalog?.instructions || '').trim())
       const rawTools = Array.isArray(cat?.catalog?.tools) ? cat.catalog.tools : []
       const normalizedTools = rawTools.map((tool) =>
         tool.policy && tool.schema_digest && tool.policy.schema_digest !== tool.schema_digest
@@ -255,6 +345,9 @@ export const ExtensionDrawer: React.FC<Props> = ({
     } catch {
       if (reqEpoch !== catalogReqEpochRef.current) return null
       setTools([])
+      setCatalogServer(null)
+      setCatalogInstructions('')
+      setCatalogSyncedAt(null)
       setCatalogResources([])
       setCatalogResourceTemplates([])
       setCatalogPrompts([])
@@ -266,8 +359,12 @@ export const ExtensionDrawer: React.FC<Props> = ({
     if (!open) {
       prevAssetIdRef.current = null
       oauthWindowOpenedRef.current = false
+      stopOAuthPolling()
       setConfirmCloseDirty(false)
       setPendingSecretWipe(false)
+      setWideFilesVersion(null)
+      setShowServerDocs(false)
+      setDiagnosisResult(null)
       return
     }
     const prevId = prevAssetIdRef.current
@@ -279,7 +376,10 @@ export const ExtensionDrawer: React.FC<Props> = ({
       setOauthLink('')
       setTestResult(null)
       setSyncError('')
+      setDiagnosisResult(null)
+      setShowServerDocs(false)
       oauthWindowOpenedRef.current = false
+      stopOAuthPolling()
     }
     setSecretValue('')
     setOauthClientSecret('')
@@ -951,10 +1051,61 @@ export const ExtensionDrawer: React.FC<Props> = ({
     }
   }
 
+  const handleSaveCredentialsOnly = async (values: Record<string, string | null>) => {
+    if (!asset || savingCredentialsOnly || Object.keys(values).length === 0) return
+    setSavingCredentialsOnly(true)
+    try {
+      await extRequest<ExtAsset>(`/mcp/${asset.id}/credentials`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ values, expected_version: asset.version }),
+      })
+      if ('api_key' in values || 'token' in values) setSecretValue('')
+      if ('client_secret' in values) setOauthClientSecret('')
+      if ('private_key' in values) setPrivateKeyValue('')
+      if ('idp.client_secret' in values) setIdpClientSecret('')
+      if ('idp.subject_token' in values) setIdpSubjectToken('')
+      if (Object.keys(values).some((k) => k.startsWith('header.'))) {
+        setCustomHeaders((prev) =>
+          prev.map((row) =>
+            `header.${row.key.trim()}` in values ? { ...row, value: '', configured: true } : row,
+          ),
+        )
+      }
+      showToast({ type: 'success', message: '个人凭据已加密保存' })
+      await onChanged(asset.id)
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setSavingCredentialsOnly(false)
+    }
+  }
+
+  const handleDiagnoseFailure = async (errorMessage: string, stage: 'test' | 'sync') => {
+    if (!asset?.id || diagnosing || !errorMessage.trim()) return
+    setDiagnosing(true)
+    setDiagnosisResult(null)
+    try {
+      const res = await extRequest<McpDiagnosisResult>(`/mcp/${asset.id}/diagnose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ error_message: errorMessage, stage }),
+      })
+      if (res?.diagnosis) {
+        setDiagnosisResult(res)
+      }
+    } catch (err: any) {
+      showToast({ type: 'error', message: `诊断失败：${String(err?.message || err)}` })
+    } finally {
+      setDiagnosing(false)
+    }
+  }
+
   const handleTestConnection = async () => {
     if (testing || saving) return
     setTesting(true)
     setTestResult(null)
+    setDiagnosisResult(null)
     try {
       let target = asset
       if (canEditMcp && (!asset || (canEditMcpDefinition && currentFormSnap !== initialFormSnap) || hasPendingSecrets)) {
@@ -1010,8 +1161,49 @@ export const ExtensionDrawer: React.FC<Props> = ({
       } else if (authRes?.authorization_url) {
         setOauthLink(authRes.authorization_url)
         oauthWindowOpenedRef.current = true
-        window.open(authRes.authorization_url, '_blank', 'noopener,noreferrer')
-        showToast({ type: 'info', message: '已打开授权页面，完成授权后返回本页将自动刷新状态' })
+        stopOAuthPolling()
+        const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - 600) / 2))
+        const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - 720) / 2))
+        const popup = window.open(
+          authRes.authorization_url,
+          'nova_mcp_oauth',
+          `width=600,height=720,left=${left},top=${top},resizable=yes,scrollbars=yes`,
+        )
+        oauthPopupRef.current = popup
+        showToast({ type: 'info', message: '已打开授权弹窗，完成授权后将自动关闭并刷新状态' })
+        const targetId = target.id
+        const startedAt = Date.now()
+        const wasAuthorized = Boolean(oauthStatus?.authorized)
+        const expectedVer = target.version
+        oauthPollTimerRef.current = window.setInterval(() => {
+          void (async () => {
+            try {
+              const st = await extRequest<OAuthStatusState>(`/mcp/${targetId}/oauth/status`, { cache: 'no-store' })
+              const freshAuth = Boolean(st?.authorized) && (!wasAuthorized || st.asset_version !== expectedVer)
+              if (freshAuth || (Boolean(st?.authorized) && popup?.closed)) {
+                stopOAuthPolling()
+                try { oauthPopupRef.current?.close() } catch { /* ignore */ }
+                oauthPopupRef.current = null
+                setOauthLink('')
+                oauthWindowOpenedRef.current = false
+                setOauthStatus(st)
+                await onChanged(targetId)
+                showToast({ type: 'success', message: 'OAuth 授权成功' })
+                if (step === 2) {
+                  void syncTools(target)
+                }
+                return
+              }
+            } catch {
+              /* transient; keep polling */
+            }
+            if (popup?.closed || Date.now() - startedAt > 10 * 60 * 1000) {
+              stopOAuthPolling()
+              void loadOAuthStatus(targetId)
+              void onChanged(targetId)
+            }
+          })()
+        }, 1500)
       }
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
@@ -1378,7 +1570,20 @@ export const ExtensionDrawer: React.FC<Props> = ({
       aria-label={title}
       className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
     >
-      <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div
+        style={{ width: `min(100vw, ${drawerWidth}px)` }}
+        className="relative flex h-full w-full flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+      >
+        {/* Left-edge Resize Handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整抽屉宽度"
+          onPointerDown={startDrawerResize}
+          className={`absolute inset-y-0 left-0 z-10 w-1.5 -translate-x-1/2 cursor-col-resize transition-colors ${
+            isResizingDrawer ? 'bg-blue-500/70' : 'hover:bg-blue-400/60'
+          }`}
+        />
         {/* Drawer Header */}
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <div className="min-w-0">
@@ -1512,12 +1717,12 @@ export const ExtensionDrawer: React.FC<Props> = ({
         )}
 
         {/* Edit Skill Mode Tabs */}
-        {mode === 'edit-skill' && canEditSkill && (
-          <div className="flex shrink-0 gap-1 border-b border-slate-200 bg-slate-50/70 px-5 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+        {mode === 'edit-skill' && asset && (
+          <div className="flex shrink-0 flex-wrap gap-1 border-b border-slate-200 bg-slate-50/70 px-5 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
             {([
               ['overview', '版本与文件'],
-              ['edit-md', '编辑 SKILL.md'],
-              ['upload-zip', '上传新版本 ZIP'],
+              ...(canEditSkill ? ([['edit-md', '编辑 SKILL.md'], ['upload-zip', '上传新版本 ZIP']] as const) : []),
+              ['env', '环境变量'],
             ] as const).map(([key, label]) => (
               <button
                 key={key}
@@ -1676,10 +1881,12 @@ export const ExtensionDrawer: React.FC<Props> = ({
                     oauthStatus={oauthStatus}
                     oauthBusy={oauthBusy || saving}
                     oauthLink={oauthLink}
+                    savingCredentials={savingCredentialsOnly}
                     onStartOAuth={() => void handleStartOAuth()}
                     onRevokeOAuth={() => void handleRevokeOAuth()}
                     onRefreshOAuthStatus={asset?.owned ? () => void loadOAuthStatus(asset.id, asset.version) : undefined}
                     onClearCredential={asset?.owned ? (field) => void handleClearCredential(field) : undefined}
+                    onSaveCredentials={asset?.owned ? handleSaveCredentialsOnly : undefined}
                   />
                 </>
               )}
@@ -1746,19 +1953,70 @@ export const ExtensionDrawer: React.FC<Props> = ({
                   }`}
                 >
                   <p className="break-words">{testResult.message}</p>
-                  {!testResult.ok && isNetworkPolicyErrorMsg(testResult.message) && canManageTemplates && (
-                    <Button
+                  {!testResult.ok && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {asset?.id && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={diagnosing}
+                          onClick={() => void handleDiagnoseFailure(testResult.message, 'test')}
+                          className="h-7 gap-1 border-blue-200 bg-white text-[11px] text-blue-600 hover:bg-blue-50 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-400 cursor-pointer"
+                        >
+                          {diagnosing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                          <span>{diagnosing ? '诊断中…' : 'AI 一键诊断'}</span>
+                        </Button>
+                      )}
+                      {isNetworkPolicyErrorMsg(testResult.message) && canManageTemplates && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[11px] cursor-pointer"
+                          onClick={() => {
+                            onClose()
+                            if (typeof window !== 'undefined') window.location.hash = '#network-settings'
+                          }}
+                        >
+                          前往网络访问配置内网例外 →
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {diagnosisResult && !testResult?.ok && (
+                <div className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/50 p-3.5 text-xs text-slate-700 dark:border-blue-800/80 dark:bg-blue-950/25 dark:text-slate-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-blue-700 dark:text-blue-300">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {diagnosisResult.source === 'llm' ? 'AI 连接诊断' : '智能排障建议'}
+                    </span>
+                    <button
                       type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 text-[11px] cursor-pointer"
-                      onClick={() => {
-                        onClose()
-                        if (typeof window !== 'undefined') window.location.hash = '#network-settings'
-                      }}
+                      onClick={() => setDiagnosisResult(null)}
+                      className="text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
                     >
-                      前往网络访问配置内网例外 →
-                    </Button>
+                      收起
+                    </button>
+                  </div>
+                  <p className="font-medium leading-5">{diagnosisResult.diagnosis}</p>
+                  {diagnosisResult.likely_causes.length > 0 && (
+                    <div className="space-y-0.5 text-[11px]">
+                      <div className="font-medium text-slate-600 dark:text-slate-300">可能原因：</div>
+                      <ul className="list-disc space-y-0.5 pl-4 text-slate-600 dark:text-slate-300">
+                        {diagnosisResult.likely_causes.map((c, i) => <li key={i}>{c}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                  {diagnosisResult.suggested_actions.length > 0 && (
+                    <div className="space-y-0.5 text-[11px]">
+                      <div className="font-medium text-slate-600 dark:text-slate-300">建议操作：</div>
+                      <ul className="list-disc space-y-0.5 pl-4 text-slate-600 dark:text-slate-300">
+                        {diagnosisResult.suggested_actions.map((a, i) => <li key={i}>{a}</li>)}
+                      </ul>
+                    </div>
                   )}
                 </div>
               )}
@@ -1768,12 +2026,32 @@ export const ExtensionDrawer: React.FC<Props> = ({
           {mode === 'edit-mcp' && step === 2 && asset && (
             <div className="space-y-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                <div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-100">
-                    已发现 {tools.length} 个工具{catalogStale ? '（目录已过期，请重新同步）' : ''}
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold text-slate-800 dark:text-slate-100">
+                    <span>
+                      已发现 {tools.length} 个工具{catalogStale ? '（目录已过期，请重新同步）' : ''}
+                    </span>
+                    {catalogServer?.name && (
+                      <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-normal text-slate-600 border border-slate-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                        {catalogServer.name}
+                        {catalogServer.version ? ` v${catalogServer.version}` : ''}
+                      </span>
+                    )}
+                    {catalogInstructions && (
+                      <button
+                        type="button"
+                        onClick={() => setShowServerDocs(true)}
+                        className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 cursor-pointer"
+                      >
+                        服务端文档
+                      </button>
+                    )}
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    下方可直接勾选启停与设置读写风险级别，变更实时生效。
+                    {catalogSyncedAt
+                      ? `上次同步：${new Date(typeof catalogSyncedAt === 'number' ? catalogSyncedAt * 1000 : catalogSyncedAt).toLocaleString()}`
+                      : '尚未完成首次工具目录同步'}
+                    {' · '}勾选启停与风险级别变更实时生效。
                   </div>
                 </div>
                 <Button
@@ -1791,19 +2069,60 @@ export const ExtensionDrawer: React.FC<Props> = ({
               {syncError && (
                 <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
                   <p className="break-words">{syncError}</p>
-                  {isNetworkPolicyErrorMsg(syncError) && canManageTemplates && (
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="h-7 text-[11px] cursor-pointer"
-                      onClick={() => {
-                        onClose()
-                        if (typeof window !== 'undefined') window.location.hash = '#network-settings'
-                      }}
+                      disabled={diagnosing}
+                      onClick={() => void handleDiagnoseFailure(syncError, 'sync')}
+                      className="h-7 gap-1 border-blue-200 bg-white text-[11px] text-blue-600 hover:bg-blue-50 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-400 cursor-pointer"
                     >
-                      前往网络访问配置内网例外 →
+                      {diagnosing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      <span>{diagnosing ? '诊断中…' : 'AI 一键诊断'}</span>
                     </Button>
+                    {isNetworkPolicyErrorMsg(syncError) && canManageTemplates && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-[11px] cursor-pointer"
+                        onClick={() => {
+                          onClose()
+                          if (typeof window !== 'undefined') window.location.hash = '#network-settings'
+                        }}
+                      >
+                        前往网络访问配置内网例外 →
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {diagnosisResult && syncError && (
+                <div className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/50 p-3.5 text-xs text-slate-700 dark:border-blue-800/80 dark:bg-blue-950/25 dark:text-slate-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-blue-700 dark:text-blue-300">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {diagnosisResult.source === 'llm' ? 'AI 连接诊断' : '智能排障建议'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDiagnosisResult(null)}
+                      className="text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      收起
+                    </button>
+                  </div>
+                  <p className="font-medium leading-5">{diagnosisResult.diagnosis}</p>
+                  {diagnosisResult.likely_causes.length > 0 && (
+                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-slate-600 dark:text-slate-300">
+                      {diagnosisResult.likely_causes.map((c, i) => <li key={i}>{c}</li>)}
+                    </ul>
+                  )}
+                  {diagnosisResult.suggested_actions.length > 0 && (
+                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-slate-600 dark:text-slate-300">
+                      {diagnosisResult.suggested_actions.map((a, i) => <li key={i}>{a}</li>)}
+                    </ul>
                   )}
                 </div>
               )}
@@ -1984,7 +2303,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
             </label>
           )}
 
-          {mode === 'edit-skill' && asset && (!canEditSkill || editSkillTab === 'overview') && (
+          {mode === 'edit-skill' && asset && editSkillTab === 'overview' && (
             <>
               {versionsError && (
                 <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
@@ -1999,6 +2318,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
                 enabled={asset.enabled}
                 busy={archiving || uploadingSkill || installingSkill}
                 runtimes={runtimes}
+                onOpenWideFiles={(ver) => setWideFilesVersion(ver)}
                 onArchive={canEditSkill ? (versionId) => setArchiveVersionId(versionId) : undefined}
                 onInstall={async (versionId) => {
                   if (installingSkill) return
@@ -2020,6 +2340,10 @@ export const ExtensionDrawer: React.FC<Props> = ({
                 }}
               />
             </>
+          )}
+
+          {mode === 'edit-skill' && asset && editSkillTab === 'env' && (
+            <SkillEnvSection key={asset.id} assetId={asset.id} showToast={showToast} />
           )}
 
           {mode === 'edit-skill' && asset && canEditSkill && editSkillTab === 'edit-md' && (
@@ -2192,6 +2516,52 @@ export const ExtensionDrawer: React.FC<Props> = ({
         </footer>
       </div>
 
+      {showServerDocs && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          onClick={() => setShowServerDocs(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="MCP 服务端文档"
+            className="flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  服务端文档 · {catalogServer?.name || asset?.name}
+                  {catalogServer?.version ? ` v${catalogServer.version}` : ''}
+                </h3>
+                <p className="text-[11px] text-slate-500">远端 MCP 服务声明的说明文本（仅作参考数据，不授予权限）</p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭服务端文档"
+                onClick={() => setShowServerDocs(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <pre className="flex-1 overflow-y-auto whitespace-pre-wrap break-words p-4 font-sans text-xs leading-6 text-slate-700 dark:text-slate-200">
+              {catalogInstructions}
+            </pre>
+            <div className="flex justify-end border-t border-slate-200 px-4 py-2.5 dark:border-slate-800">
+              <Button type="button" size="sm" variant="outline" onClick={() => setShowServerDocs(false)}>
+                关闭
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+      <SkillFilesDrawer
+        open={Boolean(wideFilesVersion && asset)}
+        asset={asset}
+        initialVersion={wideFilesVersion}
+        onClose={() => setWideFilesVersion(null)}
+      />
       {archiveVersionId && (
         <ConfirmationDialog
           title="归档此历史版本？"

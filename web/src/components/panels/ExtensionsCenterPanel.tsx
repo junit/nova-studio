@@ -8,13 +8,16 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { useApiStore } from '@/stores/apiStore'
 import { ExtensionManagerDialog } from './agent/ExtensionManagerDialog'
+import { ExtensionMarketPanel } from './agent/ExtensionMarketPanel'
 import { ExtensionCardGrid } from './extensions/ExtensionCardGrid'
 import { ExtensionDrawer } from './extensions/ExtensionDrawer'
+import { SkillFilesDrawer } from './extensions/SkillFilesDrawer'
 import { FilterSegmentedBar, SettingsPageShell } from './settings/SettingsPageShell'
 import { SETTINGS_SECTION_META } from './settings/settingsNavMeta'
 import {
@@ -23,7 +26,7 @@ import {
   extRequest,
 } from './extensions/types'
 
-type CenterTab = 'mcp' | 'skill_package'
+type CenterTab = 'mcp' | 'skill_package' | 'market'
 
 interface ExtensionsCenterPanelProps {
   initialTab?: 'mcp' | 'skill_package'
@@ -40,6 +43,10 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
 }) => {
   const showToast = useApiStore((state) => state.showToast)
   const [centerTab, setCenterTab] = useState<CenterTab>(initialTab)
+  const [marketProvider, setMarketProvider] = useState<'mcp' | 'skill-packages'>(
+    initialTab === 'skill_package' ? 'skill-packages' : 'mcp',
+  )
+  const [filesDrawerAsset, setFilesDrawerAsset] = useState<ExtAsset | null>(null)
   const [assets, setAssets] = useState<ExtAsset[]>([])
   const [canManageTemplates, setCanManageTemplates] = useState(false)
   const [secretsAvailable, setSecretsAvailable] = useState(true)
@@ -258,11 +265,11 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => setLegacyModal({ tab: centerTab })}
+            onClick={() => setLegacyModal({ tab: centerTab === 'skill_package' ? 'skill_package' : 'mcp' })}
             className="h-8 text-xs cursor-pointer"
           >
-            <Compass className="mr-1 h-3.5 w-3.5" />
-            扩展市场与高级管理
+            <SlidersHorizontal className="mr-1 h-3.5 w-3.5" />
+            高级治理
           </Button>
           <Button
             type="button"
@@ -295,9 +302,18 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
       tabs={[
         { id: 'mcp', label: '外部 MCP', count: mcpCount, Icon: Plug },
         { id: 'skill_package', label: '技能包', count: skillCount, Icon: Package },
+        { id: 'market', label: '扩展市场', Icon: Compass },
       ]}
       activeTab={centerTab}
-      onTabChange={(id) => setCenterTab(id as CenterTab)}
+      onTabChange={(id) => {
+        const next = id as CenterTab
+        if (next === 'market' && centerTab === 'skill_package') {
+          setMarketProvider('skill-packages')
+        } else if (next === 'market' && centerTab === 'mcp') {
+          setMarketProvider('mcp')
+        }
+        setCenterTab(next)
+      }}
     >
       <div className="space-y-4">
         {loadError && (
@@ -322,64 +338,105 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
         )}
 
         <div className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          {/* Filter + Search toolbar (aligned 1:1 with ModelLibraryTab) */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-3 dark:border-slate-800">
-            <FilterSegmentedBar
-              ariaLabel="筛选扩展状态"
-              value={filter}
-              onChange={setFilter}
-              options={[
-                { value: 'all', label: '全部' },
-                { value: 'enabled', label: '已启用' },
-                { value: 'personal', label: '个人' },
-                { value: 'shared', label: '共享' },
-              ]}
-            />
-
-            <div className="relative w-full sm:w-60">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索名称或说明…"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50/70 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus-visible:border-blue-500 focus-visible:bg-white focus-visible:outline-none dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:focus-visible:bg-slate-950"
+          {centerTab === 'market' ? (
+            <div className="space-y-4 p-4">
+              <FilterSegmentedBar
+                ariaLabel="选择市场分类"
+                value={marketProvider}
+                onChange={(val) => setMarketProvider(val as 'mcp' | 'skill-packages')}
+                options={[
+                  { value: 'mcp', label: 'MCP 服务市场' },
+                  { value: 'skill-packages', label: 'skills.sh 技能包' },
+                ]}
+              />
+              <ExtensionMarketPanel
+                provider={marketProvider}
+                onChanged={async () => {
+                  await loadData()
+                }}
+                onManage={async (assetId) => {
+                  const latest = await loadData()
+                  const hit = latest.find((a) => a.id === assetId)
+                  if (hit && (hit.kind === 'mcp' || hit.kind === 'skill_package')) {
+                    setCenterTab(hit.kind)
+                    setDrawer({
+                      open: true,
+                      mode: hit.kind === 'mcp' ? 'edit-mcp' : 'edit-skill',
+                      asset: hit,
+                      step: 1,
+                    })
+                  } else {
+                    setLegacyModal({ tab: marketProvider === 'mcp' ? 'mcp' : 'skill_package', connectionId: assetId })
+                  }
+                }}
+                onPrepareStdio={(name, pkg) => {
+                  setLegacyModal({ tab: 'mcp' })
+                  showToast({ type: 'info', message: `请在高级治理中准备「${name}」的本机运行环境（${pkg?.identifier || ''}）` })
+                }}
               />
             </div>
-          </div>
+          ) : (
+            <>
+              {/* Filter + Search toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-3 dark:border-slate-800">
+                <FilterSegmentedBar
+                  ariaLabel="筛选扩展状态"
+                  value={filter}
+                  onChange={setFilter}
+                  options={[
+                    { value: 'all', label: '全部' },
+                    { value: 'enabled', label: '已启用' },
+                    { value: 'personal', label: '个人' },
+                    { value: 'shared', label: '共享' },
+                  ]}
+                />
 
-          {(centerTab === 'mcp' || centerTab === 'skill_package') &&
-            (loading && assets.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500">
-                <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
-                正在加载{centerTab === 'mcp' ? ' MCP 服务' : '技能包'}…
+                <div className="relative w-full sm:w-60">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="搜索名称或说明…"
+                    className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50/70 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus-visible:border-blue-500 focus-visible:bg-white focus-visible:outline-none dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:focus-visible:bg-slate-950"
+                  />
+                </div>
               </div>
-            ) : (
-              <ExtensionCardGrid
-                kind={centerTab}
-                items={filteredAssets}
-                togglingId={togglingId}
-                canManageTemplates={canManageTemplates}
-                onAdd={() =>
-                  setDrawer({
-                    open: true,
-                    mode: centerTab === 'mcp' ? 'add-mcp' : 'add-skill',
-                    asset: null,
-                    step: 1,
-                  })
-                }
-                onEdit={(asset, step = 1) =>
-                  setDrawer({
-                    open: true,
-                    mode: asset.kind === 'mcp' ? 'edit-mcp' : 'edit-skill',
-                    asset,
-                    step,
-                  })
-                }
-                onClone={(asset) => void handleCloneMcp(asset)}
-                onDelete={(asset) => setDeleteTarget(asset)}
-                onToggleEnabled={(asset) => void handleToggleEnabled(asset)}
-              />
-            ))}
+
+              {loading && assets.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                  正在加载{centerTab === 'mcp' ? ' MCP 服务' : '技能包'}…
+                </div>
+              ) : (
+                <ExtensionCardGrid
+                  kind={centerTab}
+                  items={filteredAssets}
+                  togglingId={togglingId}
+                  canManageTemplates={canManageTemplates}
+                  onAdd={() =>
+                    setDrawer({
+                      open: true,
+                      mode: centerTab === 'mcp' ? 'add-mcp' : 'add-skill',
+                      asset: null,
+                      step: 1,
+                    })
+                  }
+                  onEdit={(asset, step = 1) =>
+                    setDrawer({
+                      open: true,
+                      mode: asset.kind === 'mcp' ? 'edit-mcp' : 'edit-skill',
+                      asset,
+                      step,
+                    })
+                  }
+                  onClone={(asset) => void handleCloneMcp(asset)}
+                  onDelete={(asset) => setDeleteTarget(asset)}
+                  onToggleEnabled={(asset) => void handleToggleEnabled(asset)}
+                  onBrowseFiles={centerTab === 'skill_package' ? (asset) => setFilesDrawerAsset(asset) : undefined}
+                />
+              )}
+            </>
+          )}
         </div>
       </div>
 
@@ -402,6 +459,12 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
           setLegacyModal(opts)
         }}
         showToast={showToast}
+      />
+
+      <SkillFilesDrawer
+        open={Boolean(filesDrawerAsset)}
+        asset={filesDrawerAsset}
+        onClose={() => setFilesDrawerAsset(null)}
       />
 
       {legacyModal && (

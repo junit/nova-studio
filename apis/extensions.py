@@ -612,6 +612,163 @@ async def generate_mcp_usage_instructions(
         return {"usage_instructions": heuristic, "source": "heuristic"}
 
 
+class McpDiagnosePayload(Payload):
+    error_message: str = Field(min_length=1, max_length=2000)
+    stage: Literal["test", "sync", "oauth", "call"] = "test"
+
+
+def _heuristic_mcp_diagnosis(error_message: str, context: dict[str, Any]) -> dict[str, Any]:
+    msg = error_message.lower()
+    auth_type = str(context.get("auth_type") or "none")
+    transport = str(context.get("transport") or "streamable-http")
+    causes: list[str] = []
+    actions: list[str] = []
+    summary = "MCP 连接或目录同步未成功，请结合错误摘要逐项排查。"
+
+    if any(k in msg for k in ("401", "unauthorized", "未授权", "token", "api key", "bearer")):
+        summary = "目标服务拒绝了认证凭据（HTTP 401 或鉴权失败）。"
+        causes.extend([
+            f"当前认证方式为「{auth_type}」，凭据可能未配置、已过期或格式不匹配。",
+            "部分网关要求特定 Header 名称（例如 Authorization 或 X-API-Key）。",
+        ])
+        actions.extend([
+            "检查认证方式与目标服务文档是否一致，重新填写并点击「仅保存凭据」。",
+            "如为 OAuth 2.0，点击「重新授权」完成个人登录。",
+        ])
+    elif any(k in msg for k in ("403", "forbidden", "permission", "无权")):
+        summary = "认证通过但当前账户或令牌缺少访问权限（HTTP 403）。"
+        causes.append("令牌缺少对应 Scope 或 IP/租户未加入服务端白名单。")
+        actions.append("在服务端确认令牌权限范围，或检查 OAuth Scopes 配置。")
+    elif any(k in msg for k in ("https", "内网", "私有", "private", "origin", "ssrf", "策略", "未获批准")):
+        summary = "请求被部署的网络安全策略拦截。"
+        causes.append("默认禁止访问未批准的 HTTP 明文来源或内网/本机回环地址。")
+        actions.append("请管理员在「系统配置 → 网络访问 → 内网例外与代理兼容」中添加该服务的准确来源（scheme://host:port）。")
+    elif any(k in msg for k in ("404", "405", "406", "not found", "method not allowed", "not acceptable")):
+        summary = f"目标端点路径或传输协议不匹配（当前使用 {transport}）。"
+        causes.extend([
+            "URL 路径可能缺少 /mcp 或 /sse 后缀。",
+            "服务端可能只支持 SSE 或只支持 Streamable HTTP。",
+        ])
+        actions.extend([
+            "核对服务端 MCP 完整地址（不要误填管理后台首页 URL）。",
+            "尝试在「Streamable HTTP」与「SSE」之间切换传输协议后重测。",
+        ])
+    elif any(k in msg for k in ("nova_studio_public_url", "回调")):
+        summary = "部署尚未正确配置 OAuth 回调地址 NOVA_STUDIO_PUBLIC_URL。"
+        causes.append("OAuth 授权需要知道外部可访问的站点来源以拼装 redirect_uri。")
+        actions.append("联系部署管理员在环境变量中配置 NOVA_STUDIO_PUBLIC_URL（HTTPS 或本机开发地址）。")
+    elif any(k in msg for k in ("timeout", "timed out", "超时", "refused", "拒绝", "dns", "resolve", "unreachable")):
+        summary = "无法建立到目标服务的网络连接或响应超时。"
+        causes.extend([
+            "目标服务未启动、端口未监听或存在防火墙/代理阻断。",
+            "若服务在宿主机本机运行而 Nova Studio 运行在容器内，容器内 127.0.0.1 无法访问宿主机。",
+        ])
+        actions.extend([
+            "确认服务进程在线且能从 Nova Studio 后端所在机器连通该地址。",
+            "适当调大「高级超时、并发与熔断参数」中的连接超时并重试。",
+        ])
+    elif any(k in msg for k in ("schema", "超过", "上限", "catalog", "目录", "duplicate", "重复")):
+        summary = "远端返回的 MCP 工具目录未通过安全或格式校验。"
+        causes.append("可能存在重复工具名、非法 JSON Schema 或工具数量/体积超过上限。")
+        actions.append("检查远端 MCP 服务版本的工具定义，或过滤掉无关工具集后重新同步。")
+    else:
+        causes.append("可能是远端服务异常、协议版本不兼容或中间代理拦截。")
+        actions.extend([
+            "核对服务地址、传输协议与认证信息是否与服务商文档一致。",
+            "检查目标 MCP 服务自身运行日志以获取更多上下文。",
+        ])
+
+    return {
+        "diagnosis": summary,
+        "likely_causes": causes[:4],
+        "suggested_actions": actions[:4],
+        "source": "heuristic",
+    }
+
+
+@router.post("/mcp/{asset_id}/diagnose")
+async def diagnose_mcp_failure(
+    asset_id: str,
+    payload: McpDiagnosePayload,
+    user: CurrentUser = Depends(require_operator),
+    extensions: ExtensionService = Depends(service),
+):
+    """Diagnose an MCP connection/sync failure using redacted config metadata + optional LLM."""
+    from urllib.parse import urlsplit
+
+    with errors():
+        asset, config = extensions.mcp.asset(user.auth_scope, asset_id)
+        meta = SecretVault.metadata(extensions.store, user.auth_scope, asset_id)
+        safe_url = ""
+        if config.url:
+            parts = urlsplit(config.url)
+            safe_url = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        # Never read or forward plaintext secret values — field names only!
+        context = {
+            "name": asset["name"],
+            "stage": payload.stage,
+            "transport": config.transport,
+            "mode": config.mode,
+            "url": safe_url,
+            "auth_type": config.auth_type,
+            "configured_credential_fields": sorted(meta.keys()),
+            "connect_timeout": config.connect_timeout,
+            "call_timeout": config.call_timeout,
+        }
+        try:
+            from core.network_settings import current_network_policy
+            net = current_network_policy()
+            context["network_allow_private_hosts"] = bool(getattr(net, "allow_private_hosts", False))
+        except Exception:
+            pass
+
+        heuristic = _heuristic_mcp_diagnosis(payload.error_message, context)
+
+        def _try_llm() -> dict[str, Any] | None:
+            try:
+                from apis import agent_dependencies
+
+                engine = agent_dependencies.agent_engine
+                if engine is None:
+                    return None
+                llm_cfg = engine.manager.get_llm_config()
+                if not str(getattr(llm_cfg, "api_key", "") or "").strip():
+                    return None
+                model = engine.create_summary_model(llm_cfg)
+                prompt = (
+                    "你是 MCP 连接排障助手。请基于以下脱敏后的连接信息和报错文本，给出中文诊断结果。\n"
+                    "严格只输出 JSON 对象，包含三个字段：\n"
+                    '- "diagnosis": 一句话核心结论（不超过 80 字）\n'
+                    '- "likely_causes": 字符串数组（2–3 条最可能原因）\n'
+                    '- "suggested_actions": 字符串数组（2–3 条可执行排查步骤）\n\n'
+                    f"连接信息：{json.dumps(context, ensure_ascii=False)}\n"
+                    f"错误信息：{payload.error_message[:1200]}\n"
+                )
+                reply = model([{"role": "user", "content": prompt}])
+                content = getattr(reply, "content", None)
+                if content is None and isinstance(reply, dict):
+                    content = reply.get("content")
+                raw_text = str(content or "").strip()
+                if raw_text.startswith("```"):
+                    raw_text = raw_text.strip("`").removeprefix("json").strip()
+                parsed = json.loads(raw_text)
+                if not isinstance(parsed, dict) or not str(parsed.get("diagnosis") or "").strip():
+                    return None
+                causes = [str(x).strip()[:200] for x in (parsed.get("likely_causes") or []) if str(x).strip()][:4]
+                actions = [str(x).strip()[:200] for x in (parsed.get("suggested_actions") or []) if str(x).strip()][:4]
+                return {
+                    "diagnosis": str(parsed["diagnosis"]).strip()[:240],
+                    "likely_causes": causes or heuristic["likely_causes"],
+                    "suggested_actions": actions or heuristic["suggested_actions"],
+                    "source": "llm",
+                }
+            except Exception:
+                return None
+
+        llm_result = await run_in_threadpool(_try_llm)
+        return llm_result or heuristic
+
+
 class ObservationPayload(Payload):
     resource_uris: list[str] = Field(default_factory=list, max_length=8)
 
@@ -1004,6 +1161,92 @@ async def import_skill_files(request: Request, asset_id: str | None = None, expe
             return await run_in_threadpool(_run_files_import)
         finally:
             await form.close()
+
+
+class SkillEnvPayload(Payload):
+    values: dict[str, str | None] = Field(max_length=32)
+
+
+def _skill_env_state(extensions: ExtensionService, scope: Any, asset_id: str) -> dict[str, Any]:
+    asset = extensions.store.get_asset(scope, asset_id)
+    if asset.get("kind") != "skill_package":
+        raise ExtensionNotFound("技能包不存在")
+    declared: list[dict[str, Any]] = []
+    try:
+        install = extensions.store.get_install(scope, asset_id)
+        declared = list((install.get("manifest") or {}).get("envs") or [])
+    except ExtensionNotFound:
+        versions = extensions.store.list_versions(scope, asset_id)
+        if versions:
+            declared = list((versions[0].get("manifest") or {}).get("envs") or [])
+    declared_map = {str(item["name"]): item for item in declared if isinstance(item, dict) and item.get("name")}
+    meta = SecretVault.metadata(extensions.store, scope, asset_id)
+    configured_names = sorted(field[4:] for field in meta.keys() if field.startswith("env."))
+    configured = [
+        {"name": name, "configured": True, "declared": name in declared_map}
+        for name in configured_names
+    ]
+    declared_out = [
+        {
+            "name": name,
+            "description": str(item.get("description") or ""),
+            "required": bool(item.get("required")),
+            "secret": bool(item.get("secret", True)),
+            "configured": f"env.{name}" in meta,
+        }
+        for name, item in declared_map.items()
+    ]
+    return {
+        "asset_id": asset_id,
+        "visibility": asset["visibility"],
+        "declared": declared_out,
+        "configured": configured,
+        "secrets_available": bool(extensions.vault),
+    }
+
+
+@router.get("/skill-packages/{asset_id}/env")
+def get_skill_package_env(asset_id: str, response: Response, user: CurrentUser = Depends(current_user),
+                          extensions: ExtensionService = Depends(service)):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return _skill_env_state(extensions, user.auth_scope, asset_id)
+
+
+@router.put("/skill-packages/{asset_id}/env")
+def put_skill_package_env(asset_id: str, payload: SkillEnvPayload, response: Response,
+                          user: CurrentUser = Depends(current_user),
+                          extensions: ExtensionService = Depends(service)):
+    from core.extensions.bundles import validate_skill_env_name
+
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        if not extensions.vault:
+            raise SecretConfigurationError(
+                "请配置服务端环境变量 NOVA_STUDIO_EXTENSION_MASTER_KEY（或 NOVA_STUDIO_CREDENTIAL_MASTER_KEY）后保存技能环境变量"
+            )
+        if not payload.values:
+            raise ValueError("请提供至少一个环境变量变更")
+        asset = extensions.store.get_asset(user.auth_scope, asset_id)
+        if asset.get("kind") != "skill_package":
+            raise ExtensionNotFound("技能包不存在")
+        mapped: dict[str, str | None] = {}
+        for raw_name, raw_val in payload.values.items():
+            name = validate_skill_env_name(raw_name)
+            if raw_val is not None:
+                if not isinstance(raw_val, str) or not raw_val:
+                    raise ValueError(f"环境变量 '{name}' 不能为空字符串；如需删除请传 null")
+                if "\0" in raw_val or len(raw_val.encode("utf-8")) > 32 * 1024:
+                    raise ValueError(f"环境变量 '{name}' 不能包含 NUL 字符且不超过 32 KiB")
+            mapped[f"env.{name}"] = raw_val
+        extensions.vault.put(
+            user.auth_scope,
+            asset_id,
+            mapped,
+            invalidate=(asset["visibility"] == "personal"),
+            invalidate_config=False,
+        )
+        return _skill_env_state(extensions, user.auth_scope, asset_id)
 
 
 @router.get("/skill-packages/{asset_id}/versions")

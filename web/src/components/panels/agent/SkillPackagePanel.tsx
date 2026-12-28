@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { File, Folder, Download, Loader2, ChevronDown } from 'lucide-react'
+import { File, Folder, Download, Loader2, ChevronDown, Maximize2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MarkdownView } from '@/components/common/MarkdownView'
 import { CodeEditor } from '@/components/common/CodeEditor'
@@ -8,7 +8,11 @@ import { SkillReviewPanel, VersionDiffView } from './SkillReviewPanel'
 
 export type SkillVersion = { id: string; digest: string; created_at?: number; manifest: Record<string, any> }
 type RuntimeCatalog = { python: string; container_enabled: boolean; profiles: { id: string; label: string; suffixes: string[]; timeout: number }[] }
-type Props = { assetId: string; versions: SkillVersion[]; installedVersion?: string; enabled: boolean; busy: boolean; runtimes: RuntimeCatalog | null; onInstall: (versionId: string) => void; onArchive?: (versionId: string) => void }
+type Props = {
+  assetId: string; versions: SkillVersion[]; installedVersion?: string; enabled: boolean; busy: boolean
+  runtimes: RuntimeCatalog | null; onInstall: (versionId: string) => void; onArchive?: (versionId: string) => void
+  onOpenWideFiles?: (version: SkillVersion) => void
+}
 type Preview = { path: string; version_id: string; preview: 'text' | 'binary' | 'too_large'; text: string | null; size: number }
 type FileNode = { name: string; path: string; children?: FileNode[] }
 const field = 'rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950'
@@ -42,7 +46,7 @@ function FileDirectory({ nodes, selected, onSelect }: { nodes: FileNode[]; selec
   </button>}</li>)}</ul>
 }
 
-export function SkillFileBrowser({ assetId, version }: { assetId: string; version: SkillVersion }) {
+export function SkillFileBrowser({ assetId, version, onOpenWideFiles }: { assetId: string; version: SkillVersion; onOpenWideFiles?: () => void }) {
   const paths = Object.keys(version.manifest.files)
   const [path, setPath] = useState(paths.includes('SKILL.md') ? 'SKILL.md' : paths[0] || '')
   const [query, setQuery] = useState('')
@@ -100,6 +104,7 @@ export function SkillFileBrowser({ assetId, version }: { assetId: string; versio
       <div className="flex min-h-12 flex-wrap items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
         <span className="min-w-0 flex-1 break-all font-mono text-xs">{path}</span>
         {markdown && <div aria-label="文件显示方式" className="flex gap-1"><Button type="button" size="sm" variant={mode === 'preview' ? 'secondary' : 'ghost'} aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>预览</Button><Button type="button" size="sm" variant={mode === 'source' ? 'secondary' : 'ghost'} aria-pressed={mode === 'source'} onClick={() => setMode('source')}>源码</Button></div>}
+        {onOpenWideFiles && <Button type="button" size="sm" variant="ghost" onClick={onOpenWideFiles}><Maximize2 aria-hidden="true" className="mr-1 h-3.5 w-3.5" />宽屏预览</Button>}
         <Button type="button" size="sm" variant="ghost" disabled={downloading} onClick={() => void saveFile()}><Download aria-hidden="true" className="mr-1 h-4 w-4" />{downloading ? '下载中…' : '下载文件'}</Button>
       </div>
       <div aria-live="polite" className="min-h-64 min-w-0">
@@ -111,7 +116,7 @@ export function SkillFileBrowser({ assetId, version }: { assetId: string; versio
   </section>
 }
 
-export function SkillPackagePanel({ assetId, versions, installedVersion, enabled, busy, runtimes, onInstall, onArchive }: Props) {
+export function SkillPackagePanel({ assetId, versions, installedVersion, enabled, busy, runtimes, onInstall, onArchive, onOpenWideFiles }: Props) {
   const [choice, setChoice] = useState('')
   const [tab, setTab] = useState('files')
   const [comparison, setComparison] = useState<any>(null)
@@ -163,7 +168,7 @@ export function SkillPackagePanel({ assetId, versions, installedVersion, enabled
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? controls.length - 1 : event.key === 'ArrowRight' ? (index + 1) % controls.length : event.key === 'ArrowLeft' ? (index + controls.length - 1) % controls.length : -1
       if (next >= 0) { event.preventDefault(); controls[next].click(); controls[next].focus() }
     }}>{label}</button>)}</div>
-    {tab === 'files' && <SkillFileBrowser key={version.id} assetId={assetId} version={version} />}
+    {tab === 'files' && <SkillFileBrowser key={version.id} assetId={assetId} version={version} onOpenWideFiles={onOpenWideFiles ? () => onOpenWideFiles(version) : undefined} />}
     {tab === 'diff' && <>{loadingDiff && <p role="status" className="text-sm text-slate-500">正在比较版本…</p>}{error && <div className="space-y-2"><p role="alert" className="text-sm text-rose-600">{error}</p><Button type="button" size="sm" variant="outline" onClick={() => setDiffRetry(value => value + 1)}>重试比较</Button></div>}{comparison && <VersionDiffView value={comparison} />}</>}
     {tab === 'tests' && scripts.length > 0 && <SkillReviewPanel key={version.id} root={`/skill-packages/${assetId}`} target={{ version_id: version.id }} scripts={scripts} runtimes={runtimes} />}
     {!scripts.length && <p className="text-xs leading-5 text-slate-500">此版本以指令和资料为主，没有可单独测试的脚本。安装并关联智能体后，在会话中使用。</p>}

@@ -322,6 +322,7 @@ class SkillPackageRun(BoundAssetRun):
 
     def run_container(self, extension_id, install, script, arguments):
         from core.agent.capabilities import load_capability_snapshot
+        from .package_runner import resolve_skill_env
         from .script_runtime import execution_payload, execute_script, profile_for
 
         profile = profile_for(script)
@@ -329,9 +330,10 @@ class SkillPackageRun(BoundAssetRun):
         # object must be exactly the one subsequently serialized for execution.
         import json
         kwargs = json.loads(encode(arguments if arguments is not None else {}, limit=128 * 1024))
+        skill_env = resolve_skill_env(self.service, self.scope, extension_id, install)
         # Verify membership/digests and the argument protocol before asking for
         # consent. No container is started by inspection or import.
-        execution_payload(self.service, install, script, kwargs, profile)
+        execution_payload(self.service, install, script, kwargs, profile, skill_env=skill_env)
         if not self.context.approval_requester:
             raise ExtensionPermissionError("容器脚本需要本次执行的明确确认")
         decision = self.context.approval_requester({
@@ -354,7 +356,7 @@ class SkillPackageRun(BoundAssetRun):
             if cancelled and cancelled():
                 raise ExtensionPermissionError("任务已取消")
 
-        result = anyio.run(lambda: execute_script(self.service, self.scope, install, script, kwargs, profile, guard=guard))
+        result = anyio.run(lambda: execute_script(self.service, self.scope, install, script, kwargs, profile, guard=guard, skill_env=skill_env))
         guard()
         artifacts = result.pop("artifacts")
         if artifacts and not self.context.files:
@@ -491,28 +493,190 @@ class McpConnectionRun(BoundAssetRun):
             tools.append(DynamicMcpTool(self, extension_id, conn_name, definition))
         return tools
 
-    def preload_dynamic_tools(self, *, pinned_ids: set[str] | None = None, max_total: int = 24) -> tuple[list[DynamicMcpTool], list[str]]:
+    def preload_dynamic_tools(
+        self,
+        *,
+        pinned_ids: set[str] | None = None,
+        max_total: int = 24,
+        eager_threshold: int = 24,
+    ) -> tuple[list[DynamicMcpTool], list[str]]:
         """Pre-register permitted tools for ready personal MCP connections.
 
         Returns ``(all_tools, immediately_active_names)``. Tools belonging to
-        ``@mcp``-pinned connections are activated immediately; others stay
-        deferred behind ``search_tools`` so tool schemas stay compact.
+        ``@mcp``-pinned connections are activated immediately. When the total
+        number of permitted tools across ready connections exceeds
+        ``eager_threshold``, unpinned connections stay deferred behind
+        ``discover_mcp_tools`` / ``search_tools`` so large hubs never flood
+        the model context.
         """
         pinned = pinned_ids or set()
         all_tools: list[DynamicMcpTool] = []
         active_names: list[str] = []
+        from .bot_tool_scopes import permitted_tools
+
+        ready_entries: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []
+        total_permitted = 0
         for asset_id in sorted(self.assets):
-            if len(all_tools) >= max_total:
-                break
             asset = self.assets[asset_id]
             if asset.get("visibility") != "personal" or not asset.get("enabled"):
                 continue
+            try:
+                self.check(asset_id)
+                catalog = self.service.store.get_catalog(self.scope, asset_id)
+            except (ExtensionNotFound, ExtensionPermissionError, ExtensionConflict, ValueError):
+                continue
+            if catalog.get("stale") or not catalog.get("catalog"):
+                continue
+            defs = permitted_tools(self.service.store, self.scope, self.context.bot_id, asset_id, catalog)
+            if not defs:
+                continue
+            ready_entries.append((asset_id, asset, defs))
+            total_permitted += len(defs)
+
+        defer_unpinned = total_permitted > eager_threshold
+        for asset_id, asset, defs in ready_entries:
+            if len(all_tools) >= max_total:
+                break
+            is_pinned = asset_id in pinned or asset.get("config", {}).get("template_id") in pinned
+            if defer_unpinned and not is_pinned:
+                continue
             remaining = max_total - len(all_tools)
-            built = self.build_dynamic_tools(asset_id, limit=min(16, remaining))
+            built = self.build_dynamic_tools(asset_id, defs, limit=min(16, remaining))
             all_tools.extend(built)
-            if asset_id in pinned or asset.get("config", {}).get("template_id") in pinned:
+            if is_pinned:
                 active_names.extend(t.name for t in built)
         return all_tools, active_names
+
+    def search_catalog_tools(
+        self,
+        query: str = "",
+        *,
+        connection_id: str | None = None,
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        """Search permitted MCP tools across ready connections and lazily activate matches."""
+        self.check(required_capability="mcp")
+        if not runtime_is_operator.get():
+            raise ExtensionPermissionError("调用外部 MCP 需要 operator 权限")
+        from .bot_tool_scopes import permitted_tools
+
+        clamped_limit = max(1, min(int(limit or 12), 20))
+        raw_q = str(query or "").strip().lower()
+        show_all = not raw_q or raw_q in {"all", "*"}
+        tokens = [tok for tok in re.split(r"[\s,_./:-]+", raw_q) if tok]
+        target_ref = str(connection_id or "").strip()
+        target_ref_lower = target_ref.lower()
+
+        scored: list[tuple[int, str, str, dict[str, Any], dict[str, Any]]] = []
+        connections_summary: list[dict[str, Any]] = []
+        total_available = 0
+
+        for asset_id in sorted(self.assets):
+            asset = self.assets[asset_id]
+            if asset.get("kind") != "mcp" or asset.get("visibility") != "personal" or not asset.get("enabled"):
+                continue
+            conn_name = str(asset.get("name") or asset_id)
+            if target_ref and asset_id != target_ref and conn_name.lower() != target_ref_lower:
+                continue
+            try:
+                self.check(asset_id)
+                catalog = self.service.store.get_catalog(self.scope, asset_id)
+            except (ExtensionNotFound, ExtensionPermissionError, ExtensionConflict, ValueError):
+                continue
+            if catalog.get("stale") or not catalog.get("catalog"):
+                continue
+            defs = permitted_tools(self.service.store, self.scope, self.context.bot_id, asset_id, catalog)
+            if not defs:
+                continue
+            total_available += len(defs)
+            usage = str((asset.get("config") or {}).get("usage_instructions") or "").strip()
+            connections_summary.append({
+                "id": asset_id,
+                "name": conn_name,
+                "tool_count": len(defs),
+                "usage_instructions": usage[:240],
+            })
+            conn_lower = conn_name.lower()
+            usage_lower = usage.lower()
+            for definition in defs:
+                t_name = str(definition.get("name") or "")
+                if not t_name:
+                    continue
+                t_title = str(definition.get("title") or "")
+                t_desc = str(definition.get("description") or "")
+                schema = definition.get("inputSchema") or definition.get("input_schema")
+                prop_names = " ".join(
+                    str(k) for k in ((schema.get("properties") if isinstance(schema, dict) else None) or {}).keys()
+                )
+                name_lower = t_name.lower()
+                title_lower = t_title.lower()
+                desc_lower = t_desc.lower()
+                prop_lower = prop_names.lower()
+                if show_all:
+                    score = 1
+                else:
+                    score = 0
+                    if raw_q in name_lower:
+                        score += 12
+                    elif raw_q in title_lower:
+                        score += 8
+                    elif raw_q in desc_lower:
+                        score += 5
+                    for tok in tokens:
+                        if tok in name_lower:
+                            score += 5
+                        elif tok in title_lower:
+                            score += 4
+                        elif tok in desc_lower:
+                            score += 3
+                        elif tok in prop_lower:
+                            score += 2
+                        elif tok in conn_lower or tok in usage_lower:
+                            score += 1
+                if score > 0:
+                    scored.append((score, asset_id, conn_name, definition, asset))
+
+        scored.sort(key=lambda item: (-item[0], item[1], str(item[3].get("name") or "")))
+        selected = scored[:clamped_limit]
+
+        grouped_defs: dict[str, list[dict[str, Any]]] = {}
+        for _score, asset_id, _conn_name, definition, _asset in selected:
+            grouped_defs.setdefault(asset_id, []).append(definition)
+
+        registered_map: dict[tuple[str, str], str] = {}
+        for asset_id, defs in grouped_defs.items():
+            built = self.build_dynamic_tools(asset_id, defs, limit=len(defs))
+            if built and self.agent_registrar is not None:
+                self.agent_registrar(built, activate=True)
+            for tool in built:
+                registered_map[(asset_id, tool._remote_tool_name)] = tool.name
+
+        activated: list[dict[str, Any]] = []
+        for _score, asset_id, conn_name, definition, _asset in selected:
+            remote_name = str(definition.get("name") or "")
+            schema = definition.get("inputSchema") or definition.get("input_schema")
+            params = list(((schema.get("properties") if isinstance(schema, dict) else None) or {}).keys())[:24]
+            policy = self.service.store.tool_policy(self.scope, asset_id, remote_name) or {}
+            activated.append({
+                "tool_name": registered_map.get(
+                    (asset_id, remote_name),
+                    mcp_registered_tool_name(asset_id, conn_name, remote_name),
+                ),
+                "remote_name": remote_name,
+                "connection_id": asset_id,
+                "connection_name": conn_name,
+                "description": " ".join(str(definition.get("description") or "").split())[:220],
+                "parameters": params,
+                "risk": policy.get("risk") or "write",
+                "require_approval": bool(policy.get("require_approval", True)),
+            })
+
+        return {
+            "activated": activated,
+            "total_matched": len(scored),
+            "total_available": total_available,
+            "connections": connections_summary,
+        }
 
     def personal_mcp(self, template_id: str) -> str:
         """Resume only a bound personal clone of this run's approved template."""
@@ -541,7 +705,13 @@ class McpConnectionRun(BoundAssetRun):
             raise AuthorizationRequired("请从共享模板创建个人连接并关联当前智能体")
         decision = self.context.approval_requester({
             "approval_id": "appr_" + uuid.uuid4().hex, "kind": "mcp_oauth", "connection_id": template_id,
-            "api_path": "mcp:" + template_id, "payload": {}, "target_summary": template["name"],
+            "api_path": "mcp:" + template_id,
+            "payload": {
+                "auth_type": str((template.get("config") or {}).get("auth_type") or ""),
+                "visibility": "shared",
+                "requested_at": __import__("time").time(),
+            },
+            "target_summary": template["name"],
             "warning": "打开我的扩展，从此共享模板创建个人连接，关联当前智能体，完成授权、同步目录并审核工具，再点击继续。",
             "timeout_seconds": 300,
         })
@@ -599,10 +769,17 @@ class McpConnectionRun(BoundAssetRun):
         except AuthorizationRequired:
             if not self.context.approval_requester:
                 raise
+            pinned_asset = self.assets[extension_id]
             decision = self.context.approval_requester({
                 "approval_id": "appr_" + uuid.uuid4().hex, "kind": "mcp_oauth", "connection_id": extension_id,
-                "api_path": "mcp:" + extension_id, "payload": {}, "target_summary": self.assets[extension_id]["name"],
-                "warning": "打开我的扩展，为此连接完成个人授权并同步目录，再点击继续。工具执行仍受独立审批策略约束。",
+                "api_path": "mcp:" + extension_id,
+                "payload": {
+                    "auth_type": str((pinned_asset.get("config") or {}).get("auth_type") or ""),
+                    "visibility": str(pinned_asset.get("visibility") or "personal"),
+                    "requested_at": __import__("time").time(),
+                },
+                "target_summary": pinned_asset["name"],
+                "warning": "点击下方「立即前往授权」在弹窗完成授权（成功后将自动续跑），也可打开扩展设置手动同步目录。",
                 "timeout_seconds": 300,
             })
             if decision != "approve":
@@ -829,6 +1006,47 @@ class UseMcpConnectionTool(Tool):
             return {"success": False, "error": str(exc), "error_code": "authorization_required" if isinstance(exc, AuthorizationRequired) else "extension_rejected"}
 
 
+class DiscoverMcpToolsTool(Tool):
+    name = "discover_mcp_tools"
+    concurrent_safe = True
+    description = (
+        "按关键词从已绑定且已审核的 MCP 服务中按需检索并激活具体工具（适合工具数较多的 MCP Hub）。"
+        "命中后会立即注册并返回对应的 mcp_* 一等工具名、参数和风险级别，下一轮可直接调用。"
+    )
+    inputs = {
+        "query": {
+            "type": "string",
+            "description": "工具名、功能或参数关键词（留空或 'all' 返回连接摘要及前若干可用工具）",
+            "nullable": True,
+        },
+        "connection_id": {
+            "type": "string",
+            "description": "可选：限定在某个 MCP 连接 ID 或名称内检索",
+            "nullable": True,
+        },
+        "limit": {
+            "type": "integer",
+            "description": "可选：最多返回并激活的工具数量（1–20，默认 12）",
+            "nullable": True,
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, run: McpConnectionRun):
+        super().__init__()
+        _register_tool_deps(self, extension_run=run)
+
+    def forward(self, query: str | None = "", connection_id: str | None = None, limit: int | None = 12) -> dict:
+        try:
+            return _get_tool_dep(self, "extension_run").search_catalog_tools(
+                query or "",
+                connection_id=connection_id,
+                limit=limit if isinstance(limit, int) and not isinstance(limit, bool) else 12,
+            )
+        except (ValueError, PermissionError) as exc:
+            return {"success": False, "error": str(exc)}
+
+
 def build_skill_package_tools(context):
     run = SkillPackageRun(context)
     return [ListSkillPackagesTool(run), UseSkillPackageTool(run)]
@@ -836,4 +1054,4 @@ def build_skill_package_tools(context):
 
 def build_mcp_tools(context):
     run = McpConnectionRun(context)
-    return [ListMcpConnectionsTool(run), UseMcpConnectionTool(run)]
+    return [ListMcpConnectionsTool(run), UseMcpConnectionTool(run), DiscoverMcpToolsTool(run)]

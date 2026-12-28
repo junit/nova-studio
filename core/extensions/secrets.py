@@ -124,6 +124,15 @@ class SecretVault:
                 last_exc = exc
         raise SecretConfigurationError("扩展密钥完整性检查失败") from last_exc
 
+    @staticmethod
+    def _is_personal_skill_env(asset: dict[str, Any], fields: Iterable[str]) -> bool:
+        field_list = list(fields)
+        return (
+            asset.get("kind") == "skill_package"
+            and bool(field_list)
+            and all(isinstance(f, str) and f.startswith("env.") for f in field_list)
+        )
+
     def put(
         self, scope: AuthScope, asset_id: str, values: dict[str, str | None], *,
         expected_version: int | None = None, invalidate: bool = True,
@@ -145,8 +154,16 @@ class SecretVault:
         with nullcontext(connection) if connection is not None else self.store.connection(write=True) as connection:
             now = time.time()
             asset = self.store._get(connection, scope, asset_id)
-            if asset["visibility"] != "personal" or asset["owner_subject"] != scope.subject:
+            personal_skill_env = self._is_personal_skill_env(asset, values.keys())
+            if not personal_skill_env and (asset["visibility"] != "personal" or asset["owner_subject"] != scope.subject):
                 raise ExtensionPermissionError("共享模板不能保存个人密钥，请先创建个人连接")
+            if personal_skill_env and asset["visibility"] == "shared":
+                # Per-user env vars on a shared skill package must never mutate the shared asset row.
+                invalidate = False
+                invalidate_config = False
+                expected_version = None
+            elif personal_skill_env:
+                invalidate_config = False
             if expected_version is not None and asset["version"] != expected_version:
                 raise ExtensionConflict("密钥对应的配置已变更")
             if asset["kind"] == "source" and any(value is not None for value in values.values()):
@@ -200,7 +217,8 @@ class SecretVault:
     def get(self, scope: AuthScope, asset_id: str, field: str) -> str | None:
         with self.store.connection() as connection:
             asset = self.store._get(connection, scope, asset_id)
-            if asset["owner_subject"] != scope.subject or asset["visibility"] != "personal":
+            personal_skill_env = self._is_personal_skill_env(asset, [field])
+            if not personal_skill_env and (asset["owner_subject"] != scope.subject or asset["visibility"] != "personal"):
                 raise ExtensionPermissionError("无权读取共享模板的个人密钥")
             row = connection.execute(
                 "SELECT key_id,ciphertext FROM extension_secrets WHERE issuer=? AND tenant_id=? AND owner_subject=? "
@@ -212,12 +230,15 @@ class SecretVault:
     def metadata(store: ExtensionStore, scope: AuthScope, asset_id: str, *, connection=None) -> dict[str, dict[str, bool]]:
         with nullcontext(connection) if connection is not None else store.connection() as connection:
             asset = store._get(connection, scope, asset_id)
-            if asset["owner_subject"] != scope.subject or asset["visibility"] != "personal":
+            is_skill = asset.get("kind") == "skill_package"
+            if not is_skill and (asset["owner_subject"] != scope.subject or asset["visibility"] != "personal"):
                 return {}
             rows = connection.execute(
                 "SELECT field FROM extension_secrets WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=?",
                 (*scope_values(scope), asset_id),
             ).fetchall()
+            if is_skill and (asset["owner_subject"] != scope.subject or asset["visibility"] != "personal"):
+                return {row["field"]: {"configured": True} for row in rows if str(row["field"]).startswith("env.")}
             return {row["field"]: {"configured": True} for row in rows}
 
     @staticmethod
@@ -228,25 +249,36 @@ class SecretVault:
         *,
         connection=None,
     ) -> dict[str, dict[str, dict[str, bool]]]:
-        personal_ids = [
+        asset_by_id = {str(a["id"]): a for a in assets if a.get("id")}
+        query_ids = [
             str(a["id"])
             for a in assets
-            if a.get("id") and a.get("owner_subject") == scope.subject and a.get("visibility") == "personal"
+            if a.get("id")
+            and (
+                (a.get("owner_subject") == scope.subject and a.get("visibility") == "personal")
+                or a.get("kind") == "skill_package"
+            )
         ]
-        result: dict[str, dict[str, dict[str, bool]]] = {str(a["id"]): {} for a in assets if a.get("id")}
-        if not personal_ids:
+        result: dict[str, dict[str, dict[str, bool]]] = {aid: {} for aid in asset_by_id}
+        if not query_ids:
             return result
         identity = scope_values(scope)
         with nullcontext(connection) if connection is not None else store.connection() as conn:
-            for start in range(0, len(personal_ids), 500):
-                chunk = personal_ids[start : start + 500]
+            for start in range(0, len(query_ids), 500):
+                chunk = query_ids[start : start + 500]
                 ph = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"SELECT asset_id, field FROM extension_secrets WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id IN ({ph})",
                     (*identity, *chunk),
                 ).fetchall()
                 for row in rows:
-                    result.setdefault(str(row["asset_id"]), {})[str(row["field"])] = {"configured": True}
+                    aid = str(row["asset_id"])
+                    field = str(row["field"])
+                    asset = asset_by_id.get(aid) or {}
+                    is_personal_owned = asset.get("owner_subject") == scope.subject and asset.get("visibility") == "personal"
+                    if not is_personal_owned and not field.startswith("env."):
+                        continue
+                    result.setdefault(aid, {})[field] = {"configured": True}
         return result
 
     def rotate(self, scope: AuthScope, asset_id: str) -> int:
@@ -254,13 +286,17 @@ class SecretVault:
         count = 0
         with self.store.connection(write=True) as connection:
             asset = self.store._get(connection, scope, asset_id)
-            if asset["owner_subject"] != scope.subject or asset["visibility"] != "personal":
+            is_skill = asset.get("kind") == "skill_package"
+            is_personal_owned = asset["owner_subject"] == scope.subject and asset["visibility"] == "personal"
+            if not is_personal_owned and not is_skill:
                 raise ExtensionPermissionError("无权轮换此扩展的个人密钥")
             rows = connection.execute(
                 "SELECT field,key_id,ciphertext FROM extension_secrets WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=?",
                 (*scope_values(scope), asset_id),
             ).fetchall()
             for row in rows:
+                if not is_personal_owned and not str(row["field"]).startswith("env."):
+                    continue
                 if row["key_id"] == self.key_id:
                     continue
                 value = self.unseal(scope, asset_id, row["field"], row["key_id"], row["ciphertext"])

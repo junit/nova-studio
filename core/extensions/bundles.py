@@ -93,6 +93,61 @@ def script_suffix(name: str) -> str:
     return suffix if name.startswith("scripts/") and re.fullmatch(r"\.[a-z0-9]{1,12}", suffix) and suffix not in {".md", ".txt"} else ""
 
 
+RESERVED_SKILL_ENV_NAMES = frozenset({
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUNBUFFERED",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "NODE_OPTIONS", "SHELL", "USER", "LOGNAME",
+})
+SKILL_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+
+
+def validate_skill_env_name(name: str) -> str:
+    """Validate one skill-declared environment variable name safely."""
+    cleaned = str(name or "").strip()
+    if not SKILL_ENV_NAME_RE.fullmatch(cleaned):
+        raise ValueError(f"环境变量名 '{cleaned}' 无效，须为大写字母/数字/下划线且不以数字开头（最多 64 字符）")
+    if cleaned in RESERVED_SKILL_ENV_NAMES or cleaned.startswith("NOVA_STUDIO_"):
+        raise ValueError(f"环境变量名 '{cleaned}' 为系统保留名称，不可用作技能环境变量")
+    return cleaned
+
+
+def _parse_skill_envs(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 32:
+        raise ValueError("技能 envs 必须是最多 32 项的列表")
+    seen: set[str] = set()
+    parsed: list[dict[str, Any]] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            name = validate_skill_env_name(entry)
+            item = {"name": name, "description": "", "required": False, "secret": True}
+        elif isinstance(entry, dict):
+            name = validate_skill_env_name(str(entry.get("name") or ""))
+            desc = str(entry.get("description") or "").strip()
+            if len(desc) > 200:
+                raise ValueError(f"环境变量 '{name}' 的说明不能超过 200 字符")
+            required_raw = entry.get("required", False)
+            secret_raw = entry.get("secret", True)
+            if isinstance(required_raw, str):
+                required = required_raw.strip().lower() in {"true", "1", "yes"}
+            else:
+                required = bool(required_raw)
+            if isinstance(secret_raw, str):
+                secret = secret_raw.strip().lower() not in {"false", "0", "no"}
+            else:
+                secret = bool(secret_raw)
+            item = {"name": name, "description": desc, "required": required, "secret": secret}
+        else:
+            raise ValueError("技能 envs 项必须是变量名字符串或包含 name/description/required 的对象")
+        if name in seen:
+            raise ValueError(f"技能 envs 包含重复变量名: {name}")
+        seen.add(name)
+        parsed.append(item)
+    return parsed
+
+
 def parse_skill(data: bytes, *, directory_name: str | None = None) -> dict[str, Any]:
     if len(data) > MAX_INSTRUCTIONS:
         raise ValueError("SKILL.md 超过 128 KiB")
@@ -139,10 +194,12 @@ def parse_skill(data: bytes, *, directory_name: str | None = None) -> dict[str, 
         not isinstance(metadata["metadata"], dict) or any(not isinstance(value, str) for value in metadata["metadata"].values())
     ):
         raise ValueError("技能 metadata 必须是字符串映射")
+    envs = _parse_skill_envs(metadata.get("envs"))
     return {
         "name": name,
         "description": description.strip(),
         "interaction_mode": interaction_mode,
+        "envs": envs,
         "frontmatter": metadata,
         "instructions": body.strip(),
     }

@@ -42,6 +42,25 @@ def main():
             stream.write(base64.b64decode(content, validate=True))
     argv = [str(package / payload["script"]) if value == "{script}" else value for value in payload["command"]]
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(root), "TMPDIR": "/tmp", "NOVA_STUDIO_OUTPUT_DIR": str(output)}
+    extra_env = payload.get("env")
+    if isinstance(extra_env, dict):
+        import re
+        reserved = {
+            "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+            "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUNBUFFERED",
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+            "NODE_OPTIONS", "SHELL", "USER", "LOGNAME", "NOVA_STUDIO_OUTPUT_DIR",
+        }
+        for key, value in extra_env.items():
+            if (
+                isinstance(key, str)
+                and isinstance(value, str)
+                and re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", key)
+                and key not in reserved
+                and not key.startswith("NOVA_STUDIO_")
+                and "\0" not in value
+            ):
+                env[key] = value
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                cwd=package, env=env, start_new_session=True)
     stdout, stderr, overflow = bytearray(), bytearray(), threading.Event()

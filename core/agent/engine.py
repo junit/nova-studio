@@ -1024,6 +1024,7 @@ class AgentEngine:
         skill_run = getattr(cap_ctx, "skill_package_run", None) if cap_ctx is not None else None
         if mcp_run is not None and hasattr(mcp_run, "set_agent_registrar"):
             mcp_run.set_agent_registrar(agent.register_dynamic_tools)
+            agent._mcp_connection_run = mcp_run
             try:
                 preloaded_mcp_tools, active_mcp_names = mcp_run.preload_dynamic_tools(
                     pinned_ids=pinned_mcp_set, max_total=24,

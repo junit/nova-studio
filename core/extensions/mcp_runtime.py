@@ -575,8 +575,15 @@ class McpRuntime:
                 resources = await self._pages(client.list_resources, "resources") if capabilities.resources else []
                 templates = await self._pages(client.list_resource_templates, "resource_templates") if capabilities.resources else []
                 prompts = await self._pages(client.list_prompts, "prompts") if capabilities.prompts else []
-                catalog = {"protocol_version": client.protocol_version, "server": client.server_info.model_dump(mode="json"),
-                           "tools": tools, "resources": resources, "resource_templates": templates, "prompts": prompts}
+                catalog = {
+                    "protocol_version": client.protocol_version,
+                    "server": client.server_info.model_dump(mode="json"),
+                    "instructions": str(getattr(client, "instructions", None) or "")[:16384],
+                    "tools": tools,
+                    "resources": resources,
+                    "resource_templates": templates,
+                    "prompts": prompts,
+                }
 
                 def publish():
                     try:

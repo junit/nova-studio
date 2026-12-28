@@ -28,6 +28,7 @@ _CORE_TOOL_NAMES = frozenset(
     {
         "run_python",
         "search_tools",
+        "discover_mcp_tools",
         "cloud_call",
         "cloud_search_apis",
         "cloud_get_doc",
@@ -373,16 +374,11 @@ class SearchToolsTool:
 
         candidates.sort(key=lambda item: (-item[0], item[1]))
         matched = candidates[:8]
-        if not matched:
-            available = sorted(n for n in self._agent.tools if n not in _CORE_TOOL_NAMES)
-            return json.dumps(
-                {"activated": [], "message": f"未匹配到 '{query}'，可用延迟工具: {', '.join(available)}"},
-                ensure_ascii=False,
-            )
-
         activated_items = []
+        activated_names: set[str] = set()
         for _score, name, tool in matched:
             self._agent._activate_tool(name)
+            activated_names.add(name)
             params = list((getattr(tool, "inputs", None) or {}).keys())
             activated_items.append(
                 {
@@ -391,13 +387,42 @@ class SearchToolsTool:
                     "parameters": params,
                 }
             )
-        return json.dumps(
-            {
-                "activated": activated_items,
-                "hint": "以上工具已加载，下一轮可直接调用。",
-            },
-            ensure_ascii=False,
-        )
+
+        # Also query deferred MCP tool catalogs so large hubs stay discoverable via search_tools.
+        mcp_run = getattr(self._agent, "_mcp_connection_run", None)
+        mcp_total_matched = 0
+        if mcp_run is not None and len(activated_items) < 8 and hasattr(mcp_run, "search_catalog_tools"):
+            try:
+                mcp_res = mcp_run.search_catalog_tools(raw_q, limit=max(1, 8 - len(activated_items)))
+                mcp_total_matched = int(mcp_res.get("total_matched") or 0)
+                for item in mcp_res.get("activated") or []:
+                    t_name = str(item.get("tool_name") or "").strip()
+                    if not t_name or t_name in activated_names:
+                        continue
+                    activated_names.add(t_name)
+                    activated_items.append(
+                        {
+                            "name": t_name,
+                            "description": f"[MCP {item.get('connection_name') or ''} · {item.get('remote_name') or ''}] {item.get('description') or ''}"[:160],
+                            "parameters": list(item.get("parameters") or []),
+                        }
+                    )
+            except Exception:
+                pass
+
+        if not activated_items:
+            available = sorted(n for n in self._agent.tools if n not in _CORE_TOOL_NAMES)
+            return json.dumps(
+                {"activated": [], "message": f"未匹配到 '{query}'，可用延迟工具: {', '.join(available[:40])}"},
+                ensure_ascii=False,
+            )
+        payload: dict[str, Any] = {
+            "activated": activated_items,
+            "hint": "以上工具已加载，下一轮可直接调用。",
+        }
+        if mcp_total_matched > len(activated_items):
+            payload["mcp_total_matched"] = mcp_total_matched
+        return json.dumps(payload, ensure_ascii=False)
 
 
 def NativeToolCallDeltaProxy(index: int, tc: NativeToolCall):

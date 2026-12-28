@@ -8,7 +8,14 @@ export interface ExtAsset {
   owned: boolean
   config: Record<string, any>
   credentials?: Record<string, { configured: boolean }>
-  catalog?: { stale: boolean; tool_count?: number; synced_at?: string | null } | null
+  catalog?: {
+    stale: boolean
+    tool_count?: number
+    synced_at?: string | null
+    server_name?: string
+    server_version?: string
+    has_instructions?: boolean
+  } | null
   install?: { version_id: string; generation: number; enabled: boolean } | null
 }
 

@@ -3404,8 +3404,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 forkingMessageId={forkingMessageId}
                 handleExportAllFiles={handleExportAllFiles}
                 onOpenExtensions={(connectionId) =>
-                  !connectionId && onNavigateToExtensions
-                    ? onNavigateToExtensions()
+                  onNavigateToExtensions
+                    ? onNavigateToExtensions({ tab: 'mcp', assetId: connectionId || undefined })
                     : setExtensionDialog({ connectionId })
                 }
                 onSelectBot={(botId) => {

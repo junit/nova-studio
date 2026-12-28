@@ -302,6 +302,22 @@ export function App() {
     const params = new URLSearchParams(window.location.search)
     const status = params.get('extension_oauth')
     if (!status) return
+    const isOAuthPopup = Boolean(window.opener) && window.name === 'nova_mcp_oauth'
+    if (isOAuthPopup) {
+      if (status === 'success') {
+        showToast({ type: 'success', message: 'MCP OAuth 授权已完成，正在自动关闭窗口…' }, 4000)
+      } else {
+        showToast({ type: 'error', message: 'MCP OAuth 授权未完成或已过期，正在关闭窗口…' }, 4000)
+      }
+      params.delete('extension_oauth')
+      const query = params.toString()
+      const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}`
+      window.history.replaceState(null, '', cleanUrl)
+      const timer = window.setTimeout(() => {
+        try { window.close() } catch { /* ignore */ }
+      }, 300)
+      return () => window.clearTimeout(timer)
+    }
     useApiStore.getState().setSettingsTarget({ section: 'extensions' })
     setActiveTab('settings')
     if (status === 'success') {

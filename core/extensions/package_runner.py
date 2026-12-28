@@ -7,8 +7,49 @@ import json
 
 from core.agent.tools import CloudCallTool, PythonScriptRunner, _register_tool_deps, _validate_skill_ast
 from core.runtime_context import runtime_capability_cancelled, runtime_is_operator
-from .bundles import safe_path
+from .bundles import safe_path, validate_skill_env_name
+from .secrets import SecretVault
 from .store import ExtensionPermissionError, encode
+
+
+def resolve_skill_env(service, scope, package_id: str, install: dict) -> dict[str, str]:
+    """Decrypt current user's personal env vars for a skill package and enforce required entries."""
+    declared = (install.get("manifest") or {}).get("envs") or []
+    declared_names: dict[str, dict] = {}
+    for item in declared:
+        if isinstance(item, dict) and item.get("name"):
+            try:
+                vname = validate_skill_env_name(str(item["name"]))
+                declared_names[vname] = item
+            except ValueError:
+                continue
+
+    meta = SecretVault.metadata(service.store, scope, package_id)
+    candidate_names = set(declared_names.keys())
+    for field in meta.keys():
+        if field.startswith("env."):
+            raw_name = field[4:]
+            try:
+                candidate_names.add(validate_skill_env_name(raw_name))
+            except ValueError:
+                continue
+
+    resolved: dict[str, str] = {}
+    if service.vault is not None:
+        for name in sorted(candidate_names):
+            val = service.vault.get(scope, package_id, f"env.{name}")
+            if val is not None and val != "":
+                resolved[name] = val
+
+    missing = [
+        name for name, item in declared_names.items()
+        if item.get("required") and name not in resolved
+    ]
+    if missing:
+        raise ValueError(
+            f"技能包缺少必需的环境变量：{', '.join(missing)}，请在扩展技能的「环境变量」中配置后重试"
+        )
+    return resolved
 
 
 class SkillPackageRunner:
@@ -35,6 +76,7 @@ class SkillPackageRunner:
         guard()
         if not script.endswith(".py"):
             return run.run_container(package_id, install, script, arguments)
+        skill_env = resolve_skill_env(run.service, run.scope, package_id, install)
         content = run.service.blobs.read(install["digest"], install["manifest"], script, limit=64 * 1024)
         code = content.decode("utf-8-sig")
         _validate_skill_ast(code)
@@ -54,13 +96,21 @@ class SkillPackageRunner:
                 raise ValueError("encoding 只能是 utf-8 或 base64")
             return data.decode("utf-8-sig")
 
+        def get_skill_env(name: str, default: str | None = None):
+            guard()
+            return skill_env.get(str(name or "").strip(), default)
+
         runner = PythonScriptRunner(run.context.bot_id, run.context.manager, run.context.tim_client,
                                     cloud_client=run.context.cloud_client,
                                     approval_requester=run.context.approval_requester,
                                     capability_snapshot=run.context.snapshot)
         _register_tool_deps(runner, generated_files=run.context.files,
                             execution_context="skill_package_script", execution_guard=guard,
-                            extra_scope={"read_package_file": read_package_file})
+                            extra_scope={
+                                "read_package_file": read_package_file,
+                                "get_skill_env": get_skill_env,
+                                "SKILL_ENV": dict(skill_env),
+                            })
         caller = CloudCallTool(bot_manager=run.context.manager, tim_client=run.context.tim_client,
                                cloud_client=run.context.cloud_client, approval_requester=run.context.approval_requester)
 

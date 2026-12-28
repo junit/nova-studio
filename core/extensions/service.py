@@ -117,7 +117,16 @@ class ExtensionService:
                 snapshot = catalog_map.get(aid, {"stale": True, "catalog": None, "synced_at": None})
             else:
                 snapshot = self.store.get_catalog(scope, aid, connection=connection)
-            value["catalog"] = {"stale": snapshot["stale"], "synced_at": snapshot["synced_at"], "tool_count": len((snapshot["catalog"] or {}).get("tools", []))}
+            catalog_obj = snapshot["catalog"] or {}
+            server_info = catalog_obj.get("server") if isinstance(catalog_obj.get("server"), dict) else {}
+            value["catalog"] = {
+                "stale": snapshot["stale"],
+                "synced_at": snapshot["synced_at"],
+                "tool_count": len(catalog_obj.get("tools", [])),
+                "server_name": str(server_info.get("name") or ""),
+                "server_version": str(server_info.get("version") or ""),
+                "has_instructions": bool(str(catalog_obj.get("instructions") or "").strip()),
+            }
             if asset["config"].get("build_artifact_id"):
                 from .stdio import resolve_stdio
                 runtime = resolve_stdio(self.store, scope, artifact_id=asset["config"]["build_artifact_id"], connection=connection)

@@ -105,7 +105,8 @@ def runtime_catalog() -> dict:
                           "fingerprint": p.fingerprint()} for p in profiles()] if enabled else []}
 
 
-def execution_payload(service, install: dict, script: str, arguments: dict, profile: ScriptProfile) -> bytes:
+def execution_payload(service, install: dict, script: str, arguments: dict, profile: ScriptProfile,
+                      *, skill_env: dict[str, str] | None = None) -> bytes:
     safe_path(script)
     if not script.startswith("scripts/") or PurePosixPath(script).suffix not in profile.suffixes:
         raise ValueError("脚本与受控运行时不匹配")
@@ -121,8 +122,11 @@ def execution_payload(service, install: dict, script: str, arguments: dict, prof
         if total > MAX_PACKAGE:
             raise ValueError("技能容器单次执行最多装载 8 MiB 包内容")
         files[name] = base64.b64encode(data).decode()
-    payload = json.dumps({"files": files, "script": script, "command": profile.command, "arguments": arguments,
-                          "timeout": profile.timeout}, allow_nan=False, ensure_ascii=True).encode()
+    body = {"files": files, "script": script, "command": profile.command, "arguments": arguments,
+            "timeout": profile.timeout}
+    if skill_env:
+        body["env"] = dict(skill_env)
+    payload = json.dumps(body, allow_nan=False, ensure_ascii=True).encode()
     if len(payload) > 12 * 1024 * 1024:
         raise ValueError("技能容器输入超过 12 MiB 协议限制")
     return payload
@@ -205,11 +209,11 @@ async def _check_image(docker: str, image: str, environment: dict) -> None:
 
 
 async def execute_script(service, scope, install: dict, script: str, arguments: dict,
-                         profile: ScriptProfile, *, guard) -> dict:
+                         profile: ScriptProfile, *, guard, skill_env: dict[str, str] | None = None) -> dict:
     docker = shutil.which("docker")
     if not docker:
         raise ValueError("部署未安装 Docker 客户端")
-    payload = execution_payload(service, install, script, arguments, profile)
+    payload = execution_payload(service, install, script, arguments, profile, skill_env=skill_env)
     launcher = Path(__file__).with_name("script_worker.py").read_text()
     name = "nova-studio-skill-package-" + uuid.uuid4().hex
     from .bundles import extension_instance_label
