@@ -8,9 +8,10 @@ unseen URLs. Inspired by WeKnora's ``modelcontext`` handle boundary.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,10 +20,6 @@ _URL_EXTRACT_RE = re.compile(
     r"https?://[^\s<>\"'\]\)\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+"
 )
 _PROTECTED_API_URL_RE = re.compile(r"/api/agent/[^\s\)\"'<>]+")
-_HOST_PATH_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s(\[`'\"：:，,；;。]))"
-    r"(/(?:Users|home|private/var|app/data/bots)/[^\s\)\]`'\"，,；;。：:<>?\u3000-\u303f\uff00-\uffef]+)"
-)
 _TRAILING_URL_PUNCT = ".,;:!?）」。，；：、）】》\"'"
 MAX_HANDLES_PER_KIND = 500
 
@@ -314,11 +311,18 @@ class SessionHandleRegistry:
                 f"MCP 资源 `{clean}` 未在当前会话目录中登记，请先调用 list-resources 并使用返回的 res_N 句柄。"
             )
 
-    def sanitize_final_answer(self, text: str) -> tuple[str, list[dict[str, str]]]:
-        """Redact leaked internal doc/kb IDs, non-public MCP URIs, and host paths.
+    def sanitize_final_answer(
+        self,
+        text: str,
+        *,
+        internal_path_roots: Sequence[str] | None = None,
+    ) -> tuple[str, list[dict[str, str]]]:
+        """Redact leaked internal doc/kb IDs, non-public MCP URIs, and server data paths.
 
+        Only paths under explicit ``internal_path_roots`` are redacted so normal user
+        coding/ops paths (e.g. ``/Users/...`` or ``/home/...``) stay untouched.
         Legitimate ``/api/agent/...`` download links and public ``http(s)://`` URLs
-        are preserved untouched.
+        are preserved verbatim.
         """
         raw = str(text or "")
         if not raw:
@@ -387,22 +391,40 @@ class SessionHandleRegistry:
         for kb_id in sorted(kb_targets, key=len, reverse=True):
             _replace_literal(kb_id, "[共享知识库]", "kb_id")
 
-        # 3. Mask leaked host absolute paths
-        path_count = 0
+        # 3. Mask leaked server-internal data paths only (never clobber user coding/ops paths)
+        normalized_roots: set[str] = set()
+        for raw_root in internal_path_roots or ():
+            clean_root = str(raw_root or "").strip()
+            if not clean_root:
+                continue
+            for candidate in (os.path.abspath(clean_root), os.path.realpath(clean_root)):
+                norm = candidate.rstrip("/")
+                if len(norm) >= 4 and norm != "/":
+                    normalized_roots.add(norm)
 
-        def _redact_host_path(match: re.Match[str]) -> str:
-            nonlocal path_count
-            p = match.group(1)
-            path_count += 1
-            if "/uploads/" in p or "/workspace/" in p:
-                basename = p.rsplit("/", 1)[-1].strip()
-                if basename:
-                    return f"[工作区文件: {basename}]"
-            return "[内部路径已脱敏]"
+        if normalized_roots:
+            root_alt = "|".join(re.escape(r) for r in sorted(normalized_roots, key=len, reverse=True))
+            stop_chars = r"\s\)\]`'\"，,；;。：:<>?\u3000-\u303f\uff00-\uffef"
+            root_path_re = re.compile(
+                rf"(?:(?<=^)|(?<=[{stop_chars}(\[]))"
+                rf"((?:{root_alt})(?:/[^{stop_chars}]*)?)"
+                rf"(?=$|[{stop_chars}])"
+            )
+            path_count = 0
 
-        working = _HOST_PATH_RE.sub(_redact_host_path, working)
-        if path_count > 0:
-            redactions.append({"kind": "host_path", "count": str(path_count)})
+            def _redact_internal_path(match: re.Match[str]) -> str:
+                nonlocal path_count
+                p = match.group(1)
+                path_count += 1
+                if "/uploads/" in p or "/workspace/" in p:
+                    basename = p.rsplit("/", 1)[-1].strip()
+                    if basename:
+                        return f"[工作区文件: {basename}]"
+                return "[内部路径已脱敏]"
+
+            working = root_path_re.sub(_redact_internal_path, working)
+            if path_count > 0:
+                redactions.append({"kind": "host_path", "count": str(path_count)})
 
         # Restore protected /api/agent/... download links verbatim
         for idx, original in enumerate(placeholders):

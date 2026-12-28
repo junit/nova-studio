@@ -1945,7 +1945,19 @@ class AgentEngine:
 
             handle_reg = getattr(agent, "_handle_registry", None)
             if handle_reg is not None and hasattr(handle_reg, "sanitize_final_answer"):
-                sanitized_answer, redactions = handle_reg.sanitize_final_answer(final_answer)
+                internal_roots: list[str] = []
+                data_dir = getattr(self.manager, "data_dir", None)
+                if isinstance(data_dir, (str, os.PathLike)) and str(data_dir).strip():
+                    internal_roots.append(str(data_dir))
+                if hasattr(self.manager, "_runtime_dir"):
+                    with suppress(Exception):
+                        rt_dir = self.manager._runtime_dir(bot_id)
+                        if isinstance(rt_dir, (str, os.PathLike)) and str(rt_dir).strip():
+                            internal_roots.append(str(rt_dir))
+                sanitized_answer, redactions = handle_reg.sanitize_final_answer(
+                    final_answer,
+                    internal_path_roots=internal_roots,
+                )
                 if redactions:
                     final_answer = sanitized_answer
                     live_streamed_answer = False

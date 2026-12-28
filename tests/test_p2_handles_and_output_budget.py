@@ -575,23 +575,33 @@ def test_sanitize_final_answer_masks_doc_id_kb_id_mcp_uri_and_host_paths_while_p
     raw = (
         "参考文档 doc_uuid_998877 与知识库 kb_internal_12345678（doc_shared_445566），"
         "以及数据源 postgres://secret-host/db/orders。"
-        "本地调试文件 /Users/alice/project/data.csv 和工作区 /app/data/bots/b1/workspace/summary.xlsx。"
+        "用户路径 /Users/alice/project/app.py 与运维配置 /home/deploy/nginx.conf 应保留。"
+        "服务端内部 /srv/nova-data/metadata.sqlite3 和工作区 /srv/nova-data/bots/b1/workspace/summary.xlsx。"
+        "相似前缀 /srv/nova-data-other/readme.md 不应误伤。"
         "下载链接：[报告](/api/agent/bots/b1/files/doc_uuid_998877?download=true)，"
         "公网说明：https://public.example.com/docs"
     )
-    cleaned, redactions = reg.sanitize_final_answer(raw)
+    cleaned, redactions = reg.sanitize_final_answer(raw, internal_path_roots=["/srv/nova-data"])
     assert "doc_uuid_998877" not in cleaned.replace("/api/agent/bots/b1/files/doc_uuid_998877?download=true", "")
     assert "《发布手册》" in cleaned
     assert "kb_internal_12345678" not in cleaned and "[共享知识库]" in cleaned
     assert "《架构规范》" in cleaned
     assert "postgres://secret-host/db/orders" not in cleaned and "订单库" in cleaned
-    assert "/Users/alice/project/data.csv" not in cleaned and "[内部路径已脱敏]" in cleaned
+    assert "/srv/nova-data/metadata.sqlite3" not in cleaned and "[内部路径已脱敏]" in cleaned
     assert "[工作区文件: summary.xlsx]" in cleaned
+    # User coding/ops paths and sibling prefixes stay intact:
+    assert "/Users/alice/project/app.py" in cleaned
+    assert "/home/deploy/nginx.conf" in cleaned
+    assert "/srv/nova-data-other/readme.md" in cleaned
     # Preserved verbatim:
     assert "/api/agent/bots/b1/files/doc_uuid_998877?download=true" in cleaned
     assert "https://public.example.com/docs" in cleaned
     kinds = {r["kind"] for r in redactions}
     assert {"doc_id", "kb_id", "mcp_resource_uri", "host_path"} <= kinds
+
+    # Without explicit internal_path_roots, no path is stripped
+    cleaned_no_roots, _ = reg.sanitize_final_answer("stack trace at /Users/alice/project/app.py:42")
+    assert "/Users/alice/project/app.py:42" in cleaned_no_roots
 
 
 def test_engine_sanitizes_leaked_doc_id_and_host_path_before_emitting_message(
@@ -635,7 +645,11 @@ def test_engine_sanitizes_leaked_doc_id_and_host_path_before_emitting_message(
                 )
             else:
                 yield NativeStreamDelta(
-                    content="已查到 secret_doc_abcdef12，路径在 /Users/bob/secret/config.yaml",
+                    content=(
+                        f"已查到 secret_doc_abcdef12，"
+                        f"服务端路径 {manager._runtime_dir(bot.id)}/secret.db，"
+                        f"用户代码路径 /Users/bob/project/main.py"
+                    ),
                     finish_reason="stop",
                 )
 
@@ -659,5 +673,6 @@ def test_engine_sanitizes_leaked_doc_id_and_host_path_before_emitting_message(
     msg_ev = next(e["data"]["content"] for e in events if e["event"] == "message")
     assert "secret_doc_abcdef12" not in msg_ev
     assert "《内部排障手册》" in msg_ev
-    assert "/Users/bob/secret/config.yaml" not in msg_ev
+    assert f"{manager._runtime_dir(bot.id)}/secret.db" not in msg_ev
     assert "[内部路径已脱敏]" in msg_ev
+    assert "/Users/bob/project/main.py" in msg_ev
