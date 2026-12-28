@@ -18,9 +18,9 @@ from core.agent.checkpoint_store import (
     StepCheckpointStore,
     UncertainExecutionError,
     checkpoint_public_summary,
+    checkpoint_to_approval_card,
 )
 from core.agent.commands import command_catalog, resolve_command
-from core.agent.durable_approvals import SqliteDurableApprovalStore, to_card_view
 from core.agent.questions import QuestionValidationError, resolve_question_followup
 from core.agent.run_manager import MAX_EVENTS_PER_RUN, AgentRun
 from core.agent.run_state_store import RUN_HEARTBEAT_TTL_SECONDS, AgentRunStateStore
@@ -732,6 +732,48 @@ def get_bot_subagent(
     return {"success": True, "job": job}
 
 
+class SubagentSteerPayload(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+
+
+@router.post(
+    "/bots/{bot_id}/subagents/{job_id}/steer",
+    dependencies=[Depends(require_bot_access)],
+)
+def steer_bot_subagent(
+    bot_id: str,
+    job_id: str,
+    payload: SubagentSteerPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """向仍在排队或执行中的后台异步子智能体注入实时补充/纠偏指令（支持跨节点投递）。"""
+    from core.agent.collab import background_subagent_manager
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    job = background_subagent_manager.get_job(
+        db_path,
+        job_id,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if job is None or job.get("parent_bot_id") != bot_id:
+        raise HTTPException(status_code=404, detail="未找到指定的后台子任务")
+    ok = background_subagent_manager.steer_job(
+        db_path,
+        job_id,
+        payload.message,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        owner_subject=user.subject,
+    )
+    if not ok:
+        raise HTTPException(status_code=409, detail="该后台子任务已结束，无法注入纠偏指令")
+    return {"success": True, "job_id": job_id, "steered": True}
+
+
 @router.post(
     "/bots/{bot_id}/subagents/{job_id}/cancel",
     dependencies=[Depends(require_bot_access)],
@@ -1248,14 +1290,28 @@ def stop_bot_chat(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
 ):
-    """中断当前正在执行的会话任务。"""
+    """中断当前正在执行的会话任务，并同步取消挂起中的待审批/待授权检查点。"""
     stopped = agent_dependencies.agent_run_manager.stop_run(
         bot_id,
         user.subject,
         user.issuer,
         user.tenant_id,
     )
-    return {"success": stopped}
+    cancelled_hitl = 0
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    if db_path:
+        cancelled_hitl = StepCheckpointStore(db_path).cancel_active_hitl_for_bot(
+            bot_id,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            owner_subject=user.subject,
+        )
+    return {
+        "success": bool(stopped or cancelled_hitl > 0),
+        "cancelled_approvals": cancelled_hitl,
+    }
 
 
 class SteerChatRequest(BaseModel):
@@ -1337,11 +1393,13 @@ def list_bot_approvals(
     include_resolved: bool = False,
     user: CurrentUser = Depends(current_user),
 ):
-    """列出当前用户在该智能体下的待审批/挂起高危审批单。"""
+    """列出当前用户在该智能体下的待审批/挂起高危审批与 OAuth 等待单（统一来自 agent_step_checkpoints）。"""
     db_path = getattr(
         getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
     )
-    rows = SqliteDurableApprovalStore(db_path).list_for_bot(
+    if not db_path:
+        return {"success": True, "approvals": []}
+    rows = StepCheckpointStore(db_path).list_active_hitl_for_bot(
         bot_id,
         owner_subject=user.subject,
         issuer=user.issuer,
@@ -1350,7 +1408,7 @@ def list_bot_approvals(
     )
     return {
         "success": True,
-        "approvals": [to_card_view(row) for row in rows],
+        "approvals": [checkpoint_to_approval_card(row) for row in rows],
     }
 
 
@@ -1367,7 +1425,7 @@ def resolve_bot_approval(
     payload: ApprovalDecisionPayload,
     user: CurrentUser = Depends(require_operator),
 ):
-    """为高危操作提交人机协同授权决策（支持内存短等原地恢复，以及挂起后持久唤醒续跑）。"""
+    """为高危操作或 MCP OAuth 提交人机协同授权决策（支持改参复验、CAS 防重放及统一检查点续跑）。"""
     ok = agent_dependencies.agent_run_manager.resolve_approval(
         bot_id,
         approval_id,
@@ -1387,44 +1445,48 @@ def resolve_bot_approval(
     db_path = getattr(
         getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
     )
-    store = SqliteDurableApprovalStore(db_path)
-    outcome, record = store.decide_atomic(
+    if not db_path:
+        raise HTTPException(status_code=404, detail="未找到对应的待审批操作")
+    store = StepCheckpointStore(db_path)
+    outcome, claimed = store.resolve_hitl_atomic(
         approval_id,
         bot_id=bot_id,
+        decision=payload.decision,
+        modified_args=payload.modified_args,
+        feedback=payload.feedback,
+        cancel_run=payload.cancel_run,
+        decided_by=user.subject,
         owner_subject=user.subject,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
-        decision="approve" if payload.decision == "always" else payload.decision,
     )
     if outcome == "not_found":
-        raise HTTPException(status_code=404, detail="未找到对应的待审批高危操作或已超时关闭")
-    if outcome == "in_flight":
-        raise HTTPException(status_code=409, detail="该高危操作仍在实时执行或状态切换中，请稍候刷新重试")
+        raise HTTPException(status_code=404, detail="未找到对应的待审批操作或已失效")
     if outcome == "forbidden":
-        raise HTTPException(status_code=403, detail="仅任务发起人可以审批该高危操作")
+        raise HTTPException(status_code=403, detail="仅任务发起人可以审批该操作")
     if outcome == "expired":
         raise HTTPException(status_code=410, detail="该审批单已超过有效期，已自动失效")
     if outcome == "already_decided":
         raise HTTPException(status_code=409, detail="该审批单已完成决策，请勿重复提交")
 
-    assert record is not None
-    if payload.decision == "reject":
+    assert claimed is not None
+    if outcome == "cancelled":
         agent_dependencies._write_agent_audit(
             user,
-            action="agent.durable_approval.reject",
+            action="agent.hitl_checkpoint.cancel",
             bot_id=bot_id,
-            metadata={"approval_id": approval_id, "api_id": record.get("api_id")},
+            metadata={"approval_id": approval_id, "checkpoint_id": claimed.get("checkpoint_id")},
         )
         return {
             "success": True,
             "approval_id": approval_id,
             "decision": "reject",
-            "mode": "durable",
-            "status": "REJECTED",
+            "mode": "checkpoint",
+            "status": "CANCELLED",
         }
 
-    resumed_run = agent_dependencies.agent_run_manager.resume_durable_approval(
-        record,
+    resumed_run = agent_dependencies.agent_run_manager.resume_checkpoint_run(
+        claimed,
         agent_dependencies.agent_engine,
         agent_dependencies.bot_manager,
         user_id=user.subject,
@@ -1435,20 +1497,21 @@ def resolve_bot_approval(
     )
     agent_dependencies._write_agent_audit(
         user,
-        action="agent.durable_approval.approve",
+        action=f"agent.hitl_checkpoint.{payload.decision}",
         bot_id=bot_id,
         metadata={
             "approval_id": approval_id,
-            "api_id": record.get("api_id"),
+            "checkpoint_id": claimed.get("checkpoint_id"),
             "resumed_run_id": resumed_run.run_id,
+            "args_modified": payload.modified_args is not None,
         },
     )
     return {
         "success": True,
         "approval_id": approval_id,
-        "decision": "approve",
-        "mode": "durable",
-        "status": "APPROVED",
+        "decision": payload.decision,
+        "mode": "checkpoint",
+        "status": "REJECTED" if payload.decision == "reject" else "APPROVED",
         "resumed_run_id": resumed_run.run_id,
     }
 

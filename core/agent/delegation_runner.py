@@ -220,6 +220,7 @@ def execute_subtask(
     prefix_gate: Any | None = None,
     token_budget: int = 0,
     ephemeral_spec: Mapping[str, Any] | None = None,
+    steer_drainer: Any | None = None,
     return_meta: bool = False,
 ) -> Any:
     """为协同调度执行子任务 (同步返回目标智能体的最终输出或结构化元信息)。"""
@@ -579,6 +580,67 @@ def execute_subtask(
                     agent_ctor_kwargs["max_total_tokens"] = int(token_budget)
             except (TypeError, ValueError):
                 pass
+        if callable(steer_drainer):
+            import inspect as _inspect
+
+            try:
+                _sig = _inspect.signature(_engine_mod.NativeToolCallingAgent)
+                if "steer_drainer" in _sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                ):
+                    agent_ctor_kwargs["steer_drainer"] = steer_drainer
+            except (TypeError, ValueError):
+                pass
+        if isinstance(db_path, str) and db_path.strip():
+            try:
+                import inspect as _inspect
+                from .permission_policy import (
+                    PermissionAlwaysAllowStore,
+                    PermissionRulesetHook,
+                    load_permission_policy,
+                )
+
+                perm_ruleset, perm_default_effect = load_permission_policy(
+                    db_path,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                )
+                if perm_ruleset.rules or perm_default_effect != "allow":
+                    always_store = PermissionAlwaysAllowStore(db_path)
+                    fallback_ruleset = always_store.load_fallback_ruleset(
+                        issuer=active_scope.issuer,
+                        tenant_id=active_scope.tenant_id,
+                        owner_subject=current_user_id,
+                        bot_id=target_bot_id,
+                    )
+
+                    def _persist_child_always_allow(rule: Any) -> None:
+                        always_store.grant(
+                            rule.action,
+                            rule.resource,
+                            issuer=active_scope.issuer,
+                            tenant_id=active_scope.tenant_id,
+                            owner_subject=current_user_id,
+                            bot_id=target_bot_id,
+                            reason=rule.reason or "持久始终允许",
+                            created_by=current_user_id,
+                        )
+
+                    _sig = _inspect.signature(_engine_mod.NativeToolCallingAgent)
+                    if "hooks" in _sig.parameters or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                    ):
+                        agent_ctor_kwargs["hooks"] = [
+                            PermissionRulesetHook(
+                                ruleset=perm_ruleset,
+                                fallback_ruleset=fallback_ruleset,
+                                default_effect=perm_default_effect,
+                                approval_requester=delegated_tool_approval_requester,
+                                on_always_allow=_persist_child_always_allow,
+                            )
+                        ]
+            except Exception as perm_exc:
+                logger.debug("Subtask PermissionRulesetHook load skipped: %s", perm_exc)
         agent = _engine_mod.NativeToolCallingAgent(**agent_ctor_kwargs)
 
         if executor is not None:

@@ -20,6 +20,7 @@ from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_neede
 from core.persistence import database_path, open_database
 
 from ..model_streaming import check_model_cancellation
+from ..permission_policy import is_approval_granted
 from ..secret_redaction import redact_structured
 from .prefix_gate import PrefixCacheGate
 
@@ -295,11 +296,7 @@ def run_delegation_batch(
                 "tasks": batch_tasks,
             }
         )
-        approved = decision is True or (
-            isinstance(decision, str) and decision.strip().lower() in {"approve", "approved", "allow", "yes"}
-        ) or (
-            isinstance(decision, Mapping) and str(decision.get("decision") or "").strip().lower() in {"approve", "approved", "allow", "yes"}
-        )
+        approved = is_approval_granted(decision)
         if not approved:
             return [
                 {

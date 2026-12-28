@@ -920,3 +920,63 @@ def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
         assert len(claimed) == 24
     finally:
         close_postgres_pools()
+
+
+def test_p1_checkpoint_and_background_subagent_schemas_translate_to_postgres():
+    from core.agent.checkpoint_store import CHECKPOINT_INDEX_SQL, CHECKPOINT_SCHEMA_SQL
+    from core.agent.collab.background import (
+        BACKGROUND_SUBAGENT_INDEX_SQL,
+        BACKGROUND_SUBAGENT_SCHEMA_SQL,
+    )
+
+    ckpt_sql = "\n".join([CHECKPOINT_SCHEMA_SQL, CHECKPOINT_INDEX_SQL])
+    ckpt_stmts = [
+        translate_sqlite_sql_to_postgres(stmt, escape_percent=False)
+        for stmt in split_sql_statements(ckpt_sql)
+    ]
+    ckpt_joined = "\n".join(ckpt_stmts)
+    assert "agent_step_checkpoints" in ckpt_joined
+    assert "hitl_key" in ckpt_joined
+    assert "idx_agent_step_checkpoints_hitl" in ckpt_joined
+    assert "AUTOINCREMENT" not in ckpt_joined.upper()
+    assert "PRAGMA" not in ckpt_joined.upper()
+
+    bg_sql = "\n".join([BACKGROUND_SUBAGENT_SCHEMA_SQL, BACKGROUND_SUBAGENT_INDEX_SQL])
+    bg_stmts = [
+        translate_sqlite_sql_to_postgres(stmt, escape_percent=False)
+        for stmt in split_sql_statements(bg_sql)
+    ]
+    bg_joined = "\n".join(bg_stmts)
+    assert "agent_background_subagents" in bg_joined
+    assert "worker_id" in bg_joined
+    assert "heartbeat_at" in bg_joined
+    assert "agent_background_subagent_commands" in bg_joined
+    assert "idx_agent_bg_subagents_status_hb" in bg_joined
+    assert "idx_agent_bg_subagent_cmds_pending" in bg_joined
+    assert "BIGSERIAL PRIMARY KEY" in bg_joined
+    assert "AUTOINCREMENT" not in bg_joined.upper()
+    assert "PRAGMA" not in bg_joined.upper()
+
+    runtime_queries = [
+        """
+        INSERT INTO agent_step_checkpoints (
+            checkpoint_id, run_id, bot_id, issuer, tenant_id, owner_subject,
+            step_number, boundary_kind, side_effect_safe, version, status,
+            resume_action, retry_after, hitl_key, state_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        """
+        UPDATE agent_step_checkpoints
+        SET status = ?, state_json = ?, version = version + 1, updated_at = ?
+        WHERE checkpoint_id = ? AND version = ? AND status = 'active'
+        """,
+        """
+        SELECT * FROM agent_background_subagent_commands
+        WHERE job_id = ? AND status = 'pending'
+        ORDER BY id ASC
+        """,
+    ]
+    for q in runtime_queries:
+        translated = translate_sqlite_sql_to_postgres(q, escape_percent=True)
+        assert "?" not in translated
+        assert "%s" in translated

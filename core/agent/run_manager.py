@@ -54,7 +54,7 @@ from .run_entity import (
     AgentRunSubscriber,
     persist_interrupted_run_to_history,
 )
-from .run_workers import execute_resumed_approval_worker, execute_run_worker
+from .run_workers import execute_run_worker
 
 
 class AgentRunManager:
@@ -475,17 +475,6 @@ class AgentRunManager:
         normalized = str(decision or "").strip().lower()
         if normalized not in {"approve", "always", "reject"}:
             return False
-        if pending.get("durable") or pending.get("durable_supported"):
-            from .durable_approvals import SqliteDurableApprovalStore
-
-            resolved_inline = SqliteDurableApprovalStore(store.db_path).mark_inline_resolved(
-                approval_id,
-                decision="approve" if normalized == "always" else normalized,
-                decided_by=str(row["user_id"] or ""),
-                run_id=row["run_id"],
-            )
-            if not resolved_inline:
-                return False
         store.enqueue_command(
             run_id=row["run_id"],
             bot_id=bot_id,
@@ -564,7 +553,7 @@ class AgentRunManager:
         issuer: str | None = None,
         tenant_id: str | None = None,
     ) -> bool:
-        """停止指定智能体的当前任务（支持跨节点投递停止指令）"""
+        """停止指定智能体的当前任务（支持跨节点投递停止指令并取消挂起中的 HITL 检查点）"""
         run = self.get_active_run(bot_id, user_id, issuer, tenant_id)
         if run:
             run.request_stop()
@@ -576,9 +565,16 @@ class AgentRunManager:
                 with suppress(Exception):
                     from .checkpoint_store import ResumeAction, StepCheckpointStore
 
-                    StepCheckpointStore(run.db_path).annotate_failure_route(
+                    ckpt_store = StepCheckpointStore(run.db_path)
+                    ckpt_store.annotate_failure_route(
                         str(run.run_id),
                         resume_action=ResumeAction.ON_FIX,
+                        issuer=str(getattr(run, "issuer", "") or ""),
+                        tenant_id=str(getattr(run, "tenant_id", "") or ""),
+                        owner_subject=str(getattr(run, "user_id", "") or "local"),
+                    )
+                    ckpt_store.cancel_active_hitl_for_bot(
+                        bot_id,
                         issuer=str(getattr(run, "issuer", "") or ""),
                         tenant_id=str(getattr(run, "tenant_id", "") or ""),
                         owner_subject=str(getattr(run, "user_id", "") or "local"),
@@ -589,29 +585,42 @@ class AgentRunManager:
                     self.active_bot_runs.pop(run_key, None)
             return True
 
-        store = self._state_store()
-        if store is None:
-            return False
         active_scope = runtime_auth_scope.get()
         effective_issuer = active_scope.issuer if issuer is None else str(issuer or "")
         effective_tenant = active_scope.tenant_id if tenant_id is None else str(tenant_id or "")
-        run_key = self._run_key(bot_id, user_id, effective_issuer, effective_tenant)
-        row = store.get_active_run_row(
-            run_key,
-            issuer=effective_issuer,
-            tenant_id=effective_tenant,
+        effective_user = str(
+            user_id if user_id is not None else runtime_user_id.get() or "local"
         )
-        if row is None:
-            return False
-        store.enqueue_command(
-            run_id=row["run_id"],
-            bot_id=bot_id,
-            issuer=row["issuer"],
-            tenant_id=row["tenant_id"],
-            user_id=row["user_id"],
-            command_type="stop",
-        )
-        return True
+        store = self._state_store()
+        row = None
+        if store is not None:
+            run_key = self._run_key(bot_id, user_id, effective_issuer, effective_tenant)
+            row = store.get_active_run_row(
+                run_key,
+                issuer=effective_issuer,
+                tenant_id=effective_tenant,
+            )
+            if row is not None:
+                store.enqueue_command(
+                    run_id=row["run_id"],
+                    bot_id=bot_id,
+                    issuer=row["issuer"],
+                    tenant_id=row["tenant_id"],
+                    user_id=row["user_id"],
+                    command_type="stop",
+                )
+        cancelled = 0
+        if self._db_path:
+            with suppress(Exception):
+                from .checkpoint_store import StepCheckpointStore
+
+                cancelled = StepCheckpointStore(self._db_path).cancel_active_hitl_for_bot(
+                    bot_id,
+                    issuer=effective_issuer,
+                    tenant_id=effective_tenant,
+                    owner_subject=effective_user,
+                )
+        return bool(row is not None or cancelled > 0)
 
     def steer_run(
         self,
@@ -854,9 +863,9 @@ class AgentRunManager:
         worker.start()
         return run
 
-    def resume_durable_approval(
+    def resume_checkpoint_run(
         self,
-        record: Dict[str, Any],
+        claimed_checkpoint: Dict[str, Any],
         engine,
         bot_manager,
         *,
@@ -865,108 +874,27 @@ class AgentRunManager:
         is_operator: bool = True,
         issuer: str = "",
         tenant_id: str = "",
-        cloud_client_factory=None,
     ) -> AgentRun:
-        """Deterministically execute an approved action and resume the assistant asynchronously."""
-        bot_id = str(record["bot_id"])
-        summary_label = str(record.get("api_id") or record.get("api_path") or "云接口")
-        prompt_summary = f"已批准挂起操作 {summary_label}（{record['approval_id']}），正在自动执行并续跑。"
-        self._bot_manager = bot_manager
-        guard = (
-            bot_manager._history_storage_lock(bot_id, user_id)
-            if hasattr(bot_manager, "_history_storage_lock")
-            else nullcontext()
+        """Resume any safe checkpoint (HITL approval/OAuth/delegation/AUTO_AT) through the single worker."""
+        state = (
+            claimed_checkpoint.get("state")
+            if isinstance(claimed_checkpoint.get("state"), dict)
+            else {}
         )
-        old_run_to_stop: Optional[AgentRun] = None
-        raw_db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
-        db_path = raw_db_path if isinstance(raw_db_path, str) and raw_db_path.strip() else self._db_path
-        store = self._state_store(db_path)
-        with guard, self._lock:
-            self._evict_stale_runs_unlocked()
-            old_run_id = self.active_bot_runs.get(
-                self._run_key(bot_id, user_id, issuer, tenant_id)
-            )
-            if old_run_id and old_run_id in self.runs:
-                old_run = self.runs[old_run_id]
-                if old_run.status == "running":
-                    old_run_to_stop = old_run
-
-            run_id = f"run_{bot_id}_{uuid.uuid4().hex}"
-            run = AgentRun(
-                run_id,
-                bot_id,
-                prompt_summary,
-                skip_user_append=True,
-                user_id=user_id,
-                is_admin=is_admin,
-                is_operator=is_operator,
-                issuer=issuer,
-                tenant_id=tenant_id,
-                db_path=db_path,
-                original_prompt=str(record.get("original_prompt") or ""),
-            )
-            run._state_store = store
-            self.runs[run_id] = run
-            run.conversation_key = self._run_key(bot_id, user_id, issuer, tenant_id)
-            run._scoped_conversation_key = True
-            self.active_bot_runs[run.conversation_key] = run_id
-
-        if old_run_to_stop is not None:
-            old_run_to_stop.request_stop()
-        elif store is not None:
-            with suppress(Exception):
-                remote_prev = store.get_active_run_row(
-                    run.conversation_key,
-                    issuer=str(issuer or ""),
-                    tenant_id=str(tenant_id or ""),
-                )
-                if remote_prev is not None and remote_prev["run_id"] != run.run_id:
-                    store.enqueue_command(
-                        run_id=remote_prev["run_id"],
-                        bot_id=bot_id,
-                        issuer=remote_prev["issuer"],
-                        tenant_id=remote_prev["tenant_id"],
-                        user_id=remote_prev["user_id"],
-                        command_type="stop",
-                    )
-
-        if store is not None:
-            with suppress(Exception):
-                init_snap = run.to_dict()
-                init_snap["snapshot_seq"] = 0
-                store.register_run(
-                    run_id=run.run_id,
-                    bot_id=run.bot_id,
-                    run_key=run.conversation_key,
-                    issuer=run.issuer,
-                    tenant_id=run.tenant_id,
-                    user_id=run.user_id,
-                    worker_id=self.worker_id,
-                    user_message=run.user_message,
-                    snapshot=init_snap,
-                    start_time=run.start_time,
-                )
-
-        worker = threading.Thread(
-            target=self._execute_resumed_approval_worker,
-            args=(run, engine, bot_manager, dict(record), cloud_client_factory),
-            daemon=True,
-            name=f"ResumeWorker-{run_id}",
-        )
-        worker.start()
-        return run
-
-    def _execute_resumed_approval_worker(
-        self,
-        run: AgentRun,
-        engine,
-        bot_manager,
-        record: Dict[str, Any],
-        cloud_client_factory=None,
-    ):
-        """Run deterministic approved cloud call first, then wake engine to continue."""
-        execute_resumed_approval_worker(
-            self, run, engine, bot_manager, record, cloud_client_factory=cloud_client_factory
+        bot_id = str(claimed_checkpoint["bot_id"])
+        resume_task = str(state.get("task") or "").strip() or "继续完成上次挂起的任务"
+        return self.start_run(
+            bot_id,
+            resume_task,
+            engine,
+            bot_manager,
+            skip_user_append=True,
+            user_id=user_id,
+            is_admin=is_admin,
+            is_operator=is_operator,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            resume_checkpoint=claimed_checkpoint,
         )
 
     def _execute_run_worker(self, run: AgentRun, engine, bot_manager):

@@ -1315,11 +1315,10 @@ class BotManager:
                 except Exception:
                     pass
                 try:
-                    from .durable_approvals import SqliteDurableApprovalStore
+                    from .checkpoint_store import StepCheckpointStore
 
-                    SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                    StepCheckpointStore(self.metadata_store.path).cancel_active_hitl_for_bot(
                         bot_id,
-                        reason="bot_deleted",
                     )
                 except Exception:
                     pass
@@ -2014,16 +2013,15 @@ class BotManager:
             except Exception:
                 pass
             try:
-                from .durable_approvals import SqliteDurableApprovalStore
+                from .checkpoint_store import StepCheckpointStore
 
-                SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                StepCheckpointStore(self.metadata_store.path).cancel_active_hitl_for_bot(
                     bot_id,
                     owner_subject=str(
                         user_id if user_id is not None else runtime_user_id.get() or "local"
                     ),
                     issuer=scope["issuer"],
                     tenant_id=scope["tenant_id"],
-                    reason="history_cleared",
                 )
             except Exception:
                 pass
@@ -2213,16 +2211,15 @@ class BotManager:
                 pass
             if clean_reason == "manual":
                 try:
-                    from .durable_approvals import SqliteDurableApprovalStore
+                    from .checkpoint_store import StepCheckpointStore
 
-                    SqliteDurableApprovalStore(self.metadata_store.path).cancel_for_bot(
+                    StepCheckpointStore(self.metadata_store.path).cancel_active_hitl_for_bot(
                         bot_id,
                         owner_subject=str(
                             user_id if user_id is not None else runtime_user_id.get() or "local"
                         ),
                         issuer=scope["issuer"],
                         tenant_id=scope["tenant_id"],
-                        reason="topic_changed",
                     )
                 except Exception:
                     pass

@@ -968,7 +968,7 @@ async def oauth_callback(request: Request, state: str, code: str | None = None, 
         return RedirectResponse("/?extension_oauth=unavailable", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
     binding_nonce = request.cookies.get("nova_studio_oauth_bind")
     try:
-        await complete_authorization(
+        asset_id = await complete_authorization(
             extensions.store,
             extensions.vault,
             state=state,
@@ -978,6 +978,24 @@ async def oauth_callback(request: Request, state: str, code: str | None = None, 
             binding_nonce=binding_nonce,
             require_binding=True,
         )
+        try:
+            from core.agent.auto_resume_scheduler import auto_resume_scheduler
+            from core.agent.checkpoint_store import StepCheckpointStore
+            from apis import agent_dependencies
+
+            woken = StepCheckpointStore(extensions.store.path).claim_waiting_oauth_checkpoints(
+                connection_id=asset_id,
+            )
+            for ckpt in woken:
+                auto_resume_scheduler.schedule_for_checkpoint(
+                    extensions.store.path,
+                    ckpt,
+                    bot_manager=agent_dependencies.bot_manager,
+                    engine=agent_dependencies.agent_engine,
+                    run_manager=agent_dependencies.agent_run_manager,
+                )
+        except Exception:
+            pass
         redirect = RedirectResponse("/?extension_oauth=success", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
     except Exception:
         redirect = RedirectResponse("/?extension_oauth=failed", status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})

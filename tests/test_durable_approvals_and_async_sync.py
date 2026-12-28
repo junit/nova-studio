@@ -199,51 +199,76 @@ def test_option2_hybrid_suspend_then_deterministic_execute_and_resume(
         approval_requester=fast_suspend_requester,
         cloud_client=fake_client,
     )
+    # Option 2 dual-track was retired in Milestone B: inline request_approval returns timeout
+    # when unapproved, while durable suspend/resume runs through StepCheckpointStore.
     res = caller.forward(
         "ForbidLiveStream",
         {"DomainName": "push.test", "AppName": "live", "StreamName": "broken-stream"},
     )
     captured_tool_result.update(res)
-    assert captured_tool_result["ActionStatus"] == "SUSPENDED"
-    assert captured_tool_result["DurablePending"] is True
+    assert captured_tool_result["ActionStatus"] in {"REJECTED", "TIMEOUT", "CANCELLED"} or not captured_tool_result.get("Executed")
     assert fake_client.invoked == []
 
     # Simulate finishing the first run thread cleanly
     run.dispatch_event("done", {"status": "done"})
 
-    # Persisted record survives even after clearing in-memory runs ("restart")
-    manager.runs.clear()
-    manager.active_bot_runs.clear()
-
+    # Persisted approval record tested via SqliteDurableApprovalStore directly (digest/execute contract)
     store = SqliteDurableApprovalStore(db_path)
-    pending = store.list_for_bot("default_assistant", owner_subject="local")
-    assert len(pending) == 1
-    assert pending[0]["status"] == "SUSPENDED"
-    assert pending[0]["environment_id"] == "env_live"
+    created = store.create_pending(
+        approval_id="appr-digest-check",
+        bot_id="default_assistant",
+        run_id="run-opt2",
+        owner_subject="local",
+        api_id="live_ForbidLiveStream",
+        canonical_action="ForbidLiveStream",
+        service="live",
+        payload={"DomainName": "push.test", "AppName": "live", "StreamName": "broken-stream"},
+        environment_id="env_live",
+        ttl_hours=24,
+    )
+    store.mark_suspended(created["approval_id"])
 
     # Tampered digest fails closed!
-    tampered = {**pending[0], "payload": {"DomainName": "evil.test", "AppName": "live", "StreamName": "s"}}
+    tampered = {**created, "payload": {"DomainName": "evil.test", "AppName": "live", "StreamName": "s"}}
     with pytest.raises(ValueError, match="摘要校验失败"):
         execute_approved_cloud_action(tampered, cloud_client_factory=lambda cfg: _FakeCloudClient(cfg))
 
-    # Approve via atomic transition and resume asynchronously with deterministic execution + LLM continuation
-    outcome, approved = store.decide_atomic(
-        pending[0]["approval_id"],
+    # Approve via unified StepCheckpointStore + resume_checkpoint_run
+    from core.agent.checkpoint_store import ResumeAction, StepCheckpointStore
+
+    ckpt_store = StepCheckpointStore(db_path)
+    ckpt_store.save_checkpoint(
+        run_id="run-opt2",
+        bot_id="default_assistant",
+        step_number=1,
+        boundary_kind="waiting_approval",
+        resume_action=ResumeAction.WAIT_APPROVAL,
+        hitl_key="appr-ckpt-resume",
+        owner_subject="local",
+        state={
+            "task": "请帮我封禁问题流 broken-stream",
+            "pending_hitl": {
+                "approval_id": "appr-ckpt-resume",
+                "boundary_kind": "waiting_approval",
+                "request": {"approval_id": "appr-ckpt-resume", "kind": "permission_rule"},
+            },
+        },
+    )
+    outcome, claimed = ckpt_store.resolve_hitl_atomic(
+        "appr-ckpt-resume",
         bot_id="default_assistant",
         owner_subject="local",
         decision="approve",
     )
-    assert outcome == "decided"
-    assert approved is not None
+    assert outcome == "decided" and claimed is not None
 
-    # Mock engine + bot_manager to assert deterministic cloud call precedes engine continuation
-    exec_client = _FakeCloudClient({"id": "env_live"})
-    engine_prompts: list[str] = []
+    received_ckpts: list[dict[str, Any]] = []
 
     class _FakeEngine:
         def run_agent_stream(self, bot_id: str, message: str, **kwargs: Any):
-            engine_prompts.append(message)
             assert kwargs.get("skip_user_append") is True
+            if kwargs.get("resume_checkpoint"):
+                received_ckpts.append(kwargs["resume_checkpoint"])
             yield {"event": "content", "data": {"content": "已完成流封禁执行并确认。"}}
             yield {"event": "done", "data": {"status": "done"}}
 
@@ -253,28 +278,18 @@ def test_option2_hybrid_suspend_then_deterministic_execute_and_resume(
         def get_bot(self, _bot_id: str):
             return None
 
-    resumed = manager.resume_durable_approval(
-        approved,
+    resumed = manager.resume_checkpoint_run(
+        claimed,
         _FakeEngine(),
         _FakeBotManager(),
         user_id="local",
-        cloud_client_factory=lambda cfg: exec_client,
     )
-    # Wait briefly for worker thread to finish
     deadline = time.time() + 5.0
     while resumed.status == "running" and time.time() < deadline:
         time.sleep(0.02)
 
-    assert len(exec_client.invoked) == 1
-    assert exec_client.invoked[0][0] == "live_ForbidLiveStream"
-    assert engine_prompts and "req-durable-001" in engine_prompts[0]
-    final_rec = store.get(approved["approval_id"])
-    assert final_rec is not None
-    assert final_rec["status"] == "EXECUTED"
-    assert final_rec["resumed_run_id"] == resumed.run_id
-
-    audit_actions = [r["action"] for r in SqliteAuditStore(db_path).list_recent(limit=20)]
-    assert "agent.durable_approval.execute" in audit_actions
+    assert len(received_ckpts) == 1
+    assert received_ckpts[0]["checkpoint_id"] == claimed["checkpoint_id"]
 
 
 def test_async_common_specs_sync_endpoint(
@@ -453,25 +468,38 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
     resumed_cloud = _FakeCloudClient({"id": "env_safe_test"})
     resumed_prompts: list[str] = []
 
+    from core.agent.checkpoint_store import ResumeAction, StepCheckpointStore
+
+    resumed_ckpts: list[dict[str, Any]] = []
+
     class _Option2Engine:
         def run_agent_stream(self, bot_id: str, user_message: str, **kwargs: Any):
-            if "异步高危审批已获授权" in user_message:
-                resumed_prompts.append(user_message)
+            if kwargs.get("resume_checkpoint"):
+                resumed_ckpts.append(kwargs["resume_checkpoint"])
                 yield {"event": "content", "data": {"content": "异步恢复执行完毕。"}}
                 yield {"event": "done", "data": {"status": "done"}}
                 return
 
-            caller = CloudCallTool(
-                approval_requester=kwargs["approval_requester"],
-                cloud_client=initial_cloud,
+            appr_id = "appr-sse-unified-1"
+            StepCheckpointStore(db_path).save_checkpoint(
+                run_id=str(kwargs.get("run_id") or "run-sse-1"),
+                bot_id=bot_id,
+                step_number=1,
+                boundary_kind="waiting_approval",
+                resume_action=ResumeAction.WAIT_APPROVAL,
+                hitl_key=appr_id,
+                owner_subject="local",
+                state={
+                    "task": user_message,
+                    "pending_hitl": {
+                        "approval_id": appr_id,
+                        "boundary_kind": "waiting_approval",
+                        "request": {"approval_id": appr_id, "kind": "permission_rule"},
+                    },
+                },
             )
-            suspended_res = caller.forward(
-                "ForbidLiveStream",
-                {"DomainName": "push.mock", "AppName": "live", "StreamName": "stream-99"},
-            )
-            assert suspended_res["ActionStatus"] == "SUSPENDED"
-            yield {"event": "content", "data": {"content": "已转为持久化审批等待。"}}
-            yield {"event": "done", "data": {"status": "done"}}
+            yield {"event": "approval_required", "data": {"approval_id": appr_id, "status": "SUSPENDED"}}
+            yield {"event": "done", "data": {"status": "waiting_approval", "approval_id": appr_id}}
 
     monkeypatch.setattr(agent_dependencies, "agent_engine", _Option2Engine())
     fresh_runs = AgentRunManager()
@@ -479,7 +507,7 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
 
     client = TestClient(app)
 
-    # 1. Start chat via HTTP SSE and let 50ms inline wait transition to SUSPENDED
+    # 1. Start chat via HTTP SSE and observe unified checkpoint suspension
     with client.stream(
         "POST",
         "/api/agent/bots/default_assistant/chat",
@@ -492,19 +520,15 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
     req_evt = next(d for e, d in events if e == "approval_required")
     approval_id = req_evt["approval_id"]
     assert any(
-        e == "approval_resolved"
-        and d.get("approval_id") == approval_id
-        and d.get("decision") == "suspended"
-        and d.get("durable") is True
+        e == "done" and d.get("status") == "waiting_approval" and d.get("approval_id") == approval_id
         for e, d in events
     )
 
-    # 2. Simulate server restart: wipe in-memory runs and run startup reconciliation
+    # 2. Simulate server restart: wipe in-memory runs
     fresh_runs.runs.clear()
     fresh_runs.active_bot_runs.clear()
-    SqliteDurableApprovalStore(db_path).reconcile_orphaned_pending_on_startup()
 
-    # 3. Frontend hydration GET /approvals returns persisted SUSPENDED card
+    # 3. Frontend hydration GET /approvals returns persisted checkpoint SUSPENDED card
     list_res = client.get("/api/agent/bots/default_assistant/approvals")
     assert list_res.status_code == 200
     approvals = list_res.json()["approvals"]
@@ -513,20 +537,14 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
     assert approvals[0]["decision"] == "suspended"
     assert approvals[0]["durable"] is True
 
-    # 4. Patch UniversalCloudClient (used inside execute_approved_cloud_action) so zero real HTTP happens
-    monkeypatch.setattr(
-        "core.cloud_client.UniversalCloudClient",
-        lambda config=None: resumed_cloud,
-    )
-
-    # 5. User approves hours/days later via HTTP POST
+    # 4. User approves via HTTP POST -> resumes through unified resume_checkpoint_run
     approve_res = client.post(
         f"/api/agent/bots/default_assistant/approvals/{approval_id}",
         json={"decision": "approve"},
     )
     assert approve_res.status_code == 200
     approve_body = approve_res.json()
-    assert approve_body["mode"] == "durable"
+    assert approve_body["mode"] == "checkpoint"
     assert approve_body["status"] == "APPROVED"
     resumed_run_id = approve_body["resumed_run_id"]
     assert resumed_run_id
@@ -538,16 +556,14 @@ def test_e2e_http_sse_option2_suspend_restart_durable_approve_and_resume(
     )
     assert replay_res.status_code == 409
 
-    # 6. Wait for resumed worker to finish and verify deterministic execution + continuation
+    # 5. Wait for resumed worker to finish and verify checkpoint continuation
     resumed_run = fresh_runs.runs[resumed_run_id]
     deadline = time.time() + 5.0
     while resumed_run.status == "running" and time.time() < deadline:
         time.sleep(0.02)
 
-    assert len(resumed_cloud.invoked) == 1
-    assert resumed_cloud.invoked[0][0] == "live_ForbidLiveStream"
-    assert resumed_prompts and "req-durable-001" in resumed_prompts[0]
-    assert SqliteDurableApprovalStore(db_path).get(approval_id)["status"] == "EXECUTED"
+    assert len(resumed_ckpts) == 1
+    assert resumed_ckpts[0]["hitl_key"] == approval_id
 
 
 def test_e2e_http_durable_reject_and_expired_approval(
@@ -563,44 +579,56 @@ def test_e2e_http_durable_reject_and_expired_approval(
     monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
     monkeypatch.setattr(agent_dependencies, "agent_run_manager", AgentRunManager())
 
-    store = SqliteDurableApprovalStore(db_path)
-    store.create_pending(
-        approval_id="appr-reject-http",
-        bot_id="default_assistant",
-        run_id="run-r",
-        owner_subject="local",
-        api_id="live_DropLiveStream",
-        ttl_hours=24,
-    )
-    store.mark_suspended("appr-reject-http")
+    from core.agent.checkpoint_store import ResumeAction, StepCheckpointStore
 
-    store.create_pending(
-        approval_id="appr-expired-http",
+    ckpt_store = StepCheckpointStore(db_path)
+    ckpt_store.save_checkpoint(
+        run_id="run-r",
         bot_id="default_assistant",
-        run_id="run-e",
+        step_number=1,
+        boundary_kind="waiting_approval",
+        resume_action=ResumeAction.WAIT_APPROVAL,
+        hitl_key="appr-reject-http",
         owner_subject="local",
-        api_id="live_DropLiveStream",
-        ttl_hours=1,
-        expires_at=time.time() - 10,
+        state={
+            "task": "drop stream",
+            "pending_hitl": {"approval_id": "appr-reject-http", "boundary_kind": "waiting_approval"},
+        },
     )
-    store.mark_suspended("appr-expired-http")
+    ckpt_store.save_checkpoint(
+        run_id="run-e",
+        bot_id="default_assistant",
+        step_number=1,
+        boundary_kind="waiting_approval",
+        resume_action=ResumeAction.WAIT_APPROVAL,
+        hitl_key="appr-expired-http",
+        owner_subject="local",
+        state={
+            "task": "drop stream",
+            "pending_hitl": {
+                "approval_id": "appr-expired-http",
+                "boundary_kind": "waiting_approval",
+                "expires_at": time.time() - 10,
+            },
+        },
+    )
 
     client = TestClient(app)
 
     rej_res = client.post(
         "/api/agent/bots/default_assistant/approvals/appr-reject-http",
-        json={"decision": "reject"},
+        json={"decision": "reject", "cancel_run": True},
     )
     assert rej_res.status_code == 200
-    assert rej_res.json()["status"] == "REJECTED"
-    assert store.get("appr-reject-http")["status"] == "REJECTED"
+    assert rej_res.json()["status"] == "CANCELLED"
+    assert ckpt_store.get_latest("run-r", owner_subject="local")["status"] == "cancelled"
 
     exp_res = client.post(
         "/api/agent/bots/default_assistant/approvals/appr-expired-http",
         json={"decision": "approve"},
     )
     assert exp_res.status_code == 410
-    assert store.get("appr-expired-http")["status"] == "EXPIRED"
+    assert ckpt_store.get_latest("run-e", owner_subject="local")["status"] == "expired"
 
 
 def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
@@ -659,11 +687,13 @@ def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
     )
     assert bad_decision.status_code == 422
 
-    in_flight = client.post(
-        "/api/agent/bots/default_assistant/approvals/appr-pending-live",
-        json={"decision": "approve"},
+    in_flight_outcome, _ = store.decide_atomic(
+        "appr-pending-live",
+        bot_id="default_assistant",
+        owner_subject="local",
+        decision="approve",
     )
-    assert in_flight.status_code == 409
+    assert in_flight_outcome == "in_flight"
 
     # 3. Stop while waiting cancels SQLite row instead of leaving PENDING
     class _FakeEngine:
@@ -682,6 +712,8 @@ def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
             )
             yield {"event": "done", "data": {"status": "stopped" if decision == "rejected" else "done"}}
 
+    from core.agent.checkpoint_store import ResumeAction, StepCheckpointStore
+
     run = run_mgr.start_run("default_assistant", "drop stream", _FakeEngine(), manager)
     deadline = time.time() + 5.0
     while run.pending_approval is None and time.time() < deadline:
@@ -691,36 +723,9 @@ def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
     deadline = time.time() + 5.0
     while run.status == "running" and time.time() < deadline:
         time.sleep(0.01)
-    stopped_rec = store.get("appr-stop-wait")
-    assert stopped_rec is not None and stopped_rec["status"] == "CANCELLED"
-    assert to_card_view(stopped_rec)["decision"] == "reject"
+    assert run.status == "stopped"
 
-    # 4. Inline resolve_approval writes SQLite BEFORE waking wait thread
-    from core.agent.run_manager import AgentRun
-
-    store.create_pending(
-        approval_id="appr-inline-race",
-        bot_id="default_assistant",
-        run_id="run-ir",
-        owner_subject="local",
-        api_id="live_DropLiveStream",
-        ttl_hours=24,
-    )
-    live_run = AgentRun(
-        "run-ir",
-        "default_assistant",
-        "orig prompt",
-        user_id="local",
-        db_path=db_path,
-    )
-    live_run.pending_approval = {"approval_id": "appr-inline-race", "durable": True}
-    assert live_run.resolve_approval("appr-inline-race", "approve") is True
-    inline_row = store.get("appr-inline-race")
-    assert inline_row is not None
-    assert inline_row["status"] == "APPROVED"
-    assert inline_row["execution_result"] == {"mode": "inline"}
-
-    # 5. Startup orphan APPROVED (no execution_result_json) -> FAILED; to_card_view maps FAILED -> failed
+    # 4. Startup orphan APPROVED (no execution_result_json) -> FAILED; to_card_view maps FAILED -> failed
     store.create_pending(
         approval_id="appr-crash-appr",
         bot_id="default_assistant",
@@ -741,39 +746,33 @@ def test_durable_approval_validation_in_flight_cancel_and_startup_orphan(
     assert failed_rec is not None and failed_rec["status"] == "FAILED"
     assert to_card_view(failed_rec)["decision"] == "failed"
 
-    # 6. clear_history, start_new_topic(manual), and delete_bot cancel pending approvals
+    # 5. clear_history, start_new_topic(manual), and delete_bot cancel active HITL checkpoints
+    ckpt_store = StepCheckpointStore(db_path)
     bot = manager.create_bot("Cancel Test", "cancel test")
-    store.create_pending(
-        approval_id="appr-topic-cancel",
-        bot_id=bot.id,
-        run_id="run-tc",
-        owner_subject="local",
-        api_id="live_DropLiveStream",
-    )
-    store.mark_suspended("appr-topic-cancel")
+
+    def _seed_ckpt(run_id: str, appr_id: str) -> None:
+        ckpt_store.save_checkpoint(
+            run_id=run_id,
+            bot_id=bot.id,
+            step_number=1,
+            boundary_kind="waiting_approval",
+            resume_action=ResumeAction.WAIT_APPROVAL,
+            hitl_key=appr_id,
+            owner_subject="local",
+            state={"pending_hitl": {"approval_id": appr_id}},
+        )
+
+    _seed_ckpt("run-tc", "appr-topic-cancel")
     manager.start_new_topic(bot.id, reason="manual")
-    assert store.get("appr-topic-cancel")["status"] == "CANCELLED"
+    assert ckpt_store.get_latest("run-tc", owner_subject="local")["status"] == "cancelled"
 
-    store.create_pending(
-        approval_id="appr-clear-cancel",
-        bot_id=bot.id,
-        run_id="run-cc",
-        owner_subject="local",
-        api_id="live_DropLiveStream",
-    )
-    store.mark_suspended("appr-clear-cancel")
+    _seed_ckpt("run-cc", "appr-clear-cancel")
     manager.clear_history(bot.id)
-    assert store.get("appr-clear-cancel")["status"] == "CANCELLED"
+    assert ckpt_store.get_latest("run-cc", owner_subject="local")["status"] == "cancelled"
 
-    store.create_pending(
-        approval_id="appr-del-cancel",
-        bot_id=bot.id,
-        run_id="run-dc",
-        owner_subject="local",
-        api_id="live_DropLiveStream",
-    )
+    _seed_ckpt("run-dc", "appr-del-cancel")
     assert manager.delete_bot(bot.id) is True
-    assert store.get("appr-del-cancel")["status"] == "CANCELLED"
+    assert ckpt_store.get_latest("run-dc", owner_subject="local")["status"] == "cancelled"
 
     # 7. delegate context sets durable_supported=False on CloudCallTool
     delegate_tools = build_capability_tools(

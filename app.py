@@ -318,41 +318,54 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(check_model_runtime)
     await run_in_threadpool(check_pdf_runtime)
     from core.agent.bot_manager import bot_manager
-    from core.agent.collab.background import BackgroundSubagentStore
+    from core.agent.collab.background import (
+        SUBAGENT_HEARTBEAT_TTL_SECONDS,
+        BackgroundSubagentStore,
+        background_subagent_manager,
+    )
     from core.agent.delegations import DelegationStore
     from core.agent.durable_approvals import SqliteDurableApprovalStore
     from core.agent.run_manager import agent_run_manager
-    from core.agent.run_state_store import AgentRunStateStore
+    from core.agent.run_state_store import RUN_HEARTBEAT_TTL_SECONDS, AgentRunStateStore
+    from core.db_backend import is_postgres_url
     from core.db_pubsub import close_all_notification_hubs
     from core.persistence import SqliteSyncJobStore, SqliteTaskStore, cleanup_retention_records
     # Open the SQLite/PostgreSQL store during startup so storage failures stop startup.
     await run_in_threadpool(lambda: bot_manager.metadata_store)
+    _startup_db_path = bot_manager.metadata_store.path
+    _startup_is_pg = is_postgres_url(_startup_db_path)
     await run_in_threadpool(
         lambda: (
             SqliteDurableApprovalStore(
-                bot_manager.metadata_store.path
+                _startup_db_path
             ).reconcile_orphaned_pending_on_startup(),
             SqliteTaskStore(
-                bot_manager.metadata_store.path
+                _startup_db_path
             ).reconcile_orphaned_on_startup(),
             SqliteSyncJobStore(
-                bot_manager.metadata_store.path
+                _startup_db_path
             ).reconcile_orphaned_on_startup(),
             bot_manager.metadata_store.reconcile_orphaned_rag_indexing(),
             agent_run_manager.reconcile_stale_runs(bot_manager=bot_manager),
             AgentRunStateStore(
-                bot_manager.metadata_store.path
+                _startup_db_path
             ).prune_old_runs(),
             DelegationStore(
-                bot_manager.metadata_store.path
-            ).reconcile_orphaned_on_startup(),
+                _startup_db_path
+            ).reconcile_orphaned_on_startup(
+                current_worker_id=agent_run_manager.worker_id,
+                stale_seconds=RUN_HEARTBEAT_TTL_SECONDS if _startup_is_pg else None,
+            ),
             DelegationStore(
-                bot_manager.metadata_store.path
+                _startup_db_path
             ).prune_old_delegations(),
             BackgroundSubagentStore(
-                bot_manager.metadata_store.path
-            ).reconcile_orphaned_on_startup(),
-            cleanup_retention_records(bot_manager.metadata_store.path),
+                _startup_db_path
+            ).reconcile_orphaned_on_startup(
+                current_worker_id=background_subagent_manager.worker_id,
+                stale_seconds=SUBAGENT_HEARTBEAT_TTL_SECONDS if _startup_is_pg else None,
+            ),
+            cleanup_retention_records(_startup_db_path),
         )
     )
 

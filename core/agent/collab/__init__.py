@@ -3,9 +3,12 @@ validation with single bounded retry, isolated delegation sessions, and batch fa
 """
 
 from .background import (
+    SUBAGENT_HEARTBEAT_INTERVAL_SECONDS,
+    SUBAGENT_HEARTBEAT_TTL_SECONDS,
     BackgroundSubagentManager,
     BackgroundSubagentStore,
     background_subagent_manager,
+    build_pending_background_subagents_check,
     reset_background_subagent_schema_cache,
 )
 from .output_schema import (
@@ -32,8 +35,11 @@ __all__ = [
     "DelegationSessionStore",
     "MAX_GLOBAL_CONCURRENT_SUBAGENTS",
     "PrefixCacheGate",
+    "SUBAGENT_HEARTBEAT_INTERVAL_SECONDS",
+    "SUBAGENT_HEARTBEAT_TTL_SECONDS",
     "SchemaValidationResult",
     "background_subagent_manager",
+    "build_pending_background_subagents_check",
     "extract_json_payload",
     "reset_background_subagent_schema_cache",
     "reset_delegation_session_schema_cache",

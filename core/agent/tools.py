@@ -23,6 +23,7 @@ from ..runtime_context import (
 )
 from ..tim_client import TimClient
 from .bot_manager import BotIdConflict, BotManager, ResourceQuotaExceeded
+from .permission_policy import is_approval_granted
 from .sandbox import (
     SANDBOX_PREINSTALLED_PACKAGES,
     SandboxUnavailableError,
@@ -161,12 +162,9 @@ class SaveScriptSkillTool(Tool):
                     "api_path": "skill:save_script_skill",
                     "target_summary": [f"{name}: {str(description or '')[:120]}"],
                     "warning": "检测到未受信网页内容尝试保存脚本技能，请核对代码安全后再放行。",
-                    "timeout_seconds": 180,
                 }
             )
-            if decision not in {"approve", "approved"} and not (
-                isinstance(decision, dict) and decision.get("approved")
-            ):
+            if not is_approval_granted(decision):
                 return "❌ 未获人工批准，已阻止在未受信网页上下文下保存脚本技能"
         if not self._can_edit_definition():
             return "❌ 无权修改该智能体中的个人技能"
@@ -1042,6 +1040,7 @@ class SpawnSubagentTool(Tool):
                 output_schema=schema,
                 token_budget=budget,
                 notify_on_complete=True,
+                approval_requester=approval_requester,
                 issuer=scope.issuer,
                 tenant_id=scope.tenant_id,
                 owner_subject=user_id,
@@ -1074,14 +1073,15 @@ class SpawnSubagentTool(Tool):
 class CheckSubagentTool(Tool):
     name = "check_subagent"
     concurrent_safe = True
-    description = "查询、列举、等待或取消由 spawn_subagent(background=true) 启动的后台子智能体任务。"
+    description = "查询、列举、等待、实时纠偏（steer）或取消由 spawn_subagent(background=true) 启动的后台子智能体任务。"
     inputs = {
         "action": {
             "type": "string",
-            "description": "操作类型：status（查单个）| list（列举全部）| wait（短暂等待完成）| cancel（取消）。",
+            "description": "操作类型：status（查单个）| list（列举全部）| wait（短暂等待完成）| steer（运行中注入补充/纠偏指令）| cancel（取消）。",
             "nullable": True,
         },
         "job_id": {"type": "string", "description": "后台子任务 job_id（action 非 list 时必填）。", "nullable": True},
+        "message": {"type": "string", "description": "action=steer 时要注入给子任务的补充或纠偏指令。", "nullable": True},
         "timeout_seconds": {"type": "integer", "description": "wait 超时秒数（1~60，默认 20）。", "nullable": True},
     }
     output_type = "string"
@@ -1094,6 +1094,7 @@ class CheckSubagentTool(Tool):
         self,
         action: str | None = "status",
         job_id: str | None = None,
+        message: str | None = None,
         timeout_seconds: int | None = 20,
     ) -> str:
         from ..runtime_context import runtime_auth_scope, runtime_user_id
@@ -1122,6 +1123,29 @@ class CheckSubagentTool(Tool):
 
         if not jid:
             return json.dumps({"ok": False, "error": f"action={act} 需要提供 job_id。"}, ensure_ascii=False)
+
+        if act == "steer":
+            steer_msg = str(message or "").strip()
+            if not steer_msg:
+                return json.dumps({"ok": False, "error": "action=steer 需要提供非空 message。"}, ensure_ascii=False)
+            existing = background_subagent_manager.get_job(
+                db_path,
+                jid,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+            if existing is None or existing.get("parent_bot_id") != bot_id:
+                return json.dumps({"ok": False, "error": f"未找到后台子任务: {jid}"}, ensure_ascii=False)
+            ok = background_subagent_manager.steer_job(
+                db_path,
+                jid,
+                steer_msg,
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=user_id,
+            )
+            return json.dumps({"ok": ok, "job_id": jid, "steered": ok}, ensure_ascii=False)
 
         if act == "cancel":
             existing = background_subagent_manager.get_job(
@@ -1988,7 +2012,12 @@ class SearchKnowledgeTool(Tool):
         lines = [
             f"🔍 在知识库（{scope_label}）中找到 {len(results)} 条相关依据（检索模式: {mode}，请在最终回答中用对应引用标注来源）：\n"
         ]
-        for idx, r in enumerate(results, 1):
+        from .output_budget import apply_fair_item_budgets
+
+        raw_contents = [str(r.get("content") or "") for r in results]
+        budgeted_contents = apply_fair_item_budgets(raw_contents, total_chars=12_000)
+
+        for idx, (r, content_text) in enumerate(zip(results, budgeted_contents), 1):
             if r.get("kb_scope") == "shared":
                 kb_name = str(r.get("kb_name") or "").strip()
                 source_tag = f"共享库·{kb_name}" if kb_name else "共享库"
@@ -2011,7 +2040,7 @@ class SearchKnowledgeTool(Tool):
             )
             if r.get("faq_direct_hit"):
                 lines.append("【FAQ 高置信标准答案：请优先直接采用以下标准回答，勿随意改写关键结论】")
-            lines.append(f"{r.get('content')}\n")
+            lines.append(f"{content_text}\n")
         lines.append("提示：如需查看某篇命中文档的完整相邻章节，可调用 `read_knowledge_doc(doc_id=..., kb_scope=..., kb_id=..., start_chunk=...)`。")
         return "\n".join(lines)
 

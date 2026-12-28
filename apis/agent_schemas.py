@@ -640,6 +640,9 @@ class KnowledgeRetrievalSettingsPayload(BaseModel):
 
 class ApprovalDecisionPayload(BaseModel):
     decision: Literal["approve", "always", "reject"] = Field(..., description="决策：'approve'、'always' 或 'reject'")
+    modified_args: Optional[Dict[str, Any]] = Field(default=None, description="可选：审批通过时修改后的工具参数对象")
+    feedback: str = Field(default="", max_length=2000, description="可选：拒绝或批准时的用户补充反馈")
+    cancel_run: bool = Field(default=False, description="可选：拒绝时是否直接取消整个任务")
 
 
 class CreateSnapshotPayload(BaseModel):

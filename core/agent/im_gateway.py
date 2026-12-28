@@ -36,7 +36,6 @@ from core.persistence import database_path, open_database
 from core.runtime_context import AuthScope, runtime_auth_scope, runtime_user_id
 
 from .command_lanes import LANE_INTERACTIVE, command_lane_scheduler
-from .durable_approvals import SqliteDurableApprovalStore
 from .im_notifier import (
     mask_webhook_url,
     send_im_notification,
@@ -1440,14 +1439,17 @@ def dispatch_im_inbound_event(
             )
         )
         if not ok:
-            mode = "durable"
-            outcome, record = SqliteDurableApprovalStore(store.db_path).decide_atomic(
+            from .checkpoint_store import StepCheckpointStore
+
+            mode = "checkpoint"
+            outcome, claimed = StepCheckpointStore(store.db_path).resolve_hitl_atomic(
                 event.approval_id,
                 bot_id=bot_id,
                 owner_subject=owner_subject,
                 issuer=issuer,
                 tenant_id=tenant_id,
                 decision=event.approval_decision,
+                decided_by=owner_subject,
             )
             if outcome != "decided":
                 store.finish_event(
@@ -1463,9 +1465,9 @@ def dispatch_im_inbound_event(
                     "outcome": outcome,
                     "approval_id": event.approval_id,
                 }
-            if event.approval_decision == "approve" and record is not None:
-                run_manager.resume_durable_approval(
-                    record,
+            if claimed is not None:
+                run_manager.resume_checkpoint_run(
+                    claimed,
                     engine,
                     bot_manager,
                     user_id=owner_subject,

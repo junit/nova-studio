@@ -352,19 +352,11 @@ class AgentRun:
 
     def request_stop(self):
         """请求中断执行"""
-        from .durable_approvals import SqliteDurableApprovalStore
-
         terminator = None
-        pending_durable_id = ""
         with self._commit_lock, self._lock:
             if self.status != "running":
                 return
             self._stop_requested = True
-            if self.pending_approval and (
-                self.pending_approval.get("durable")
-                or self.pending_approval.get("durable_supported")
-            ):
-                pending_durable_id = str(self.pending_approval.get("approval_id") or "")
             # Close cards and unfinished code in the same critical section
             # as the stop flag. Executor teardown may take time, and a
             # reconnect during that wait must already see a terminal snapshot.
@@ -378,11 +370,6 @@ class AgentRun:
             self._question_consumed = True
             self.pending_question = None
             terminator = self._execution_terminator
-        if pending_durable_id:
-            with suppress(Exception):
-                SqliteDurableApprovalStore(self.db_path).cancel_pending(
-                    pending_durable_id, reason="cancelled"
-                )
         if approval_event:
             approval_event.set()
         if question_event:
@@ -403,8 +390,8 @@ class AgentRun:
                 terminator()
 
     def request_approval(self, approval_data: Dict[str, Any]) -> str:
-        """挂起当前执行线程，短等后未决议则自动转入 SQLite 持久异步等待。"""
-        from .durable_approvals import SqliteDurableApprovalStore, load_approval_policy
+        """兼容内存短等授权通道（持久异步挂起统一由 StepCheckpointStore 驱动）。"""
+        from .durable_approvals import load_approval_policy
 
         policy = load_approval_policy(
             self.db_path, issuer=self.issuer, tenant_id=self.tenant_id
@@ -415,61 +402,22 @@ class AgentRun:
             if explicit_timeout is not None
             else float(policy.inline_wait_seconds)
         )
-        durable_supported = bool(
-            approval_data.get("durable_supported") and approval_data.get("approval_id")
-        )
         event_payload = dict(approval_data)
         event_payload["timeout_seconds"] = timeout_sec
-        expires_at: float | None = None
 
         with self._lock:
             if self._stop_requested or self.status != "running":
                 return "rejected"
             if self.pending_approval is not None or self.pending_question is not None:
                 return "rejected"
-            context_snapshot = (self.content or self.thought or "")[:2000]
-            prompt_snapshot = (self.original_prompt or self.user_message or "")[:4096]
             event = threading.Event()
-            if durable_supported:
-                stored = SqliteDurableApprovalStore(self.db_path).create_pending(
-                    approval_id=str(approval_data["approval_id"]),
-                    bot_id=self.bot_id,
-                    run_id=self.run_id,
-                    issuer=self.issuer,
-                    tenant_id=self.tenant_id,
-                    owner_subject=self.user_id,
-                    kind=str(approval_data.get("kind") or "cloud_api"),
-                    api_path=str(approval_data.get("api_path") or ""),
-                    api_id=str(approval_data.get("api_id") or ""),
-                    canonical_action=str(approval_data.get("canonical_action") or ""),
-                    service=str(approval_data.get("service") or ""),
-                    payload=(
-                        approval_data.get("payload")
-                        if isinstance(approval_data.get("payload"), dict)
-                        else {}
-                    ),
-                    environment_id=str(approval_data.get("environment_id") or ""),
-                    warning=str(approval_data.get("warning") or ""),
-                    target_summary=str(approval_data.get("target_summary") or ""),
-                    original_prompt=prompt_snapshot,
-                    context_summary=context_snapshot,
-                    ttl_hours=policy.ttl_hours,
-                )
-                expires_at = stored.get("expires_at")
-                event_payload["durable"] = True
-                event_payload["expires_at"] = expires_at
-                event_payload["ttl_hours"] = policy.ttl_hours
-                event_payload["status"] = "PENDING"
             self.pending_approval = event_payload
             self._approval_decision = None
             self._approval_consumed = False
             self._approval_event = event
             self.stream_status = "waiting_approval"
 
-        # 分发 approval_required 事件给前端
         self.dispatch_event("approval_required", event_payload)
-
-        # 短等窗口内等待即时授权；超时后按 Option 2 转入持久化异步等待
         signaled = event.wait(timeout=timeout_sec)
 
         with self._lock:
@@ -481,55 +429,21 @@ class AgentRun:
             if self._stop_requested or self.status != "running":
                 decision = "rejected"
             elif decision is None:
-                # A decision accepted before we reacquire the lock wins over
-                # an expired wait, just as it does for question responses.
-                if signaled:
-                    decision = "rejected"
-                elif durable_supported:
-                    decision = "suspended"
-                else:
-                    decision = "timeout"
+                decision = "rejected" if signaled else "timeout"
             if self.status == "running":
                 self.stream_status = "executing"
 
-        if durable_supported:
-            store = SqliteDurableApprovalStore(self.db_path)
-            approval_id = str(approval_data["approval_id"])
-            if decision == "suspended":
-                if not store.mark_suspended(approval_id):
-                    # Race recovery: an inline approval/rejection may have landed just before timeout.
-                    latest = store.get(approval_id)
-                    if isinstance(latest, dict):
-                        latest_status = str(latest.get("status") or "").upper()
-                        latest_dec = str(latest.get("decision") or "").lower()
-                        if latest_status == "APPROVED" or latest_dec == "approve":
-                            decision = "approve"
-                        elif latest_status == "REJECTED" or latest_dec == "reject":
-                            decision = "reject"
-            elif decision in {"approve", "always", "reject"}:
-                store.mark_inline_resolved(
-                    approval_id,
-                    decision="approve" if decision == "always" else decision,
-                    decided_by=self.user_id,
-                    run_id=self.run_id,
-                )
-            else:
-                store.cancel_pending(approval_id, reason=decision or "cancelled")
-
-        resolved_payload: Dict[str, Any] = {
-            "approval_id": approval_data.get("approval_id"),
-            "decision": decision,
-        }
-        if durable_supported:
-            resolved_payload["durable"] = True
-            resolved_payload["expires_at"] = expires_at
-        self.dispatch_event("approval_resolved", resolved_payload)
+        self.dispatch_event(
+            "approval_resolved",
+            {
+                "approval_id": approval_data.get("approval_id"),
+                "decision": decision,
+            },
+        )
         return decision
 
     def resolve_approval(self, approval_id: str, decision: str) -> bool:
-        """接收用户在前端提交的决策 (approve 或 reject) 并唤醒工作线程"""
-        from .durable_approvals import SqliteDurableApprovalStore
-
+        """接收用户在前端提交的决策 (approve/always/reject) 并唤醒等待线程。"""
         with self._lock:
             if (
                 self._stop_requested
@@ -542,17 +456,6 @@ class AgentRun:
             normalized_decision = decision.lower().strip()
             if normalized_decision not in {"approve", "always", "reject"}:
                 return False
-            pending_durable = bool(
-                self.pending_approval.get("durable")
-                or self.pending_approval.get("durable_supported")
-            )
-            if pending_durable:
-                SqliteDurableApprovalStore(self.db_path).mark_inline_resolved(
-                    approval_id,
-                    decision="approve" if normalized_decision == "always" else normalized_decision,
-                    decided_by=self.user_id,
-                    run_id=self.run_id,
-                )
             self._approval_decision = normalized_decision
             # Consume the pending approval before waking the worker.  A
             # concurrent/replayed request must not overwrite the first
@@ -892,6 +795,9 @@ class AgentRun:
             if terminal_status == "stopped":
                 self.status = "stopped"
                 self.stream_status = "done"
+            elif terminal_status in {"waiting_approval", "waiting_oauth"}:
+                self.status = "done"
+                self.stream_status = str(terminal_status)
             elif self.status == "error" or terminal_status == "error":
                 self.status = "error"
                 self.stream_status = "error"

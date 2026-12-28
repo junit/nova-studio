@@ -1124,10 +1124,12 @@ def _has_waiting_approval(
 ) -> bool:
     if getattr(run, "pending_approval", None) is not None:
         return True
+    if str(getattr(run, "stream_status", "") or "") in {"waiting_approval", "waiting_oauth"}:
+        return True
     try:
-        from .durable_approvals import SqliteDurableApprovalStore
+        from .checkpoint_store import StepCheckpointStore
 
-        items = SqliteDurableApprovalStore(db_path).list_for_bot(
+        items = StepCheckpointStore(db_path).list_active_hitl_for_bot(
             record["bot_id"],
             owner_subject=record["owner_subject"],
             issuer=record["issuer"],
@@ -1136,7 +1138,7 @@ def _has_waiting_approval(
             limit=10,
         )
         run_id = str(getattr(run, "run_id", "") or "")
-        return any(item.get("run_id") == run_id and item.get("status") == "SUSPENDED" for item in items)
+        return any(item.get("run_id") == run_id for item in items)
     except Exception:
         return False
 
