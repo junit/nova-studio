@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MarkdownEditor } from '@/components/common/MarkdownEditor'
+import { SUPPORTED_KNOWLEDGE_ACCEPT, shouldSkipKnowledgeFile } from './constants'
 import { parseTagsInput, type SharedKbItem } from './types'
 
 export type KbSourceTab = 'upload' | 'url' | 'manual' | 'faq'
@@ -90,37 +91,7 @@ interface QueuedUploadFile {
   relativePath: string
 }
 
-const SUPPORTED_EXTS = new Set([
-  '.md',
-  '.txt',
-  '.pdf',
-  '.docx',
-  '.xlsx',
-  '.pptx',
-  '.html',
-  '.htm',
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.webp',
-  '.json',
-  '.csv',
-])
-const IGNORED_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini'])
 const IGNORED_DIRS = new Set(['__macosx', '.git', 'node_modules', '.svn', '.hg'])
-
-function shouldSkipRelativePath(relPath: string, fileName: string): boolean {
-  const lowerName = (fileName || '').toLowerCase()
-  if (IGNORED_NAMES.has(lowerName) || lowerName.startsWith('.')) return true
-  const segments = (relPath || '').replace(/\\/g, '/').split('/').filter(Boolean)
-  for (let i = 0; i < Math.max(0, segments.length - 1); i += 1) {
-    const seg = segments[i].toLowerCase()
-    if (IGNORED_DIRS.has(seg) || seg.startsWith('.')) return true
-  }
-  const dot = lowerName.lastIndexOf('.')
-  const ext = dot >= 0 ? lowerName.slice(dot) : ''
-  return !SUPPORTED_EXTS.has(ext)
-}
 
 async function readDroppedEntries(dataTransfer: DataTransfer): Promise<QueuedUploadFile[]> {
   const items = Array.from(dataTransfer.items || [])
@@ -281,7 +252,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
     const accepted: QueuedUploadFile[] = []
     for (const item of incoming) {
       const rel = item.relativePath || (item.file as any).webkitRelativePath || item.file.name
-      if (shouldSkipRelativePath(rel, item.file.name)) {
+      if (shouldSkipKnowledgeFile(rel, item.file.name)) {
         skipped += 1
         continue
       }
@@ -320,6 +291,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
     if (!files.length || submitting) return
     setSubmitting(true)
     let successCount = 0
+    let asyncCount = 0
     const failures: string[] = []
     const failedFiles: QueuedUploadFile[] = []
     try {
@@ -343,6 +315,9 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
             throw new Error(typeof data?.detail === 'string' ? data.detail : `HTTP ${res.status}`)
           }
           successCount += 1
+          if (data?.async_indexing) {
+            asyncCount += 1
+          }
         } catch (err: any) {
           failures.push(`${rel}: ${String(err?.message || err)}`)
           failedFiles.push(item)
@@ -352,7 +327,13 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
         await onAdded()
       }
       if (failures.length === 0) {
-        showToast({ type: 'success', message: `已成功上传 ${successCount} 份文档` })
+        showToast({
+          type: asyncCount > 0 ? 'info' : 'success',
+          message:
+            asyncCount > 0
+              ? `已成功上传 ${successCount} 份文档（其中 ${asyncCount} 份正在后台索引）`
+              : `已成功上传 ${successCount} 份文档`,
+        })
         onClose()
       } else {
         setFiles(failedFiles)
@@ -620,7 +601,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                 <Upload className="h-6 w-6 text-slate-400" />
                 <span className="text-sm font-semibold">点击或拖拽文件 / 文件夹到此处</span>
                 <span className="text-[11px] text-slate-400">
-                  上传文件夹时自动保留原有层级目录（支持 Markdown / TXT / PDF / DOCX / XLSX / PPTX / HTML / 图片 / JSON / CSV，单文件最大 20 MiB）
+                  上传文件夹时自动保留原有层级目录（支持 MD / TXT / LOG / YAML / INI / PDF / DOCX / XLSX / PPTX / HTML / 图片 / JSON / CSV / TSV，单文件最大 20 MiB）
                 </span>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   <Button
@@ -656,7 +637,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept=".md,.txt,.pdf,.docx,.xlsx,.pptx,.html,.htm,.png,.jpg,.jpeg,.webp,.json,.csv"
+                  accept={SUPPORTED_KNOWLEDGE_ACCEPT}
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files) appendFiles(e.target.files)
@@ -827,7 +808,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                              #{chk.index + 1}
+                              #{chk.index}
                             </span>
                             <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
                               {chk.title || '无标题'}

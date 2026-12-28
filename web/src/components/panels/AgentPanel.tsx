@@ -1255,7 +1255,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       setKnowledgeSearchResults([])
       setHasSearchedKnowledge(false)
       setIsSearchingKnowledge(false)
-      setIsUploadingKnowledge(false)
       setIsLoadingKnowledge(false)
       setInspectingSkill(null)
       setIsSkillModalOpen(false)
@@ -1577,8 +1576,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setKnowledgeDocs,
     isLoadingKnowledge,
     setIsLoadingKnowledge,
-    isUploadingKnowledge,
-    setIsUploadingKnowledge,
     isReindexingKnowledge,
     isReparsingKnowledge,
     activeReparseJob,
@@ -1594,9 +1591,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setIsSearchingKnowledge,
     hasSearchedKnowledge,
     setHasSearchedKnowledge,
-    knowledgeFileInputRef,
     fetchKnowledgeDocs,
-    handleUploadKnowledge,
     handleToggleKnowledgeDoc,
     handleDeleteKnowledgeDoc,
     handleRetryKnowledgeDoc,
@@ -3924,7 +3919,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           isPublicBot: activeBot?.visibility === 'public',
           knowledgeDocs,
           isLoadingKnowledge,
-          isUploadingKnowledge,
           isReindexingKnowledge,
           isReparsingKnowledge,
           activeReparseJob,
@@ -3937,8 +3931,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           knowledgeRetrievalSettings,
           isSavingRetrievalSettings,
           hasSearchedKnowledge,
-          knowledgeFileInputRef,
-          onUploadKnowledge: handleUploadKnowledge,
           onToggleKnowledgeDoc: handleToggleKnowledgeDoc,
           onDeleteKnowledgeDoc: handleDeleteKnowledgeDoc,
           onRetryKnowledgeDoc: handleRetryKnowledgeDoc,

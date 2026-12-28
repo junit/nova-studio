@@ -16,15 +16,20 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { downloadWithAuth } from '@/lib/auth'
 import { useApiStore } from '@/stores/apiStore'
+import { FilterSegmentedBar } from '../../settings/SettingsPageShell'
 import { KbAddSourceModal } from '../../knowledge/KbAddSourceModal'
 import { KbDocDetailDrawer } from '../../knowledge/KbDocDetailDrawer'
 import { KbFolderTree } from '../../knowledge/KbFolderTree'
+import { KbFolderActionModal } from '../../knowledge/KbFolderActionModal'
+import { KbSearchResultCard } from '../../knowledge/KbSearchResultCard'
+import { ReparseJobBanner } from '../../knowledge/ReparseJobBanner'
+import { formatRetrievalModeLabel } from '../../knowledge/constants'
 import type { KbFolderNode, KbFolderTree as KbFolderTreeData, SharedKbItem } from '../../knowledge/types'
 import type { KnowledgeRetrievalSettings, ReparseJobState } from '../useAgentKnowledge'
 import { KnowledgeDoc } from './types'
@@ -34,7 +39,6 @@ interface AgentKnowledgeTabProps {
   isPublicBot?: boolean
   knowledgeDocs: KnowledgeDoc[]
   isLoadingKnowledge: boolean
-  isUploadingKnowledge: boolean
   isSearchingKnowledge: boolean
   knowledgeSearchQuery: string
   setKnowledgeSearchQuery: (q: string) => void
@@ -50,8 +54,6 @@ interface AgentKnowledgeTabProps {
   isSavingRetrievalSettings?: boolean
   onSaveRetrievalSettings?: (patch: Partial<KnowledgeRetrievalSettings>) => Promise<boolean> | void
   hasSearchedKnowledge: boolean
-  knowledgeFileInputRef: React.RefObject<HTMLInputElement | null>
-  onUploadKnowledge: (e: React.ChangeEvent<HTMLInputElement>) => void
   onToggleKnowledgeDoc: (docId: string, currentStatus: boolean) => void
   onDeleteKnowledgeDoc: (docId: string) => void
   onRetryKnowledgeDoc?: (docId: string) => void
@@ -67,25 +69,11 @@ interface AgentKnowledgeTabProps {
   onSharedKbsChanged?: () => void
 }
 
-function formatRetrievalModeLabel(mode?: string): string {
-  switch (mode) {
-    case 'hybrid+rerank':
-      return '混合检索 + 重排'
-    case 'hybrid':
-      return 'BM25 + 向量混合'
-    case 'bm25':
-      return 'BM25 词法'
-    default:
-      return '自动（BM25 / 混合 RAG）'
-  }
-}
-
 export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   activeBotId,
   isPublicBot = false,
   knowledgeDocs,
   isLoadingKnowledge,
-  isUploadingKnowledge,
   isSearchingKnowledge,
   knowledgeSearchQuery,
   setKnowledgeSearchQuery,
@@ -96,8 +84,6 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   isSavingRetrievalSettings = false,
   onSaveRetrievalSettings,
   hasSearchedKnowledge,
-  knowledgeFileInputRef,
-  onUploadKnowledge,
   onToggleKnowledgeDoc,
   onDeleteKnowledgeDoc,
   onRetryKnowledgeDoc,
@@ -120,9 +106,18 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   const [togglingKbId, setTogglingKbId] = useState('')
   const [folderTree, setFolderTree] = useState<KbFolderTreeData>({ total_count: 0, root_count: 0, folders: [] })
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
+  const [docQuery, setDocQuery] = useState('')
+  const [docFilter, setDocFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
+  const [dismissedEmbedHint, setDismissedEmbedHint] = useState(false)
   const [addModalOpen, setAddModalOpen] = useState(false)
-  const [detailDocId, setDetailDocId] = useState<string | null>(null)
-  const [folderDialog, setFolderDialog] = useState<{ mode: 'rename' | 'move'; oldPath?: string; value: string } | null>(null)
+  const [detailTarget, setDetailTarget] = useState<{
+    kbId: string
+    docId: string
+    apiBase: string
+    highlightChunkIndex?: number | null
+    initialTab?: 'chunks' | 'content'
+  } | null>(null)
+  const [folderDialog, setFolderDialog] = useState<{ mode: 'rename' | 'move'; oldPath?: string; initialValue: string } | null>(null)
   const [showRetrievalSettings, setShowRetrievalSettings] = useState(false)
   const [draftSettings, setDraftSettings] = useState<KnowledgeRetrievalSettings>({
     auto_recall_enabled: true,
@@ -131,6 +126,15 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
     auto_recall_top_k: 3,
     auto_recall_min_score: 0.15,
   })
+
+  useEffect(() => {
+    setSelectedDocIds([])
+    setSelectedFolder(null)
+    setDocQuery('')
+    setDocFilter('all')
+    setDetailTarget(null)
+    setFolderDialog(null)
+  }, [activeBotId])
 
   useEffect(() => {
     if (knowledgeRetrievalSettings) {
@@ -184,26 +188,32 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   }, [onRefreshKnowledge, fetchFolderTree])
 
   const visibleDocs = useMemo(() => {
-    if (selectedFolder === null) return knowledgeDocs
-    if (selectedFolder === '') return knowledgeDocs.filter((d) => !(d.folder_path || '').trim())
+    const q = docQuery.trim().toLowerCase()
     return knowledgeDocs.filter((d) => {
-      const fp = (d.folder_path || '').trim()
-      return fp === selectedFolder || fp.startsWith(`${selectedFolder}/`)
+      if (selectedFolder === '') {
+        if ((d.folder_path || '').trim()) return false
+      } else if (selectedFolder !== null) {
+        const fp = (d.folder_path || '').trim()
+        if (fp !== selectedFolder && !fp.startsWith(`${selectedFolder}/`)) return false
+      }
+      if (docFilter === 'enabled' && !d.enabled) return false
+      if (docFilter === 'disabled' && d.enabled) return false
+      if (!q) return true
+      return `${d.name} ${d.folder_path || ''} ${d.preview || ''}`.toLowerCase().includes(q)
     })
-  }, [knowledgeDocs, selectedFolder])
+  }, [knowledgeDocs, selectedFolder, docQuery, docFilter])
 
   const handleRenameFolder = (node: KbFolderNode) => {
-    setFolderDialog({ mode: 'rename', oldPath: node.path, value: node.path })
+    setFolderDialog({ mode: 'rename', oldPath: node.path, initialValue: node.path })
   }
 
   const handleMoveSelectedToFolder = () => {
     if (selectedDocIds.length === 0 || isBatchUpdating) return
-    setFolderDialog({ mode: 'move', value: selectedFolder || '' })
+    setFolderDialog({ mode: 'move', initialValue: selectedFolder || '' })
   }
 
-  const handleSubmitFolderDialog = async () => {
+  const handleSubmitFolderDialog = async (trimmed: string) => {
     if (!folderDialog || isBatchUpdating) return
-    const trimmed = folderDialog.value.trim()
     if (folderDialog.mode === 'rename') {
       const oldPath = folderDialog.oldPath || ''
       if (!trimmed || trimmed === oldPath) {
@@ -396,16 +406,6 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
         {isPublicBot && ' 公共智能体共享助手能力；这里的文档只用于当前用户的会话，其他用户无法查看、下载或检索。'}
       </div>
 
-      {/* 隐藏文件输入控件 */}
-      <input
-        type="file"
-        multiple
-        ref={knowledgeFileInputRef}
-        onChange={onUploadKnowledge}
-        accept=".md,.txt,.docx,.xlsx,.pptx,.html,.htm,.png,.jpg,.jpeg,.webp,.pdf,.json,.csv,.tsv,.log"
-        className="hidden"
-      />
-
       {/* 工具条：上传按钮与批量删除/统计 */}
       <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 font-medium flex-wrap">
@@ -522,45 +522,39 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           <Button
             size="sm"
             onClick={() => setAddModalOpen(true)}
-            disabled={isUploadingKnowledge}
             className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white gap-1 cursor-pointer"
           >
-            {isUploadingKnowledge ? (
-              <>
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>正在上传...</span>
-              </>
-            ) : (
-              <>
-                <Plus className="h-3 w-3" />
-                <span>添加资料</span>
-              </>
-            )}
+            <Plus className="h-3 w-3" />
+            <span>添加资料</span>
           </Button>
         </div>
       </div>
 
+      {/* 未配置 Embedding 提示 */}
+      {knowledgeRetrievalStatus && !knowledgeRetrievalStatus.embedding_configured && !dismissedEmbedHint && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>当前未配置向量模型（Embedding），暂仅使用关键词检索，语义召回效果有限。</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDismissedEmbedHint(true)}
+            aria-label="关闭提示"
+            className="shrink-0 rounded p-0.5 text-amber-600/80 hover:bg-amber-200/50 dark:text-amber-300 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* 后台重解析任务进度与取消条 */}
       {activeReparseJob && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2 text-[11px] text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
-            <span className="tabular-nums">
-              正在后台重解析 {activeReparseJob.completed_docs + activeReparseJob.cancelled_docs} / {activeReparseJob.queued_docs} 份
-              {activeReparseJob.failed_count > 0 ? `（失败 ${activeReparseJob.failed_count} 份）` : ''}
-            </span>
-          </div>
-          {onCancelReparseJob && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onCancelReparseJob}
-              className="h-6 px-2 text-[10px] border-sky-300 bg-white/80 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-slate-900/60 dark:text-sky-200 cursor-pointer shrink-0"
-            >
-              取消
-            </Button>
-          )}
-        </div>
+        <ReparseJobBanner
+          job={activeReparseJob}
+          unitLabel="份"
+          onCancel={onCancelReparseJob}
+        />
       )}
 
       {/* 向量模型失配提示 */}
@@ -720,22 +714,51 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
         </div>
       )}
 
+      {/* 搜索与状态筛选栏 */}
+      {knowledgeDocs.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              value={docQuery}
+              onChange={(e) => setDocQuery(e.target.value)}
+              placeholder="搜索文档名称 / 目录 / 摘要…"
+              className="h-7 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs text-slate-800 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+          <FilterSegmentedBar
+            ariaLabel="筛选文档状态"
+            size="sm"
+            value={docFilter}
+            onChange={setDocFilter}
+            options={[
+              { value: 'all', label: '全部', count: knowledgeDocs.length },
+              { value: 'enabled', label: '已启用' },
+              { value: 'disabled', label: '已停用' },
+            ]}
+          />
+        </div>
+      )}
+
       {/* 文档列表卡片 */}
       {visibleDocs.length === 0 ? (
         (() => {
           const linkedSharedCount = sharedKbs.filter((kb) => kb.linked).length
+          const hasFilter = Boolean(docQuery.trim()) || docFilter !== 'all' || selectedFolder !== null
           return (
             <div className="text-center py-8 text-slate-400 text-xs space-y-2 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl p-6">
               <BookOpen className="h-9 w-9 mx-auto text-slate-300 dark:text-slate-600 stroke-[1.5]" />
               <div className="font-semibold text-slate-600 dark:text-slate-300 text-sm">
-                {knowledgeDocs.length > 0 && selectedFolder !== null
-                  ? '当前文件夹下暂无文档'
+                {knowledgeDocs.length > 0 && hasFilter
+                  ? '没有匹配的文档'
                   : linkedSharedCount > 0
                   ? '当前助手暂无私有文档'
                   : '暂未挂载任何知识库文档'}
               </div>
               <div className="text-[11px] text-slate-400 max-w-sm mx-auto leading-relaxed">
-                {linkedSharedCount > 0
+                {knowledgeDocs.length > 0 && hasFilter
+                  ? '请尝试调整搜索词、状态筛选或切换目录。'
+                  : linkedSharedCount > 0
                   ? `上方已挂载 ${linkedSharedCount} 个共享知识库；如需补充仅当前助手可见的私有规范，可点击上方「添加资料」（支持批量上传、文件夹结构、在线文档、网页与 FAQ）。`
                   : '点击上方「添加资料」，支持多文件批量上传、保留文件夹层级、在线新建 Markdown、网页抓取与 FAQ 录入。系统将自动执行切片与混合 RAG 检索。'}
               </div>
@@ -785,7 +808,10 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                   <div className="min-w-0 flex-1">
                     <div
                       className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5 cursor-pointer hover:text-sky-600 dark:hover:text-sky-400"
-                      onClick={() => !isIndexing && setDetailDocId(doc.id)}
+                      onClick={() =>
+                        !isIndexing &&
+                        setDetailTarget({ kbId: activeBotId, docId: doc.id, apiBase: privateApiBase })
+                      }
                       title={`点击预览或编辑：${doc.name}`}
                     >
                       <span className="truncate">{doc.name}</span>
@@ -871,7 +897,9 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
                   <button
                     type="button"
                     disabled={isIndexing}
-                    onClick={() => setDetailDocId(doc.id)}
+                    onClick={() =>
+                      setDetailTarget({ kbId: activeBotId, docId: doc.id, apiBase: privateApiBase })
+                    }
                     className="p-1 rounded-lg hover:bg-sky-50 dark:hover:bg-sky-950/60 text-slate-400 hover:text-sky-600 transition-colors cursor-pointer disabled:opacity-40"
                     title="预览与编辑原文/切片"
                   >
@@ -917,8 +945,9 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             <Search className="h-3.5 w-3.5 text-sky-500" />
             <span>知识检索与召回实时调试 (Search Playground)</span>
           </div>
-          <span className="text-[10px] text-slate-400 font-mono">
+          <span className="text-[10px] text-slate-400 font-mono tabular-nums">
             {formatRetrievalModeLabel(hasSearchedKnowledge ? knowledgeSearchResults[0]?.retrieval_mode : undefined)}
+            {' · '}Top {knowledgeRetrievalSettings?.top_k ?? 4} · 阈值 {knowledgeRetrievalSettings?.min_score ?? 0.05}
           </span>
         </div>
 
@@ -969,56 +998,30 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
               </div>
             ) : (
               knowledgeSearchResults.map((res: any, idx: number) => (
-                <div
-                  key={idx}
-                  className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2 font-semibold text-slate-700 dark:text-slate-300">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`shrink-0 rounded px-1 py-0 text-[9px] font-medium ${
-                          res.kb_scope === 'shared'
-                            ? 'bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300 border border-purple-200/80 dark:border-purple-800'
-                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                        }`}
-                      >
-                        {res.kb_scope === 'shared' ? `共享库:${res.kb_name || ''}` : '私有库'}
-                      </span>
-                      <span className="truncate max-w-[180px]">
-                        《{res.doc_name}》- {res.title}
-                      </span>
-                      {res.citation && (
-                        <span
-                          className="shrink-0 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200/80 dark:border-sky-800/70 px-1 py-0 font-mono text-[9px] font-medium text-sky-700 dark:text-sky-300"
-                          title={`引用标记: ${res.citation}`}
-                        >
-                          {res.citation}
-                        </span>
-                      )}
-                    </div>
-                    <InfoTooltip
-                      title="召回相关度打分"
-                      align="right"
-                      rows={[
-                        ...(typeof res?.score === 'number' ? [{ label: '综合得分', value: String(res.score) }] : []),
-                        ...(typeof res?.bm25_score === 'number' ? [{ label: 'BM25 词法', value: String(res.bm25_score) }] : []),
-                        ...(typeof res?.vector_score === 'number' ? [{ label: '向量语义', value: String(res.vector_score) }] : []),
-                        ...(typeof res?.rerank_score === 'number' ? [{ label: '重排精筛', value: String(res.rerank_score) }] : []),
-                        ...(res?.retrieval_mode ? [{ label: '检索模式', value: formatRetrievalModeLabel(res.retrieval_mode) }] : []),
-                      ]}
-                      note="分数越高表示该切片与查询越相关"
-                    >
-                      <Badge
-                        className="bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 border-sky-300 font-mono text-[10px] h-4 px-1.5 shrink-0 hover:bg-sky-200/80 dark:hover:bg-sky-900/80 transition-colors"
-                      >
-                        Score: {res.score}
-                      </Badge>
-                    </InfoTooltip>
-                  </div>
-                  <div className="p-2 rounded bg-slate-50 dark:bg-slate-950 text-[11px] font-mono text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed max-h-36 overflow-y-auto">
-                    {res.content}
-                  </div>
-                </div>
+                <KbSearchResultCard
+                  key={`${res.chunk_id || res.doc_id || idx}-${idx}`}
+                  result={res}
+                  showScopeBadge
+                  onOpenResult={
+                    res?.doc_id
+                      ? (item) => {
+                          const isShared = item.kb_scope === 'shared' && Boolean(item.kb_id)
+                          const targetKbId = isShared ? String(item.kb_id) : activeBotId
+                          const targetApiBase = isShared
+                            ? `/api/agent/knowledge-bases/${encodeURIComponent(targetKbId)}`
+                            : privateApiBase
+                          setDetailTarget({
+                            kbId: targetKbId,
+                            docId: String(item.doc_id),
+                            apiBase: targetApiBase,
+                            initialTab: 'chunks',
+                            highlightChunkIndex:
+                              typeof item.chunk_index === 'number' ? item.chunk_index : null,
+                          })
+                        }
+                      : undefined
+                  }
+                />
               ))
             )}
           </div>
@@ -1035,70 +1038,29 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
       />
 
       <KbDocDetailDrawer
-        open={Boolean(detailDocId)}
-        kbId={activeBotId}
-        docId={detailDocId}
-        apiBase={privateApiBase}
-        onClose={() => setDetailDocId(null)}
+        open={Boolean(detailTarget)}
+        kbId={detailTarget?.kbId ?? activeBotId}
+        docId={detailTarget?.docId ?? null}
+        apiBase={detailTarget?.apiBase ?? privateApiBase}
+        initialTab={detailTarget?.initialTab}
+        highlightChunkIndex={detailTarget?.highlightChunkIndex ?? null}
+        onClose={() => setDetailTarget(null)}
         onChanged={handleRefreshAll}
         showToast={showToast}
       />
 
-      {folderDialog && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={folderDialog.mode === 'rename' ? '重命名文件夹' : '移动文档到文件夹'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !isBatchUpdating) setFolderDialog(null)
-          }}
-        >
-          <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-4 shadow-xl dark:border-slate-800 dark:bg-slate-900 space-y-3">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {folderDialog.mode === 'rename' ? '重命名文件夹' : `移动 ${selectedDocIds.length} 份文档到目录`}
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {folderDialog.mode === 'rename'
-                ? '支持用 / 分隔多级目录，子目录路径会一并更新。'
-                : '输入目标文件夹路径（用 / 分隔），留空则移回根目录。'}
-            </p>
-            <input
-              type="text"
-              autoFocus
-              value={folderDialog.value}
-              onChange={(e) => setFolderDialog((prev) => (prev ? { ...prev, value: e.target.value } : null))}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleSubmitFolderDialog()
-                if (e.key === 'Escape' && !isBatchUpdating) setFolderDialog(null)
-              }}
-              placeholder="例如：ops/runbooks"
-              className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-sky-500"
-            />
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={isBatchUpdating}
-                onClick={() => setFolderDialog(null)}
-                className="h-8 text-xs cursor-pointer"
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={isBatchUpdating || (folderDialog.mode === 'rename' && !folderDialog.value.trim())}
-                onClick={() => void handleSubmitFolderDialog()}
-                className="h-8 text-xs bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
-              >
-                {isBatchUpdating ? <Loader2 className="h-3 w-3 animate-spin" /> : '确定'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <KbFolderActionModal
+        open={Boolean(folderDialog)}
+        mode={folderDialog?.mode || 'rename'}
+        initialValue={folderDialog?.initialValue || ''}
+        selectedCount={selectedDocIds.length}
+        folderTree={folderTree}
+        busy={isBatchUpdating}
+        onClose={() => {
+          if (!isBatchUpdating) setFolderDialog(null)
+        }}
+        onConfirm={handleSubmitFolderDialog}
+      />
     </div>
   )
 }

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { MarkdownEditor } from '@/components/common/MarkdownEditor'
 import { downloadWithAuth } from '@/lib/auth'
 import {
@@ -68,6 +69,12 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
   const [editDocTitle, setEditDocTitle] = useState('')
   const [editDocContent, setEditDocContent] = useState('')
   const [savingDoc, setSavingDoc] = useState(false)
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<
+    | null
+    | { type: 'close' }
+    | { type: 'tab'; nextTab: 'chunks' | 'content' }
+    | { type: 'reparse' }
+  >(null)
 
   const loadDetail = useCallback(async () => {
     if (!kbId || !docId) return
@@ -114,11 +121,12 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
     setChunkQuery('')
     setChunkFilter('all')
     setEditingIndex(null)
+    setPendingDiscardAction(null)
     void loadDetail()
     return () => {
       loadAbortRef.current?.abort()
     }
-  }, [open, docId, loadDetail])
+  }, [open, docId, resolvedApiBase, loadDetail])
 
   useEffect(() => {
     if (!open || loading || tab !== 'chunks' || highlightChunkIndex === null || !docId) return
@@ -131,16 +139,58 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
     target.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }, [open, loading, tab, highlightChunkIndex, docId, detail?.chunks])
 
+  const origDocTitle = useMemo(
+    () => String(detail?.doc?.name || '').replace(/\.(md|txt)$/i, ''),
+    [detail?.doc?.name],
+  )
+  const hasUnsavedChanges = useMemo(() => {
+    if (!detail) return false
+    if (tab === 'chunks' && editingIndex !== null) {
+      const origChunk = detail.chunks.find((c) => c.chunk_index === editingIndex)
+      if (!origChunk) return false
+      return editChunkTitle !== origChunk.title || editChunkContent !== origChunk.content
+    }
+    if (tab === 'content' && detail.editable) {
+      return (
+        editDocTitle !== origDocTitle ||
+        editDocContent !== String(detail.content || '')
+      )
+    }
+    return false
+  }, [detail, tab, editingIndex, editChunkTitle, editChunkContent, editDocTitle, origDocTitle, editDocContent])
+
+  const requestClose = useCallback(() => {
+    if (savingDoc || savingChunkIndex !== null) return
+    if (hasUnsavedChanges) {
+      setPendingDiscardAction({ type: 'close' })
+      return
+    }
+    onClose()
+  }, [savingDoc, savingChunkIndex, hasUnsavedChanges, onClose])
+
+  const requestTabChange = useCallback(
+    (nextTab: 'chunks' | 'content') => {
+      if (nextTab === tab) return
+      if (hasUnsavedChanges) {
+        setPendingDiscardAction({ type: 'tab', nextTab })
+        return
+      }
+      setEditingIndex(null)
+      setTab(nextTab)
+    },
+    [tab, hasUnsavedChanges],
+  )
+
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !savingDoc && savingChunkIndex === null) {
-        onClose()
+      if (e.key === 'Escape' && !savingDoc && savingChunkIndex === null && !pendingDiscardAction) {
+        requestClose()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, savingDoc, savingChunkIndex, onClose])
+  }, [open, savingDoc, savingChunkIndex, pendingDiscardAction, requestClose])
 
   const filteredChunks = useMemo(() => {
     const chunks = detail?.chunks || []
@@ -155,7 +205,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
 
   if (!open || !docId) return null
 
-  const handleReparse = async () => {
+  const executeReparse = async () => {
     if (reparsing) return
     setReparsing(true)
     try {
@@ -173,6 +223,33 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
       setReparsing(false)
+    }
+  }
+
+  const handleReparse = () => {
+    if (reparsing) return
+    if (hasUnsavedChanges) {
+      setPendingDiscardAction({ type: 'reparse' })
+      return
+    }
+    void executeReparse()
+  }
+
+  const handleConfirmDiscard = () => {
+    const action = pendingDiscardAction
+    setPendingDiscardAction(null)
+    if (!action) return
+    setEditingIndex(null)
+    if (detail) {
+      setEditDocTitle(origDocTitle)
+      setEditDocContent(String(detail.content || ''))
+    }
+    if (action.type === 'close') {
+      onClose()
+    } else if (action.type === 'tab') {
+      setTab(action.nextTab)
+    } else if (action.type === 'reparse') {
+      void executeReparse()
     }
   }
 
@@ -293,7 +370,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
       aria-modal="true"
       aria-label={detail?.doc?.name || '文档详情'}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !savingDoc && savingChunkIndex === null) onClose()
+        if (e.target === e.currentTarget) requestClose()
       }}
       className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
     >
@@ -333,7 +410,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
               variant="outline"
               size="sm"
               disabled={reparsing || loading}
-              onClick={() => void handleReparse()}
+              onClick={handleReparse}
               className="h-8 text-xs cursor-pointer"
             >
               <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reparsing ? 'animate-spin' : ''}`} />
@@ -358,7 +435,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 cursor-pointer"
             >
               <X className="h-4 w-4" />
@@ -372,7 +449,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
             {detail?.editable && (
               <button
                 type="button"
-                onClick={() => setTab('content')}
+                onClick={() => requestTabChange('content')}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium cursor-pointer ${
                   tab === 'content'
                     ? 'bg-white text-sky-600 shadow-2xs dark:bg-slate-800 dark:text-sky-400'
@@ -385,7 +462,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
             )}
             <button
               type="button"
-              onClick={() => setTab('chunks')}
+              onClick={() => requestTabChange('chunks')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium cursor-pointer ${
                 tab === 'chunks'
                   ? 'bg-white text-sky-600 shadow-2xs dark:bg-slate-800 dark:text-sky-400'
@@ -461,7 +538,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                            #{chunk.chunk_index + 1}
+                            #{chunk.chunk_index}
                           </span>
                           {isHighlighted && (
                             <Badge variant="outline" className="shrink-0 border-emerald-400 bg-emerald-50 text-[9px] text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
@@ -588,6 +665,17 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
           )}
         </div>
       </div>
+
+      {pendingDiscardAction && (
+        <ConfirmationDialog
+          title="放弃未保存的修改？"
+          description="当前存在尚未保存的编辑内容，继续操作将会丢失这些修改。"
+          confirmLabel="放弃修改"
+          destructive
+          onCancel={() => setPendingDiscardAction(null)}
+          onConfirm={handleConfirmDiscard}
+        />
+      )}
     </div>
   )
 }

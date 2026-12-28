@@ -28,10 +28,14 @@ import { KbFormModal } from './knowledge/KbFormModal'
 import { KbAddSourceModal } from './knowledge/KbAddSourceModal'
 import { KbDocDetailDrawer } from './knowledge/KbDocDetailDrawer'
 import { KbFolderTree } from './knowledge/KbFolderTree'
+import { KbFolderActionModal } from './knowledge/KbFolderActionModal'
+import { KbSearchResultCard } from './knowledge/KbSearchResultCard'
+import { ReparseJobBanner } from './knowledge/ReparseJobBanner'
+import { useReparseJob } from './knowledge/useReparseJob'
+import { buildKnowledgeSearchPayload } from './knowledge/constants'
 import {
   sourceTypeBadgeClass,
   sourceTypeLabel,
-  type KbFolderNode,
   type KbFolderTree as KbFolderTreeData,
   type SharedKbDoc,
   type SharedKbItem,
@@ -60,15 +64,6 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [reindexing, setReindexing] = useState(false)
   const [reparsingAll, setReparsingAll] = useState(false)
   const [confirmReparse, setConfirmReparse] = useState<{ docIds?: string[]; count: number } | null>(null)
-  const [activeReparseJob, setActiveReparseJob] = useState<{
-    job_id: string
-    kb_id: string
-    status: string
-    queued_docs: number
-    completed_docs: number
-    failed_count: number
-    cancelled_docs: number
-  } | null>(null)
   const [searchQ, setSearchQ] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
   const [searchWarnings, setSearchWarnings] = useState<string[]>([])
@@ -77,10 +72,12 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [folderTree, setFolderTree] = useState<KbFolderTreeData>({ total_count: 0, root_count: 0, folders: [] })
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null)
   const [folderTreeCollapsed, setFolderTreeCollapsed] = useState(false)
-  const [renameTarget, setRenameTarget] = useState<KbFolderNode | null>(null)
-  const [renameValue, setRenameValue] = useState('')
-  const [moveFolderOpen, setMoveFolderOpen] = useState(false)
-  const [moveFolderValue, setMoveFolderValue] = useState('')
+  const [folderAction, setFolderAction] = useState<
+    | { mode: 'rename'; oldPath: string; initialValue: string }
+    | { mode: 'move'; initialValue: string }
+    | null
+  >(null)
+  const [folderActionBusy, setFolderActionBusy] = useState(false)
   const [retrievalStatus, setRetrievalStatus] = useState<{
     embedding_configured: boolean
     embedding_model?: string
@@ -93,7 +90,11 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     kb: null,
   })
   const [addSourceOpen, setAddSourceOpen] = useState(false)
-  const [detailDocId, setDetailDocId] = useState<string | null>(null)
+  const [detailTarget, setDetailTarget] = useState<{
+    docId: string
+    highlightChunkIndex?: number | null
+    initialTab?: 'chunks' | 'content'
+  } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<SharedKbItem | null>(null)
   const [deleteDocTarget, setDeleteDocTarget] = useState<SharedKbDoc | null>(null)
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
@@ -153,6 +154,24 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     }
   }, [showToast])
 
+  const reparseJobApiBase = selectedKb
+    ? `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/reparse-jobs`
+    : null
+
+  const {
+    activeJob: activeReparseJob,
+    startJobFromResponse: startReparseJob,
+    cancelJob: handleCancelReparseJob,
+  } = useReparseJob({
+    scopeKey: selectedKb?.kb_id ?? null,
+    jobApiBase: reparseJobApiBase,
+    unitLabel: '篇',
+    onFinished: async (kbId) => {
+      await Promise.all([loadDocs(kbId), loadKbs()])
+    },
+    showToast,
+  })
+
   useEffect(() => {
     if (selectedKb) {
       setSearchResults([])
@@ -163,7 +182,8 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       setDocFilter('all')
       setSelectedFolderPath(null)
       setSelectedDocIds([])
-      setDetailDocId(null)
+      setDetailTarget(null)
+      setFolderAction(null)
       void loadDocs(selectedKb.kb_id)
     }
   }, [selectedKb?.kb_id, loadDocs])
@@ -224,53 +244,56 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
 
   const showFolderTree = folderTree.folders.length > 0
 
-  const handleConfirmRenameFolder = async () => {
-    if (!selectedKb || !renameTarget) return
-    const nextPath = renameValue.trim()
-    if (!nextPath) return
+  const handleConfirmFolderAction = async (nextPath: string) => {
+    if (!selectedKb || !folderAction || folderActionBusy) return
+    setFolderActionBusy(true)
     try {
-      const res = await fetch(
-        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/folders/rename`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ old_path: renameTarget.path, new_path: nextPath }),
-        },
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '重命名目录失败')
-      if (selectedFolderPath === renameTarget.path) setSelectedFolderPath(nextPath)
-      else if (selectedFolderPath && selectedFolderPath.startsWith(`${renameTarget.path}/`)) {
-        setSelectedFolderPath(`${nextPath}/${selectedFolderPath.slice(renameTarget.path.length + 1)}`)
+      if (folderAction.mode === 'rename') {
+        if (!nextPath || nextPath === folderAction.oldPath) {
+          setFolderAction(null)
+          return
+        }
+        const res = await fetch(
+          `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/folders/rename`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ old_path: folderAction.oldPath, new_path: nextPath }),
+          },
+        )
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '重命名目录失败')
+        if (selectedFolderPath === folderAction.oldPath) setSelectedFolderPath(nextPath)
+        else if (selectedFolderPath && selectedFolderPath.startsWith(`${folderAction.oldPath}/`)) {
+          setSelectedFolderPath(`${nextPath}/${selectedFolderPath.slice(folderAction.oldPath.length + 1)}`)
+        }
+        setFolderAction(null)
+        showToast({ type: 'success', message: `目录已更新（影响 ${data?.updated_count ?? 0} 份文档）` })
+        await loadDocs(selectedKb.kb_id)
+      } else {
+        if (selectedDocIds.length === 0) {
+          setFolderAction(null)
+          return
+        }
+        const res = await fetch(
+          `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/docs/move-folder`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ doc_ids: selectedDocIds, folder_path: nextPath }),
+          },
+        )
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '移动文档失败')
+        setFolderAction(null)
+        setSelectedDocIds([])
+        showToast({ type: 'success', message: `已移动 ${data?.updated_count ?? 0} 份文档` })
+        await loadDocs(selectedKb.kb_id)
       }
-      setRenameTarget(null)
-      showToast({ type: 'success', message: `目录已更新（影响 ${data?.updated_count ?? 0} 份文档）` })
-      await loadDocs(selectedKb.kb_id)
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
-    }
-  }
-
-  const handleConfirmMoveDocs = async () => {
-    if (!selectedKb || selectedDocIds.length === 0) return
-    try {
-      const res = await fetch(
-        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/docs/move-folder`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ doc_ids: selectedDocIds, folder_path: moveFolderValue.trim() }),
-        },
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '移动文档失败')
-      setMoveFolderOpen(false)
-      setMoveFolderValue('')
-      setSelectedDocIds([])
-      showToast({ type: 'success', message: `已移动 ${data?.updated_count ?? 0} 份文档` })
-      await loadDocs(selectedKb.kb_id)
-    } catch (err: any) {
-      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setFolderActionBusy(false)
     }
   }
 
@@ -430,17 +453,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const failedCount = Array.isArray(data?.failed_docs) ? data.failed_docs.length : 0
       if (data?.async_reparsing) {
         const queued = Number(data?.queued_docs || 0)
-        if (data?.job_id && queued > 0) {
-          setActiveReparseJob({
-            job_id: String(data.job_id),
-            kb_id: selectedKb.kb_id,
-            status: String(data?.job?.status || 'running'),
-            queued_docs: queued,
-            completed_docs: Number(data?.job?.completed_docs || 0),
-            failed_count: Number(data?.job?.failed_count || failedCount),
-            cancelled_docs: Number(data?.job?.cancelled_docs || 0),
-          })
-        }
+        startReparseJob(data, selectedKb.kb_id)
         const parts = [`已提交 ${queued} 篇文档后台重解析，状态将自动刷新`]
         if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
         if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
@@ -467,69 +480,6 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     }
   }
 
-  useEffect(() => {
-    if (!activeReparseJob || activeReparseJob.status !== 'running') return
-    const { job_id, kb_id } = activeReparseJob
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await fetch(
-          `/api/agent/knowledge-bases/${encodeURIComponent(kb_id)}/reparse-jobs/${encodeURIComponent(job_id)}`,
-          { cache: 'no-store' },
-        )
-        if (!res.ok) {
-          setActiveReparseJob(null)
-          return
-        }
-        const data = await res.json().catch(() => ({}))
-        const job = data?.job
-        if (!job) {
-          setActiveReparseJob(null)
-          return
-        }
-        const nextStatus = String(job.status || 'running')
-        if (nextStatus !== 'running') {
-          setActiveReparseJob(null)
-          showToast({
-            type: nextStatus === 'cancelled' ? 'info' : Number(job.failed_count || 0) > 0 ? 'error' : 'success',
-            message:
-              nextStatus === 'cancelled'
-                ? `已取消重解析任务（已完成 ${Number(job.completed_docs || 0)} 篇，取消 ${Number(job.cancelled_docs || 0)} 篇）`
-                : `重解析完成：成功 ${Number(job.completed_docs || 0)} 篇${Number(job.failed_count || 0) > 0 ? `，失败 ${Number(job.failed_count)} 篇` : ''}`,
-          })
-          await Promise.all([loadDocs(kb_id), loadKbs()])
-        } else {
-          setActiveReparseJob({
-            job_id,
-            kb_id,
-            status: nextStatus,
-            queued_docs: Number(job.queued_docs || 0),
-            completed_docs: Number(job.completed_docs || 0),
-            failed_count: Number(job.failed_count || 0),
-            cancelled_docs: Number(job.cancelled_docs || 0),
-          })
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    }, 1200)
-    return () => window.clearInterval(timer)
-  }, [activeReparseJob, loadDocs, loadKbs, showToast])
-
-  const handleCancelReparseJob = async () => {
-    if (!activeReparseJob) return
-    try {
-      const res = await fetch(
-        `/api/agent/knowledge-bases/${encodeURIComponent(activeReparseJob.kb_id)}/reparse-jobs/${encodeURIComponent(activeReparseJob.job_id)}/cancel`,
-        { method: 'POST' },
-      )
-      if (res.ok) {
-        showToast({ type: 'info', message: '已请求取消剩余重解析任务' })
-      }
-    } catch {
-      showToast({ type: 'error', message: '取消重解析任务失败' })
-    }
-  }
-
   const handleSearch = async () => {
     if (!selectedKb || !searchQ.trim() || searching) return
     setSearching(true)
@@ -537,7 +487,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const res = await fetch(`/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: searchQ.trim(), top_k: 5 }),
+        body: JSON.stringify(buildKnowledgeSearchPayload(searchQ)),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '检索失败')
@@ -690,25 +640,13 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
             </div>
           </div>
         )}
-        {selectedKb && activeReparseJob && activeReparseJob.kb_id === selectedKb.kb_id && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 px-3.5 py-2.5 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
-            <div className="flex items-center gap-2 min-w-0">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
-              <span className="tabular-nums">
-                正在后台重解析 {activeReparseJob.completed_docs + activeReparseJob.cancelled_docs} / {activeReparseJob.queued_docs} 篇
-                {activeReparseJob.failed_count > 0 ? `（失败 ${activeReparseJob.failed_count} 篇）` : ''}
-              </span>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void handleCancelReparseJob()}
-              className="h-7 text-[11px] border-sky-300 bg-white/80 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-slate-900/60 dark:text-sky-200 cursor-pointer shrink-0"
-            >
-              取消
-            </Button>
-          </div>
+        {selectedKb && activeReparseJob && (
+          <ReparseJobBanner
+            job={activeReparseJob}
+            unitLabel="篇"
+            onCancel={() => void handleCancelReparseJob()}
+            className="mb-4"
+          />
         )}
         {selectedKb && retrievalStatus?.embedding_configured && (selectedKb.stale_vector_docs_count || 0) > 0 && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
@@ -884,8 +822,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 selectedPath={selectedFolderPath}
                 onSelect={setSelectedFolderPath}
                 onRenameFolder={(node) => {
-                  setRenameTarget(node)
-                  setRenameValue(node.path)
+                  setFolderAction({ mode: 'rename', oldPath: node.path, initialValue: node.path })
                 }}
                 onCollapse={() => setFolderTreeCollapsed(true)}
               />
@@ -961,7 +898,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                     已选 {selectedDocIds.length} 项
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Button type="button" size="sm" variant="outline" disabled={batchBusy} onClick={() => setMoveFolderOpen(true)} className="h-7 gap-1 text-[11px] cursor-pointer">
+                    <Button type="button" size="sm" variant="outline" disabled={batchBusy} onClick={() => setFolderAction({ mode: 'move', initialValue: selectedFolderPath || '' })} className="h-7 gap-1 text-[11px] cursor-pointer">
                       <FolderInput className="h-3 w-3" />
                       移动到目录
                     </Button>
@@ -1041,7 +978,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                               <button
                                 type="button"
                                 disabled={isIndexing}
-                                onClick={() => setDetailDocId(doc.id)}
+                                onClick={() => setDetailTarget({ docId: doc.id })}
                                 className="truncate text-left font-semibold text-slate-800 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400 cursor-pointer disabled:cursor-default disabled:hover:text-slate-800"
                               >
                                 {doc.name}
@@ -1102,7 +1039,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                           <button
                             type="button"
                             disabled={isIndexing}
-                            onClick={() => setDetailDocId(doc.id)}
+                            onClick={() => setDetailTarget({ docId: doc.id })}
                             className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
                             title="查看与编辑切片"
                           >
@@ -1165,10 +1102,15 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
 
             {docs.length > 0 && (
               <section className="space-y-3 rounded-xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
-                  <Search className="h-3.5 w-3.5 text-blue-500" />
-                  召回测试
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                    <Search className="h-3.5 w-3.5 text-blue-500" />
+                    召回测试
+                  </h2>
+                  <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                    Top {selectedKb.retrieval_top_k ?? 4} · 阈值 {selectedKb.retrieval_min_score ?? 0.05}
+                  </span>
+                </div>
                 <div className="flex gap-2">
                   <input
                     value={searchQ}
@@ -1201,19 +1143,21 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                     </div>
                   )}
                   {searchResults.map((res, idx) => (
-                    <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-800 dark:bg-slate-950">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-semibold text-slate-700 dark:text-slate-200">{res.doc_name}</span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {res.retrieval_mode && (
-                            <Badge variant="outline" className="text-[9px] uppercase">{res.retrieval_mode}</Badge>
-                          )}
-                          <Badge variant="outline" className="font-mono text-[10px]">{res.score}</Badge>
-                        </div>
-                      </div>
-                      {res.title && <div className="mt-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">{res.title}</div>}
-                      <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11px] text-slate-600 dark:text-slate-400">{res.content}</p>
-                    </div>
+                    <KbSearchResultCard
+                      key={`${res.chunk_id || res.doc_id || idx}-${idx}`}
+                      result={res}
+                      onOpenResult={
+                        res?.doc_id
+                          ? (item) =>
+                              setDetailTarget({
+                                docId: String(item.doc_id),
+                                initialTab: 'chunks',
+                                highlightChunkIndex:
+                                  typeof item.chunk_index === 'number' ? item.chunk_index : null,
+                              })
+                          : undefined
+                      }
+                    />
                   ))}
                 </div>
               </section>
@@ -1248,10 +1192,12 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
             showToast={showToast}
           />
           <KbDocDetailDrawer
-            open={Boolean(detailDocId)}
+            open={Boolean(detailTarget)}
             kbId={selectedKb.kb_id}
-            docId={detailDocId}
-            onClose={() => setDetailDocId(null)}
+            docId={detailTarget?.docId ?? null}
+            initialTab={detailTarget?.initialTab}
+            highlightChunkIndex={detailTarget?.highlightChunkIndex ?? null}
+            onClose={() => setDetailTarget(null)}
             onChanged={async () => {
               await Promise.all([loadDocs(selectedKb.kb_id), loadKbs()])
             }}
@@ -1315,114 +1261,18 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
         />
       )}
 
-      {renameTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="重命名目录"
-          onClick={() => setRenameTarget(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
-        >
-          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">重命名 / 移动目录</h3>
-            <p className="text-[11px] text-slate-500">
-              修改后该目录及其所有子目录下的文档路径将一并更新。
-            </p>
-            <input
-              type="text"
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              placeholder="如 运维手册/直播"
-              className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
-            />
-            <div className="flex justify-end gap-2 pt-1">
-              <Button type="button" size="sm" variant="outline" onClick={() => setRenameTarget(null)} className="h-8 text-xs cursor-pointer">
-                取消
-              </Button>
-              <Button type="button" size="sm" onClick={() => void handleConfirmRenameFolder()} className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer">
-                确认更新
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {moveFolderOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="移动到目录"
-          onClick={() => setMoveFolderOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
-        >
-          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              移动 {selectedDocIds.length} 份文档到目录
-            </h3>
-            <p className="text-[11px] text-slate-500">
-              点击下方已有目录快速选择，或手动输入新目录路径（如 <span className="font-mono">运维手册/推流</span>）。
-            </p>
-            {(() => {
-              const collectPaths = (nodes: KbFolderNode[]): string[] => {
-                const out: string[] = []
-                for (const n of nodes) {
-                  out.push(n.path)
-                  if (n.children && n.children.length > 0) {
-                    out.push(...collectPaths(n.children))
-                  }
-                }
-                return out
-              }
-              const folderPaths = collectPaths(folderTree.folders)
-              return (
-                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                  <button
-                    type="button"
-                    onClick={() => setMoveFolderValue('')}
-                    className={`rounded-lg border px-2 py-1 text-[11px] cursor-pointer transition-colors ${
-                      moveFolderValue.trim() === ''
-                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300 font-medium'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
-                    }`}
-                  >
-                    根目录
-                  </button>
-                  {folderPaths.map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setMoveFolderValue(p)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] cursor-pointer transition-colors ${
-                        moveFolderValue.trim() === p
-                          ? 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300 font-medium'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
-                      }`}
-                    >
-                      <Folder className="h-2.5 w-2.5 text-amber-500 shrink-0" />
-                      <span>{p}</span>
-                    </button>
-                  ))}
-                </div>
-              )
-            })()}
-            <input
-              type="text"
-              value={moveFolderValue}
-              onChange={(e) => setMoveFolderValue(e.target.value)}
-              placeholder="留空移回根目录"
-              className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
-            />
-            <div className="flex justify-end gap-2 pt-1">
-              <Button type="button" size="sm" variant="outline" onClick={() => setMoveFolderOpen(false)} className="h-8 text-xs cursor-pointer">
-                取消
-              </Button>
-              <Button type="button" size="sm" onClick={() => void handleConfirmMoveDocs()} className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer">
-                确认移动
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <KbFolderActionModal
+        open={Boolean(folderAction)}
+        mode={folderAction?.mode || 'rename'}
+        initialValue={folderAction?.initialValue || ''}
+        selectedCount={selectedDocIds.length}
+        folderTree={folderTree}
+        busy={folderActionBusy}
+        onClose={() => {
+          if (!folderActionBusy) setFolderAction(null)
+        }}
+        onConfirm={handleConfirmFolderAction}
+      />
     </SettingsPageShell>
   )
 }
