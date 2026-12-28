@@ -95,7 +95,8 @@ def _spill_and_truncate_output(
             f"\n\n... [已省略中间 {omitted} 字符，完整输出共 {total} 字符；"
             f'完整输出已脱敏暂存至临时文件 "{spilled_name}"，'
             f'可用 read_file(file_path="{spilled_name}", offset={head_len}, max_chars=8000) '
-            f"分页查看省略部分，无需重复调用工具] ...\n\n"
+            f'或 grep_files(query="关键词", filename="{spilled_name}") '
+            f"分页查看或检索省略部分，无需重复调用工具] ...\n\n"
         )
     else:
         notice = f"\n\n... [已截断中间 {omitted} 字符，完整总长 {total} 字符] ...\n\n"

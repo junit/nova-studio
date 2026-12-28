@@ -152,12 +152,28 @@ def format_execution_observation(
 
     if formatted_data:
         return f"```json\n{formatted_data}\n```"
-    if any(
-        marker in text.lower()
-        for marker in ["traceback", "error:", "exception:", "failed"]
-    ):
+    if _looks_like_execution_error(text):
         return f"> ⚠️ **沙箱执行告警 / 异常**\n\n```text\n{text}\n```"
     return f"```bash\n{text}\n```"
+
+
+_ERROR_LINE_RE = re.compile(
+    r"^(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception)|ExecutionError|InterpreterError|Error|Exception|FATAL|FAILED)\s*[:(]"
+)
+_FAILED_LINE_RE = re.compile(r"^(?:Execution|Command|Script)\s+failed\b", re.IGNORECASE)
+
+
+def _looks_like_execution_error(text: str) -> bool:
+    """Detect real execution errors without flagging normal JSON/prose containing error fields."""
+    if "traceback (most recent call last):" in text.lower():
+        return True
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("工具执行异常") or _ERROR_LINE_RE.match(line) or _FAILED_LINE_RE.match(line):
+            return True
+    return False
 
 
 _STREAM_THINK_TAGS = ("<think>", "</think>")

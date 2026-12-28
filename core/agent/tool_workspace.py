@@ -148,9 +148,52 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest().lower()
 
 
-def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tuple[str, str]:
-    """Resolve a file across uploads_dir and persistent workspace/ (supports workspace:// and <area>/...)."""
+def _resolve_scratch_file(generated_files: Any, filename: str) -> tuple[str, str] | None:
+    """Resolve a regular non-symlink file inside the current session scratch/spill work_dir."""
+    work_dir = getattr(generated_files, "work_dir", None) if generated_files is not None else None
+    if not isinstance(work_dir, str) or not work_dir or not os.path.isdir(work_dir):
+        return None
     raw = str(filename or "").strip()
+    basename = os.path.basename(raw)
+    if not basename or basename in {".", ".."} or basename.startswith("."):
+        return None
+    work_root = os.path.realpath(work_dir)
+    if os.path.isabs(raw):
+        raw_norm = os.path.normpath(raw)
+        candidate = os.path.realpath(raw)
+        if (
+            not os.path.islink(raw_norm)
+            and not os.path.islink(candidate)
+            and os.path.commonpath([work_root, candidate]) == work_root
+            and os.path.isfile(candidate)
+        ):
+            return os.path.basename(candidate), candidate
+    elif "/" not in raw and "\\" not in raw and ".." not in raw:
+        joined = os.path.join(work_root, basename)
+        candidate = os.path.realpath(joined)
+        if (
+            not os.path.islink(joined)
+            and not os.path.islink(candidate)
+            and os.path.commonpath([work_root, candidate]) == work_root
+            and os.path.isfile(candidate)
+        ):
+            return os.path.basename(candidate), candidate
+    return None
+
+
+def _resolve_workspace_file(
+    bot_manager: Any,
+    bot_id: str,
+    filename: str,
+    *,
+    generated_files: Any = None,
+) -> tuple[str, str]:
+    """Resolve a file across session scratch work_dir, uploads_dir, and persistent workspace/."""
+    raw = str(filename or "").strip()
+    scratch_hit = _resolve_scratch_file(generated_files, raw)
+    if scratch_hit is not None:
+        return scratch_hit
+
     if _is_workspace_path_spec(raw):
         svc = _try_build_workspace_service(bot_id, bot_manager)
         if svc is not None:
@@ -211,10 +254,18 @@ def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tup
     raise FileNotFoundError(f"工作区文件不存在: {raw}")
 
 
-def _resolve_target_files(bot_manager: Any, bot_id: str, filename: str | None) -> tuple[str, list[tuple[str, str]]]:
+def _resolve_target_files(
+    bot_manager: Any,
+    bot_id: str,
+    filename: str | None,
+    *,
+    generated_files: Any = None,
+) -> tuple[str, list[tuple[str, str]]]:
     uploads_dir = bot_manager.get_uploads_dir(bot_id) if hasattr(bot_manager, "get_uploads_dir") else ""
     if filename and str(filename).strip():
-        display, resolved = _resolve_workspace_file(bot_manager, bot_id, str(filename).strip())
+        display, resolved = _resolve_workspace_file(
+            bot_manager, bot_id, str(filename).strip(), generated_files=generated_files
+        )
         return uploads_dir, [(display, resolved)]
 
     targets: list[tuple[str, str]] = []
@@ -359,7 +410,8 @@ class GrepFilesTool(Tool):
 
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
-        _, targets = _resolve_target_files(bot_manager, bot_id, filename)
+        generated_files = _get_tool_dep(self, "generated_files", None)
+        _, targets = _resolve_target_files(bot_manager, bot_id, filename, generated_files=generated_files)
 
         matches: list[dict[str, Any]] = []
         files_searched = 0
@@ -446,7 +498,10 @@ class ReadFileLinesTool(Tool):
     ) -> dict[str, Any]:
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
-        display_name, resolved = _resolve_workspace_file(bot_manager, bot_id, filename)
+        generated_files = _get_tool_dep(self, "generated_files", None)
+        display_name, resolved = _resolve_workspace_file(
+            bot_manager, bot_id, filename, generated_files=generated_files
+        )
         lines = _read_text_lines(resolved, max_bytes=MAX_READ_LINE_FILE_BYTES)
         total_lines = len(lines)
 

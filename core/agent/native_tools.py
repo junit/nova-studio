@@ -320,6 +320,15 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
     return False
 
 
+def _token_matches(token: str, text: str) -> bool:
+    """Match short ASCII tokens on non-alphanumeric boundaries so 'ack' doesn't hit 'package'."""
+    if not token or not text:
+        return False
+    if len(token) <= 4 and token.isascii() and token.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text))
+    return token in text
+
+
 class SearchToolsTool:
     """Dynamically search and activate deferred tools when the tool catalog is large."""
 
@@ -356,25 +365,30 @@ class SearchToolsTool:
                 continue
             desc = str(getattr(tool, "description", "") or "")
             param_names = " ".join((getattr(tool, "inputs", None) or {}).keys())
-            haystack = f"{name} {desc} {param_names}".lower()
+            name_lower = name.lower()
+            desc_lower = desc.lower()
+            haystack = f"{name_lower} {desc_lower} {param_names.lower()}"
             if show_all:
                 score = 1
             else:
                 score = 0
-                if raw_q in name.lower():
+                if _token_matches(raw_q, name_lower):
                     score += 10
                 for tok in tokens:
-                    if tok in name.lower():
+                    if _token_matches(tok, name_lower):
                         score += 5
-                    elif tok in desc.lower():
+                    elif _token_matches(tok, desc_lower):
                         score += 3
-                    elif tok in haystack:
+                    elif _token_matches(tok, haystack):
                         score += 1
             if score > 0:
                 candidates.append((score, name, tool))
 
         candidates.sort(key=lambda item: (-item[0], item[1]))
-        matched = candidates[:8]
+        mcp_run = getattr(self._agent, "_mcp_connection_run", None)
+        has_mcp_catalog = mcp_run is not None and hasattr(mcp_run, "search_catalog_tools")
+        local_limit = 6 if (has_mcp_catalog and not show_all) else 8
+        matched = candidates[:local_limit]
         activated_items = []
         activated_names: set[str] = set()
         for _score, name, tool in matched:
@@ -389,14 +403,16 @@ class SearchToolsTool:
                 }
             )
 
-        # Also query deferred MCP tool catalogs so large hubs stay discoverable via search_tools.
-        mcp_run = getattr(self._agent, "_mcp_connection_run", None)
+        # Always query deferred MCP tool catalogs (reserving slots) so large hubs stay discoverable.
         mcp_total_matched = 0
-        if mcp_run is not None and len(activated_items) < 8 and hasattr(mcp_run, "search_catalog_tools"):
+        if has_mcp_catalog and (not show_all or len(activated_items) < 8):
             try:
-                mcp_res = mcp_run.search_catalog_tools(raw_q, limit=max(1, 8 - len(activated_items)))
+                mcp_limit = max(4, 10 - len(activated_items)) if not show_all else max(1, 8 - len(activated_items))
+                mcp_res = mcp_run.search_catalog_tools(raw_q, limit=mcp_limit)
                 mcp_total_matched = int(mcp_res.get("total_matched") or 0)
                 for item in mcp_res.get("activated") or []:
+                    if len(activated_items) >= 10:
+                        break
                     t_name = str(item.get("tool_name") or "").strip()
                     if not t_name or t_name in activated_names:
                         continue

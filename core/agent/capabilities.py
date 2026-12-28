@@ -448,7 +448,7 @@ class CapabilitySession:
                 for tool in context.tools:
                     self.scope.setdefault(tool.name, tool.forward)
             from .tool_table import QueryTableTool
-            from .tool_workspace import SandboxShellTool
+            from .tool_workspace import GrepFilesTool, ReadFileLinesTool, SandboxShellTool
             from .tools import CallAgentTool, ReadFileTool, RunScriptSkillTool, _register_tool_deps
 
             for tool in context.tools:
@@ -460,7 +460,7 @@ class CapabilitySession:
                         generated_files=context.files,
                         skill_package_run=self._extension_runs.get("skill_package"),
                     )
-                elif isinstance(tool, (QueryTableTool, SandboxShellTool)):
+                elif isinstance(tool, (QueryTableTool, SandboxShellTool, GrepFilesTool, ReadFileLinesTool)):
                     _register_tool_deps(tool, generated_files=context.files)
             for bsess in browser_sessions.values():
                 bsess.generated_files = context.files

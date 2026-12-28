@@ -581,7 +581,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 !showDiagnosticsProminently,
             )
             return (
-            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently || isActionMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
+            <div className={`@container flex items-center justify-between gap-2 text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently || isActionMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
               <div className="flex items-center gap-1">
                 {msg.content && (
                 <button
@@ -669,8 +669,94 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                   )}
                 </button>}
 
+                {/* 宽容器下直接平铺次级操作图标，保持与 Wave 2 前一致的快捷体验 */}
+                <div className="hidden @xl:inline-flex items-center gap-1">
+                  {!showDiagnosticsProminently && (
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(diagText, `${msg.id}-diag`)}
+                      className="flex items-center gap-1 rounded-md px-1.5 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                      title={`复制排障定位信息：${diagText}`}
+                    >
+                      {copiedCodeId === `${msg.id}-diag` ? (
+                        <span className="flex items-center gap-1 text-emerald-600 font-medium text-[10px]">
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          <span>已复制定位</span>
+                        </span>
+                      ) : (
+                        <Bug className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+
+                  {canShowDistillSkill && onDistillSkill && (
+                    <button
+                      type="button"
+                      onClick={() => onDistillSkill(msg)}
+                      disabled={distillingMessageId === msg.id}
+                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
+                      title="沉淀为脚本技能草案"
+                    >
+                      {distillingMessageId === msg.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+
+                  {canShowDistillExperience && onDistillExperience && (
+                    <button
+                      type="button"
+                      onClick={() => onDistillExperience(msg)}
+                      disabled={distillingExperienceMessageId === msg.id}
+                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
+                      title="沉淀经验到三库（记忆 / 准则 / 知识库）"
+                    >
+                      {distillingExperienceMessageId === msg.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                      ) : (
+                        <Layers className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+
+                  {onForkFromMessage && (
+                    <button
+                      type="button"
+                      onClick={() => onForkFromMessage(msg)}
+                      disabled={isBotBusy || isClearingHistory || forkingMessageId === msg.id}
+                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
+                      title="从此处无损分叉新分支"
+                    >
+                      {forkingMessageId === msg.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                      ) : (
+                        <GitBranch className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+
+                  {onCaptureEvalCase && (
+                    <button
+                      type="button"
+                      onClick={() => onCaptureEvalCase(msg)}
+                      disabled={capturingEvalMessageId === msg.id}
+                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer disabled:opacity-50"
+                      title="收录为评测回放用例"
+                    >
+                      {capturingEvalMessageId === msg.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-500" />
+                      ) : (
+                        <FlaskConical className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* 窄窗口/移动端下收纳进更多操作菜单 */}
                 {hasMoreActions && onToggleActionMenu && (
-                  <div className="relative">
+                  <div className="relative @xl:hidden">
                     <button
                       type="button"
                       aria-label="更多消息操作"

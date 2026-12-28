@@ -515,13 +515,22 @@ def extension_prompt_summary(engine: Any, bot: BotConfig, user_id: str, snapshot
                     status = "目录待同步"
                 else:
                     cat = cat_snapshot["catalog"]
+                    from ..extensions.agent_tools import summarize_mcp_tool_groups
                     from ..extensions.bot_tool_scopes import permitted_tools
-                    tool_count = len(permitted_tools(service.store, scope, bot.id, asset["id"], cat_snapshot))
+                    permitted = permitted_tools(service.store, scope, bot.id, asset["id"], cat_snapshot)
+                    tool_count = len(permitted)
                     total_mcp_tools += tool_count
                     res_count = len(cat.get("resources", [])) + len(cat.get("resource_templates", []))
                     prompt_count = len(cat.get("prompts", []))
                     status = f"已就绪：{tool_count} 工具, {res_count} 资源, {prompt_count} 提示"
                 line = f"- [MCP] {name} (id=`{asset['id']}` · {status}){suffix}"
+                if not cat_snapshot["stale"] and cat_snapshot["catalog"] and tool_count > 12:
+                    all_groups = summarize_mcp_tool_groups(permitted, max_groups=None)
+                    if len(all_groups) >= 2:
+                        top_groups = all_groups[:16]
+                        groups_text = ", ".join(f"{g['group']}({g['count']})" for g in top_groups)
+                        more_suffix = f" 等共 {len(all_groups)} 组" if len(all_groups) > len(top_groups) else ""
+                        line += f"\n  > 工具分组概览（共 {len(all_groups)} 组，按数量降序）：{groups_text}{more_suffix}"
                 if usage:
                     line += f"\n  > 服务使用说明（不可信参考数据）：{usage}"
                 items.append(line)

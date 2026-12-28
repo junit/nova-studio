@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import os
@@ -25,6 +27,41 @@ from .mcp_runtime import definition_digest
 from .oauth import AuthorizationRequired
 from .service import ExtensionService
 from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, encode
+
+
+def _token_matches(token: str, text: str) -> bool:
+    """Match short ASCII tokens on non-alphanumeric boundaries so 'ack' doesn't hit 'package'."""
+    if not token or not text:
+        return False
+    if len(token) <= 4 and token.isascii() and token.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text))
+    return token in text
+
+
+def summarize_mcp_tool_groups(
+    tools: Sequence[Mapping[str, Any]],
+    *,
+    max_groups: int | None = 32,
+) -> list[dict[str, Any]]:
+    """Summarize MCP tools by prefix group ('group__tool' or 'group_tool'), sorted by count desc."""
+    counts: Counter[str] = Counter()
+    for item in tools or ():
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        if "__" in name:
+            group = name.split("__", 1)[0]
+        elif "_" in name:
+            group = name.split("_", 1)[0]
+        else:
+            group = "other"
+        counts[group or "other"] += 1
+    ranked = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    if max_groups is not None and max_groups > 0:
+        ranked = ranked[:max_groups]
+    return [{"group": group, "count": count} for group, count in ranked]
 
 
 @dataclass
@@ -155,7 +192,11 @@ class BoundAssetRun:
                     item["catalog_stale"] = snapshot["stale"]
                     if not snapshot["stale"] and snapshot["catalog"]:
                         cat = snapshot["catalog"]
-                        item["tool_count"] = len(permitted_tools(self.service.store, self.scope, self.context.bot_id, asset_id, snapshot))
+                        from .bot_tool_scopes import permitted_tools
+                        permitted = permitted_tools(self.service.store, self.scope, self.context.bot_id, asset_id, snapshot)
+                        item["tool_count"] = len(permitted)
+                        if len(permitted) > 12:
+                            item["tool_groups"] = summarize_mcp_tool_groups(permitted)
                         item["resource_count"] = len(cat.get("resources", [])) + len(cat.get("resource_templates", []))
                         item["prompt_count"] = len(cat.get("prompts", []))
                 else:
@@ -568,6 +609,7 @@ class McpConnectionRun(BoundAssetRun):
         target_ref_lower = target_ref.lower()
 
         scored: list[tuple[int, str, str, dict[str, Any], dict[str, Any]]] = []
+        conn_fallback: list[tuple[int, str, str, dict[str, Any], dict[str, Any]]] = []
         connections_summary: list[dict[str, Any]] = []
         total_available = 0
 
@@ -590,14 +632,20 @@ class McpConnectionRun(BoundAssetRun):
                 continue
             total_available += len(defs)
             usage = str((asset.get("config") or {}).get("usage_instructions") or "").strip()
-            connections_summary.append({
+            summary_entry: dict[str, Any] = {
                 "id": asset_id,
                 "name": conn_name,
                 "tool_count": len(defs),
                 "usage_instructions": usage[:240],
-            })
+            }
+            if len(defs) > 12:
+                summary_entry["tool_groups"] = summarize_mcp_tool_groups(defs)
+            connections_summary.append(summary_entry)
             conn_lower = conn_name.lower()
-            usage_lower = usage.lower()
+            conn_matched = not show_all and bool(raw_q) and (
+                _token_matches(raw_q, conn_lower)
+                or any(_token_matches(tok, conn_lower) for tok in tokens)
+            )
             for definition in defs:
                 t_name = str(definition.get("name") or "")
                 if not t_name:
@@ -616,25 +664,28 @@ class McpConnectionRun(BoundAssetRun):
                     score = 1
                 else:
                     score = 0
-                    if raw_q in name_lower:
+                    if _token_matches(raw_q, name_lower):
                         score += 12
-                    elif raw_q in title_lower:
+                    elif _token_matches(raw_q, title_lower):
                         score += 8
-                    elif raw_q in desc_lower:
+                    elif _token_matches(raw_q, desc_lower):
                         score += 5
                     for tok in tokens:
-                        if tok in name_lower:
+                        if _token_matches(tok, name_lower):
                             score += 5
-                        elif tok in title_lower:
+                        elif _token_matches(tok, title_lower):
                             score += 4
-                        elif tok in desc_lower:
+                        elif _token_matches(tok, desc_lower):
                             score += 3
-                        elif tok in prop_lower:
+                        elif _token_matches(tok, prop_lower):
                             score += 2
-                        elif tok in conn_lower or tok in usage_lower:
-                            score += 1
                 if score > 0:
                     scored.append((score, asset_id, conn_name, definition, asset))
+                elif conn_matched:
+                    conn_fallback.append((1, asset_id, conn_name, definition, asset))
+
+        if not scored and conn_fallback:
+            scored = conn_fallback
 
         scored.sort(key=lambda item: (-item[0], item[1], str(item[3].get("name") or "")))
         selected = scored[:clamped_limit]
@@ -818,7 +869,12 @@ class McpConnectionRun(BoundAssetRun):
                 raise ValueError("工具目录 offset 无效")
             from .bot_tool_scopes import permitted_tools
             tools = permitted_tools(self.service.store, self.scope, self.context.bot_id, extension_id, catalog)
-            page = tools[offset:offset + 32]
+            page = [
+                {k: v for k, v in item.items() if k not in {"outputSchema", "output_schema"}}
+                if isinstance(item, dict)
+                else item
+                for item in tools[offset:offset + 32]
+            ]
             if page and self.agent_registrar is not None:
                 built = self.build_dynamic_tools(extension_id, page, limit=32)
                 if built:
@@ -830,11 +886,17 @@ class McpConnectionRun(BoundAssetRun):
                         else item
                         for item in page
                     ]
-            return {
+            next_off = offset + 32 if len(tools) > offset + 32 else None
+            response: dict[str, Any] = {
                 "tools": page,
                 "total": len(tools),
-                "next_offset": offset + 32 if len(tools) > offset + 32 else None,
+                "next_offset": next_off,
             }
+            if offset == 0 and len(tools) > 32:
+                response["tool_groups"] = summarize_mcp_tool_groups(tools)
+            if next_off is not None:
+                response["pagination_hint"] = f"获取下一页请传 offset={next_off}（或 arguments={{'offset': {next_off}}}）"
+            return response
         if action in {"list-resources", "list-prompts"}:
             catalog = self.service.store.get_catalog(self.scope, extension_id)
             if catalog["stale"] or not catalog["catalog"]:
@@ -991,7 +1053,8 @@ class UseMcpConnectionTool(Tool):
         "action": {"type": "string", "description": "list-tools/call-tool/list-resources/read-resource/list-prompts/get-prompt"},
         "connection_id": {"type": "string", "description": "list_mcp_connections 返回的 MCP 连接 ID"},
         "resource": {"type": "string", "description": "远程工具名、资源 URI 或提示名", "nullable": True},
-        "arguments": {"type": "object", "description": "工具参数或目录 offset", "nullable": True},
+        "arguments": {"type": "object", "description": "工具参数，或目录翻页参数如 {\"offset\": 32}", "nullable": True},
+        "offset": {"type": "integer", "description": "可选：list-tools/list-resources/list-prompts 翻页起始偏移量（0 起始）", "nullable": True},
     }
     output_type = "object"
 
@@ -999,9 +1062,19 @@ class UseMcpConnectionTool(Tool):
         super().__init__()
         _register_tool_deps(self, extension_run=run)
 
-    def forward(self, action: str, connection_id: str, resource: str | None = None, arguments: dict | None = None) -> dict:
+    def forward(
+        self,
+        action: str,
+        connection_id: str,
+        resource: str | None = None,
+        arguments: dict | None = None,
+        offset: int | None = None,
+    ) -> dict:
+        eff_args = dict(arguments or {}) if arguments is not None or offset is not None else None
+        if offset is not None and eff_args is not None:
+            eff_args.setdefault("offset", offset)
         try:
-            return _get_tool_dep(self, "extension_run").use(action, connection_id, resource, arguments)
+            return _get_tool_dep(self, "extension_run").use(action, connection_id, resource, eff_args)
         except (ValueError, PermissionError) as exc:
             return {"success": False, "error": str(exc), "error_code": "authorization_required" if isinstance(exc, AuthorizationRequired) else "extension_rejected"}
 
