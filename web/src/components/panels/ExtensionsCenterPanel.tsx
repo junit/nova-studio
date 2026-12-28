@@ -300,7 +300,7 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
         </>
       }
       tabs={[
-        { id: 'mcp', label: '外部 MCP', count: mcpCount, Icon: Plug },
+        { id: 'mcp', label: '接入 MCP 工具', count: mcpCount, Icon: Plug },
         { id: 'skill_package', label: '技能包', count: skillCount, Icon: Package },
         { id: 'market', label: '扩展市场', Icon: Compass },
       ]}

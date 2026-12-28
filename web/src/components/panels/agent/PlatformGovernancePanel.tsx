@@ -1683,7 +1683,7 @@ function PlatformNetworkSecurityPanel({
                 onPageChange={() => onNavigateSection?.('network')}
                 disabled={isBusySaving}
                 errorField={errorField}
-                defaultOpenDeployment
+                defaultOpenDeployment={typeof window !== 'undefined' && window.location.hash.toLowerCase() === '#network-settings'}
                 hideCapabilityWebLink
                 webSearchRef={webSearchRef}
                 onWebSearchDirtyChange={setWebSearchDirty}

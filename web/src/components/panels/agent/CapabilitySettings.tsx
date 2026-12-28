@@ -28,8 +28,9 @@ const WEBSITE_MODE_OPTIONS: ReadonlyArray<{ value: WebsiteMode; label: string }>
 
 const groups = [
   { title: '数据与内容', hint: '文档解析、知识检索、长期记忆与提示词编排', ids: ['files', 'pdf', 'charts', 'knowledge', 'memory', 'prompt'] },
-  { title: '执行与协作', hint: '外部服务调用、脚本技能、工作区 Shell、MCP 工具、联网搜索、隔离浏览器与多智能体委派', ids: ['cloud', 'live_urls', 'script_skills', 'sandbox_shell', 'skill_packages', 'skill_package_scripts', 'mcp', 'web_search', 'browser', 'delegation', 'bot_creation'] },
+  { title: '执行与协作', hint: '外部服务调用、脚本技能、工作区 Shell、MCP 工具与多智能体委派', ids: ['cloud', 'live_urls', 'script_skills', 'sandbox_shell', 'skill_packages', 'skill_package_scripts', 'mcp', 'delegation', 'bot_creation'] },
 ]
+const NETWORK_MANAGED_CAP_IDS = new Set(['web_fetch', 'web_search', 'browser'])
 
 function WebsiteFields({
   prefix,
@@ -144,7 +145,7 @@ export function CapabilitySettings({
   disabled,
   errorField,
   defaultOpenDeployment = false,
-  hideCapabilityWebLink = false,
+  hideCapabilityWebLink: _hideCapabilityWebLink = false,
   webSearchRef,
   onWebSearchDirtyChange,
 }: Props) {
@@ -170,7 +171,7 @@ export function CapabilitySettings({
   const webAvailable = catalog.capabilities.some((item) => item.id === 'web_fetch')
   const known = groups.flatMap((group) => group.ids)
   const extraIds = catalog.capabilities
-    .filter((item) => !known.includes(item.id) && item.id !== 'web_fetch')
+    .filter((item) => !known.includes(item.id) && !NETWORK_MANAGED_CAP_IDS.has(item.id))
     .map((item) => item.id)
   const sections = [
     ...groups,
@@ -200,7 +201,7 @@ export function CapabilitySettings({
             </div>
           </div>
           <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-            共 {catalog.capabilities.filter((c) => c.id !== 'web_fetch').length} 项能力
+            共 {catalog.capabilities.filter((c) => !NETWORK_MANAGED_CAP_IDS.has(c.id)).length} 项能力
           </span>
         </div>
 
@@ -287,17 +288,17 @@ export function CapabilitySettings({
           })}
         </fieldset>
 
-        {webAvailable && !hideCapabilityWebLink && (
+        {webAvailable && (
           <div className="rounded-xl border border-slate-200/90 bg-white px-5 py-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2">
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              网页读取默认关闭；启用时选择访问范围，可按需限制或拒绝网站。
+              联网搜索、网页读取与隔离浏览器的开关及域名策略已统一收拢至「网络访问」，避免两处重复配置。
             </p>
             <button
               type="button"
               onClick={() => onPageChange('web')}
               className="rounded text-xs font-medium text-blue-600 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-blue-400 cursor-pointer"
             >
-              配置网络访问 →
+              前往网络访问管理 →
             </button>
           </div>
         )}

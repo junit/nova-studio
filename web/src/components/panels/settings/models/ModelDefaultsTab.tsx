@@ -1,5 +1,5 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useState } from 'react'
-import { Loader2, Save, SlidersHorizontal, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Loader2, Save, SlidersHorizontal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Switch } from '@/components/ui/switch'
@@ -68,6 +68,7 @@ export const ModelDefaultsTab = forwardRef<ModelDefaultsTabHandle, Props>(functi
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [showAdvancedParams, setShowAdvancedParams] = useState(false)
 
   useEffect(() => {
     setRoles(registry.role_defaults)
@@ -472,18 +473,31 @@ export const ModelDefaultsTab = forwardRef<ModelDefaultsTabHandle, Props>(functi
         </div>
       </div>
 
-      {/* Global Runtime Parameters */}
-      <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex items-center gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-          <div>
-            <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">全局运行参数</h4>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              作用于所有未单独覆写的智能体。
-            </p>
+      {/* Global Runtime Parameters (collapsed by default to cut cognitive load) */}
+      <div className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+        <button
+          type="button"
+          aria-expanded={showAdvancedParams}
+          onClick={() => setShowAdvancedParams((prev) => !prev)}
+          className="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+        >
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+            <div>
+              <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">高级运行参数</h4>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                思考：{params.reasoning_effort === 'off' ? '关闭' : params.reasoning_effort === 'low' ? '轻度' : params.reasoning_effort === 'medium' ? '中度' : params.reasoning_effort === 'high' ? '深度' : '默认'}
+                {' · '}温度 {Number.isFinite(params.temperature) ? params.temperature : 0.2}
+                {' · '}最多 {Number.isFinite(params.max_steps) ? params.max_steps : 30} 步
+                {' · '}记忆 {Number.isFinite(params.max_context_turns) ? params.max_context_turns : 25} 轮
+              </p>
+            </div>
           </div>
-        </div>
+          {showAdvancedParams ? <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" /> : <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />}
+        </button>
 
+        {showAdvancedParams && (
+        <div className="space-y-4 border-t border-slate-100 p-5 dark:border-slate-800">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -593,6 +607,8 @@ export const ModelDefaultsTab = forwardRef<ModelDefaultsTabHandle, Props>(functi
             />
           </div>
         </div>
+        </div>
+        )}
       </div>
 
       {!managedByParent && error && (

@@ -265,6 +265,7 @@ class RegisteredModelPayload(BaseModel):
         default="",
     )
     description: str = Field(default="", max_length=512)
+    set_as_default_chat: bool = Field(default=False)
 
 
 class BatchRegisterModelItem(BaseModel):
@@ -282,6 +283,7 @@ class BatchRegisterModelItem(BaseModel):
 class BatchRegisterModelsPayload(BaseModel):
     channel_id: str = Field(..., min_length=1, max_length=64)
     items: List[BatchRegisterModelItem] = Field(..., min_length=1, max_length=200)
+    set_as_default_chat: bool = Field(default=False)
 
 
 class ModelDefaultsPayload(BaseModel):

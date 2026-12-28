@@ -17,7 +17,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { MarkdownEditor } from '@/components/common/MarkdownEditor'
-import { downloadWithAuth } from '@/lib/auth'
+import { authHeaders, downloadWithAuth } from '@/lib/auth'
 import { parseMcpJsonConfig } from '@/lib/mcp-json-parser'
 import { McpToolList, type McpTool, type ToolPolicy } from '../agent/McpToolList'
 import { SkillPackagePanel, type SkillVersion } from '../agent/SkillPackagePanel'
@@ -135,6 +135,9 @@ export const ExtensionDrawer: React.FC<Props> = ({
   const [savingCredentialsOnly, setSavingCredentialsOnly] = useState(false)
   const [diagnosing, setDiagnosing] = useState(false)
   const [diagnosisResult, setDiagnosisResult] = useState<McpDiagnosisResult | null>(null)
+  const [mountBots, setMountBots] = useState<Array<{ id: string; name: string; bound: boolean }>>([])
+  const [loadingMountBots, setLoadingMountBots] = useState(false)
+  const [mountingBotId, setMountingBotId] = useState('')
   const [step, setStep] = useState<1 | 2>(initialStep)
   const [showJsonQuickFill, setShowJsonQuickFill] = useState(false)
   const [quickJsonText, setQuickJsonText] = useState('')
@@ -651,6 +654,70 @@ export const ExtensionDrawer: React.FC<Props> = ({
     autoSyncedAssetRef.current = syncKey
     void syncTools(asset)
   }, [open, mode, step, asset?.id, asset?.version, asset?.owned, asset?.enabled, asset?.catalog?.synced_at, asset?.catalog?.stale, asset?.config?.auth_type, oauthStatus?.authorized, syncTools])
+
+  // Load user's bots & binding state in Step 2 so MCP can be mounted immediately without leaving the drawer.
+  useEffect(() => {
+    if (!open || mode !== 'edit-mcp' || step !== 2 || !asset?.id || !asset.owned || !asset.enabled) {
+      setMountBots([])
+      return
+    }
+    let active = true
+    const targetAssetId = asset.id
+    setLoadingMountBots(true)
+    void (async () => {
+      try {
+        const res = await fetch('/api/agent/bots', { headers: authHeaders(), cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        const list: Array<{ id: string; name?: string }> = Array.isArray(data?.bots) ? data.bots.slice(0, 20) : []
+        const enriched = await Promise.all(
+          list.map(async (b) => {
+            try {
+              const bRes = await fetch(`/api/extensions/bots/${encodeURIComponent(b.id)}/bindings`, {
+                headers: authHeaders(),
+                cache: 'no-store',
+              })
+              if (!bRes.ok) return { id: b.id, name: b.name || b.id, bound: false }
+              const bData = await bRes.json().catch(() => ({}))
+              const personal: string[] = Array.isArray(bData?.personal) ? bData.personal : []
+              return { id: b.id, name: b.name || b.id, bound: personal.includes(targetAssetId) }
+            } catch {
+              return { id: b.id, name: b.name || b.id, bound: false }
+            }
+          }),
+        )
+        if (active) setMountBots(enriched)
+      } catch {
+        // Non-blocking convenience panel.
+      } finally {
+        if (active) setLoadingMountBots(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [open, mode, step, asset?.id, asset?.owned, asset?.enabled])
+
+  const handleToggleMountBot = async (botId: string, botName: string, currentlyBound: boolean) => {
+    if (!asset?.id || mountingBotId) return
+    setMountingBotId(botId)
+    try {
+      await extRequest(`/bots/${encodeURIComponent(botId)}/bindings/${encodeURIComponent(asset.id)}`, {
+        method: currentlyBound ? 'DELETE' : 'PUT',
+      })
+      setMountBots((prev) => prev.map((b) => (b.id === botId ? { ...b, bound: !currentlyBound } : b)))
+      showToast({
+        type: 'success',
+        message: currentlyBound
+          ? `已从「${botName}」解除挂载`
+          : `已挂载到「${botName}」，现在去对话即可使用`,
+      })
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setMountingBotId('')
+    }
+  }
 
   const currentFormSnap =
     mode === 'edit-mcp' && asset
@@ -2134,6 +2201,45 @@ export const ExtensionDrawer: React.FC<Props> = ({
                   </a>
                   ，再返回点击同步工具目录。
                 </p>
+              )}
+              {asset.owned && asset.enabled && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-100">
+                      一键挂载到智能体（即刻可用）
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      点击助手名称即可挂载 / 解除挂载
+                    </span>
+                  </div>
+                  {loadingMountBots ? (
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      正在加载智能体列表…
+                    </div>
+                  ) : mountBots.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">暂无可挂载的智能体。</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {mountBots.map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          disabled={mountingBotId === b.id}
+                          onClick={() => void handleToggleMountBot(b.id, b.name, b.bound)}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer ${
+                            b.bound
+                              ? 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300'
+                              : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-300 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                          }`}
+                        >
+                          {b.bound && <Check className="h-3 w-3" />}
+                          <span>{b.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">

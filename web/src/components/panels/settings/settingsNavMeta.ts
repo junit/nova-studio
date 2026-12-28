@@ -47,9 +47,9 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       },
       {
         id: 'mcp_server',
-        label: '对外 MCP',
+        label: 'MCP 对外网关',
         description: '将本平台接口作为 MCP 工具开放给 Cursor、Claude Code 等外部客户端调用',
-        keywords: 'mcp server gateway cursor claude 对外网关',
+        keywords: 'mcp server gateway cursor claude 对外网关 对外 mcp',
         Icon: Shield,
       },
     ],
@@ -67,9 +67,9 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       },
       {
         id: 'extensions',
-        label: '扩展技能',
-        description: '管理智能体可调用的外部 MCP 工具与技能包；具体启用请在对应智能体中开关',
-        keywords: 'mcp skill extensions toolbox 插件 扩展与技能',
+        label: 'MCP 与技能',
+        description: '接入外部 MCP 工具与技能包，配置后可直接在抽屉内一键挂载到智能体',
+        keywords: 'mcp skill extensions toolbox 插件 扩展与技能 扩展技能',
         Icon: Blocks,
       },
       {

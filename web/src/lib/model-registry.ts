@@ -252,6 +252,7 @@ export async function createRegisteredModel(payload: {
   supports_reasoning?: boolean
   api_protocol?: '' | ApiProtocol
   description?: string
+  set_as_default_chat?: boolean
 }): Promise<{ success: boolean; model_id: string; registry: ModelRegistrySnapshot }> {
   const res = await requestJson<{ success: boolean; model_id: string; registry: ModelRegistrySnapshot }>(
     '/api/agent/models/items',
@@ -272,6 +273,7 @@ export async function batchCreateRegisteredModels(payload: {
     supports_reasoning?: boolean
     api_protocol?: '' | ApiProtocol
   }>
+  set_as_default_chat?: boolean
 }): Promise<{ success: boolean; created: number; skipped: number; registry: ModelRegistrySnapshot }> {
   const res = await requestJson<{
     success: boolean

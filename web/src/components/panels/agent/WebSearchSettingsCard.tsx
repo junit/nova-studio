@@ -355,7 +355,7 @@ export const WebSearchSettingsCard = forwardRef<WebSearchSettingsCardHandle, Web
           <div className="flex flex-wrap items-center gap-2">
             {isDirty && (
               <span className="text-[11px] text-amber-700 dark:text-amber-400">
-                有未保存的搜索配置更改（点击页面底部「保存更改」一并保存）
+                有未保存更改
               </span>
             )}
             <Button
@@ -369,6 +369,17 @@ export const WebSearchSettingsCard = forwardRef<WebSearchSettingsCardHandle, Web
               {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <TestTube2 className="h-3.5 w-3.5" />}
               <span>测试搜索</span>
             </Button>
+            {isDirty && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={saving || disabled}
+                onClick={() => void handleSave()}
+                className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer"
+              >
+                {saving ? '保存中…' : '保存搜索配置'}
+              </Button>
+            )}
           </div>
         </div>
       </fieldset>

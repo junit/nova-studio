@@ -1512,6 +1512,33 @@ def test_model_channel(
     return {"success": False, "error": message}
 
 
+def _is_channel_usable_without_key(ch) -> bool:
+    if ch is None:
+        return False
+    if str(getattr(ch, "provider_type", "") or "").lower() == "ollama":
+        return True
+    base = str(getattr(ch, "base_url", "") or "").strip().lower()
+    return any(host in base for host in ("127.0.0.1", "localhost", "[::1]"))
+
+
+def _channel_has_auth(ch) -> bool:
+    if ch is None:
+        return False
+    return bool(str(getattr(ch, "api_key", "") or "").strip()) or _is_channel_usable_without_key(ch)
+
+
+def _should_auto_assign_chat_default(defaults, models, channels) -> bool:
+    if not defaults.chat_model_id:
+        return True
+    current = next((m for m in models if m.id == defaults.chat_model_id), None)
+    if current is None:
+        return True
+    if not getattr(current, "enabled", True):
+        return True
+    current_ch = next((c for c in channels if c.id == current.channel_id), None)
+    return not _channel_has_auth(current_ch)
+
+
 @router.post("/models/items")
 def create_registered_model(
     payload: RegisteredModelPayload,
@@ -1554,7 +1581,10 @@ def create_registered_model(
     )
     models.append(new_item)
     defaults = (saved.role_defaults or ModelRoleDefaults()).model_copy(deep=True)
-    if not defaults.chat_model_id and new_item.kind == "chat" and new_item.enabled:
+    if new_item.kind == "chat" and new_item.enabled and (
+        payload.set_as_default_chat
+        or (_channel_has_auth(ch) and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or []))
+    ):
         defaults.chat_model_id = new_item.id
 
     updated = sync_legacy_fields_from_registry(
@@ -1621,7 +1651,10 @@ def batch_create_registered_models(
             first_new_chat_id = item.id
 
     defaults = (saved.role_defaults or ModelRoleDefaults()).model_copy(deep=True)
-    if not defaults.chat_model_id and first_new_chat_id:
+    if first_new_chat_id and (
+        payload.set_as_default_chat
+        or (_channel_has_auth(ch) and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or []))
+    ):
         defaults.chat_model_id = first_new_chat_id
 
     updated = sync_legacy_fields_from_registry(

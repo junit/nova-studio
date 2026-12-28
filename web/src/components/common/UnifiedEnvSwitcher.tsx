@@ -70,7 +70,30 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
   const currentTag = activeEnv?.tag || activeService.activeEnvTag || 'PROD'
   const currentName = activeEnv?.name || activeService.activeEnvName || '默认环境'
   const currentHost = getHost(activeEnv?.base_url || activeService.baseUrl)
+  const missingUrl = !(activeEnv?.base_url || activeService.baseUrl || '').trim()
+  const needsCreds =
+    Boolean(activeEnv?.auth_type && activeEnv.auth_type !== 'none') &&
+    'has_credentials' in (activeEnv || {}) &&
+    (activeEnv as { has_credentials?: boolean }).has_credentials === false
   const probeState = probeMap[activeService.id]
+  const statusDotClass =
+    probeState?.ok === false
+      ? 'bg-rose-500'
+      : probeState?.ok === true
+      ? 'bg-emerald-500'
+      : missingUrl || needsCreds
+      ? 'bg-amber-400'
+      : 'bg-slate-400 dark:bg-slate-500'
+  const statusHint =
+    probeState?.ok === false
+      ? '连接检查失败'
+      : probeState?.ok === true
+      ? '已探测连通'
+      : missingUrl
+      ? '尚未配置服务地址'
+      : needsCreds
+      ? '尚未配置认证凭据'
+      : '尚未探测连通性'
   const canSync = activeService.protocol === 'openapi' && Boolean(activeService.docUrl)
 
   const commitSwitch = async (envId: string, envName: string) => {
@@ -174,14 +197,19 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
         <button
           type="button"
           onClick={() => setIsOpen((v) => !v)}
-          title={`当前环境：${currentName} (${currentHost})`}
+          title={`当前环境：${currentName} (${currentHost}) · ${statusHint}`}
           className="flex min-w-0 items-center gap-1.5 rounded-lg px-2 sm:px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer"
         >
-          <span className={`h-2 w-2 rounded-full shrink-0 ${probeState?.ok === false ? 'bg-rose-500' : 'bg-emerald-500'}`} />
+          <span className={`h-2 w-2 rounded-full shrink-0 ${statusDotClass}`} />
           <span className={`px-1 sm:px-1.5 py-0.2 rounded text-[9px] sm:text-[10px] font-mono font-bold border ${getTagBadgeStyle(currentTag)}`}>
             {currentTag}
           </span>
           <span className="font-semibold text-slate-800 dark:text-slate-200 max-w-[72px] xl:max-w-[96px] truncate">{currentName}</span>
+          {(missingUrl || needsCreds) && probeState?.ok !== true && (
+            <span className="hidden lg:inline shrink-0 rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 border border-amber-200/80 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800">
+              {missingUrl ? '未配地址' : '未配密钥'}
+            </span>
+          )}
           <span className="hidden 2xl:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 max-w-[140px] truncate">{currentHost}</span>
           <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
         </button>

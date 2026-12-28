@@ -149,6 +149,15 @@ export const ModelManagementPanel: React.FC<Props> = ({
   }
 
   const defaultChat = registry.models.find((m) => m.id === registry.role_defaults.chat_model_id)
+  const defaultChatChannel = defaultChat
+    ? registry.channels.find((c) => c.id === defaultChat.channel_id)
+    : undefined
+  const defaultChatIsLocal = Boolean(
+    defaultChatChannel &&
+      (defaultChatChannel.provider_type === 'ollama' ||
+        /(?:localhost|127\.0\.0\.1|\[::1\])/i.test(defaultChatChannel.base_url || '')),
+  )
+  const defaultChatNeedsSetup = !defaultChat || (!defaultChatChannel?.has_api_key && !defaultChatIsLocal)
   const enabledCount = registry.models.filter((m) => m.enabled).length
 
   const openAddChannel = (presetId?: string) => {
@@ -260,7 +269,7 @@ export const ModelManagementPanel: React.FC<Props> = ({
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => openAddChannel('custom')}
+            onClick={() => openAddChannel(undefined)}
             className="h-8 gap-1.5 text-xs cursor-pointer"
           >
             <Server className="h-3.5 w-3.5" />
@@ -342,6 +351,37 @@ export const ModelManagementPanel: React.FC<Props> = ({
       }
     >
       <div className="space-y-4">
+        {defaultChatNeedsSetup && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200">
+            <span>
+              当前默认对话模型尚未配置 API Key，填入任意渠道密钥（或连接本地模型）后即可开始聊天。
+            </span>
+            <div className="flex items-center gap-2">
+              {defaultChatChannel && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 border-amber-300 bg-white text-[11px] text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 cursor-pointer"
+                  onClick={() => {
+                    setEditingChannel(defaultChatChannel)
+                    setChannelDialogOpen(true)
+                  }}
+                >
+                  填写「{defaultChatChannel.name}」密钥
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 bg-blue-600 text-[11px] text-white hover:bg-blue-500 cursor-pointer"
+                onClick={() => openAddChannel(undefined)}
+              >
+                接入新渠道
+              </Button>
+            </div>
+          </div>
+        )}
         {toast && (
           <div
             role={toast.ok ? 'status' : 'alert'}
@@ -407,10 +447,15 @@ export const ModelManagementPanel: React.FC<Props> = ({
         presets={registry.provider_presets}
         existingChannelIds={registry.channels.map((c) => c.id)}
         initialPresetId={initialChannelPreset}
+        defaultChatNeedsSetup={defaultChatNeedsSetup}
         onClose={() => setChannelDialogOpen(false)}
-        onSaved={(nextRegistry, channelId) => {
+        onSaved={(nextRegistry, channelId, importedCount = 0) => {
           setRegistry(nextRegistry)
-          flash(true, editingChannel ? '渠道已更新' : '渠道已添加，可前往批量导入模型')
+          if (importedCount > 0) {
+            flash(true, `渠道已保存并导入 ${importedCount} 个模型`)
+          } else {
+            flash(true, editingChannel ? '渠道已更新' : '渠道已添加，可点击「添加模型」导入可用模型')
+          }
           if (!editingChannel) {
             setModelInitialChannelId(channelId)
           }

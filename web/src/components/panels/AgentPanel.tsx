@@ -224,6 +224,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setSettingsTarget({ section: 'model' })
     onNavigateToSettings?.()
   }, [setSettingsTarget, onNavigateToSettings])
+  const openServiceSettings = useCallback(() => {
+    setSettingsTarget({ section: 'services' })
+    onNavigateToSettings?.()
+  }, [setSettingsTarget, onNavigateToSettings])
+  const [quickstartDismissed, setQuickstartDismissed] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('nova_quickstart_dismissed') === '1'
+    } catch {
+      return false
+    }
+  })
   const openSecuritySettings = useCallback(() => {
     setSettingsTarget({ section: 'security' })
     onNavigateToSettings?.()
@@ -3278,16 +3289,83 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
               </div>
             ) : (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-xl mx-auto">
+              {!llmConfig.has_api_key &&
+                !quickstartDismissed &&
+                !/(?:localhost|127\.0\.0\.1|\[::1\])/i.test(String((llmConfig as any).base_url || '')) && (
+                  <div className="mb-6 w-full rounded-2xl border border-blue-200 bg-blue-50/60 p-4 text-left shadow-xs dark:border-blue-900/70 dark:bg-blue-950/30">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          3 步快速开始
+                        </h4>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          首次使用只需填好模型密钥，就能立即开始对话与调用工具。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickstartDismissed(true)
+                          try { localStorage.setItem('nova_quickstart_dismissed', '1') } catch { /* ignore */ }
+                          showToast({ type: 'info', message: '已收起快速开始卡片，可随时在左下角点击「配置」设置模型' })
+                        }}
+                        className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/70 hover:text-slate-600 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        暂不提示
+                      </button>
+                    </div>
+                    <ol className="mt-3 space-y-2 text-xs">
+                      <li className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/90 px-3 py-2 dark:bg-slate-900/70">
+                        <span className="font-medium text-slate-800 dark:text-slate-100">
+                          1. 配置一个大模型密钥（DeepSeek / OpenAI / 本地 Ollama）
+                        </span>
+                        {isAdminUser && (
+                          <button
+                            type="button"
+                            onClick={openModelSettings}
+                            className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 cursor-pointer"
+                          >
+                            去配置 →
+                          </button>
+                        )}
+                      </li>
+                      <li className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/70 px-3 py-2 dark:bg-slate-900/50">
+                        <span className="text-slate-600 dark:text-slate-300">
+                          2. 按需接入业务 API 或 MCP 工具（可选）
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={openServiceSettings}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 cursor-pointer"
+                          >
+                            接服务
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToExtensions?.({ tab: 'mcp' })}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 cursor-pointer"
+                          >
+                            接 MCP
+                          </button>
+                        </div>
+                      </li>
+                      <li className="rounded-xl bg-white/60 px-3 py-2 text-slate-500 dark:bg-slate-900/40 dark:text-slate-400">
+                        3. 在下方输入你的问题，或直接点一条推荐指令开始
+                      </li>
+                    </ol>
+                  </div>
+                )}
               <div className="h-16 w-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-blue-500/20 mb-4">
                 <Bot className="h-8 w-8" />
               </div>
               <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 mb-1">
-                欢迎使用 {activeBot?.name || 'TC 架构智能体'}
+                你好，我是 {activeBot?.name || '智能助手'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mb-6 leading-relaxed">
                 {isLightweightMode
-                  ? '当前处于轻量对话模式，聚焦自然沟通、长期记忆与文档知识库检索，不挂载业务接口与代码沙箱（可随时在顶部切换模式）。'
-                  : <>我具备直接调度多业务全量接口（动态挂载 {totalApisCount} 项接口）、编写与执行 Python 脚本、以及根据您的要求<strong>自我沉淀技能</strong>和<strong>强化提示词</strong>的能力。</>}
+                  ? '轻量对话模式：适合日常问答、查资料与记住你的偏好，可随时在顶部切换模式。'
+                  : '可以直接帮你查资料、调用已接入的服务与工具、分析文件或自动整理任务结果。'}
               </p>
 
               {/* 快捷指令引导 */}
