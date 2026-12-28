@@ -23,6 +23,9 @@ export interface ImBindingItem {
   webhook_path: string
   reply_webhook_masked: string
   has_reply_webhook: boolean
+  openapi_summary?: string
+  has_openapi_reply?: boolean
+  reply_mode?: 'openapi' | 'webhook' | 'none'
   allowed_senders: string[]
   allow_approvals: boolean
   read_only_mode: boolean
@@ -78,6 +81,10 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
   const [signingSecret, setSigningSecret] = useState('')
   const [encodingAesKey, setEncodingAesKey] = useState('')
   const [receiveId, setReceiveId] = useState('')
+  const [appId, setAppId] = useState('')
+  const [appSecret, setAppSecret] = useState('')
+  const [agentId, setAgentId] = useState('')
+  const [apiBaseUrl, setApiBaseUrl] = useState('')
   const [replyWebhookUrl, setReplyWebhookUrl] = useState('')
   const [allowedSenders, setAllowedSenders] = useState('')
   const [allowApprovals, setAllowApprovals] = useState(true)
@@ -110,6 +117,10 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
     setSigningSecret('')
     setEncodingAesKey('')
     setReceiveId('')
+    setAppId('')
+    setAppSecret('')
+    setAgentId('')
+    setApiBaseUrl('')
     setReplyWebhookUrl('')
     setAllowedSenders('')
     setAllowApprovals(true)
@@ -135,6 +146,10 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
           encoding_aes_key: encodingAesKey.trim(),
           encrypt_key: channel === 'feishu' ? encodingAesKey.trim() : '',
           receive_id: receiveId.trim(),
+          app_id: appId.trim(),
+          app_secret: appSecret.trim(),
+          agent_id: channel === 'wecom' ? agentId.trim() : '',
+          api_base_url: apiBaseUrl.trim(),
           reply_webhook_url: replyWebhookUrl.trim(),
           allowed_senders: senders,
           allow_approvals: allowApprovals,
@@ -355,8 +370,65 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                 />
               </label>
             )}
-            <label className="space-y-1">
-              <span className="text-slate-600 dark:text-slate-300 font-medium">出站回复 Webhook URL（可选）</span>
+            {(channel === 'wecom' || channel === 'feishu') && (
+              <div className="sm:col-span-2 rounded-lg border border-emerald-200/80 bg-emerald-50/40 p-3 space-y-2.5 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+                <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                  应用 OpenAPI 精准回复（推荐，支持私聊与精准回帖）
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      {channel === 'wecom' ? 'CorpID（留空复用上方 ReceiveId）' : 'App ID (cli_xxx)'}
+                    </span>
+                    <input
+                      type="text"
+                      value={appId}
+                      onChange={(e) => setAppId(e.target.value)}
+                      placeholder={channel === 'wecom' ? 'ww...' : 'cli_...'}
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      {channel === 'wecom' ? '应用 Secret (corpsecret)' : 'App Secret'}
+                    </span>
+                    <input
+                      type="password"
+                      value={appSecret}
+                      onChange={(e) => setAppSecret(e.target.value)}
+                      placeholder="密文存储于密钥库"
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  {channel === 'wecom' && (
+                    <label className="space-y-1">
+                      <span className="text-slate-600 dark:text-slate-300 font-medium">应用 AgentId</span>
+                      <input
+                        type="text"
+                        value={agentId}
+                        onChange={(e) => setAgentId(e.target.value)}
+                        placeholder="如 1000002"
+                        className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  )}
+                  <label className="space-y-1">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">
+                      {channel === 'wecom' ? '私有部署 API 地址（可选，默认企微官方）' : '国际版/私有 API 地址（可选，默认飞书官方）'}
+                    </span>
+                    <input
+                      type="text"
+                      value={apiBaseUrl}
+                      onChange={(e) => setApiBaseUrl(e.target.value)}
+                      placeholder={channel === 'wecom' ? 'https://qyapi.weixin.qq.com' : 'https://open.feishu.cn'}
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-600 dark:text-slate-300 font-medium">出站群机器人 Webhook URL（可选 / OpenAPI 失败降级通道）</span>
               <input
                 type="text"
                 value={replyWebhookUrl}
@@ -468,6 +540,19 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                     {item.allow_approvals && (
                       <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300">
                         审批回调
+                      </span>
+                    )}
+                    {item.has_openapi_reply ? (
+                      <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                        精准回复 · {item.openapi_summary}
+                      </span>
+                    ) : item.has_reply_webhook ? (
+                      <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
+                        群机器人回复
+                      </span>
+                    ) : (
+                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        仅入站
                       </span>
                     )}
                   </div>
