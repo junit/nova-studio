@@ -60,7 +60,7 @@
 
 ## 7. 评测回放、可观测与每日自动清理
 
-- **黄金评测 `evals-v3`（60 条）与多轮评测 CLI**：`evals/runner.py` 支持单轮回放、多轮场景套件与 fail-closed LLM-as-Judge 评分器，可通过 `scripts/run_evals.py --multiturn --judge` 调用。
+- **黄金评测 `evals-v3`（60 条）与多轮 / RAG 评测 CLI**：`evals/runner.py` 支持单轮回放、多轮场景套件与 fail-closed LLM-as-Judge 评分器；`evals/rag_eval.py` 与 `evals/rag_eval_dataset.json` 提供 32 条离线 RAG 检索基准（Recall@K / Hit@1 / MRR / 负例剔除 / 域外空召回 / P50/P95 延迟），可通过 `scripts/run_evals.py --rag-only --rag-mode bm25|hybrid` 独立运行。
 - **链路导出（`core/agent/tracing.py`）**：支持 **OTLP** 与 **Langfuse** 两条独立链路导出与单独测试连接。
 - **每日数据保留清理（`app.py:_run_retention_sweep`）**：后台每日定时分别隔离执行清理，覆盖 `agent_run_state_store`、`MutationReceiptStore`、`StepCheckpointStore`（仅清超期终态）、`ProactivePatrolStore`（仅清超期已处理）与 `MemoryConsolidationHistoryStore`（默认 30 天 > 14 天 ReaddGuard 窗口）。
 
@@ -127,3 +127,22 @@
   - 扩展主密钥与环境凭据主密钥统一回退：未配置 `NOVA_STUDIO_EXTENSION_MASTER_KEY` 时自动复用 `NOVA_STUDIO_CREDENTIAL_MASTER_KEY`（含 `*_PREVIOUS_KEYS`）；本地开发免鉴权模式下自动生成 `0600` 本地密钥文件，生产/认证模式仍强制 fail-closed；
   - 云元数据地址（`169.254.169.254` 等）在所有模块中均为硬拦截，不可通过任何例外放开。
 - **直达报错引导**：MCP/扩展、模型与 IM 的网络策略拦截提示均附带精确来源与 UI 配置路径；扩展中心遇拦截时对管理员提供一键跳转按钮（`#network-settings`）。
+
+## 13. 轻量高精度知识库内核（RAG）
+
+核心模块：`core/agent/rag_manager.py`、`core/agent/rag_embeddings.py`、`core/agent/rag_parsers.py`、`core/agent/rag_index.py`、`core/agent/shared_kb.py`、`apis/agent_knowledge.py`
+
+- **零新增依赖多格式解析（`rag_parsers.py`）**：
+  - `.xlsx`（`openpyxl`，压缩炸弹校验，按 Sheet 转 Markdown 表格并提示超长表改用 `query_table`）；
+  - `.pptx`（`zipfile` + XXE 安全 `lxml.etree`，提取标题、正文、表格与演讲者备注）；
+  - `.html`/`.htm`（复用 `web_extract.extract_web_content`）；
+  - 图片（本地 OCR + 可选 VLM 旁路）与 `.pdf` 逐页文本量判定（扫描页自动回退 OCR/VLM）；旧版二进制 `.xls`/`.doc`/`.ppt` 明确返回 422 引导转换。
+- **结构化切片器**：维护 H1–H4 标题栈生成面包屑 `title`（忽略代码块内 `#` 注释），保护 Markdown 代码围栏与表格不被腰斩；超长代码块自动闭合与重开围栏，超长表格续段重复表头，重叠行跳过裸围栏标记。
+- **双路索引与缓存（`rag_index.py`）**：
+  - SQLite 下按作用域懒同步 `rag_chunks_fts`（`title_toks` 权重 2.0 / `body_toks` 权重 1.0）与 `rag_fts_scope_state`，严格按 `(issuer, tenant_id, owner_subject, bot_id)` 与 `(issuer, tenant_id, kb_id)` 隔离；
+  - 有界 LRU `RagVectorCache`（64 作用域）缓存解码后的 `float32` numpy 矩阵，单切片编辑同步递增文档 `version` 触发自动失效；PostgreSQL 自动回退全量扫描。
+- **检索、精排与搜后精读闭环**：
+  - 归一化 RRF 融合 + `clean_passage_for_rerank` 清洗 + 复合分（`0.65 * model + 0.35 * base`）+ 阈值降级/top1 兜底 + MMR 多样性去重（`λ=0.7`）；
+  - FAQ 支持 `negative_questions` 精确负例剔除与温和加权（`×1.15`）；中文高频单字停用词降噪防止域外问题误命中；
+  - 仅回表命中切片及相邻 `±1` 邻居，完成顺序合并与短块（`<350` 字）扩展；提供 `read_knowledge_doc` 工具按严格租户/会话白名单分段精读并同步写入引用面板。
+- **异步索引、启动自愈与配额**：私有库与共享库统一复用线程池与 `INDEXING/FAILED/重试` 状态机，`reconcile_orphaned_rag_indexing()` 同时收敛两类表的残留 `INDEXING` 记录；切向量模型后在列表与检索返回显性失配提示。作用域配额支持 `NOVA_STUDIO_MAX_RAG_DOCS_PER_SCOPE`（默认 `500`）与 `NOVA_STUDIO_MAX_RAG_BYTES_PER_SCOPE_MB`（默认 `200` MiB）。

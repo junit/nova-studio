@@ -22,6 +22,7 @@ import numpy as np
 
 from .rag_embeddings import (
     DEFAULT_VECTOR_MIN_SIMILARITY,
+    clean_passage_for_rerank,
     cosine_similarity_batch,
     decode_vector_b64,
     embed_texts,
@@ -29,6 +30,7 @@ from .rag_embeddings import (
     rerank_documents,
     resolve_rag_runtime_configs,
     rrf_fuse,
+    select_mmr,
 )
 
 logger = logging.getLogger("tim.agent.rag_manager")
@@ -54,22 +56,132 @@ from core.persistence import (
 )
 from core.runtime_context import runtime_auth_scope, runtime_user_id, runtime_user_partition
 
+def _env_int(name: str, default: int, *, min_val: int = 1, max_val: int = 100_000) -> int:
+    raw = str(get_env(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, int(raw)))
+    except ValueError:
+        return default
+
+
 MAX_RAG_TEXT_CHARS = 2_000_000
 MAX_RAG_CHUNKS = 5_000
 MAX_RAG_PDF_PAGES = MAX_PDF_PAGES
 MAX_RAG_QUERY_CHARS = 4_096
-MAX_RAG_DOCS_PER_SCOPE = 100
-MAX_RAG_BYTES_PER_SCOPE = 50 * 1024 * 1024
+MAX_RAG_DOCS_PER_SCOPE = _env_int("MAX_RAG_DOCS_PER_SCOPE", 500, min_val=10, max_val=50_000)
+MAX_RAG_BYTES_PER_SCOPE = (
+    _env_int("MAX_RAG_BYTES_PER_SCOPE_MB", 200, min_val=10, max_val=10_240) * 1024 * 1024
+)
 MAX_RAG_CHUNK_CHARS = 650
 ASYNC_INDEX_THRESHOLD_BYTES = 512 * 1024
-HEAVY_RAG_EXTENSIONS = frozenset({"pdf", "docx"})
+HEAVY_RAG_EXTENSIONS = frozenset(
+    {"pdf", "docx", "xlsx", "pptx", "png", "jpg", "jpeg", "webp", "bmp", "gif"}
+)
+
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_SINGLE_COL_TABLE_SEP_RE = re.compile(r"^\s*\|\s*:?-+:?\s*\|\s*$")
+_RERANK_COMPOSITE_MODEL_WEIGHT = 0.65
+_RERANK_COMPOSITE_BASE_WEIGHT = 0.35
+_RERANK_PRIMARY_THRESHOLD = 0.25
+_RERANK_DEGRADED_THRESHOLD = 0.15
+_RERANK_FALLBACK_TOP1_MIN = 0.10
+_FAQ_SCORE_BOOST = 1.15
+_MMR_LAMBDA = 0.7
+_SHORT_CHUNK_EXPAND_THRESHOLD = 350
+_NEIGHBOR_EXPAND_MAX_CHARS = 900
+_BM25_NORM_PIVOT = 4.0
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return False
+    tail = stripped.rstrip()
+    return len(tail) >= fence_len and tail == fence_char * len(tail)
+
+
+def _is_bare_fence_line(line: str) -> bool:
+    return bool(_FENCE_OPEN_RE.match(line))
+
+
+def _is_table_separator(line: str) -> bool:
+    if "|" not in line or "-" not in line:
+        return False
+    return bool(_TABLE_SEP_RE.match(line) or _SINGLE_COL_TABLE_SEP_RE.match(line))
+
+
+def _normalize_negative_q(q: str) -> str:
+    return re.sub(r"\s+", "", str(q or "")).lower()
+
+
+def _normalize_negative_questions(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        clean = str(item or "").strip()
+        if not clean:
+            continue
+        key = _normalize_negative_q(clean)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(clean[:300])
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _join_text_with_overlap(parts: list[str]) -> str:
+    """Join sequential chunk texts while removing exact overlapping boundary lines."""
+    acc = ""
+    for raw_part in parts:
+        part = str(raw_part or "").strip()
+        if not part:
+            continue
+        if not acc:
+            acc = part
+            continue
+        if part in acc:
+            continue
+        if acc in part:
+            acc = part
+            continue
+        acc_lines = acc.split("\n")
+        part_lines = part.split("\n")
+        max_check = min(len(acc_lines), len(part_lines), 8)
+        overlap_len = 0
+        for size in range(max_check, 0, -1):
+            if [l.strip() for l in acc_lines[-size:]] == [l.strip() for l in part_lines[:size]]:
+                # Skip matching purely empty lines unless multi-line match
+                if size == 1 and not acc_lines[-1].strip():
+                    continue
+                overlap_len = size
+                break
+        if overlap_len > 0:
+            remainder = "\n".join(part_lines[overlap_len:]).strip()
+            if remainder:
+                acc = f"{acc}\n{remainder}"
+        else:
+            acc = f"{acc}\n\n{part}"
+    return acc
+
+
+_CJK_STOP_CHARS = frozenset(
+    "的了是在有和与及或也就都而但把被让给对从到为以之其这那哪么吗呢啊吧呀哦嗯很太更最每各几放"
+)
 
 
 def tokenize(text: str) -> List[str]:
     """
     中英文混合分词：
     - 英文、数字及下划线标识符切分
-    - 中文字符单字 (unigram) + 二元连续字 (bi-gram)，提供极高召回率且无需庞大外部 ML 分词依赖
+    - 中文字符单字 (unigram，过滤高频停用虚字) + 二元连续字 (bi-gram)，兼顾召回与降噪
     """
     if not text:
         return []
@@ -83,7 +195,8 @@ def tokenize(text: str) -> List[str]:
     # 2. 中文单字与二元相邻字
     cn_chars = re.findall(r"[\u4e00-\u9fa5]", clean)
     for i, ch in enumerate(cn_chars):
-        tokens.append(ch)
+        if ch not in _CJK_STOP_CHARS:
+            tokens.append(ch)
         if i < len(cn_chars) - 1:
             tokens.append(ch + cn_chars[i + 1])
 
@@ -123,6 +236,8 @@ class RagManager:
         self._pending_futures: dict[str, Future[Any]] = {}
         self._rag_config_resolver = None
         self._http_client = None
+        self._ocr_fn = None
+        self._vlm_describer = None
 
     def _resolve_rag_configs(self) -> tuple[dict[str, Any], dict[str, Any]]:
         if callable(self._rag_config_resolver):
@@ -344,7 +459,16 @@ class RagManager:
         return None
 
     def extract_text_from_bytes(self, filename: str, content: bytes) -> str:
-        """从各类型文件中提取文本（MD/TXT/DOCX/PDF/JSON/CSV）"""
+        """从各类型文件中提取文本（MD/TXT/DOCX/PDF/XLSX/PPTX/HTML/图片/JSON/CSV）"""
+        from .rag_parsers import (
+            IMAGE_EXTENSIONS,
+            extract_html_text,
+            extract_image_text,
+            extract_pdf_text,
+            extract_pptx_text,
+            extract_xlsx_text,
+        )
+
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
         if ext in ("md", "txt", "log", "yaml", "yml", "ini"):
@@ -376,23 +500,29 @@ class RagManager:
                         paras.append(" | ".join(row_texts))
             return "\n\n".join(paras)
 
+        elif ext == "xlsx":
+            return extract_xlsx_text(content)
+
+        elif ext == "pptx":
+            return extract_pptx_text(content)
+
+        elif ext in ("html", "htm"):
+            return extract_html_text(content)
+
+        elif ext in IMAGE_EXTENSIONS:
+            return extract_image_text(
+                filename,
+                content,
+                ocr_fn=self._ocr_fn,
+                vlm_describer=self._vlm_describer,
+            )
+
         elif ext == "pdf":
-            import io
-            import pypdf
-            if len(content) > MAX_PDF_FILE_BYTES:
-                raise ValueError(
-                    f"PDF 文件超过 {MAX_PDF_FILE_BYTES // (1024 * 1024)} MiB 限制"
-                )
-            pdf_file = io.BytesIO(content)
-            reader = pypdf.PdfReader(pdf_file)
-            if len(reader.pages) > MAX_RAG_PDF_PAGES:
-                raise ValueError(f"PDF 页数超过 {MAX_RAG_PDF_PAGES} 页限制")
-            pages = []
-            for idx, page in enumerate(reader.pages):
-                text = page.extract_text() or ""
-                if text.strip():
-                    pages.append(f"--- [第 {idx + 1} 页] ---\n{text.strip()}")
-            return "\n\n".join(pages)
+            return extract_pdf_text(
+                content,
+                ocr_fn=self._ocr_fn,
+                vlm_describer=self._vlm_describer,
+            )
 
         elif ext in ("csv", "tsv"):
             for enc in ("utf-8", "gbk"):
@@ -415,74 +545,188 @@ class RagManager:
     ) -> List[Dict[str, Any]]:
         """
         结构化切片：
-        1. 优先按 Markdown 标题或段落分块
-        2. 控制单个切片大小在 chunk_size 附近，带有可选上下文重叠行数
+        1. 维护 H1-H4 标题栈生成面包屑 title（代码块内 # 注释不误判为标题）
+        2. 保护 Markdown 代码围栏与表格不被腰斩（软上限放宽至 min(chunk_size*2, 1800)）
+        3. 超长代码块拆分时自动补闭合与重开围栏；超长表格拆分时续段重复表头
         """
-        chunks = []
-        if not text.strip():
+        chunks: List[Dict[str, Any]] = []
+        if not text or not text.strip():
             return chunks
 
         effective_chunk_size = max(200, min(2000, int(chunk_size or MAX_RAG_CHUNK_CHARS)))
         effective_overlap = max(0, min(6, int(overlap_lines)))
+        soft_limit = min(effective_chunk_size * 2, 1800)
 
-        # 检查是否包含 Markdown 标题；超长单行（如无换行 JSON）强制切分为有界片段
-        lines: list[str] = []
-        for raw_line in text.split("\n"):
-            if len(raw_line) <= effective_chunk_size:
-                lines.append(raw_line)
+        raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+        # 阶段 1：将文本解析为结构化段（heading / fence / table / line）
+        segments: list[tuple[str, Any]] = []
+        idx = 0
+        total_lines = len(raw_lines)
+        while idx < total_lines:
+            line = raw_lines[idx]
+
+            # 1a. Fenced code block (up to 3 leading spaces, 3+ backticks or tildes)
+            fence_match = _FENCE_OPEN_RE.match(line)
+            if fence_match:
+                marker = fence_match.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                close_marker = fence_char * fence_len
+                body_lines: list[str] = []
+                idx += 1
+                closed = False
+                while idx < total_lines:
+                    cur = raw_lines[idx]
+                    idx += 1
+                    if _is_fence_close(cur, fence_char, fence_len):
+                        closed = True
+                        break
+                    body_lines.append(cur)
+                block_lines = [line, *body_lines, close_marker] if closed else [line, *body_lines, close_marker]
+                block_text = "\n".join(block_lines)
+                if len(block_text) <= soft_limit:
+                    segments.append(("fence", block_lines))
+                else:
+                    # 拆分超长代码块，每段自动闭合与重开围栏
+                    budget = max(120, soft_limit - len(line) - len(close_marker) - 4)
+                    cur_body: list[str] = []
+                    cur_len = 0
+                    for b_line in body_lines:
+                        if len(b_line) > budget:
+                            if cur_body:
+                                segments.append(("fence", [line, *cur_body, close_marker]))
+                                cur_body = []
+                                cur_len = 0
+                            for start in range(0, len(b_line), budget):
+                                segments.append(("fence", [line, b_line[start : start + budget], close_marker]))
+                            continue
+                        if cur_body and cur_len + len(b_line) + 1 > budget:
+                            segments.append(("fence", [line, *cur_body, close_marker]))
+                            cur_body = [b_line]
+                            cur_len = len(b_line) + 1
+                        else:
+                            cur_body.append(b_line)
+                            cur_len += len(b_line) + 1
+                    if cur_body or not body_lines:
+                        segments.append(("fence", [line, *cur_body, close_marker]))
+                continue
+
+            # 1b. Markdown pipe table
+            if (
+                "|" in line
+                and idx + 1 < total_lines
+                and _is_table_separator(raw_lines[idx + 1])
+            ):
+                header_lines = [line, raw_lines[idx + 1]]
+                data_rows: list[str] = []
+                idx += 2
+                while idx < total_lines:
+                    cur = raw_lines[idx]
+                    if cur.strip() and "|" in cur:
+                        data_rows.append(cur)
+                        idx += 1
+                    else:
+                        break
+                full_lines = [*header_lines, *data_rows]
+                if sum(len(l) + 1 for l in full_lines) <= soft_limit:
+                    segments.append(("table", full_lines))
+                else:
+                    header_len = sum(len(l) + 1 for l in header_lines)
+                    row_budget = max(120, soft_limit - header_len)
+                    cur_rows: list[str] = []
+                    cur_len = 0
+                    for row in data_rows:
+                        if cur_rows and cur_len + len(row) + 1 > row_budget:
+                            segments.append(("table", [*header_lines, *cur_rows]))
+                            cur_rows = [row]
+                            cur_len = len(row) + 1
+                        else:
+                            cur_rows.append(row)
+                            cur_len += len(row) + 1
+                    if cur_rows or not data_rows:
+                        segments.append(("table", [*header_lines, *cur_rows]))
+                continue
+
+            # 1c. Markdown heading (outside code fences)
+            header_match = _MD_HEADING_RE.match(line.strip())
+            if header_match:
+                segments.append(("heading", (len(header_match.group(1)), header_match.group(2).strip(), line)))
+                idx += 1
+                continue
+
+            # 1d. Normal line (hard-split unusually long single lines)
+            if len(line) <= effective_chunk_size:
+                segments.append(("line", line))
             else:
-                for start in range(0, len(raw_line), effective_chunk_size):
-                    lines.append(raw_line[start : start + effective_chunk_size])
+                for start in range(0, len(line), effective_chunk_size):
+                    segments.append(("line", line[start : start + effective_chunk_size]))
+            idx += 1
 
+        # 阶段 2：按预算装箱，保持原子块完整与干净重叠
+        heading_stack: list[tuple[int, str]] = []
         current_header = doc_title
         current_chunk_lines: list[str] = []
         current_chunk_len = 0
+        only_header = False
 
-        for line in lines:
-            header_match = re.match(r"^(#{1,4})\s+(.+)$", line.strip())
-            if header_match:
-                # 遇到新标题且已有内容，结算上一块
-                if current_chunk_lines:
-                    chunk_text = "\n".join(current_chunk_lines).strip()
-                    if chunk_text:
-                        chunks.append({
-                            "title": current_header,
-                            "content": chunk_text
-                        })
-                    current_chunk_lines = []
-                    current_chunk_len = 0
-                current_header = header_match.group(2).strip()
+        def _flush(*, carry_overlap: bool) -> None:
+            nonlocal current_chunk_lines, current_chunk_len, only_header
+            if current_chunk_lines:
+                chunk_str = "\n".join(current_chunk_lines).strip()
+                if chunk_str:
+                    chunks.append({"title": current_header, "content": chunk_str})
+            if carry_overlap and effective_overlap > 0 and current_chunk_lines:
+                non_fence_tail = [l for l in current_chunk_lines[-effective_overlap:] if not _is_bare_fence_line(l)]
+                current_chunk_lines = list(non_fence_tail)
+                current_chunk_len = sum(len(l) + 1 for l in current_chunk_lines)
+            else:
+                current_chunk_lines = []
+                current_chunk_len = 0
+            only_header = False
 
+        for kind, payload in segments:
+            if kind == "heading":
+                level, heading_text, raw_heading_line = payload
+                if current_chunk_lines and not only_header:
+                    _flush(carry_overlap=False)
+                while heading_stack and heading_stack[-1][0] >= level:
+                    heading_stack.pop()
+                heading_stack.append((level, heading_text))
+                breadcrumb = " > ".join(h for _, h in heading_stack if h)
+                current_header = (breadcrumb or doc_title)[:200]
+                current_chunk_lines.append(raw_heading_line)
+                current_chunk_len += len(raw_heading_line) + 1
+                only_header = True
+                continue
+
+            if kind in ("fence", "table"):
+                block_lines: list[str] = payload
+                block_len = sum(len(l) + 1 for l in block_lines)
+                if current_chunk_lines and not only_header:
+                    if current_chunk_len + block_len > soft_limit or (
+                        current_chunk_len + block_len > effective_chunk_size and current_chunk_len > 150
+                    ):
+                        _flush(carry_overlap=False)
+                current_chunk_lines.extend(block_lines)
+                current_chunk_len += block_len
+                only_header = False
+                if current_chunk_len >= effective_chunk_size:
+                    _flush(carry_overlap=False)
+                continue
+
+            # Normal line
+            line = payload
             current_chunk_lines.append(line)
             current_chunk_len += len(line) + 1
-
-            # 超过阈值切割一块；超长强制行切片不做重复叠加
+            if line.strip():
+                only_header = False
             if current_chunk_len >= effective_chunk_size:
-                chunk_text = "\n".join(current_chunk_lines).strip()
-                if chunk_text:
-                    chunks.append({
-                        "title": current_header,
-                        "content": chunk_text
-                    })
-                if len(line) >= effective_chunk_size or effective_overlap == 0:
-                    current_chunk_lines = []
-                    current_chunk_len = 0
-                else:
-                    overlap = (
-                        current_chunk_lines[-effective_overlap:]
-                        if len(current_chunk_lines) >= effective_overlap
-                        else list(current_chunk_lines)
-                    )
-                    current_chunk_lines = list(overlap)
-                    current_chunk_len = sum(len(l) + 1 for l in overlap)
+                hard_sliced = len(line) >= effective_chunk_size
+                _flush(carry_overlap=not hard_sliced)
 
         if current_chunk_lines:
-            chunk_text = "\n".join(current_chunk_lines).strip()
-            if chunk_text:
-                chunks.append({
-                    "title": current_header,
-                    "content": chunk_text
-                })
+            _flush(carry_overlap=False)
 
         return chunks
 
@@ -497,6 +741,7 @@ class RagManager:
         source_type: str = "upload",
         source_url: str = "",
         chunk_size_override: Optional[int] = None,
+        negative_questions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         上传并挂载新知识库文件：解析文本 -> 智能切片 -> 计算词频与 Token -> 写入本地索引
@@ -507,6 +752,8 @@ class RagManager:
             raise PermissionError("当前认证范围无权访问该智能体的知识库")
         safe_filename = os.path.basename(filename)
         norm_folder = normalize_folder_path(folder_path) if str(folder_path or "").strip() else ""
+        clean_source_type = str(source_type or "upload")
+        clean_neg_qs = _normalize_negative_questions(negative_questions)
 
         # Parse before taking the cross-process write lock.  The lock only
         # covers the read/modify/write transaction, so a slow PDF parser does
@@ -529,17 +776,21 @@ class RagManager:
             chunk_id = f"{doc_id}_c{idx}"
             c_text = rc["content"]
             tokens = tokenize(f"{rc['title']} {c_text}")
-            chunks_data.append({
+            chunk_item: dict[str, Any] = {
                 "chunk_id": chunk_id,
                 "doc_id": doc_id,
                 "doc_name": safe_filename,
                 "index": idx,
                 "title": rc["title"],
                 "content": c_text,
+                "source_type": clean_source_type,
                 "tokens": tokens,
                 "token_count": len(tokens),
                 "enabled": True,
-            })
+            }
+            if clean_neg_qs:
+                chunk_item["negative_questions"] = clean_neg_qs
+            chunks_data.append(chunk_item)
 
         stored_name = f"{doc_id}_{safe_filename}"
         vector_indexed, embedding_model = self._attach_embeddings(chunks_data)
@@ -549,7 +800,7 @@ class RagManager:
             "stored_name": stored_name,
             "file_type": ext,
             "folder_path": norm_folder,
-            "source_type": str(source_type or "upload"),
+            "source_type": clean_source_type,
             "source_url": str(source_url or ""),
             "size": len(content),
             "size_formatted": format_file_size(len(content)),
@@ -564,6 +815,8 @@ class RagManager:
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "preview": text[:200].strip()
         }
+        if clean_neg_qs:
+            doc_meta["negative_questions"] = clean_neg_qs
 
         with self._storage_lock(bot_id):
             if not self._bot_scope_matches_runtime(bot_id):
@@ -753,21 +1006,27 @@ class RagManager:
             if len(raw_chunks) > MAX_RAG_CHUNKS:
                 raise ValueError(f"知识库切片超过 {MAX_RAG_CHUNKS:,} 块限制")
 
+            doc_source_type = str(doc.get("source_type") or "upload")
+            doc_neg_qs = _normalize_negative_questions(doc.get("negative_questions"))
             chunks_data = []
             for idx, rc in enumerate(raw_chunks):
                 chunk_id = f"{doc_id}_c{idx}"
                 c_text = rc["content"]
                 tokens = tokenize(f"{rc['title']} {c_text}")
-                chunks_data.append({
+                chunk_item: dict[str, Any] = {
                     "chunk_id": chunk_id,
                     "doc_id": doc_id,
                     "doc_name": safe_filename,
                     "index": idx,
                     "title": rc["title"],
                     "content": c_text,
+                    "source_type": doc_source_type,
                     "tokens": tokens,
                     "token_count": len(tokens),
-                })
+                }
+                if doc_neg_qs:
+                    chunk_item["negative_questions"] = doc_neg_qs
+                chunks_data.append(chunk_item)
 
             vector_indexed, embedding_model = self._attach_embeddings(chunks_data)
 
@@ -1183,21 +1442,27 @@ class RagManager:
             raw_chunks = self.chunk_text(text, new_name)
             if len(raw_chunks) > MAX_RAG_CHUNKS:
                 raise ValueError(f"知识库切片超过 {MAX_RAG_CHUNKS:,} 块限制")
+            doc_source_type = str(doc.get("source_type") or "upload")
+            doc_neg_qs = _normalize_negative_questions(doc.get("negative_questions"))
             chunks_data: List[Dict[str, Any]] = []
             for idx, rc in enumerate(raw_chunks):
                 c_text = rc["content"]
                 tokens = tokenize(f"{rc['title']} {c_text}")
-                chunks_data.append({
+                chunk_item: dict[str, Any] = {
                     "chunk_id": f"{doc_id}_c{idx}",
                     "doc_id": doc_id,
                     "doc_name": new_name,
                     "index": idx,
                     "title": rc["title"],
                     "content": c_text,
+                    "source_type": doc_source_type,
                     "tokens": tokens,
                     "token_count": len(tokens),
                     "enabled": True,
-                })
+                }
+                if doc_neg_qs:
+                    chunk_item["negative_questions"] = doc_neg_qs
+                chunks_data.append(chunk_item)
             vector_indexed, embedding_model = self._attach_embeddings(chunks_data)
             if fpath:
                 temp_path = f"{fpath}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -1275,6 +1540,7 @@ class RagManager:
                 folder_path=folder_path,
                 source_type="faq",
                 chunk_size_override=2000,
+                negative_questions=entry.get("negative_questions"),
             )
             created.append(doc)
         return created
@@ -1319,9 +1585,12 @@ class RagManager:
                 target["tokens"] = tokens
                 target["token_count"] = len(tokens)
                 self._attach_embeddings([target])
+            updated_doc = dict(doc)
+            updated_doc["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            updated_doc["version"] = int(doc.get("version") or 1) + 1
             self.metadata_store.replace_rag_document(
                 bot_id=bot_id,
-                document=doc,
+                document=updated_doc,
                 chunks=doc_chunks,
                 blob_uri=doc.get("blob_uri") or self._document_blob_uri(bot_id, str(doc.get("stored_name") or "")),
                 **scope,
@@ -1358,21 +1627,27 @@ class RagManager:
             raw_chunks = self.chunk_text(text, str(doc.get("name") or "doc.txt"))
             if len(raw_chunks) > MAX_RAG_CHUNKS:
                 raise ValueError(f"知识库切片超过 {MAX_RAG_CHUNKS:,} 块限制")
+            doc_source_type = str(doc.get("source_type") or "upload")
+            doc_neg_qs = _normalize_negative_questions(doc.get("negative_questions"))
             chunks_data: List[Dict[str, Any]] = []
             for idx, rc in enumerate(raw_chunks):
                 c_text = rc["content"]
                 tokens = tokenize(f"{rc['title']} {c_text}")
-                chunks_data.append({
+                chunk_item: dict[str, Any] = {
                     "chunk_id": f"{doc_id}_c{idx}",
                     "doc_id": doc_id,
                     "doc_name": str(doc.get("name") or "doc.txt"),
                     "index": idx,
                     "title": rc["title"],
                     "content": c_text,
+                    "source_type": doc_source_type,
                     "tokens": tokens,
                     "token_count": len(tokens),
                     "enabled": True,
-                })
+                }
+                if doc_neg_qs:
+                    chunk_item["negative_questions"] = doc_neg_qs
+                chunks_data.append(chunk_item)
             vector_indexed, embedding_model = self._attach_embeddings(chunks_data)
             new_doc = dict(doc)
             new_doc["chunks_count"] = len(chunks_data)
@@ -1502,6 +1777,326 @@ class RagManager:
             "model": target_model,
         }
 
+    def _search_scoped_sqlite(
+        self,
+        clean_query: str,
+        *,
+        top_k: int,
+        min_score: float,
+        bot_id: str | None = None,
+        private_scope: dict[str, str] | None = None,
+        shared_kb_ids: list[str] | None = None,
+        shared_issuer: str = "",
+        shared_tenant_id: str = "",
+    ) -> List[Dict[str, Any]] | None:
+        """Fast SQLite path using lazy-synced FTS5 + cached float32 vector matrices.
+
+        Returns ``None`` when SQLite FTS5 is unavailable (e.g. PostgreSQL backend)
+        so callers transparently fall back to the full-scan path.
+        """
+        from core.persistence import open_database
+
+        from .rag_index import (
+            compute_private_fingerprint,
+            compute_shared_fingerprint,
+            make_chunk_key,
+            parse_chunk_key,
+            private_scope_key,
+            rag_fts_index,
+            rag_vector_cache,
+            shared_scope_key,
+        )
+
+        db_path = str(self.database_path)
+        if not rag_fts_index.is_enabled_for(db_path):
+            return None
+        if not isinstance(self.metadata_store, SqliteBotMetadataStore):
+            return None
+
+        active_scopes: list[tuple[bool, str, str, dict[str, str]]] = []
+        if bot_id is not None and private_scope is not None:
+            p_iss = str(private_scope.get("issuer") or "")
+            p_ten = str(private_scope.get("tenant_id") or "")
+            p_own = str(private_scope.get("owner_subject") or "")
+            s_key = private_scope_key(p_iss, p_ten, p_own, str(bot_id))
+            active_scopes.append((False, str(bot_id), s_key, {"issuer": p_iss, "tenant_id": p_ten, "owner_subject": p_own}))
+        for kid in shared_kb_ids or []:
+            s_key = shared_scope_key(shared_issuer, shared_tenant_id, str(kid))
+            active_scopes.append((True, str(kid), s_key, {"issuer": shared_issuer, "tenant_id": shared_tenant_id}))
+
+        if not active_scopes:
+            return []
+
+        candidate_limit = max(top_k * 12, 60)
+        query_tokens = tokenize(clean_query)
+        emb_cfg, _ = self._resolve_rag_configs()
+        emb_enabled = bool(emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"))
+        target_model = str(emb_cfg.get("model_name") or "").strip() if emb_enabled else ""
+
+        conn = open_database(db_path)
+        try:
+            fingerprints: dict[str, str] = {}
+            all_scope_keys: list[str] = []
+
+            for is_shared, target_id, s_key, sc in active_scopes:
+                if is_shared:
+                    fp = compute_shared_fingerprint(conn, target_id, issuer=sc["issuer"], tenant_id=sc["tenant_id"])
+                else:
+                    fp = compute_private_fingerprint(
+                        conn,
+                        target_id,
+                        issuer=sc["issuer"],
+                        tenant_id=sc["tenant_id"],
+                        owner_subject=sc["owner_subject"],
+                    )
+                fingerprints[s_key] = fp
+                all_scope_keys.append(s_key)
+
+                def _load_fts_rows(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc):
+                    if _is_shared:
+                        rows = _conn.execute(
+                            """
+                            SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                            FROM shared_kb_chunks c
+                            JOIN shared_kb_documents d ON d.document_key = c.document_key
+                            WHERE d.kb_id = ? AND d.issuer = ? AND d.tenant_id = ? AND d.status = 'ENABLED'
+                            """,
+                            (_tid, _sc["issuer"], _sc["tenant_id"]),
+                        ).fetchall()
+                    else:
+                        rows = _conn.execute(
+                            """
+                            SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                            FROM rag_chunks c
+                            JOIN rag_documents d ON d.document_key = c.document_key
+                            WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
+                              AND d.owner_subject = ? AND d.status = 'ENABLED'
+                            """,
+                            (_tid, _sc["issuer"], _sc["tenant_id"], _sc["owner_subject"]),
+                        ).fetchall()
+                    out_rows: list[tuple[str, str, str]] = []
+                    for r in rows:
+                        try:
+                            meta = json.loads(r[3] or "{}")
+                            if not isinstance(meta, dict):
+                                meta = {}
+                        except Exception:
+                            meta = {}
+                        if meta.get("enabled") is False:
+                            continue
+                        ck = make_chunk_key(_is_shared, str(r[0]), int(r[1]))
+                        title_str = str(meta.get("title") or r[4] or "")
+                        body_str = str(r[2] or "")
+                        title_toks = " ".join(tokenize(title_str))
+                        stored_tokens = meta.get("tokens")
+                        body_toks = (
+                            " ".join(str(t) for t in stored_tokens)
+                            if isinstance(stored_tokens, list) and stored_tokens
+                            else " ".join(tokenize(body_str))
+                        )
+                        out_rows.append((ck, title_toks, body_toks))
+                    return out_rows
+
+                rag_fts_index.sync_scope_if_stale(conn, db_path, s_key, fp, _load_fts_rows)
+
+            fts_hits = rag_fts_index.search_scopes(conn, db_path, all_scope_keys, query_tokens, limit=candidate_limit)
+            if fts_hits is None:
+                return None
+
+            matched_chunk_keys: set[str] = {ck for ck, _ in fts_hits}
+            vec_scores_by_ckey: dict[str, float] = {}
+            vector_search_executed = False
+
+            if emb_enabled and target_model:
+                try:
+                    q_vecs = embed_texts(
+                        [clean_query],
+                        model_name=target_model,
+                        base_url=str(emb_cfg["base_url"]),
+                        api_key=str(emb_cfg.get("api_key") or ""),
+                        db_path=self.database_path,
+                        http_client=self._http_client,
+                    )
+                    if q_vecs:
+                        q_vec = q_vecs[0]
+                        vector_search_executed = True
+                        for is_shared, target_id, s_key, sc in active_scopes:
+                            fp = fingerprints[s_key]
+
+                            def _load_vec_matrix(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc, _model=target_model):
+                                if _is_shared:
+                                    rows = _conn.execute(
+                                        """
+                                        SELECT c.document_key, c.chunk_index, c.metadata_json
+                                        FROM shared_kb_chunks c
+                                        JOIN shared_kb_documents d ON d.document_key = c.document_key
+                                        WHERE d.kb_id = ? AND d.issuer = ? AND d.tenant_id = ? AND d.status = 'ENABLED'
+                                        """,
+                                        (_tid, _sc["issuer"], _sc["tenant_id"]),
+                                    ).fetchall()
+                                else:
+                                    rows = _conn.execute(
+                                        """
+                                        SELECT c.document_key, c.chunk_index, c.metadata_json
+                                        FROM rag_chunks c
+                                        JOIN rag_documents d ON d.document_key = c.document_key
+                                        WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
+                                          AND d.owner_subject = ? AND d.status = 'ENABLED'
+                                        """,
+                                        (_tid, _sc["issuer"], _sc["tenant_id"], _sc["owner_subject"]),
+                                    ).fetchall()
+                                keys_out: list[str] = []
+                                vecs_out: list[np.ndarray] = []
+                                exp_dim: int | None = None
+                                for r in rows:
+                                    try:
+                                        meta = json.loads(r[2] or "{}")
+                                    except Exception:
+                                        continue
+                                    if not isinstance(meta, dict) or meta.get("enabled") is False:
+                                        continue
+                                    if str(meta.get("embedding_model") or "") != _model:
+                                        continue
+                                    decoded = decode_vector_b64(str(meta.get("embedding_b64") or ""), expected_dim=exp_dim)
+                                    if decoded is None:
+                                        continue
+                                    if exp_dim is None:
+                                        exp_dim = int(decoded.size)
+                                    keys_out.append(make_chunk_key(_is_shared, str(r[0]), int(r[1])))
+                                    vecs_out.append(decoded)
+                                if not vecs_out:
+                                    return [], np.zeros((0, 0), dtype=np.float32)
+                                return keys_out, np.vstack(vecs_out)
+
+                            hits = rag_vector_cache.search_scope(
+                                db_path,
+                                s_key,
+                                target_model,
+                                fp,
+                                q_vec,
+                                _load_vec_matrix,
+                                top_n=candidate_limit,
+                                min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                            )
+                            for ck, sim in hits:
+                                matched_chunk_keys.add(ck)
+                                prev = vec_scores_by_ckey.get(ck)
+                                if prev is None or sim > prev:
+                                    vec_scores_by_ckey[ck] = sim
+                except Exception as exc:
+                    logger.warning("RAG cached vector search failed (falling back to FTS5 BM25): %s", exc)
+                    vector_search_executed = True
+
+            if not matched_chunk_keys:
+                return []
+
+            # Fetch matched chunks PLUS immediate ±1 neighbor indices for short-chunk expansion
+            private_needed: dict[str, set[int]] = {}
+            shared_needed: dict[str, set[int]] = {}
+            for ck in matched_chunk_keys:
+                parsed = parse_chunk_key(ck)
+                if parsed is None:
+                    continue
+                is_shared, doc_key, c_idx = parsed
+                target_map = shared_needed if is_shared else private_needed
+                idx_set = target_map.setdefault(doc_key, set())
+                idx_set.add(c_idx)
+                if c_idx > 0:
+                    idx_set.add(c_idx - 1)
+                idx_set.add(c_idx + 1)
+
+            candidate_chunks: list[dict[str, Any]] = []
+            precomputed_vec_by_cid: dict[str, float] = {}
+
+            for doc_key, idx_set in private_needed.items():
+                placeholders = ",".join("?" for _ in idx_set)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.document_key, c.document_id, c.chunk_index, c.content, c.metadata_json, d.name
+                    FROM rag_chunks c
+                    JOIN rag_documents d ON d.document_key = c.document_key
+                    WHERE c.document_key = ? AND c.chunk_index IN ({placeholders}) AND d.status = 'ENABLED'
+                    """,
+                    (doc_key, *sorted(idx_set)),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        meta = json.loads(r[4] or "{}")
+                        if not isinstance(meta, dict):
+                            meta = {}
+                    except Exception:
+                        meta = {}
+                    if meta.get("enabled") is False:
+                        continue
+                    c_idx = int(r[2])
+                    cid = str(meta.get("chunk_id") or f"{r[1]}_c{c_idx}")
+                    chk_dict: dict[str, Any] = {
+                        "chunk_id": cid,
+                        "doc_id": str(r[1]),
+                        "doc_name": str(meta.get("doc_name") or r[5] or ""),
+                        "index": c_idx,
+                        "title": str(meta.get("title") or r[5] or ""),
+                        "content": str(r[3] or ""),
+                        "tokens": meta.get("tokens") if isinstance(meta.get("tokens"), list) else [],
+                        "token_count": int(meta.get("token_count") or 0),
+                        "enabled": True,
+                        "kb_scope": "private",
+                        "kb_name": "私有知识库",
+                    }
+                    if meta.get("source_type"):
+                        chk_dict["source_type"] = str(meta["source_type"])
+                    if isinstance(meta.get("negative_questions"), list) and meta.get("negative_questions"):
+                        chk_dict["negative_questions"] = list(meta["negative_questions"])
+                    if meta.get("embedding_b64"):
+                        chk_dict["embedding_b64"] = str(meta["embedding_b64"])
+                        chk_dict["embedding_model"] = str(meta.get("embedding_model") or "")
+                        chk_dict["embedding_dim"] = int(meta.get("embedding_dim") or 0)
+                    candidate_chunks.append(chk_dict)
+                    ck = make_chunk_key(False, str(r[0]), c_idx)
+                    if ck in vec_scores_by_ckey:
+                        precomputed_vec_by_cid[cid] = vec_scores_by_ckey[ck]
+
+            for doc_key, idx_set in shared_needed.items():
+                placeholders = ",".join("?" for _ in idx_set)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.document_key, c.chunk_index, c.metadata_json, d.kb_id, k.name AS kb_name
+                    FROM shared_kb_chunks c
+                    JOIN shared_kb_documents d ON d.document_key = c.document_key
+                    JOIN shared_knowledge_bases k ON k.kb_id = d.kb_id
+                    WHERE c.document_key = ? AND c.chunk_index IN ({placeholders}) AND d.status = 'ENABLED'
+                    """,
+                    (doc_key, *sorted(idx_set)),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        chk = json.loads(r[2] or "{}")
+                    except Exception:
+                        continue
+                    if not isinstance(chk, dict) or chk.get("enabled", True) is False:
+                        continue
+                    c_idx = int(r[1])
+                    cid = str(chk.get("chunk_id") or f"{chk.get('doc_id', 'sdoc')}_c{c_idx}")
+                    chk["chunk_id"] = cid
+                    chk["kb_scope"] = "shared"
+                    chk["kb_id"] = str(r[3])
+                    chk["kb_name"] = str(r[4])
+                    candidate_chunks.append(chk)
+                    ck = make_chunk_key(True, str(r[0]), c_idx)
+                    if ck in vec_scores_by_ckey:
+                        precomputed_vec_by_cid[cid] = vec_scores_by_ckey[ck]
+        finally:
+            conn.close()
+
+        return self._score_chunks(
+            candidate_chunks,
+            clean_query,
+            top_k=top_k,
+            min_score=min_score,
+            precomputed_vector_scores=precomputed_vec_by_cid if vector_search_executed else None,
+            skip_vector_search=vector_search_executed,
+        )
+
     def _search_unlocked(
         self,
         bot_id: str,
@@ -1515,9 +2110,9 @@ class RagManager:
     ) -> List[Dict[str, Any]]:
         """
         双层混合检索（本助手私有轻量库 + 已挂载/会话动态选定的共享知识库池）：
-        - 仅对已启用的文档切片进行评分
+        - SQLite 下优先走持久化 FTS5 索引 + 缓存 float32 向量矩阵（仅回表命中切片及其 ±1 邻居）
+        - PostgreSQL 或 FTS5 不可用时自动回退全量内存扫描
         - 向量或重排未启用/异常时自动无感降级为 BM25
-        - 返回带来源标识（私有库 / 共享库名称）的引用句柄结果
         """
         if not self._bot_scope_matches_runtime(bot_id):
             return []
@@ -1526,21 +2121,7 @@ class RagManager:
             return []
 
         scope = self._metadata_scope(bot_id)
-        combined: list[dict[str, Any]] = []
-        if include_private:
-            private_chunks = self.metadata_store.list_rag_chunks(
-                bot_id,
-                enabled_only=True,
-                **scope,
-            )
-            for chk in private_chunks:
-                if chk.get("enabled") is False:
-                    continue
-                copy = dict(chk)
-                copy.setdefault("kb_scope", "private")
-                copy.setdefault("kb_name", "私有知识库")
-                combined.append(copy)
-
+        linked_ids: list[str] = []
         if include_shared:
             try:
                 from .shared_kb import SharedKnowledgeService
@@ -1562,18 +2143,291 @@ class RagManager:
                         )
                     }
                     linked_ids = [kid for kid in shared_kb_ids if kid in valid_ids]
+            except Exception as exc:
+                logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
+
+        # Fast path: SQLite FTS5 + cached vector matrix
+        fast_results = self._search_scoped_sqlite(
+            clean_query,
+            top_k=top_k,
+            min_score=min_score,
+            bot_id=bot_id if include_private else None,
+            private_scope=scope if include_private else None,
+            shared_kb_ids=linked_ids if include_shared else [],
+            shared_issuer=str(scope.get("issuer") or ""),
+            shared_tenant_id=str(scope.get("tenant_id") or ""),
+        )
+        if fast_results is not None:
+            return fast_results
+
+        # Fallback path: PostgreSQL / non-FTS5 SQLite
+        combined: list[dict[str, Any]] = []
+        if include_private:
+            private_chunks = self.metadata_store.list_rag_chunks(
+                bot_id,
+                enabled_only=True,
+                **scope,
+            )
+            for chk in private_chunks:
+                if chk.get("enabled") is False:
+                    continue
+                copy = dict(chk)
+                copy.setdefault("kb_scope", "private")
+                copy.setdefault("kb_name", "私有知识库")
+                combined.append(copy)
+
+        if include_shared and linked_ids:
+            try:
+                from .shared_kb import SharedKnowledgeService
+
+                combined.extend(
+                    SharedKnowledgeService(self).list_chunks_for_kbs(
+                        linked_ids,
+                        issuer=scope.get("issuer"),
+                        tenant_id=scope.get("tenant_id"),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
+
+        return self._score_chunks(combined, clean_query, top_k=top_k, min_score=min_score)
+
+    def inspect_embedding_health(
+        self,
+        chunks: list[dict[str, Any]],
+        emb_cfg: dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        """Inspect whether stored chunks match the currently configured embedding model."""
+        if emb_cfg is None:
+            emb_cfg, _ = self._resolve_rag_configs()
+        enabled = bool(
+            emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url")
+        )
+        active_model = str(emb_cfg.get("model_name") or "").strip() if enabled else ""
+        total = len(chunks)
+        matched = 0
+        mismatched = 0
+        unindexed = 0
+        if enabled:
+            for c in chunks:
+                b64 = str(c.get("embedding_b64") or "")
+                model = str(c.get("embedding_model") or "").strip()
+                if not b64:
+                    unindexed += 1
+                elif model != active_model:
+                    mismatched += 1
+                else:
+                    matched += 1
+        stale = mismatched + unindexed if enabled else 0
+        warnings: list[str] = []
+        if enabled and stale > 0:
+            parts: list[str] = []
+            if mismatched > 0:
+                parts.append(f"{mismatched} 个切片向量模型与当前模型（{active_model}）不一致")
+            if unindexed > 0:
+                parts.append(f"{unindexed} 个切片尚未构建向量")
+            warnings.append(f"检测到{'、'.join(parts)}，建议点击「重建向量」以恢复完整语义召回。")
+        return {
+            "embedding_configured": enabled,
+            "active_model": active_model,
+            "total_chunks": total,
+            "matched_chunks": matched,
+            "mismatched_chunks": mismatched,
+            "unindexed_chunks": unindexed,
+            "stale_chunks": stale,
+            "warnings": warnings,
+        }
+
+    def collect_search_warnings(
+        self,
+        bot_id: str,
+        *,
+        include_shared: bool = True,
+        shared_kb_ids: Optional[List[str]] = None,
+        include_private: bool = True,
+    ) -> list[str]:
+        """Return non-fatal warnings (e.g. stale/mismatched embeddings) for a search scope."""
+        emb_cfg, _ = self._resolve_rag_configs()
+        if not (emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url")):
+            return []
+        if not self._bot_scope_matches_runtime(bot_id):
+            return []
+        scope = self._metadata_scope(bot_id)
+        chunks: list[dict[str, Any]] = []
+        if include_private:
+            chunks.extend(
+                c
+                for c in self.metadata_store.list_rag_chunks(bot_id, enabled_only=True, **scope)
+                if c.get("enabled") is not False
+            )
+        if include_shared:
+            with suppress(Exception):
+                from .shared_kb import SharedKnowledgeService
+
+                shared_svc = SharedKnowledgeService(self)
+                if shared_kb_ids is None:
+                    linked_ids = shared_svc.list_bot_linked_kb_ids(
+                        bot_id,
+                        issuer=scope.get("issuer"),
+                        tenant_id=scope.get("tenant_id"),
+                        owner_subject=scope.get("owner_subject", ""),
+                    )
+                else:
+                    valid_ids = {
+                        str(kb["kb_id"])
+                        for kb in shared_svc.list_kbs(
+                            issuer=scope.get("issuer"),
+                            tenant_id=scope.get("tenant_id"),
+                        )
+                    }
+                    linked_ids = [kid for kid in shared_kb_ids if kid in valid_ids]
                 if linked_ids:
-                    combined.extend(
+                    chunks.extend(
                         shared_svc.list_chunks_for_kbs(
                             linked_ids,
                             issuer=scope.get("issuer"),
                             tenant_id=scope.get("tenant_id"),
                         )
                     )
-            except Exception as exc:
-                logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
+        return list(self.inspect_embedding_health(chunks, emb_cfg).get("warnings") or [])
 
-        return self._score_chunks(combined, clean_query, top_k=top_k, min_score=min_score)
+    def _expand_and_merge_results(
+        self,
+        selected_pairs: list[tuple[str, float]],
+        chunk_by_id: dict[str, dict[str, Any]],
+        active_chunks: list[dict[str, Any]],
+        *,
+        bm25_scores: dict[str, float],
+        vector_scores: dict[str, float],
+        rerank_scores: dict[str, float],
+        faq_boosted_ids: set[str],
+        retrieval_mode: str,
+    ) -> List[Dict[str, Any]]:
+        """Merge consecutive hit chunks from the same doc and expand short chunks with neighbors."""
+        if not selected_pairs:
+            return []
+
+        # Lookup table over all active chunks in this search call (zero extra DB reads).
+        doc_chunk_lookup: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        for raw_c in active_chunks:
+            scope = str(raw_c.get("kb_scope") or "private")
+            kb_id = str(raw_c.get("kb_id") or "")
+            doc_id = str(raw_c.get("doc_id") or "")
+            c_idx = int(raw_c.get("index", raw_c.get("chunk_index", 0)) or 0)
+            if doc_id:
+                doc_chunk_lookup[(scope, kb_id, doc_id, c_idx)] = raw_c
+
+        # Group selected hits by document while tracking original rank order.
+        grouped: dict[tuple[str, str, str], list[tuple[int, str, float, int]]] = {}
+        for rank_pos, (cid, score) in enumerate(selected_pairs):
+            c = chunk_by_id[cid]
+            scope = str(c.get("kb_scope") or "private")
+            kb_id = str(c.get("kb_id") or "")
+            doc_id = str(c.get("doc_id") or "")
+            c_idx = int(c.get("index", c.get("chunk_index", 0)) or 0)
+            grouped.setdefault((scope, kb_id, doc_id), []).append((c_idx, cid, float(score), rank_pos))
+
+        merged_entries: list[tuple[float, int, Dict[str, Any]]] = []
+        for (scope, kb_id, doc_id), items in grouped.items():
+            items.sort(key=lambda t: t[0])
+            # Partition into runs of consecutive chunk indices.
+            runs: list[list[tuple[int, str, float, int]]] = []
+            for item in items:
+                if runs and item[0] == runs[-1][-1][0] + 1:
+                    runs[-1].append(item)
+                elif runs and item[0] == runs[-1][-1][0]:
+                    # Deduplicate identical chunk index keeping higher score.
+                    if item[2] > runs[-1][-1][2]:
+                        runs[-1][-1] = item
+                else:
+                    runs.append([item])
+
+            for run in runs:
+                best_item = max(run, key=lambda t: (t[2], -t[3]))
+                best_cid = best_item[1]
+                best_score = best_item[2]
+                best_rank = min(t[3] for t in run)
+                base_c = chunk_by_id[best_cid]
+                hit_indices = [t[0] for t in run]
+                start_idx = hit_indices[0]
+                end_idx = hit_indices[-1]
+                parts = [str(chunk_by_id[t[1]].get("content") or "") for t in run]
+                merged_content = _join_text_with_overlap(parts)
+
+                # Short-chunk neighbor expansion for non-FAQ hits.
+                expanded_start = start_idx
+                expanded_end = end_idx
+                is_faq = str(base_c.get("source_type") or "").lower() == "faq"
+                if (
+                    doc_id
+                    and not is_faq
+                    and len(merged_content) < _SHORT_CHUNK_EXPAND_THRESHOLD
+                ):
+                    cur_text = merged_content
+                    prev_c = doc_chunk_lookup.get((scope, kb_id, doc_id, expanded_start - 1))
+                    next_c = doc_chunk_lookup.get((scope, kb_id, doc_id, expanded_end + 1))
+                    if prev_c is not None and len(cur_text) < _NEIGHBOR_EXPAND_MAX_CHARS:
+                        prev_text = str(prev_c.get("content") or "").strip()
+                        if prev_text:
+                            remaining = _NEIGHBOR_EXPAND_MAX_CHARS - len(cur_text)
+                            if len(prev_text) > remaining:
+                                prev_slice = prev_text[-remaining:]
+                            else:
+                                prev_slice = prev_text
+                            candidate_joined = _join_text_with_overlap([prev_slice, cur_text])
+                            if candidate_joined != cur_text:
+                                cur_text = candidate_joined
+                                expanded_start -= 1
+                    if next_c is not None and len(cur_text) < _NEIGHBOR_EXPAND_MAX_CHARS:
+                        next_text = str(next_c.get("content") or "").strip()
+                        if next_text:
+                            remaining = _NEIGHBOR_EXPAND_MAX_CHARS - len(cur_text)
+                            if len(next_text) > remaining:
+                                next_slice = next_text[:remaining]
+                            else:
+                                next_slice = next_text
+                            candidate_joined = _join_text_with_overlap([cur_text, next_slice])
+                            if candidate_joined != cur_text:
+                                cur_text = candidate_joined
+                                expanded_end += 1
+                    merged_content = cur_text
+
+                doc_name = str(base_c.get("doc_name") or "知识文档")
+                kb_name = str(base_c.get("kb_name") or ("共享知识库" if scope == "shared" else "私有知识库"))
+                citation = (
+                    f"[共享库:{kb_name}/{doc_name}#{start_idx}]"
+                    if scope == "shared"
+                    else f"[{doc_name}#{start_idx}]"
+                )
+                entry: Dict[str, Any] = {
+                    "chunk_id": best_cid,
+                    "doc_id": base_c.get("doc_id"),
+                    "doc_name": doc_name,
+                    "chunk_index": start_idx,
+                    "kb_scope": scope,
+                    "kb_id": base_c.get("kb_id"),
+                    "kb_name": kb_name,
+                    "citation": citation,
+                    "title": base_c.get("title"),
+                    "content": merged_content,
+                    "score": round(float(best_score), 4),
+                    "retrieval_mode": retrieval_mode,
+                    "bm25_score": round(bm25_scores[best_cid], 3) if best_cid in bm25_scores else None,
+                    "vector_score": round(vector_scores[best_cid], 4) if best_cid in vector_scores else None,
+                    "rerank_score": round(rerank_scores[best_cid], 4) if best_cid in rerank_scores else None,
+                }
+                if len(hit_indices) > 1:
+                    entry["merged_chunk_indices"] = hit_indices
+                if expanded_start != start_idx or expanded_end != end_idx:
+                    entry["expanded_range"] = [expanded_start, expanded_end]
+                if any(t[1] in faq_boosted_ids for t in run):
+                    entry["faq_boosted"] = True
+                if str(base_c.get("source_type") or ""):
+                    entry["source_type"] = str(base_c.get("source_type"))
+                merged_entries.append((best_score, best_rank, entry))
+
+        merged_entries.sort(key=lambda t: (-t[0], t[1]))
+        return [t[2] for t in merged_entries]
 
     def _score_chunks(
         self,
@@ -1582,16 +2436,33 @@ class RagManager:
         *,
         top_k: int = 4,
         min_score: float = 0.05,
+        precomputed_vector_scores: dict[str, float] | None = None,
+        skip_vector_search: bool = False,
     ) -> List[Dict[str, Any]]:
         if not active_chunks or not (clean_query or "").strip():
             return []
 
+        norm_query_exact = _normalize_negative_q(clean_query)
         chunk_by_id: dict[str, dict[str, Any]] = {}
+        token_sets: dict[str, set[str]] = {}
         for pos, c in enumerate(active_chunks):
+            # Exact negative-question exclusion for FAQ chunks.
+            neg_qs = c.get("negative_questions")
+            if neg_qs and isinstance(neg_qs, list):
+                if any(_normalize_negative_q(nq) == norm_query_exact for nq in neg_qs if nq):
+                    continue
             cid = str(c.get("chunk_id") or f"{c.get('doc_id', 'doc')}_c{c.get('index', pos)}")
             c_copy = dict(c)
             c_copy["chunk_id"] = cid
             chunk_by_id[cid] = c_copy
+            toks = c_copy.get("tokens")
+            if isinstance(toks, list) and toks:
+                token_sets[cid] = {str(t) for t in toks}
+            else:
+                token_sets[cid] = set(tokenize(f"{c_copy.get('title', '')} {c_copy.get('content', '')}"))
+
+        if not chunk_by_id:
+            return []
 
         # 1. BM25 词法打分
         bm25_scores: dict[str, float] = {}
@@ -1610,6 +2481,7 @@ class RagManager:
 
             k1 = 1.5
             b = 0.75
+            has_multi_char_qt = any(len(qt) >= 2 for qt in unique_qt)
             for cid, c in chunk_by_id.items():
                 c_tokens = c.get("tokens", [])
                 doc_len = len(c_tokens)
@@ -1617,6 +2489,7 @@ class RagManager:
                 token_freq: Dict[str, int] = {}
                 for t in c_tokens:
                     token_freq[t] = token_freq.get(t, 0) + 1
+                matched_multi_char = False
                 for qt in query_tokens:
                     n_qt = df.get(qt, 0)
                     if n_qt == 0:
@@ -1624,20 +2497,29 @@ class RagManager:
                     idf = math.log(1.0 + (N - n_qt + 0.5) / (n_qt + 0.5))
                     tf = token_freq.get(qt, 0)
                     if tf > 0:
+                        if len(qt) >= 2:
+                            matched_multi_char = True
                         score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc_len / avgdl)))
                 title = str(c.get("title") or "").lower()
                 for qt in query_tokens:
                     if len(qt) >= 2 and qt in title:
+                        matched_multi_char = True
                         score += 0.8
+                if has_multi_char_qt and not matched_multi_char:
+                    continue
                 if score >= min_score:
                     bm25_scores[cid] = score
 
         bm25_ranked = sorted(bm25_scores.items(), key=lambda x: x[1], reverse=True)
 
-        # 2. Embedding 向量语义打分（未启用或调用异常时自动降级）
+        # 2. Embedding 向量语义打分（优先复用缓存矩阵结果；未启用或调用异常时自动降级）
         emb_cfg, rerank_cfg = self._resolve_rag_configs()
         vector_scores: dict[str, float] = {}
-        if emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"):
+        if precomputed_vector_scores is not None:
+            for cid, sim_val in precomputed_vector_scores.items():
+                if cid in chunk_by_id and sim_val >= DEFAULT_VECTOR_MIN_SIMILARITY:
+                    vector_scores[cid] = float(sim_val)
+        elif not skip_vector_search and emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"):
             target_model = str(emb_cfg["model_name"])
             vec_ids: list[str] = []
             vec_rows: list[np.ndarray] = []
@@ -1673,20 +2555,29 @@ class RagManager:
 
         vector_ranked = sorted(vector_scores.items(), key=lambda x: x[1], reverse=True)
 
-        # 3. 混合融合（RRF）或纯 BM25
-        pool_size = max(top_k * 4, 20)
+        # 3. 混合融合（归一化 RRF）或纯 BM25
+        pool_size = min(max(top_k * 5, 25), 40)
+        base_score_map: dict[str, float] = {}
         if vector_ranked:
-            fused = rrf_fuse(bm25_ranked[:pool_size], vector_ranked[:pool_size])
+            fused = rrf_fuse(
+                bm25_ranked[:pool_size],
+                vector_ranked[:pool_size],
+                normalize=True,
+            )
             candidate_pairs = fused[:pool_size]
+            for cid, n_score in candidate_pairs:
+                base_score_map[cid] = float(n_score)
             retrieval_mode = "hybrid"
         else:
             candidate_pairs = bm25_ranked[:pool_size]
+            for cid, raw_bm25 in candidate_pairs:
+                base_score_map[cid] = raw_bm25 / (raw_bm25 + _BM25_NORM_PIVOT)
             retrieval_mode = "bm25"
 
         if not candidate_pairs:
             return []
 
-        # 4. 可选 Reranker 精排
+        # 4. 可选 Reranker 精排：Passage 清洗 + 复合分 + 阈值降级/top1 兜底
         rerank_scores: dict[str, float] = {}
         if (
             rerank_cfg.get("enabled")
@@ -1696,7 +2587,9 @@ class RagManager:
         ):
             cand_ids = [cid for cid, _ in candidate_pairs]
             cand_texts = [
-                f"{chunk_by_id[cid].get('title', '')}\n{chunk_by_id[cid].get('content', '')}".strip()
+                clean_passage_for_rerank(
+                    f"{chunk_by_id[cid].get('title', '')}\n{chunk_by_id[cid].get('content', '')}".strip()
+                )
                 for cid in cand_ids
             ]
             try:
@@ -1706,52 +2599,70 @@ class RagManager:
                     model_name=str(rerank_cfg["model_name"]),
                     base_url=str(rerank_cfg["base_url"]),
                     api_key=str(rerank_cfg.get("api_key") or ""),
-                    top_n=max(top_k, int(rerank_cfg.get("top_n", top_k) or top_k)),
+                    top_n=len(cand_ids),
                     db_path=self.database_path,
                     http_client=self._http_client,
                 )
                 if reranked:
-                    new_pairs: list[tuple[str, float]] = []
+                    scored_raw: list[tuple[str, float, float]] = []
                     for doc_idx, r_score in reranked:
                         cid = cand_ids[doc_idx]
                         rerank_scores[cid] = r_score
-                        new_pairs.append((cid, r_score))
-                    candidate_pairs = new_pairs
-                    retrieval_mode = f"{retrieval_mode}+rerank"
+                        base_s = base_score_map.get(cid, 0.0)
+                        composite = max(
+                            0.0,
+                            min(
+                                1.0,
+                                _RERANK_COMPOSITE_MODEL_WEIGHT * r_score
+                                + _RERANK_COMPOSITE_BASE_WEIGHT * base_s,
+                            ),
+                        )
+                        scored_raw.append((cid, r_score, composite))
+                    # 阈值过滤：主阈值 0.25 -> 降级 0.15 -> top1 兜底 (>= 0.10)
+                    filtered = [t for t in scored_raw if t[1] >= _RERANK_PRIMARY_THRESHOLD]
+                    if not filtered:
+                        filtered = [t for t in scored_raw if t[1] >= _RERANK_DEGRADED_THRESHOLD]
+                    if not filtered and scored_raw:
+                        top_one = max(scored_raw, key=lambda t: t[1])
+                        if top_one[1] >= _RERANK_FALLBACK_TOP1_MIN:
+                            filtered = [top_one]
+                    if filtered:
+                        filtered.sort(key=lambda t: t[2], reverse=True)
+                        candidate_pairs = [(cid, comp) for cid, _, comp in filtered]
+                        retrieval_mode = f"{retrieval_mode}+rerank"
             except Exception as exc:
                 logger.warning("RAG rerank failed (keeping %s order): %s", retrieval_mode, exc)
 
-        # 5. 组装带结构化引用句柄的返回结果
-        results: list[Dict[str, Any]] = []
-        for cid, final_score in candidate_pairs[:top_k]:
-            c = chunk_by_id[cid]
-            doc_name = str(c.get("doc_name") or "知识文档")
-            chunk_index = int(c.get("index", c.get("chunk_index", 0)) or 0)
-            kb_scope = str(c.get("kb_scope") or "private")
-            kb_name = str(c.get("kb_name") or ("共享知识库" if kb_scope == "shared" else "私有知识库"))
-            citation = (
-                f"[共享库:{kb_name}/{doc_name}#{chunk_index}]"
-                if kb_scope == "shared"
-                else f"[{doc_name}#{chunk_index}]"
-            )
-            results.append({
-                "chunk_id": cid,
-                "doc_id": c.get("doc_id"),
-                "doc_name": doc_name,
-                "chunk_index": chunk_index,
-                "kb_scope": kb_scope,
-                "kb_id": c.get("kb_id"),
-                "kb_name": kb_name,
-                "citation": citation,
-                "title": c.get("title"),
-                "content": c.get("content"),
-                "score": round(float(final_score), 4),
-                "retrieval_mode": retrieval_mode,
-                "bm25_score": round(bm25_scores[cid], 3) if cid in bm25_scores else None,
-                "vector_score": round(vector_scores[cid], 4) if cid in vector_scores else None,
-                "rerank_score": round(rerank_scores[cid], 4) if cid in rerank_scores else None,
-            })
-        return results
+        # 5. FAQ 温和加权（不封顶到 1.0，避免高分 FAQ 彼此打平）
+        faq_boosted_ids: set[str] = set()
+        boosted_pairs: list[tuple[str, float]] = []
+        for cid, sc in candidate_pairs:
+            if str(chunk_by_id[cid].get("source_type") or "").lower() == "faq":
+                boosted_pairs.append((cid, float(sc) * _FAQ_SCORE_BOOST))
+                faq_boosted_ids.add(cid)
+            else:
+                boosted_pairs.append((cid, float(sc)))
+        boosted_pairs.sort(key=lambda item: item[1], reverse=True)
+
+        # 6. MMR 多样性去重（避免同一文档的相邻碎片霸榜）
+        selected_pairs = select_mmr(
+            boosted_pairs,
+            top_k=top_k,
+            lambda_mult=_MMR_LAMBDA,
+            token_sets=token_sets,
+        )
+
+        # 7. 顺序块合并 + 短块邻居扩展 + 组装返回结构
+        return self._expand_and_merge_results(
+            selected_pairs,
+            chunk_by_id,
+            active_chunks,
+            bm25_scores=bm25_scores,
+            vector_scores=vector_scores,
+            rerank_scores=rerank_scores,
+            faq_boosted_ids=faq_boosted_ids,
+            retrieval_mode=retrieval_mode,
+        )
 
     def format_chunks_for_prompt(self, chunks: List[Dict[str, Any]]) -> str:
         """将检索到的切片格式化为规范的 Prompt 注入段落"""

@@ -858,14 +858,23 @@ def _memory_tools(c):
 
 
 def _knowledge_tools(c):
-    from .tools import SearchKnowledgeTool
+    from .tools import ReadKnowledgeDocTool, SearchKnowledgeTool
+    if not c.include_knowledge_tool:
+        return []
+    selected_shared_kb_ids = getattr(c, "selected_shared_kb_ids", None)
+    include_private_kb = bool(getattr(c, "include_private_kb", True))
     return [
         SearchKnowledgeTool(
             c.bot_id,
-            selected_shared_kb_ids=getattr(c, "selected_shared_kb_ids", None),
-            include_private_kb=bool(getattr(c, "include_private_kb", True)),
-        )
-    ] if c.include_knowledge_tool else []
+            selected_shared_kb_ids=selected_shared_kb_ids,
+            include_private_kb=include_private_kb,
+        ),
+        ReadKnowledgeDocTool(
+            c.bot_id,
+            selected_shared_kb_ids=selected_shared_kb_ids,
+            include_private_kb=include_private_kb,
+        ),
+    ]
 
 
 def _creation_tools(c):
@@ -1065,7 +1074,7 @@ def _builtin_catalog():
                              exports=("create_pdf_report",), contexts=all_contexts, requires=("files",), scope=_pdf_scope),
         CapabilityDefinition("charts", "图表", "输出供客户端安全渲染的图表数据。", exports=("render_chart",),
                              contexts=all_contexts, scope=_chart_scope),
-        CapabilityDefinition("knowledge", "知识库检索", "检索当前智能体下当前用户的知识库。", ("search_knowledge",), tools=_knowledge_tools),
+        CapabilityDefinition("knowledge", "知识库检索", "检索并精读当前智能体下当前用户的知识库。", ("search_knowledge", "read_knowledge_doc"), tools=_knowledge_tools),
         CapabilityDefinition("ask_user", "向用户提问", "缺少关键信息时暂停任务，向本轮发起人提出 1-4 个选择题；最长等待 5 分钟，不能收集凭据。",
                              ("ask_user",), contexts=("agent",), tools=_question_tools),
         CapabilityDefinition("planning", "任务规划", "在复杂多步任务中创建和更新用户可见的实时任务清单。",

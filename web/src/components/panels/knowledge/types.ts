@@ -9,6 +9,7 @@ export interface SharedKbItem {
   docs_count: number
   chunks_count: number
   linked_bots_count: number
+  stale_vector_docs_count?: number
   updated_at: string
 }
 
@@ -22,7 +23,10 @@ export interface SharedKbDoc {
   size_formatted: string
   chunks_count: number
   enabled: boolean
+  index_status?: 'ready' | 'indexing' | 'failed' | string
+  error_message?: string
   vector_indexed?: boolean
+  embedding_model?: string
   preview?: string
   tags?: string[]
   created_at: string

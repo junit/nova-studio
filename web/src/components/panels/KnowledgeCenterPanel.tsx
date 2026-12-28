@@ -60,6 +60,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [reindexing, setReindexing] = useState(false)
   const [searchQ, setSearchQ] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
+  const [searchWarnings, setSearchWarnings] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
   const [folderTree, setFolderTree] = useState<KbFolderTreeData>({ total_count: 0, root_count: 0, folders: [] })
@@ -144,6 +145,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   useEffect(() => {
     if (selectedKb) {
       setSearchResults([])
+      setSearchWarnings([])
       setHasSearched(false)
       setSearchQ('')
       setDocQuery('')
@@ -154,6 +156,29 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       void loadDocs(selectedKb.kb_id)
     }
   }, [selectedKb?.kb_id, loadDocs])
+
+  const hasIndexingDocs = useMemo(
+    () => docs.some((d) => d.index_status === 'indexing'),
+    [docs],
+  )
+  useEffect(() => {
+    if (!selectedKb || !hasIndexingDocs) return
+    const kbId = selectedKb.kb_id
+    const timer = window.setInterval(() => {
+      void fetch(`/api/agent/knowledge-bases/${encodeURIComponent(kbId)}/docs`, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (Array.isArray(data?.docs)) {
+            setDocs(data.docs)
+            if (data.docs.every((d: SharedKbDoc) => d.index_status !== 'indexing')) {
+              void loadKbs()
+            }
+          }
+        })
+        .catch(() => undefined)
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [selectedKb?.kb_id, hasIndexingDocs, loadKbs])
 
   const docKbCount = useMemo(() => kbs.filter((k) => k.kb_type !== 'faq').length, [kbs])
   const faqKbCount = useMemo(() => kbs.filter((k) => k.kb_type === 'faq').length, [kbs])
@@ -256,6 +281,22 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     )
   }
 
+  const handleRetryDoc = async (doc: SharedKbDoc) => {
+    if (!selectedKb) return
+    try {
+      const res = await fetch(
+        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/docs/${encodeURIComponent(doc.id)}/retry`,
+        { method: 'POST' },
+      )
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '重试索引失败')
+      showToast({ type: 'info', message: '已重新提交后台索引任务' })
+      await loadDocs(selectedKb.kb_id)
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    }
+  }
+
   const handleToggleDoc = async (doc: SharedKbDoc) => {
     if (!selectedKb) return
     try {
@@ -267,7 +308,8 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
           body: JSON.stringify({ enabled: !doc.enabled }),
         },
       )
-      if (!res.ok) throw new Error('更新状态失败')
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '更新状态失败')
       await loadDocs(selectedKb.kb_id)
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
@@ -349,7 +391,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '重建向量失败')
       showToast({ type: 'success', message: `已更新 ${data.updated_docs || 0} 篇文档向量索引` })
-      await loadDocs(selectedKb.kb_id)
+      await Promise.all([loadDocs(selectedKb.kb_id), loadKbs()])
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -369,6 +411,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '检索失败')
       setSearchResults(Array.isArray(data?.results) ? data.results : [])
+      setSearchWarnings(Array.isArray(data?.warnings) ? data.warnings : [])
       setHasSearched(true)
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
@@ -423,7 +466,28 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
               检索模型
             </Button>
           )}
-          {!selectedKb ? (
+          {selectedKb && retrievalStatus?.embedding_configured && (selectedKb.stale_vector_docs_count || 0) > 0 && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                有 <span className="font-mono font-semibold tabular-nums">{selectedKb.stale_vector_docs_count}</span> 篇文档向量缺失或与当前模型（<code className="font-mono text-[11px]">{retrievalStatus.embedding_model}</code>）不一致，建议重建向量以恢复完整语义召回。
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={reindexing}
+              onClick={() => void handleReindex()}
+              className="h-7 text-[11px] border-amber-300 bg-white/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`mr-1 h-3 w-3 ${reindexing ? 'animate-spin' : ''}`} />
+              立即重建向量
+            </Button>
+          </div>
+        )}
+        {!selectedKb ? (
             <Button
               type="button"
               size="sm"
@@ -501,6 +565,27 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
+          </div>
+        )}
+        {selectedKb && retrievalStatus?.embedding_configured && (selectedKb.stale_vector_docs_count || 0) > 0 && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                有 <span className="font-mono font-semibold tabular-nums">{selectedKb.stale_vector_docs_count}</span> 篇文档向量缺失或与当前模型（<code className="font-mono text-[11px]">{retrievalStatus.embedding_model}</code>）不一致，建议重建向量以恢复完整语义召回。
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={reindexing}
+              onClick={() => void handleReindex()}
+              className="h-7 text-[11px] border-amber-300 bg-white/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`mr-1 h-3 w-3 ${reindexing ? 'animate-spin' : ''}`} />
+              立即重建向量
+            </Button>
           </div>
         )}
         {!selectedKb ? (
@@ -784,6 +869,9 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredDocs.map((doc) => {
                     const checked = selectedDocIds.includes(doc.id)
+                    const indexStatus = doc.index_status || 'ready'
+                    const isIndexing = indexStatus === 'indexing'
+                    const isFailed = indexStatus === 'failed'
                     return (
                       <div key={doc.id} className="flex items-start justify-between gap-3 py-3 text-xs">
                         <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -798,8 +886,9 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                             <div className="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="button"
+                                disabled={isIndexing}
                                 onClick={() => setDetailDocId(doc.id)}
-                                className="truncate text-left font-semibold text-slate-800 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400 cursor-pointer"
+                                className="truncate text-left font-semibold text-slate-800 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400 cursor-pointer disabled:cursor-default disabled:hover:text-slate-800"
                               >
                                 {doc.name}
                               </button>
@@ -818,16 +907,36 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                                   <span className="max-w-[160px] truncate">{doc.folder_path}</span>
                                 </button>
                               )}
-                              {doc.vector_indexed && (
-                                <Badge variant="outline" className="border-emerald-300 text-[10px] text-emerald-600">
+                              {isIndexing && (
+                                <Badge variant="outline" className="border-blue-300 bg-blue-50 text-[10px] text-blue-700 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300">
+                                  <Loader2 className="mr-1 h-2.5 w-2.5 animate-spin" />
+                                  索引中
+                                </Badge>
+                              )}
+                              {isFailed && (
+                                <Badge variant="outline" className="border-red-300 bg-red-50 text-[10px] text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300">
+                                  索引失败
+                                </Badge>
+                              )}
+                              {!isIndexing && !isFailed && doc.vector_indexed && (
+                                <Badge
+                                  variant="outline"
+                                  title={doc.embedding_model ? `向量模型: ${doc.embedding_model}` : undefined}
+                                  className="border-emerald-300 text-[10px] text-emerald-600"
+                                >
                                   已向量化
                                 </Badge>
                               )}
                             </div>
-                            <div className="mt-0.5 text-[11px] text-slate-400">
-                              {doc.size_formatted} · {doc.chunks_count} 切片 · {doc.created_at}
+                            <div className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+                              {doc.size_formatted} · {isIndexing ? '正在后台切片…' : `${doc.chunks_count} 切片`} · {doc.created_at}
                             </div>
-                            {doc.preview && (
+                            {isFailed && doc.error_message && (
+                              <p className="mt-1 rounded bg-red-50 px-2 py-1 text-[11px] text-red-700 dark:bg-red-950/40 dark:text-red-300">
+                                {doc.error_message}
+                              </p>
+                            )}
+                            {!isFailed && doc.preview && (
                               <p className="mt-1 line-clamp-1 text-[11px] text-slate-500 dark:text-slate-400">
                                 {doc.preview}
                               </p>
@@ -838,8 +947,9 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                         <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
+                            disabled={isIndexing}
                             onClick={() => setDetailDocId(doc.id)}
-                            className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800 cursor-pointer"
+                            className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
                             title="查看与编辑切片"
                           >
                             <Layers className="h-3.5 w-3.5" />
@@ -857,17 +967,32 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                           >
                             <Download className="h-3.5 w-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleDoc(doc)}
-                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
-                              doc.enabled
-                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : 'bg-slate-100 text-slate-500 dark:bg-slate-800'
-                            }`}
-                          >
-                            {doc.enabled ? '已启用' : '已停用'}
-                          </button>
+                          {isFailed ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleRetryDoc(doc)}
+                              className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-red-700 cursor-pointer"
+                              title="重新切片建索引"
+                            >
+                              <RefreshCw className="h-2.5 w-2.5" />
+                              重试
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isIndexing}
+                              onClick={() => void handleToggleDoc(doc)}
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                isIndexing
+                                  ? 'bg-blue-50 text-blue-500 cursor-not-allowed dark:bg-blue-950/60'
+                                  : doc.enabled
+                                  ? 'bg-emerald-50 text-emerald-700 cursor-pointer dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-slate-100 text-slate-500 cursor-pointer dark:bg-slate-800'
+                              }`}
+                            >
+                              {isIndexing ? '索引中' : doc.enabled ? '已启用' : '已停用'}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setDeleteDocTarget(doc)}
@@ -906,6 +1031,16 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                   </Button>
                 </div>
                 <div className="max-h-[480px] space-y-2 overflow-y-auto">
+                  {hasSearched && searchWarnings.length > 0 && (
+                    <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                      {searchWarnings.map((w, i) => (
+                        <div key={i} className="flex items-start gap-1.5">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {!searching && hasSearched && searchResults.length === 0 && (
                     <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400 dark:border-slate-800">
                       未检索到匹配切片，可尝试更换关键词或确认文档已启用。

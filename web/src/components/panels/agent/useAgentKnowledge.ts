@@ -28,6 +28,13 @@ export function useAgentKnowledge({
   const [isReindexingKnowledge, setIsReindexingKnowledge] = useState(false)
   const [knowledgeSearchQuery, setKnowledgeSearchQuery] = useState('')
   const [knowledgeSearchResults, setKnowledgeSearchResults] = useState<any[]>([])
+  const [knowledgeSearchWarnings, setKnowledgeSearchWarnings] = useState<string[]>([])
+  const [knowledgeRetrievalStatus, setKnowledgeRetrievalStatus] = useState<{
+    embedding_configured: boolean
+    embedding_model?: string
+    rerank_configured?: boolean
+    stale_vector_docs_count?: number
+  } | null>(null)
   const [isSearchingKnowledge, setIsSearchingKnowledge] = useState(false)
   const [hasSearchedKnowledge, setHasSearchedKnowledge] = useState(false)
   const knowledgeFileInputRef = useRef<HTMLInputElement>(null)
@@ -67,6 +74,14 @@ export function useAgentKnowledge({
           const data = await response.json()
           if (isCurrentBotRequest(targetId, requestEpoch)) {
             setKnowledgeDocs(data.docs || [])
+            if (data.retrieval_status && typeof data.retrieval_status === 'object') {
+              setKnowledgeRetrievalStatus({
+                embedding_configured: Boolean(data.retrieval_status.embedding_configured),
+                embedding_model: String(data.retrieval_status.embedding_model || ''),
+                rerank_configured: Boolean(data.retrieval_status.rerank_configured),
+                stale_vector_docs_count: Number(data.retrieval_status.stale_vector_docs_count || 0),
+              })
+            }
           }
         }
       } catch (error: any) {
@@ -346,6 +361,7 @@ export function useAgentKnowledge({
           || !isCurrentBotRequest(botId, requestEpoch)
         ) return
         setKnowledgeSearchResults(data.results || [])
+        setKnowledgeSearchWarnings(Array.isArray(data.warnings) ? data.warnings : [])
       } else {
         if (!controller.signal.aborted && searchEpoch === searchEpochRef.current) {
           showToast?.({ type: 'error', message: await extractApiError(response, '检索测试失败') })
@@ -376,6 +392,8 @@ export function useAgentKnowledge({
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
     setKnowledgeSearchResults,
+    knowledgeSearchWarnings,
+    knowledgeRetrievalStatus,
     isSearchingKnowledge,
     setIsSearchingKnowledge,
     hasSearchedKnowledge,

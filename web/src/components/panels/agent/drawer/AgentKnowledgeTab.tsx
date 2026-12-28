@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Database,
   Download,
@@ -34,6 +35,13 @@ interface AgentKnowledgeTabProps {
   knowledgeSearchQuery: string
   setKnowledgeSearchQuery: (q: string) => void
   knowledgeSearchResults: any[]
+  knowledgeSearchWarnings?: string[]
+  knowledgeRetrievalStatus?: {
+    embedding_configured: boolean
+    embedding_model?: string
+    rerank_configured?: boolean
+    stale_vector_docs_count?: number
+  } | null
   hasSearchedKnowledge: boolean
   knowledgeFileInputRef: React.RefObject<HTMLInputElement | null>
   onUploadKnowledge: (e: React.ChangeEvent<HTMLInputElement>) => void
@@ -71,6 +79,8 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   knowledgeSearchQuery,
   setKnowledgeSearchQuery,
   knowledgeSearchResults,
+  knowledgeSearchWarnings = [],
+  knowledgeRetrievalStatus = null,
   hasSearchedKnowledge,
   knowledgeFileInputRef,
   onUploadKnowledge,
@@ -346,7 +356,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           <BookOpen className="h-3.5 w-3.5 text-sky-500" />
           <span>{isPublicBot ? '我的知识库' : '企业知识库与私有运维手册'} · 混合 RAG (BM25 + 向量 + 重排)</span>
         </div>
-        为当前智能体挂载团队特有的故障排障手册、业务规范、敏感词规则或私有文档（支持 Markdown、Word、PDF、TXT、JSON、CSV）。智能体在执行需求时会自动结合语义检索召回规范依据，并在需要时调用{' '}
+        为当前智能体挂载团队特有的故障排障手册、业务规范、敏感词规则或私有文档（支持 Markdown、Word、Excel、PPT、HTML、PDF、图片、TXT、JSON、CSV）。智能体在执行需求时会自动结合语义检索召回规范依据，并在需要时调用{' '}
         <code className="px-1 py-0.2 rounded bg-sky-100 dark:bg-sky-900 font-mono text-[10px]">
           search_knowledge
         </code>{' '}
@@ -360,7 +370,7 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
         multiple
         ref={knowledgeFileInputRef}
         onChange={onUploadKnowledge}
-        accept=".md,.txt,.docx,.pdf,.json,.csv,.tsv,.log"
+        accept=".md,.txt,.docx,.xlsx,.pptx,.html,.htm,.png,.jpg,.jpeg,.webp,.pdf,.json,.csv,.tsv,.log"
         className="hidden"
       />
 
@@ -467,6 +477,29 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           </Button>
         </div>
       </div>
+
+      {/* 向量模型失配提示 */}
+      {knowledgeRetrievalStatus?.embedding_configured && (knowledgeRetrievalStatus.stale_vector_docs_count || 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              有 <span className="font-mono font-semibold tabular-nums">{knowledgeRetrievalStatus.stale_vector_docs_count}</span> 份文档向量缺失或与当前模型（<code className="font-mono">{knowledgeRetrievalStatus.embedding_model}</code>）不一致，建议补建向量索引。
+            </span>
+          </div>
+          {onReindexKnowledge && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isReindexingKnowledge}
+              onClick={onReindexKnowledge}
+              className="h-6 px-2 text-[10px] border-amber-300 bg-white/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer shrink-0"
+            >
+              {isReindexingKnowledge ? '补建中...' : '立即补建'}
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* 虚拟文件夹树（存在目录层级时展示） */}
       {folderTree.folders.length > 0 && (
@@ -704,6 +737,16 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
         {/* 搜索测试结果 */}
         {hasSearchedKnowledge && (
           <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800/80">
+            {knowledgeSearchWarnings.length > 0 && (
+              <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                {knowledgeSearchWarnings.map((w, i) => (
+                  <div key={i} className="flex items-start gap-1.5">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="text-[11px] text-slate-500 flex items-center justify-between">
               <span>命中文档切片 ({knowledgeSearchResults.length} 条)</span>
               {knowledgeSearchResults.length > 0 && (

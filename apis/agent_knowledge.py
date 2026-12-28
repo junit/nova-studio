@@ -30,7 +30,32 @@ def list_bot_knowledge_docs(bot_id: str):
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="智能体不存在")
-    return {"docs": agent_dependencies.rag_manager.list_documents(bot_id)}
+    from core.agent.rag_embeddings import resolve_rag_runtime_configs
+
+    docs = agent_dependencies.rag_manager.list_documents(bot_id)
+    emb_cfg, rerank_cfg = resolve_rag_runtime_configs(agent_dependencies.bot_manager)
+    emb_enabled = bool(emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"))
+    active_model = str(emb_cfg.get("model_name") or "").strip() if emb_enabled else ""
+    stale_docs = 0
+    if emb_enabled and active_model:
+        for d in docs:
+            if d.get("index_status") in {"indexing", "failed"}:
+                continue
+            if d.get("enabled") is False or str(d.get("status") or "").upper() == "DISABLED":
+                continue
+            if not d.get("vector_indexed") or str(d.get("embedding_model") or "").strip() != active_model:
+                stale_docs += 1
+    return {
+        "docs": docs,
+        "retrieval_status": {
+            "embedding_configured": emb_enabled,
+            "embedding_model": active_model,
+            "rerank_configured": bool(
+                rerank_cfg.get("enabled") and rerank_cfg.get("model_name") and rerank_cfg.get("base_url")
+            ),
+            "stale_vector_docs_count": stale_docs,
+        },
+    }
 
 
 @router.post(
@@ -114,10 +139,15 @@ async def upload_bot_knowledge_doc(
                 status_code=422,
                 detail="不支持旧版 .xls 格式，请另存为 .xlsx 后重新上传",
             )
-        if extension == ".xlsx":
+        if extension == ".doc":
             raise HTTPException(
                 status_code=422,
-                detail="知识库暂不支持 Excel 文件，请转换为 CSV 或 PDF 后上传",
+                detail="不支持旧版 .doc 格式，请另存为 .docx 后重新上传",
+            )
+        if extension == ".ppt":
+            raise HTTPException(
+                status_code=422,
+                detail="不支持旧版 .ppt 格式，请另存为 .pptx 后重新上传",
             )
         content = await file_obj.read(MAX_KNOWLEDGE_UPLOAD_BYTES + 1)
     finally:
@@ -270,10 +300,12 @@ def test_search_bot_knowledge(
         top_k=payload.top_k or 4,
         min_score=payload.min_score or 0.05,
     )
+    warnings = agent_dependencies.rag_manager.collect_search_warnings(bot_id)
     return {
         "query": payload.query,
         "count": len(results),
         "results": results,
+        "warnings": warnings,
     }
 
 
@@ -344,6 +376,7 @@ class FaqEntryItem(BaseModel):
     question: str = Field(..., min_length=1, max_length=500)
     answer: str = Field(..., min_length=1, max_length=20_000)
     similar_questions: list[str] = Field(default_factory=list, max_length=20)
+    negative_questions: list[str] = Field(default_factory=list, max_length=20)
     tags: list[str] | None = Field(default=None, max_length=16)
 
 
@@ -351,6 +384,7 @@ class FaqImportPayload(BaseModel):
     question: str | None = Field(default=None, max_length=500)
     answer: str | None = Field(default=None, max_length=20_000)
     similar_questions: list[str] = Field(default_factory=list, max_length=20)
+    negative_questions: list[str] = Field(default_factory=list, max_length=20)
     tags: list[str] | None = Field(default=None, max_length=16)
     entries: list[FaqEntryItem] | None = Field(default=None, max_length=100)
 
@@ -524,6 +558,7 @@ def import_shared_kb_faq(kb_id: str, payload: FaqImportPayload, user: CurrentUse
                 "question": payload.question,
                 "answer": payload.answer,
                 "similar_questions": payload.similar_questions,
+                "negative_questions": payload.negative_questions,
                 "tags": payload.tags,
             }
         ]
@@ -631,7 +666,12 @@ def download_shared_kb_doc(kb_id: str, doc_id: str, _user: CurrentUser = Depends
 
 
 @router.post("/knowledge-bases/{kb_id}/upload")
-async def upload_shared_kb_doc(kb_id: str, request: Request, user: CurrentUser = Depends(current_user)):
+async def upload_shared_kb_doc(
+    kb_id: str,
+    request: Request,
+    async_index: bool | None = Query(default=None, description="是否启用后台异步切片建索引"),
+    user: CurrentUser = Depends(current_user),
+):
     from starlette.formparsers import MultiPartException, MultiPartParser
 
     svc = _shared_kb_svc()
@@ -673,19 +713,65 @@ async def upload_shared_kb_doc(kb_id: str, request: Request, user: CurrentUser =
         if file_obj is None:
             raise HTTPException(status_code=400, detail="请使用 file 字段上传文档")
         raw_filename = getattr(file_obj, "filename", "") or "unknown_doc.txt"
+        from core.agent.shared_kb import extract_folder_and_filename
+
+        try:
+            resolved_folder, base_filename = extract_folder_and_filename(
+                raw_filename,
+                relative_path=relative_path,
+                folder_path=folder_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        extension = os.path.splitext(base_filename)[1].lower()
+        if extension == ".xls":
+            raise HTTPException(
+                status_code=422,
+                detail="不支持旧版 .xls 格式，请另存为 .xlsx 后重新上传",
+            )
+        if extension == ".doc":
+            raise HTTPException(
+                status_code=422,
+                detail="不支持旧版 .doc 格式，请另存为 .docx 后重新上传",
+            )
+        if extension == ".ppt":
+            raise HTTPException(
+                status_code=422,
+                detail="不支持旧版 .ppt 格式，请另存为 .pptx 后重新上传",
+            )
         content = await file_obj.read(MAX_KNOWLEDGE_UPLOAD_BYTES + 1)
     finally:
         await form.close()
+    if len(content) > MAX_KNOWLEDGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="知识库文档超过 20 MiB 限制")
     if not content:
         raise HTTPException(status_code=400, detail="上传文件内容为空")
-    try:
-        from core.agent.shared_kb import extract_folder_and_filename
 
-        resolved_folder, base_filename = extract_folder_and_filename(
-            raw_filename,
-            relative_path=relative_path,
-            folder_path=folder_path,
-        )
+    use_async = agent_dependencies.rag_manager.should_async_index(
+        base_filename, len(content), async_index
+    )
+    if use_async:
+        try:
+            doc = await run_in_threadpool(
+                svc.enqueue_document,
+                kb_id,
+                base_filename,
+                content,
+                folder_path=resolved_folder,
+                owner_subject=user.subject,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "success": True,
+            "async_indexing": True,
+            "message": f"文档《{base_filename}》已上传，正在后台切片建索引",
+            "doc": doc,
+        }
+
+    try:
         doc = await run_in_threadpool(
             svc.add_document,
             kb_id,
@@ -700,7 +786,7 @@ async def upload_shared_kb_doc(kb_id: str, request: Request, user: CurrentUser =
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"共享知识库文档建立索引失败: {exc}") from exc
-    return {"success": True, "doc": doc}
+    return {"success": True, "async_indexing": False, "doc": doc}
 
 
 @router.get("/knowledge-bases/{kb_id}/folders")
@@ -737,7 +823,21 @@ def move_shared_kb_docs_folder(kb_id: str, payload: MoveDocsFolderPayload, _user
 
 @router.put("/knowledge-bases/{kb_id}/docs/{doc_id}")
 def toggle_shared_kb_doc(kb_id: str, doc_id: str, payload: ToggleKnowledgePayload, _user: CurrentUser = Depends(current_user)):
-    doc = _shared_kb_svc().toggle_document(kb_id, doc_id, payload.enabled)
+    try:
+        doc = _shared_kb_svc().toggle_document(kb_id, doc_id, payload.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if doc is None:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    return {"success": True, "doc": doc}
+
+
+@router.post("/knowledge-bases/{kb_id}/docs/{doc_id}/retry")
+def retry_shared_kb_doc(kb_id: str, doc_id: str, _user: CurrentUser = Depends(current_user)):
+    try:
+        doc = _shared_kb_svc().retry_document(kb_id, doc_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if doc is None:
         raise HTTPException(status_code=404, detail="文档不存在")
     return {"success": True, "doc": doc}
@@ -756,7 +856,8 @@ def search_shared_kb_docs(kb_id: str, payload: SearchKnowledgePayload, _user: Cu
     if svc.get_kb(kb_id) is None:
         raise HTTPException(status_code=404, detail="共享知识库不存在")
     results = svc.search_kb(kb_id, payload.query, top_k=payload.top_k or 4, min_score=payload.min_score or 0.05)
-    return {"query": payload.query, "count": len(results), "results": results}
+    warnings = svc.collect_kb_warnings(kb_id)
+    return {"query": payload.query, "count": len(results), "results": results, "warnings": warnings}
 
 
 @router.post("/knowledge-bases/{kb_id}/reindex")
@@ -930,6 +1031,7 @@ def import_bot_knowledge_faq(bot_id: str, payload: FaqImportPayload):
                 "question": payload.question,
                 "answer": payload.answer,
                 "similar_questions": payload.similar_questions,
+                "negative_questions": payload.negative_questions,
                 "tags": payload.tags,
             }
         ]

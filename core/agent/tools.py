@@ -1972,12 +1972,234 @@ class SearchKnowledgeTool(Tool):
             if r.get("kb_scope") == "shared":
                 kb_name = str(r.get("kb_name") or "").strip()
                 source_tag = f"共享库·{kb_name}" if kb_name else "共享库"
+                id_hint = f"doc_id=`{r.get('doc_id')}`, kb_id=`{r.get('kb_id')}`"
             else:
                 source_tag = "私有库"
+                id_hint = f"doc_id=`{r.get('doc_id')}`"
             citation = r.get("citation") or f"[{r.get('doc_name')}#{r.get('chunk_index', 0)}]"
-            lines.append(f"【{idx}】({source_tag}) {citation} - {r.get('title')} (相关度: {r.get('score')}):")
+            exp_range = r.get("expanded_range")
+            merged_indices = r.get("merged_chunk_indices")
+            if isinstance(exp_range, list) and len(exp_range) == 2:
+                range_hint = f", 片段 #{exp_range[0]}-#{exp_range[1]}"
+            elif isinstance(merged_indices, list) and len(merged_indices) > 1:
+                range_hint = f", 合并片段 #{merged_indices[0]}-#{merged_indices[-1]}"
+            else:
+                range_hint = f", 片段 #{r.get('chunk_index', 0)}"
+            lines.append(
+                f"【{idx}】({source_tag}) {citation} - {r.get('title')} "
+                f"(相关度: {r.get('score')}, {id_hint}{range_hint}):"
+            )
             lines.append(f"{r.get('content')}\n")
+        lines.append("提示：如需查看某篇命中文档的完整相邻章节，可调用 `read_knowledge_doc(doc_id=..., kb_scope=..., kb_id=..., start_chunk=...)`。")
         return "\n".join(lines)
+
+
+class ReadKnowledgeDocTool(Tool):
+    name = "read_knowledge_doc"
+    concurrent_safe = True
+    description = (
+        "按文档 ID 分段精读当前会话有权访问的知识库文档（私有库或已挂载/本会话选定的共享库）。"
+        "当 `search_knowledge` 命中线索后需要阅读完整 SOP、排障步骤或代码样例时调用。"
+    )
+    inputs = {
+        "doc_id": {
+            "type": "string",
+            "description": "`search_knowledge` 返回的文档 ID（doc_id）",
+        },
+        "kb_scope": {
+            "type": "string",
+            "description": "知识库来源：'private'（私有库，默认）或 'shared'（共享知识库）",
+            "nullable": True,
+        },
+        "kb_id": {
+            "type": "string",
+            "description": "当 kb_scope='shared' 时必填，取自 `search_knowledge` 返回的 kb_id",
+            "nullable": True,
+        },
+        "start_chunk": {
+            "type": "integer",
+            "description": "起始切片序号（从 0 开始，默认 0）",
+            "nullable": True,
+        },
+        "max_chunks": {
+            "type": "integer",
+            "description": "最多连续读取切片数（1-12，默认 8）",
+            "nullable": True,
+        },
+    }
+    output_type = "string"
+
+    def __init__(
+        self,
+        bot_id: str,
+        rag_mgr: Any | None = None,
+        allow_private_knowledge: bool = True,
+        selected_shared_kb_ids: list[str] | None = None,
+        include_private_kb: bool = True,
+    ):
+        super().__init__()
+        from .rag_manager import rag_manager
+
+        _register_tool_deps(
+            self,
+            bot_id=bot_id,
+            rag_mgr=rag_mgr or rag_manager,
+            allow_private_knowledge=allow_private_knowledge,
+            selected_shared_kb_ids=(
+                list(selected_shared_kb_ids)
+                if selected_shared_kb_ids is not None
+                else None
+            ),
+            include_private_kb=bool(include_private_kb),
+        )
+
+    def forward(
+        self,
+        doc_id: str,
+        kb_scope: str | None = "private",
+        kb_id: str | None = None,
+        start_chunk: int | None = 0,
+        max_chunks: int | None = 8,
+    ) -> str:
+        clean_doc_id = str(doc_id or "").strip()
+        if not clean_doc_id:
+            return "❌ doc_id 不能为空。"
+        norm_scope = str(kb_scope or "private").strip().lower()
+        if norm_scope not in {"private", "shared"}:
+            return "❌ kb_scope 仅支持 'private' 或 'shared'。"
+
+        bot_id = _get_tool_dep(self, "bot_id")
+        rag_mgr = _get_tool_dep(self, "rag_mgr")
+        allow_private_knowledge = bool(_get_tool_dep(self, "allow_private_knowledge", True))
+        selected_shared_kb_ids = _get_tool_dep(self, "selected_shared_kb_ids", None)
+        include_private_kb = bool(_get_tool_dep(self, "include_private_kb", True))
+
+        safe_start = max(0, int(start_chunk or 0))
+        safe_limit = max(1, min(12, int(max_chunks or 8)))
+        max_total_chars = 12_000
+
+        detail: dict[str, Any] | None = None
+        kb_name = "私有知识库"
+        clean_kb_id = str(kb_id or "").strip()
+
+        if norm_scope == "private":
+            if not allow_private_knowledge:
+                return "❌ 当前公共智能体不提供企业私有知识库读取。"
+            if not include_private_kb:
+                return "❌ 当前会话已临时关闭私有知识库访问。"
+            if not rag_mgr._bot_scope_matches_runtime(bot_id):
+                return "❌ 当前认证范围无权访问该智能体的私有知识库。"
+            detail = rag_mgr.get_document_detail(bot_id, clean_doc_id)
+        else:
+            if not clean_kb_id:
+                return "❌ 读取共享知识库文档时必须提供 kb_id。"
+            if not rag_mgr._bot_scope_matches_runtime(bot_id):
+                return "❌ 当前认证范围无权访问该智能体的共享知识库。"
+            from .shared_kb import SharedKnowledgeService
+
+            scope = rag_mgr._metadata_scope(bot_id)
+            shared_svc = SharedKnowledgeService(rag_mgr)
+            tenant_kbs = shared_svc.list_kbs(
+                issuer=scope.get("issuer"),
+                tenant_id=scope.get("tenant_id"),
+            )
+            tenant_kb_map = {str(k["kb_id"]): k for k in tenant_kbs}
+            if selected_shared_kb_ids is None:
+                allowed_ids = set(
+                    shared_svc.list_bot_linked_kb_ids(
+                        bot_id,
+                        issuer=scope.get("issuer"),
+                        tenant_id=scope.get("tenant_id"),
+                        owner_subject=scope.get("owner_subject", ""),
+                    )
+                ) & set(tenant_kb_map.keys())
+            else:
+                allowed_ids = set(selected_shared_kb_ids) & set(tenant_kb_map.keys())
+            if clean_kb_id not in allowed_ids:
+                return f"❌ 无权读取共享知识库 `{clean_kb_id}`（未挂载、未在本会话选定或不属于当前租户）。"
+            kb_name = str(tenant_kb_map[clean_kb_id].get("name") or "共享知识库")
+            detail = shared_svc.get_document_detail(
+                clean_kb_id,
+                clean_doc_id,
+                issuer=scope.get("issuer"),
+                tenant_id=scope.get("tenant_id"),
+            )
+
+        if not detail or not isinstance(detail.get("doc"), dict):
+            return f"未找到文档 `{clean_doc_id}`。"
+        doc = detail["doc"]
+        if doc.get("enabled") is False:
+            return f"文档《{doc.get('name') or clean_doc_id}》已停用或尚未完成索引，无法读取。"
+
+        all_chunks = [
+            c for c in (detail.get("chunks") or [])
+            if isinstance(c, dict) and c.get("enabled") is not False
+        ]
+        all_chunks.sort(key=lambda c: int(c.get("chunk_index", 0) or 0))
+        if not all_chunks:
+            return f"文档《{doc.get('name') or clean_doc_id}》暂无可用切片。"
+
+        window = [c for c in all_chunks if int(c.get("chunk_index", 0) or 0) >= safe_start][:safe_limit]
+        if not window:
+            max_idx = int(all_chunks[-1].get("chunk_index", 0) or 0)
+            return f"起始序号 {safe_start} 超出文档范围（有效切片序号 0..{max_idx}）。"
+
+        doc_name = str(doc.get("name") or clean_doc_id)
+        total_chunks = len(all_chunks)
+        rendered_parts: list[str] = []
+        citation_items: list[dict[str, Any]] = []
+        used_chars = 0
+        truncated = False
+        last_shown_idx = safe_start
+
+        for c in window:
+            c_idx = int(c.get("chunk_index", 0) or 0)
+            c_title = str(c.get("title") or doc_name)
+            c_text = str(c.get("content") or "").strip()
+            citation = (
+                f"[共享库:{kb_name}/{doc_name}#{c_idx}]"
+                if norm_scope == "shared"
+                else f"[{doc_name}#{c_idx}]"
+            )
+            block = f"### {citation} - {c_title}\n{c_text}\n"
+            if rendered_parts and used_chars + len(block) > max_total_chars:
+                truncated = True
+                break
+            if not rendered_parts and len(block) > max_total_chars:
+                block = block[:max_total_chars] + "\n... [单段过长已截断]"
+                truncated = True
+            rendered_parts.append(block)
+            used_chars += len(block)
+            last_shown_idx = c_idx
+            citation_items.append(
+                {
+                    "doc_id": clean_doc_id,
+                    "doc_name": doc_name,
+                    "chunk_index": c_idx,
+                    "kb_scope": norm_scope,
+                    "kb_id": clean_kb_id if norm_scope == "shared" else None,
+                    "kb_name": kb_name,
+                    "citation": citation,
+                    "title": c_title,
+                    "content": c_text,
+                    "retrieval_mode": "read_doc",
+                }
+            )
+
+        from ..runtime_context import record_citations
+
+        record_citations(citation_items)
+        source_tag = f"共享库·{kb_name}" if norm_scope == "shared" else "私有库"
+        header = (
+            f"📖 文档《{doc_name}》（{source_tag}, doc_id=`{clean_doc_id}`, "
+            f"本次读取 #{int(window[0].get('chunk_index', 0) or 0)}-#{last_shown_idx} / 共 {total_chunks} 个启用切片）：\n\n"
+        )
+        next_candidates = [c for c in all_chunks if int(c.get("chunk_index", 0) or 0) > last_shown_idx]
+        footer = ""
+        if truncated or next_candidates:
+            next_start = int(next_candidates[0].get("chunk_index", last_shown_idx + 1) or (last_shown_idx + 1)) if next_candidates else last_shown_idx + 1
+            footer = f"\n---\n后续还有内容，可继续调用 `read_knowledge_doc(doc_id='{clean_doc_id}', kb_scope='{norm_scope}'{f', kb_id={clean_kb_id!r}' if norm_scope == 'shared' else ''}, start_chunk={next_start})`。"
+        return header + "\n".join(rendered_parts) + footer
 
 
 class AskUserTool(Tool):

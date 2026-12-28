@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -71,14 +72,132 @@ def rrf_fuse(
     k: int = DEFAULT_RRF_K,
     bm25_weight: float = 1.0,
     vector_weight: float = 1.2,
+    normalize: bool = False,
 ) -> list[tuple[str, float]]:
-    """Fuse BM25 and dense vector rankings via Reciprocal Rank Fusion (RRF)."""
+    """Fuse BM25 and dense vector rankings via Reciprocal Rank Fusion (RRF).
+
+    When ``normalize=True``, scores are divided by the theoretical maximum
+    ``(bm25_weight + vector_weight) / (k + 1)`` so results fall in ``(0, 1]``.
+    """
     scores: dict[str, float] = {}
     for rank, (chunk_id, _raw_score) in enumerate(bm25_ranked, start=1):
         scores[chunk_id] = scores.get(chunk_id, 0.0) + bm25_weight / (k + rank)
     for rank, (chunk_id, _raw_score) in enumerate(vector_ranked, start=1):
         scores[chunk_id] = scores.get(chunk_id, 0.0) + vector_weight / (k + rank)
+    if normalize:
+        max_possible = (bm25_weight + vector_weight) / (k + 1)
+        if max_possible > 0.0:
+            scores = {cid: min(1.0, val / max_possible) for cid, val in scores.items()}
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+_RERANK_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_RERANK_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_RERANK_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+_RERANK_BLOCKQUOTE_RE = re.compile(r"^\s{0,3}>\s?")
+_RERANK_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
+_RERANK_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_RERANK_BOLD_ITALIC_RE = re.compile(r"(\*{1,3}|_{2,3})([^\n*_]+?)\1")
+
+
+def clean_passage_for_rerank(text: str) -> str:
+    """Strip Markdown syntax noise for rerankers while preserving code block bodies."""
+    if not text:
+        return ""
+    lines_out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if in_fence:
+            stripped = raw_line.lstrip(" ")
+            leading = len(raw_line) - len(stripped)
+            if (
+                leading <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and stripped.rstrip() == fence_char * len(stripped.rstrip())
+            ):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+            lines_out.append(raw_line)
+            continue
+
+        fence_match = _RERANK_FENCE_RE.match(raw_line)
+        if fence_match:
+            marker = fence_match.group(1)
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+
+        if "|" in raw_line and "-" in raw_line and _RERANK_TABLE_SEP_RE.match(raw_line):
+            continue
+
+        cleaned = _RERANK_HEADING_RE.sub("", raw_line)
+        cleaned = _RERANK_BLOCKQUOTE_RE.sub("", cleaned)
+        cleaned = _RERANK_IMAGE_RE.sub(lambda m: m.group(1), cleaned)
+        cleaned = _RERANK_LINK_RE.sub(lambda m: m.group(1), cleaned)
+        cleaned = _RERANK_BOLD_ITALIC_RE.sub(lambda m: m.group(2), cleaned)
+        lines_out.append(cleaned)
+
+    joined = "\n".join(lines_out)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
+def select_mmr(
+    candidates: list[tuple[str, float]],
+    *,
+    top_k: int,
+    lambda_mult: float = 0.7,
+    token_sets: dict[str, set[str]],
+) -> list[tuple[str, float]]:
+    """Greedy Maximal Marginal Relevance (MMR) selection using token Jaccard redundancy.
+
+    Returns ``[(chunk_id, relevance_score), ...]`` preserving each selected item's
+    original relevance score.
+    """
+    if top_k <= 0 or not candidates:
+        return []
+    if top_k == 1 or len(candidates) <= 1:
+        return candidates[:top_k]
+
+    remaining = list(candidates)
+    # Pick highest relevance candidate first (stable tie-break).
+    first_idx = max(range(len(remaining)), key=lambda i: (remaining[i][1], -i))
+    selected: list[tuple[str, float]] = [remaining.pop(first_idx)]
+
+    lam = max(0.0, min(1.0, float(lambda_mult)))
+    inv_lam = 1.0 - lam
+
+    while remaining and len(selected) < top_k:
+        best_idx = 0
+        best_mmr = float("-inf")
+        for idx, (cid, rel) in enumerate(remaining):
+            toks_c = token_sets.get(cid)
+            max_sim = 0.0
+            if toks_c:
+                for sel_id, _ in selected:
+                    toks_s = token_sets.get(sel_id)
+                    if not toks_s:
+                        continue
+                    inter = len(toks_c & toks_s)
+                    if inter == 0:
+                        continue
+                    union = len(toks_c) + len(toks_s) - inter
+                    if union > 0:
+                        sim = inter / union
+                        if sim > max_sim:
+                            max_sim = sim
+            mmr_score = lam * rel - inv_lam * max_sim
+            if mmr_score > best_mmr:
+                best_mmr = mmr_score
+                best_idx = idx
+        selected.append(remaining.pop(best_idx))
+    return selected
 
 
 def _embedding_endpoint_url(base_url: str) -> str:
@@ -335,6 +454,7 @@ def rerank_documents(
 __all__ = [
     "DEFAULT_RRF_K",
     "DEFAULT_VECTOR_MIN_SIMILARITY",
+    "clean_passage_for_rerank",
     "cosine_similarity_batch",
     "decode_vector_b64",
     "embed_texts",
@@ -343,4 +463,5 @@ __all__ = [
     "resolve_rag_endpoint_credentials",
     "resolve_rag_runtime_configs",
     "rrf_fuse",
+    "select_mmr",
 ]

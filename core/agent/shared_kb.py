@@ -6,12 +6,15 @@ reranking so private per-bot KBs and shared multi-bot KBs share one engine.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from concurrent.futures import Future
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any
 
@@ -181,6 +184,32 @@ class SharedKnowledgeService:
     def _db_path(self) -> str:
         return str(self._rag.database_path)
 
+    def _kb_lock(self, kb_id: str) -> threading.RLock:
+        getter = getattr(self._rag, "_get_partition_lock", None)
+        if callable(getter):
+            return getter(f"shared_kb:{self._db_path}:{kb_id}")
+        return self._lock
+
+    def _active_embedding_model(self) -> tuple[bool, str]:
+        try:
+            emb_cfg, _ = self._rag._resolve_rag_configs()
+            enabled = bool(emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"))
+            return enabled, (str(emb_cfg.get("model_name") or "").strip() if enabled else "")
+        except Exception:
+            return False, ""
+
+    @staticmethod
+    def _is_doc_vector_stale(meta: dict[str, Any], active_model: str) -> bool:
+        if not active_model:
+            return False
+        if meta.get("index_status") in {"indexing", "failed"}:
+            return False
+        if meta.get("enabled") is False or str(meta.get("status") or "").upper() == "DISABLED":
+            return False
+        if not meta.get("vector_indexed"):
+            return True
+        return str(meta.get("embedding_model") or "").strip() != active_model
+
     def _kb_files_dir(self, kb_id: str) -> str:
         root = os.path.join(os.path.dirname(os.path.abspath(self._rag.data_root)), "shared_kbs", kb_id, "files")
         os.makedirs(root, mode=0o700, exist_ok=True)
@@ -193,6 +222,7 @@ class SharedKnowledgeService:
         docs_count: int = 0,
         chunks_count: int = 0,
         linked_bots_count: int = 0,
+        stale_vector_docs_count: int = 0,
     ) -> dict[str, Any]:
         try:
             tags = json.loads(row["tags_json"] or "[]")
@@ -222,12 +252,14 @@ class SharedKnowledgeService:
             "docs_count": int(docs_count),
             "chunks_count": int(chunks_count),
             "linked_bots_count": int(linked_bots_count),
+            "stale_vector_docs_count": int(stale_vector_docs_count),
             "created_at": str(row["created_at"] or ""),
             "updated_at": str(row["updated_at"] or ""),
         }
 
     def list_kbs(self, *, issuer: str | None = None, tenant_id: str | None = None) -> list[dict[str, Any]]:
         iss, ten = _scope_pair(issuer, tenant_id)
+        emb_enabled, active_model = self._active_embedding_model()
         conn = open_database(self._db_path)
         try:
             rows = conn.execute(
@@ -237,10 +269,19 @@ class SharedKnowledgeService:
             out: list[dict[str, Any]] = []
             for row in rows:
                 kb_id = str(row["kb_id"])
-                d_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM shared_kb_documents WHERE kb_id=? AND issuer=? AND tenant_id=?",
+                d_rows = conn.execute(
+                    "SELECT metadata_json FROM shared_kb_documents WHERE kb_id=? AND issuer=? AND tenant_id=?",
                     (kb_id, iss, ten),
-                ).fetchone()
+                ).fetchall()
+                stale_cnt = 0
+                if emb_enabled and active_model:
+                    for dr in d_rows:
+                        try:
+                            meta = json.loads(dr["metadata_json"] or "{}")
+                            if isinstance(meta, dict) and self._is_doc_vector_stale(meta, active_model):
+                                stale_cnt += 1
+                        except Exception:
+                            continue
                 c_row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM shared_kb_chunks c "
                     "JOIN shared_kb_documents d ON d.document_key=c.document_key "
@@ -254,9 +295,10 @@ class SharedKnowledgeService:
                 out.append(
                     self._format_kb_row(
                         row,
-                        docs_count=int(d_row["cnt"] if d_row else 0),
+                        docs_count=len(d_rows),
                         chunks_count=int(c_row["cnt"] if c_row else 0),
                         linked_bots_count=int(l_row["cnt"] if l_row else 0),
+                        stale_vector_docs_count=stale_cnt,
                     )
                 )
             return out
@@ -265,6 +307,7 @@ class SharedKnowledgeService:
 
     def get_kb(self, kb_id: str, *, issuer: str | None = None, tenant_id: str | None = None) -> dict[str, Any] | None:
         iss, ten = _scope_pair(issuer, tenant_id)
+        emb_enabled, active_model = self._active_embedding_model()
         conn = open_database(self._db_path)
         try:
             row = conn.execute(
@@ -273,10 +316,19 @@ class SharedKnowledgeService:
             ).fetchone()
             if row is None:
                 return None
-            d_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM shared_kb_documents WHERE kb_id=? AND issuer=? AND tenant_id=?",
+            d_rows = conn.execute(
+                "SELECT metadata_json FROM shared_kb_documents WHERE kb_id=? AND issuer=? AND tenant_id=?",
                 (kb_id, iss, ten),
-            ).fetchone()
+            ).fetchall()
+            stale_cnt = 0
+            if emb_enabled and active_model:
+                for dr in d_rows:
+                    try:
+                        meta = json.loads(dr["metadata_json"] or "{}")
+                        if isinstance(meta, dict) and self._is_doc_vector_stale(meta, active_model):
+                            stale_cnt += 1
+                    except Exception:
+                        continue
             c_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM shared_kb_chunks c "
                 "JOIN shared_kb_documents d ON d.document_key=c.document_key "
@@ -289,9 +341,10 @@ class SharedKnowledgeService:
             ).fetchone()
             return self._format_kb_row(
                 row,
-                docs_count=int(d_row["cnt"] if d_row else 0),
+                docs_count=len(d_rows),
                 chunks_count=int(c_row["cnt"] if c_row else 0),
                 linked_bots_count=int(l_row["cnt"] if l_row else 0),
+                stale_vector_docs_count=stale_cnt,
             )
         finally:
             conn.close()
@@ -452,9 +505,13 @@ class SharedKnowledgeService:
         text: str,
         chunk_size: int | None = None,
         overlap_lines: int | None = None,
+        source_type: str = "upload",
+        negative_questions: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, str]:
-        from .rag_manager import MAX_RAG_CHUNKS, tokenize
+        from .rag_manager import MAX_RAG_CHUNKS, _normalize_negative_questions, tokenize
 
+        clean_source_type = str(source_type or "upload")
+        clean_neg_qs = _normalize_negative_questions(negative_questions)
         raw_chunks = self._rag.chunk_text(
             text,
             filename,
@@ -471,7 +528,7 @@ class SharedKnowledgeService:
         for idx, rc in enumerate(raw_chunks):
             c_text = rc["content"]
             tokens = tokenize(f"{rc['title']} {c_text}")
-            chunks_data.append({
+            chk: dict[str, Any] = {
                 "chunk_id": f"{doc_id}_c{idx}",
                 "doc_id": doc_id,
                 "doc_name": filename,
@@ -481,10 +538,14 @@ class SharedKnowledgeService:
                 "index": idx,
                 "title": rc["title"],
                 "content": c_text,
+                "source_type": clean_source_type,
                 "tokens": tokens,
                 "token_count": len(tokens),
                 "enabled": True,
-            })
+            }
+            if clean_neg_qs:
+                chk["negative_questions"] = clean_neg_qs
+            chunks_data.append(chk)
         vector_indexed, embedding_model = self._rag._attach_embeddings(chunks_data)
         return chunks_data, vector_indexed, embedding_model
 
@@ -499,11 +560,17 @@ class SharedKnowledgeService:
         source_url: str = "",
         folder_path: str = "",
         chunk_size_override: int | None = None,
+        negative_questions: list[str] | None = None,
         owner_subject: str = "",
         issuer: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
-        from .rag_manager import MAX_RAG_BYTES_PER_SCOPE, MAX_RAG_DOCS_PER_SCOPE, MAX_RAG_TEXT_CHARS
+        from .rag_manager import (
+            MAX_RAG_BYTES_PER_SCOPE,
+            MAX_RAG_DOCS_PER_SCOPE,
+            MAX_RAG_TEXT_CHARS,
+            _normalize_negative_questions,
+        )
 
         kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
         if kb is None:
@@ -511,6 +578,8 @@ class SharedKnowledgeService:
         iss, ten = _scope_pair(issuer, tenant_id)
         clean_folder = normalize_folder_path(folder_path)
         safe_filename = os.path.basename(filename or "doc.txt")
+        clean_source_type = str(source_type or "upload")
+        clean_neg_qs = _normalize_negative_questions(negative_questions)
         text = self._rag.extract_text_from_bytes(safe_filename, content)
         if len(text) > MAX_RAG_TEXT_CHARS:
             raise ValueError(f"知识库文本超过 {MAX_RAG_TEXT_CHARS:,} 字符限制")
@@ -524,6 +593,8 @@ class SharedKnowledgeService:
             kb=kb,
             text=index_text,
             chunk_size=chunk_size_override,
+            source_type=clean_source_type,
+            negative_questions=clean_neg_qs,
         )
         stored_name = f"{doc_id}_{safe_filename}"
         doc_meta = {
@@ -533,7 +604,7 @@ class SharedKnowledgeService:
             "folder_path": clean_folder,
             "stored_name": stored_name,
             "file_type": ext,
-            "source_type": str(source_type or "upload"),
+            "source_type": clean_source_type,
             "source_url": str(source_url or "")[:2048],
             "size": len(content),
             "size_formatted": format_file_size(len(content)),
@@ -548,8 +619,10 @@ class SharedKnowledgeService:
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "preview": text[:200].strip(),
         }
+        if clean_neg_qs:
+            doc_meta["negative_questions"] = clean_neg_qs
 
-        with self._lock:
+        with self._kb_lock(kb_id):
             existing = self.list_documents(kb_id, issuer=iss, tenant_id=ten)
             if len(existing) >= MAX_RAG_DOCS_PER_SCOPE:
                 raise ValueError(f"当前共享知识库文档数量已达到上限 ({MAX_RAG_DOCS_PER_SCOPE})")
@@ -594,6 +667,314 @@ class SharedKnowledgeService:
             finally:
                 conn.close()
         return doc_meta
+
+    def _submit_index_worker(
+        self,
+        kb_id: str,
+        doc_id: str,
+        issuer: str,
+        tenant_id: str,
+    ) -> Future[Any]:
+        ctx = contextvars.copy_context()
+        fut = self._rag._index_executor.submit(
+            ctx.run,
+            self._index_shared_document_worker,
+            kb_id,
+            doc_id,
+            issuer,
+            tenant_id,
+        )
+        with self._rag._futures_lock:
+            self._rag._pending_futures[doc_id] = fut
+
+        def _cleanup(done_fut: Future[Any]) -> None:
+            with self._rag._futures_lock:
+                if self._rag._pending_futures.get(doc_id) is done_fut:
+                    self._rag._pending_futures.pop(doc_id, None)
+
+        fut.add_done_callback(_cleanup)
+        return fut
+
+    def enqueue_document(
+        self,
+        kb_id: str,
+        filename: str,
+        content: bytes,
+        *,
+        tags: list[str] | None = None,
+        source_type: str = "upload",
+        source_url: str = "",
+        folder_path: str = "",
+        negative_questions: list[str] | None = None,
+        owner_subject: str = "",
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """落盘原文件并以 INDEXING 状态入库，立即返回并交由后台线程执行解析与切片。"""
+        from .rag_manager import (
+            MAX_RAG_BYTES_PER_SCOPE,
+            MAX_RAG_DOCS_PER_SCOPE,
+            _normalize_negative_questions,
+        )
+
+        kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
+        if kb is None:
+            raise LookupError("共享知识库不存在")
+        iss, ten = _scope_pair(issuer, tenant_id)
+        clean_folder = normalize_folder_path(folder_path)
+        safe_filename = os.path.basename(filename or "doc.txt")
+        clean_source_type = str(source_type or "upload")
+        clean_neg_qs = _normalize_negative_questions(negative_questions)
+        doc_id = f"sdoc_{uuid.uuid4().hex}"
+        ext = safe_filename.rsplit(".", 1)[-1].lower() if "." in safe_filename else "txt"
+        stored_name = f"{doc_id}_{safe_filename}"
+        doc_meta = {
+            "id": doc_id,
+            "kb_id": kb_id,
+            "name": safe_filename,
+            "folder_path": clean_folder,
+            "stored_name": stored_name,
+            "file_type": ext,
+            "source_type": clean_source_type,
+            "source_url": str(source_url or "")[:2048],
+            "size": len(content),
+            "size_formatted": format_file_size(len(content)),
+            "chunks_count": 0,
+            "enabled": False,
+            "status": "INDEXING",
+            "index_status": "indexing",
+            "vector_indexed": False,
+            "embedding_model": "",
+            "error_message": "",
+            "tags": tags or kb.get("tags") or ["共享知识"],
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "preview": "",
+        }
+        if clean_neg_qs:
+            doc_meta["negative_questions"] = clean_neg_qs
+
+        with self._kb_lock(kb_id):
+            existing = self.list_documents(kb_id, issuer=iss, tenant_id=ten)
+            if len(existing) >= MAX_RAG_DOCS_PER_SCOPE:
+                raise ValueError(f"当前共享知识库文档数量已达到上限 ({MAX_RAG_DOCS_PER_SCOPE})")
+            if sum(int(d.get("size", 0) or 0) for d in existing) + len(content) > MAX_RAG_BYTES_PER_SCOPE:
+                raise ValueError(f"当前共享知识库存储空间超过上限 ({MAX_RAG_BYTES_PER_SCOPE // (1024 * 1024)} MiB)")
+            dest_path = os.path.join(self._kb_files_dir(kb_id), stored_name)
+            temp_path = f"{dest_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            key = _doc_key(kb_id, doc_id, iss, ten)
+            now = _now_iso()
+            try:
+                fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as output:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(temp_path, 0o600)
+                os.replace(temp_path, dest_path)
+                conn = open_database(self._db_path)
+                try:
+                    conn.execute(
+                        "INSERT INTO shared_kb_documents "
+                        "(document_key, document_id, kb_id, issuer, tenant_id, owner_subject, name, blob_uri, status, version, metadata_json, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INDEXING', 1, ?, ?, ?)",
+                        (
+                            key,
+                            doc_id,
+                            kb_id,
+                            iss,
+                            ten,
+                            owner_subject,
+                            safe_filename,
+                            f"local://shared_kbs/{kb_id}/files/{stored_name}",
+                            json.dumps(doc_meta, ensure_ascii=False),
+                            now,
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE shared_knowledge_bases SET updated_at=? WHERE kb_id=? AND issuer=? AND tenant_id=?",
+                        (now, kb_id, iss, ten),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                with suppress(OSError):
+                    os.remove(temp_path)
+                with suppress(OSError):
+                    os.remove(dest_path)
+                raise
+
+        self._submit_index_worker(kb_id, doc_id, iss, ten)
+        return doc_meta
+
+    def _index_shared_document_worker(
+        self,
+        kb_id: str,
+        doc_id: str,
+        issuer: str,
+        tenant_id: str,
+    ) -> None:
+        from .rag_manager import MAX_RAG_TEXT_CHARS
+
+        kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
+        if kb is None:
+            return
+        conn = open_database(self._db_path)
+        try:
+            row = conn.execute(
+                "SELECT document_key, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
+                (kb_id, doc_id, issuer, tenant_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return
+        meta = json.loads(row["metadata_json"] or "{}")
+        doc_key = str(row["document_key"])
+        safe_filename = str(meta.get("name") or doc_id)
+        stored_name = os.path.basename(str(meta.get("stored_name") or ""))
+        clean_folder = str(meta.get("folder_path") or "").strip()
+        dest_path = os.path.join(self._kb_files_dir(kb_id), stored_name) if stored_name else ""
+
+        try:
+            if not dest_path or not os.path.isfile(dest_path):
+                raise FileNotFoundError("原始文档文件不存在，无法完成索引")
+            with open(dest_path, "rb") as stream:
+                content = stream.read()
+            text = self._rag.extract_text_from_bytes(safe_filename, content)
+            if len(text) > MAX_RAG_TEXT_CHARS:
+                raise ValueError(f"知识库文本超过 {MAX_RAG_TEXT_CHARS:,} 字符限制")
+            index_text = f"[目录: {clean_folder}]\n\n{text}" if clean_folder else text
+            chunks_data, vector_indexed, embedding_model = self._build_chunks_data(
+                doc_id=doc_id,
+                filename=safe_filename,
+                kb=kb,
+                text=index_text,
+                source_type=str(meta.get("source_type") or "upload"),
+                negative_questions=meta.get("negative_questions"),
+            )
+            with self._kb_lock(kb_id):
+                now = _now_iso()
+                conn = open_database(self._db_path)
+                try:
+                    latest_row = conn.execute(
+                        "SELECT metadata_json FROM shared_kb_documents WHERE document_key=?",
+                        (doc_key,),
+                    ).fetchone()
+                    if latest_row is None:
+                        # Document was deleted while indexing; never resurrect it.
+                        return
+                    latest_meta = json.loads(latest_row["metadata_json"] or "{}")
+                    latest_meta.update(
+                        {
+                            "chunks_count": len(chunks_data),
+                            "enabled": True,
+                            "status": "ENABLED",
+                            "index_status": "ready",
+                            "vector_indexed": vector_indexed,
+                            "embedding_model": embedding_model,
+                            "error_message": "",
+                            "preview": text[:200].strip(),
+                        }
+                    )
+                    conn.execute(
+                        "UPDATE shared_kb_documents SET status='ENABLED', metadata_json=?, updated_at=? WHERE document_key=?",
+                        (json.dumps(latest_meta, ensure_ascii=False), now, doc_key),
+                    )
+                    conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (doc_key,))
+                    for chk in chunks_data:
+                        conn.execute(
+                            "INSERT INTO shared_kb_chunks (document_key, document_id, chunk_index, content, metadata_json, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (doc_key, doc_id, int(chk["index"]), str(chk["content"]), json.dumps(chk, ensure_ascii=False), now),
+                        )
+                    conn.execute(
+                        "UPDATE shared_knowledge_bases SET updated_at=? WHERE kb_id=? AND issuer=? AND tenant_id=?",
+                        (now, kb_id, issuer, tenant_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception as exc:
+            with self._kb_lock(kb_id):
+                now = _now_iso()
+                conn = open_database(self._db_path)
+                try:
+                    latest_row = conn.execute(
+                        "SELECT metadata_json FROM shared_kb_documents WHERE document_key=?",
+                        (doc_key,),
+                    ).fetchone()
+                    if latest_row is None:
+                        return
+                    latest_meta = json.loads(latest_row["metadata_json"] or "{}")
+                    latest_meta.update(
+                        {
+                            "chunks_count": 0,
+                            "enabled": False,
+                            "status": "FAILED",
+                            "index_status": "failed",
+                            "error_message": str(exc)[:500],
+                        }
+                    )
+                    conn.execute(
+                        "UPDATE shared_kb_documents SET status='FAILED', metadata_json=?, updated_at=? WHERE document_key=?",
+                        (json.dumps(latest_meta, ensure_ascii=False), now, doc_key),
+                    )
+                    conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (doc_key,))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+    def retry_document(
+        self,
+        kb_id: str,
+        doc_id: str,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """重试失败或中断的共享知识库文档后台索引任务。"""
+        iss, ten = _scope_pair(issuer, tenant_id)
+        with self._kb_lock(kb_id):
+            conn = open_database(self._db_path)
+            try:
+                row = conn.execute(
+                    "SELECT document_key, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
+                    (kb_id, doc_id, iss, ten),
+                ).fetchone()
+                if row is None:
+                    return None
+                meta = json.loads(row["metadata_json"] or "{}")
+                if meta.get("index_status") == "indexing":
+                    return meta
+                stored_name = os.path.basename(str(meta.get("stored_name") or ""))
+                dest_path = os.path.join(self._kb_files_dir(kb_id), stored_name) if stored_name else ""
+                if not dest_path or not os.path.isfile(dest_path):
+                    raise ValueError("原始文档文件已缺失，请重新上传")
+                retrying_meta = {
+                    **meta,
+                    "chunks_count": 0,
+                    "enabled": False,
+                    "status": "INDEXING",
+                    "index_status": "indexing",
+                    "error_message": "",
+                }
+                now = _now_iso()
+                conn.execute(
+                    "UPDATE shared_kb_documents SET status='INDEXING', metadata_json=?, updated_at=? WHERE document_key=?",
+                    (json.dumps(retrying_meta, ensure_ascii=False), now, row["document_key"]),
+                )
+                conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (row["document_key"],))
+                conn.commit()
+            finally:
+                conn.close()
+
+        self._submit_index_worker(kb_id, doc_id, iss, ten)
+        return retrying_meta
+
+    def wait_for_indexing(self, doc_id: str | None = None, timeout: float = 10.0) -> None:
+        self._rag.wait_for_indexing(doc_id=doc_id, timeout=timeout)
 
     def create_manual_document(
         self,
@@ -692,6 +1073,8 @@ class SharedKnowledgeService:
                     kb=kb,
                     text=next_text,
                     chunk_size=chunk_override,
+                    source_type=str(meta.get("source_type") or "manual"),
+                    negative_questions=meta.get("negative_questions"),
                 )
                 meta["name"] = next_name
                 meta["size"] = len(encoded)
@@ -765,6 +1148,7 @@ class SharedKnowledgeService:
                 tags=clean_tags,
                 source_type="faq",
                 chunk_size_override=2000,
+                negative_questions=entry.get("negative_questions"),
                 owner_subject=owner_subject,
                 issuer=issuer,
                 tenant_id=tenant_id,
@@ -930,9 +1314,14 @@ class SharedKnowledgeService:
                     "UPDATE shared_kb_chunks SET content=?, metadata_json=? WHERE document_key=? AND chunk_index=?",
                     (str(chk.get("content") or ""), json.dumps(chk, ensure_ascii=False), drow["document_key"], int(chunk_index)),
                 )
+                now = _now_iso()
+                conn.execute(
+                    "UPDATE shared_kb_documents SET updated_at=?, version=version+1 WHERE document_key=?",
+                    (now, drow["document_key"]),
+                )
                 conn.execute(
                     "UPDATE shared_knowledge_bases SET updated_at=? WHERE kb_id=? AND issuer=? AND tenant_id=?",
-                    (_now_iso(), kb_id, iss, ten),
+                    (now, kb_id, iss, ten),
                 )
                 conn.commit()
                 return {
@@ -988,6 +1377,8 @@ class SharedKnowledgeService:
                     kb=kb,
                     text=text,
                     chunk_size=chunk_override,
+                    source_type=str(meta.get("source_type") or "upload"),
+                    negative_questions=meta.get("negative_questions"),
                 )
                 meta["chunks_count"] = len(chunks_data)
                 meta["vector_indexed"] = vector_indexed
@@ -1016,15 +1407,18 @@ class SharedKnowledgeService:
 
     def toggle_document(self, kb_id: str, doc_id: str, enabled: bool, *, issuer: str | None = None, tenant_id: str | None = None) -> dict[str, Any] | None:
         iss, ten = _scope_pair(issuer, tenant_id)
-        with self._lock:
+        with self._kb_lock(kb_id):
             conn = open_database(self._db_path)
             try:
                 row = conn.execute(
-                    "SELECT document_key, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
+                    "SELECT document_key, status, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
                     (kb_id, doc_id, iss, ten),
                 ).fetchone()
                 if row is None:
                     return None
+                cur_status = str(row["status"] or "").upper()
+                if cur_status in {"INDEXING", "FAILED"}:
+                    raise ValueError("文档正在建索引或索引失败，暂无法切换启用状态")
                 meta = json.loads(row["metadata_json"] or "{}")
                 meta["enabled"] = bool(enabled)
                 meta["status"] = "ENABLED" if enabled else "DISABLED"
@@ -1138,8 +1532,28 @@ class SharedKnowledgeService:
             conn.close()
 
     def search_kb(self, kb_id: str, query: str, *, top_k: int = 4, min_score: float = 0.05, issuer: str | None = None, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        clean_query = str(query or "").strip()
+        if not clean_query:
+            return []
+        iss, ten = _scope_pair(issuer, tenant_id)
+        fast_fn = getattr(self._rag, "_search_scoped_sqlite", None)
+        if callable(fast_fn):
+            fast_results = fast_fn(
+                clean_query,
+                top_k=top_k,
+                min_score=min_score,
+                shared_kb_ids=[kb_id],
+                shared_issuer=iss,
+                shared_tenant_id=ten,
+            )
+            if fast_results is not None:
+                return fast_results
         chunks = self.list_chunks_for_kbs([kb_id], issuer=issuer, tenant_id=tenant_id)
-        return self._rag._score_chunks(chunks, query, top_k=top_k, min_score=min_score)
+        return self._rag._score_chunks(chunks, clean_query, top_k=top_k, min_score=min_score)
+
+    def collect_kb_warnings(self, kb_id: str, *, issuer: str | None = None, tenant_id: str | None = None) -> list[str]:
+        chunks = self.list_chunks_for_kbs([kb_id], issuer=issuer, tenant_id=tenant_id)
+        return list(self._rag.inspect_embedding_health(chunks).get("warnings") or [])
 
     def reindex_kb_embeddings(self, kb_id: str, *, issuer: str | None = None, tenant_id: str | None = None) -> dict[str, Any]:
         iss, ten = _scope_pair(issuer, tenant_id)

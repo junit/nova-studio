@@ -74,7 +74,43 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="在多轮评测中启用 fail-closed LLM-as-Judge 评分（需配置 EVAL_LIVE_*）",
     )
+    parser.add_argument(
+        "--rag",
+        action="store_true",
+        help="同时执行离线 RAG 检索评测套件",
+    )
+    parser.add_argument(
+        "--rag-only",
+        action="store_true",
+        help="仅执行离线 RAG 检索评测套件（跳过 agent 用例）",
+    )
+    parser.add_argument(
+        "--rag-mode",
+        choices=("bm25", "hybrid"),
+        default="bm25",
+        help="RAG 评测模式（默认 bm25）",
+    )
+    parser.add_argument(
+        "--rag-min-recall",
+        type=float,
+        default=0.85,
+        help="RAG Recall@K 最低通过门禁（默认 0.85）",
+    )
     args = parser.parse_args(argv)
+
+    if args.rag_only:
+        from evals.rag_eval import format_rag_eval_summary, run_rag_evals
+
+        rag_report = run_rag_evals(mode=args.rag_mode)
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps({"rag": rag_report}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        print(format_rag_eval_summary(rag_report))
+        return 0 if float(rag_report["recall_at_k"]) >= float(args.rag_min_recall) else 1
 
     report = run_offline_evals(categories=args.categories, case_ids=args.cases)
     report_dict = report.to_dict()
@@ -121,6 +157,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [MT FAIL] {item['id']} ({item['title']}): {item['detail']}")
         multiturn_below_gate = float(mt_res["overall_score"]) < float(args.min_pass_rate)
 
+    rag_below_gate = False
+    if args.rag:
+        from evals.rag_eval import format_rag_eval_summary, run_rag_evals
+
+        rag_report = run_rag_evals(mode=args.rag_mode)
+        report_dict["rag"] = rag_report
+        print(format_rag_eval_summary(rag_report))
+        rag_below_gate = float(rag_report["recall_at_k"]) < float(args.rag_min_recall)
+
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
 
     has_regression = bool(comparison and comparison.get("regressions"))
     below_gate = report.overall_score < float(args.min_pass_rate)
-    return 1 if (has_regression or below_gate or multiturn_below_gate) else 0
+    return 1 if (has_regression or below_gate or multiturn_below_gate or rag_below_gate) else 0
 
 
 if __name__ == "__main__":

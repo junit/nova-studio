@@ -70,8 +70,10 @@
    <img src="docs/images/agent_workbench.png" alt="智能助手" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/agent_topology.png" alt="多智能体协同拓扑" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 5. **知识库**
-   - 顶层**共享知识库池**与**智能体专属知识库**解耦并存，支持文档库 / FAQ 库、文件夹层级上传、手工新建与网页抓取导入、切片查看编辑。
-   - 聊天窗口实时展示已挂载知识库并支持会话内动态勾选切换；后端支持混合 RAG（Embedding 向量 + Rerank 精排）。
+   - 顶层**共享知识库池**与**智能体专属知识库**解耦并存，支持文档库 / FAQ 库（含相似问与负例问题过滤）、文件夹层级上传、手工新建与网页抓取导入、切片查看编辑。
+   - **多格式解析与异步索引**：支持 Markdown / TXT / Word (`.docx`) / Excel (`.xlsx`) / PPT (`.pptx`) / HTML / PDF（含逐页扫描件 OCR/VLM 兜底）/ 图片 / CSV / JSON；私有库与共享库均支持大/重文件后台异步索引（`INDEXING/FAILED/重试`）与启动对账。
+   - **高质量轻内核 RAG**：结构化切片（H1–H4 面包屑、代码围栏与表格保护）、SQLite FTS5 倒排索引 + Float32 LRU 向量矩阵缓存（PostgreSQL 自动回退）、归一化 RRF 混合融合、复合重排 + MMR 多样性去重、短块邻居扩展与顺序合并、`read_knowledge_doc` 分段精读，以及向量模型失配显性告警。
+   - 聊天窗口实时展示已挂载知识库并支持会话内动态勾选切换。
    <img src="docs/images/knowledge_base.png" alt="共享知识库中心" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 6. **系统配置（3 大分组 / 9 项治理页）**
    - **服务与接入**：`服务配置`、`账号凭据`、`对外 MCP`
@@ -127,7 +129,9 @@
 │   │   ├── mutation_receipts.py  # 写审批与 Webhook 幂等账本
 │   │   ├── proactive_patrol.py   # 只读主动巡逻与待办建议存储
 │   │   ├── model_registry.py     # 模型渠道、模型项与默认角色注册表
-│   │   ├── shared_kb.py          # 顶层共享知识库池服务
+│   │   ├── shared_kb.py          # 顶层共享知识库池服务（含后台异步索引与重试）
+│   │   ├── rag_parsers.py        # 多格式文档解析器（XLSX/PPTX/HTML/图片/扫描PDF）
+│   │   ├── rag_index.py          # SQLite FTS5 倒排索引与 Float32 向量矩阵缓存
 │   │   ├── web_search.py         # 联网搜索适配器（Tavily / 博查 / Brave / SearXNG）
 │   │   ├── web_extract.py        # WebXtract 正文 Markdown 抽取
 │   │   ├── eval_store.py         # 评测用例与回放结果存储

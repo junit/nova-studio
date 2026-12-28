@@ -41,6 +41,7 @@ _CORE_TOOL_NAMES = frozenset(
         "inspect_image",
         "query_table",
         "search_knowledge",
+        "read_knowledge_doc",
         "update_plan",
         "web_search",
         "web_fetch",

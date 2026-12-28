@@ -25,7 +25,14 @@ interface KbAddSourceModalProps {
   showToast: (toast: { type: 'success' | 'error' | 'info'; message: string }, duration?: number) => void
 }
 
-function parseBulkFaq(raw: string): Array<{ question: string; answer: string; similar_questions: string[] }> {
+function parseBulkFaq(
+  raw: string,
+): Array<{
+  question: string
+  answer: string
+  similar_questions: string[]
+  negative_questions: string[]
+}> {
   const trimmed = raw.trim()
   if (!trimmed) return []
   if (trimmed.startsWith('[')) {
@@ -38,10 +45,18 @@ function parseBulkFaq(raw: string): Array<{ question: string; answer: string; si
         similar_questions: Array.isArray(item?.similar_questions)
           ? item.similar_questions.map((s: any) => String(s).trim()).filter(Boolean)
           : [],
+        negative_questions: Array.isArray(item?.negative_questions)
+          ? item.negative_questions.map((s: any) => String(s).trim()).filter(Boolean)
+          : [],
       }))
       .filter((item) => item.question && item.answer)
   }
-  const rows: Array<{ question: string; answer: string; similar_questions: string[] }> = []
+  const rows: Array<{
+    question: string
+    answer: string
+    similar_questions: string[]
+    negative_questions: string[]
+  }> = []
   for (const line of trimmed.split(/\r?\n/)) {
     const t = line.trim()
     if (!t) continue
@@ -63,7 +78,7 @@ function parseBulkFaq(raw: string): Array<{ question: string; answer: string; si
       throw new Error(`无法解析行「${t.slice(0, 30)}」，请使用「问题 | 答案」（或 Tab / :: 分隔），或粘贴 JSON 数组`)
     }
     if (q && a) {
-      rows.push({ question: q, answer: a, similar_questions: [] })
+      rows.push({ question: q, answer: a, similar_questions: [], negative_questions: [] })
     }
   }
   return rows
@@ -74,7 +89,22 @@ interface QueuedUploadFile {
   relativePath: string
 }
 
-const SUPPORTED_EXTS = new Set(['.md', '.txt', '.pdf', '.docx', '.json', '.csv'])
+const SUPPORTED_EXTS = new Set([
+  '.md',
+  '.txt',
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.html',
+  '.htm',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.json',
+  '.csv',
+])
 const IGNORED_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini'])
 const IGNORED_DIRS = new Set(['__macosx', '.git', 'node_modules', '.svn', '.hg'])
 
@@ -181,6 +211,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
   const [faqMode, setFaqMode] = useState<'single' | 'bulk'>('single')
   const [faqQuestion, setFaqQuestion] = useState('')
   const [faqSimilar, setFaqSimilar] = useState('')
+  const [faqNegative, setFaqNegative] = useState('')
   const [faqAnswer, setFaqAnswer] = useState('')
   const [faqBulkText, setFaqBulkText] = useState('')
 
@@ -201,6 +232,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
     setFaqMode('single')
     setFaqQuestion('')
     setFaqSimilar('')
+    setFaqNegative('')
     setFaqAnswer('')
     setFaqBulkText('')
   }, [open, kb.kb_id, kb.kb_type, initialTab])
@@ -386,9 +418,18 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
+        negative_questions: faqNegative
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean),
       }
     } else {
-      let entries: Array<{ question: string; answer: string; similar_questions: string[] }>
+      let entries: Array<{
+        question: string
+        answer: string
+        similar_questions: string[]
+        negative_questions: string[]
+      }>
       try {
         entries = parseBulkFaq(faqBulkText)
       } catch (err: any) {
@@ -521,7 +562,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                 <Upload className="h-6 w-6 text-slate-400" />
                 <span className="text-sm font-semibold">点击或拖拽文件 / 文件夹到此处</span>
                 <span className="text-[11px] text-slate-400">
-                  上传文件夹时自动保留原有层级目录（支持 .md / .txt / .pdf / .docx / .json / .csv，单文件最大 20 MiB）
+                  上传文件夹时自动保留原有层级目录（支持 Markdown / TXT / PDF / DOCX / XLSX / PPTX / HTML / 图片 / JSON / CSV，单文件最大 20 MiB）
                 </span>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   <Button
@@ -557,7 +598,7 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept=".md,.txt,.pdf,.docx,.json,.csv"
+                  accept=".md,.txt,.pdf,.docx,.xlsx,.pptx,.html,.htm,.png,.jpg,.jpeg,.webp,.json,.csv"
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files) appendFiles(e.target.files)
@@ -744,6 +785,18 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                     />
                   </label>
                   <label className="block space-y-1">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      负例问题（可选，每行一条，精确命中时不返回该条 FAQ）
+                    </span>
+                    <textarea
+                      rows={2}
+                      value={faqNegative}
+                      onChange={(e) => setFaqNegative(e.target.value)}
+                      placeholder={'如何申请生产库写入权限？\n怎么导出明文密码'}
+                      className="w-full rounded-lg border border-slate-200 bg-white p-2.5 text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </label>
+                  <label className="block space-y-1">
                     <span className="font-medium text-slate-700 dark:text-slate-300">标准答案</span>
                     <textarea
                       rows={4}
@@ -758,13 +811,13 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                 <div className="space-y-2">
                   <p className="text-[11px] text-slate-500">
                     支持每行一条 <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">问题 | 答案</code>（也兼容从 Excel 粘贴的 Tab 或 <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">::</code> 分隔），或粘贴 JSON 数组：
-                    <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">[{`{"question":"...","answer":"...","similar_questions":["..."]}`}]</code>（单次最多 100 条）。
+                    <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">[{`{"question":"...","answer":"...","similar_questions":["..."],"negative_questions":["..."]}`}]</code>（单次最多 100 条）。
                   </p>
                   <textarea
                     rows={8}
                     value={faqBulkText}
                     onChange={(e) => setFaqBulkText(e.target.value)}
-                    placeholder={'如何重置密码？ | 请在登录页点击忘记密码并验证邮箱。\n支持哪些文件格式？ | 支持 MD、TXT、PDF、DOCX、CSV、JSON。'}
+                    placeholder={'如何重置密码？ | 请在登录页点击忘记密码并验证邮箱。\n支持哪些文件格式？ | 支持 MD、TXT、PDF、DOCX、XLSX、PPTX、HTML、图片、CSV、JSON。'}
                     className="w-full rounded-lg border border-slate-200 bg-white p-3 font-mono text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>

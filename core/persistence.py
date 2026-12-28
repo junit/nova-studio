@@ -931,6 +931,16 @@ class SqliteBotMetadataStore:
             "token_count": int(metadata.get("token_count") or len(tokens)),
             "enabled": metadata.get("enabled") is not False,
             **(
+                {"source_type": str(metadata["source_type"])}
+                if metadata.get("source_type")
+                else {}
+            ),
+            **(
+                {"negative_questions": list(metadata["negative_questions"])}
+                if isinstance(metadata.get("negative_questions"), list) and metadata.get("negative_questions")
+                else {}
+            ),
+            **(
                 {
                     "embedding_b64": str(metadata["embedding_b64"]),
                     "embedding_model": str(metadata.get("embedding_model") or ""),
@@ -3193,41 +3203,54 @@ class SqliteBotMetadataStore:
         connection = self._open()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
+            private_rows = connection.execute(
                 "SELECT document_key, metadata_json, updated_at FROM rag_documents WHERE status = 'INDEXING'"
             ).fetchall()
-            if not rows:
+            shared_rows = connection.execute(
+                "SELECT document_key, metadata_json, updated_at FROM shared_kb_documents WHERE status = 'INDEXING'"
+            ).fetchall()
+            if not private_rows and not shared_rows:
                 connection.rollback()
                 return 0
             now_dt = datetime.now(timezone.utc)
             now = now_dt.isoformat()
             reconciled = 0
-            for row in rows:
-                if age_threshold > 0:
-                    raw_updated = str(row["updated_at"] or "").strip()
-                    if raw_updated:
-                        try:
-                            updated_dt = datetime.fromisoformat(raw_updated.replace("Z", "+00:00"))
-                            if updated_dt.tzinfo is None:
-                                updated_dt = updated_dt.replace(tzinfo=timezone.utc)
-                            if (now_dt - updated_dt).total_seconds() < age_threshold:
-                                continue
-                        except ValueError:
-                            pass
-                metadata = _json_load_object(row["metadata_json"])
-                metadata["status"] = "FAILED"
-                metadata["index_status"] = "failed"
-                metadata["enabled"] = False
-                metadata["error_message"] = "服务重启导致索引任务中断，请点击重试"
-                connection.execute(
-                    """
-                    UPDATE rag_documents
-                    SET status = 'FAILED', metadata_json = ?, updated_at = ?
-                    WHERE document_key = ?
-                    """,
-                    (self._encode(metadata), now, str(row["document_key"])),
-                )
-                reconciled += 1
+
+            def _is_stale(raw_updated: Any) -> bool:
+                if age_threshold <= 0:
+                    return True
+                text = str(raw_updated or "").strip()
+                if not text:
+                    return True
+                try:
+                    updated_dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    if updated_dt.tzinfo is None:
+                        updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+                    return (now_dt - updated_dt).total_seconds() >= age_threshold
+                except ValueError:
+                    return True
+
+            for table_name, rows in (
+                ("rag_documents", private_rows),
+                ("shared_kb_documents", shared_rows),
+            ):
+                for row in rows:
+                    if not _is_stale(row["updated_at"]):
+                        continue
+                    metadata = _json_load_object(row["metadata_json"])
+                    metadata["status"] = "FAILED"
+                    metadata["index_status"] = "failed"
+                    metadata["enabled"] = False
+                    metadata["error_message"] = "服务重启导致索引任务中断，请点击重试"
+                    connection.execute(
+                        f"""
+                        UPDATE {table_name}
+                        SET status = 'FAILED', metadata_json = ?, updated_at = ?
+                        WHERE document_key = ?
+                        """,
+                        (self._encode(metadata), now, str(row["document_key"])),
+                    )
+                    reconciled += 1
             connection.commit()
             return reconciled
         except Exception:
