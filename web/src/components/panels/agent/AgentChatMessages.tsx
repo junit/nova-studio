@@ -51,7 +51,6 @@ interface AgentChatMessagesProps {
   onOpenCitationDoc?: (citation: CitationItem) => void
   onOpenLiveDesktop?: (sessionId: string) => void
   activeLiveSessionId?: string
-  handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
   onRewindToMessage?: (message: ChatMessage) => void
   onDeleteTurn?: (message: ChatMessage) => void
@@ -153,7 +152,6 @@ interface AgentMessageRowProps {
   onOpenCitationDoc?: (citation: CitationItem) => void
   onOpenLiveDesktop?: (sessionId: string) => void
   activeLiveSessionId?: string
-  handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
   onRewindToMessage?: (message: ChatMessage) => void
   onDeleteTurn?: (message: ChatMessage) => void
@@ -225,7 +223,6 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   onOpenCitationDoc,
   onOpenLiveDesktop,
   activeLiveSessionId,
-  handleEditUserMessage,
   onEditAndResend,
   onOpenRewindTimeline,
   isEditing = false,
@@ -455,21 +452,17 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 <Copy className="h-3.5 w-3.5" />
               )}
             </button>
-            <button
-              type="button"
-              disabled={onEditAndResend ? actionsDisabled : false}
-              onClick={() => {
-                if (onEditAndResend && onStartEdit) {
-                  onStartEdit(msg)
-                } else {
-                  handleEditUserMessage(msg)
-                }
-              }}
-              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer disabled:opacity-50"
-              title={onEditAndResend ? '原地编辑并重发' : '载入输入框（保留历史）'}
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-            </button>
+            {onEditAndResend && onStartEdit && (
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={() => onStartEdit(msg)}
+                className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                title="原地编辑并重发"
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+              </button>
+            )}
             {onRewindToMessage && (
               <button
                 type="button"
@@ -1371,7 +1364,7 @@ export function AgentChatMessages({
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
   getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId,
-  handleEditUserMessage, onEditAndResend, onOpenRewindTimeline, onInlineEditStateChange,
+  onEditAndResend, onOpenRewindTimeline, onInlineEditStateChange,
   handleRegenerate, onRewindToMessage, onDeleteTurn, rewindingMessageId = null, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
@@ -1526,7 +1519,6 @@ export function AgentChatMessages({
             onOpenCitationDoc={onOpenCitationDoc}
             onOpenLiveDesktop={onOpenLiveDesktop}
             activeLiveSessionId={activeLiveSessionId}
-            handleEditUserMessage={handleEditUserMessage}
             onEditAndResend={onEditAndResend}
             onOpenRewindTimeline={onOpenRewindTimeline}
             isEditing={isRowEditing}

@@ -7,7 +7,6 @@ from contextlib import suppress
 import json
 import logging
 import threading
-import time
 from typing import Any, Callable
 
 from .db_backend import _import_psycopg, is_postgres_url, normalize_postgres_url

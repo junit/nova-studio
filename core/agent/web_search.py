@@ -8,7 +8,6 @@ from contextlib import suppress
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-import httpx2
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.agent.model_url_guard import (
@@ -16,7 +15,6 @@ from core.agent.model_url_guard import (
     create_guarded_httpx_client,
     validate_model_base_url,
 )
-from core.agent.secret_redaction import redact_secrets
 from core.agent.tool_base import BaseTool
 from core.runtime_context import (
     mark_untrusted_web_tainted,

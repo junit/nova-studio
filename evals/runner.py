@@ -22,7 +22,6 @@ from core.agent.bot_manager import BotManager
 from core.agent.capabilities import (
     CapabilityContext,
     CapabilitySession,
-    build_capability_tools,
     load_capability_snapshot,
     _scope_capability_snapshot_for_bot,
     bot_allowed_services,

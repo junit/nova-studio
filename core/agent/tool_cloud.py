@@ -32,7 +32,7 @@ from ..tim_client import TimClient, validate_tim_path
 from .bot_manager import BotManager
 from .constants import HIGH_RISK_API_KEYWORDS
 from .permission_policy import is_approval_granted
-from .risk import api_identities, is_high_risk_api, resolve_api
+from .risk import api_identities, is_high_risk_api
 from .tool_runtime import _get_tool_dep, _register_tool_deps
 
 

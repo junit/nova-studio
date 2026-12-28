@@ -15,7 +15,6 @@ from collections.abc import Iterable
 from contextlib import ExitStack, nullcontext, suppress
 from typing import Any, cast
 
-import httpx2
 from .model_streaming import OpenAICompatModel as OpenAIServerModel
 from core.agent.questions import (
     QUESTION_FOLLOWUP_PROMPT,
@@ -26,7 +25,6 @@ from core.agent.questions import (
 
 from ..cloud_client import UniversalCloudClient
 from ..runtime_context import (
-    AuthScope,
     capability_cancellation,
     citation_collector_scope,
     openapi_env_pins,
@@ -34,11 +32,7 @@ from ..runtime_context import (
     read_only_mode_scope,
     runtime_agent_invocation,
     runtime_auth_scope,
-    runtime_capability_cancelled,
-    runtime_delegation_id,
-    runtime_is_admin,
     runtime_openapi_env_pins,
-    runtime_root_bot_id,
     runtime_user_id,
     untrusted_web_taint_scope,
 )
@@ -59,17 +53,13 @@ from .constants import (
     AUTHORIZED_IMPORTS,
     DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
     DEFAULT_STREAM_MAX_STEPS,
-    DEFAULT_SUBTASK_MAX_STEPS,
     DEFAULT_TOPIC_IDLE_TIMEOUT_MINUTES,
     DEFAULT_WORKING_MEMORY_CHAR_BUDGET,
     DEFAULT_WORKING_MEMORY_TURNS,
-    PROVIDER_DEFAULTS,
 )
 from .context_runtime import (
-    AUTO_COMPACT_TOKEN_RATIO,
     ConversationHistoryStep,
     estimate_model_context_window,
-    prune_sandbox_state,
 )
 from .delegations import DelegationStore, load_delegation_limits
 from .execution_guard import ApprovalDenialBreaker, RepeatedActionGuard
@@ -102,7 +92,6 @@ from .engine_post_run import (
     schedule_after_turn_evolution,
 )
 from .model_factory import (
-    DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS,
     close_model_client as _close_model_client,
     create_model as _create_model,
     create_single_model as _create_single_model_fn,

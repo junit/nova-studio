@@ -1,4 +1,12 @@
-"""Durable SQLite-backed human-in-the-loop approvals with Option 2 hybrid suspend & resume."""
+"""Approval policy settings plus legacy SQLite durable approval store/executor.
+
+Active runtime approvals, OAuth waits, and ask_user suspensions now run on the
+unified ``StepCheckpointStore`` (``agent_step_checkpoints``). Only
+``ApprovalPolicyConfig``, ``load_approval_policy``, and ``save_approval_policy``
+remain in the live request path; ``SqliteDurableApprovalStore`` and
+``execute_approved_cloud_action`` are retained solely for historical DB GC and
+legacy cross-protocol integration tests.
+"""
 
 from __future__ import annotations
 
@@ -234,7 +242,7 @@ def to_card_view(record: dict[str, Any]) -> dict[str, Any]:
 
 
 class SqliteDurableApprovalStore:
-    """Transactional SQLite store for suspendable/resumable high-risk approvals."""
+    """Legacy SQLite store for historical durable approvals (runtime HITL uses StepCheckpointStore)."""
 
     def __init__(self, path: str | None = None) -> None:
         self.path = database_path(path)
@@ -745,7 +753,11 @@ def execute_approved_cloud_action(
     bot_manager: Any | None = None,
     cloud_policy: CloudAccessPolicy | Any | None = None,
 ) -> dict[str, Any]:
-    """Deterministically verify action digest, capabilities & policy before execution."""
+    """[Legacy] Deterministically verify action digest, capabilities & policy before execution.
+
+    Not invoked by the live runtime (which resumes via ``StepCheckpointStore``);
+    retained solely for legacy integration and cross-protocol security tests.
+    """
     if record.get("kind") != "cloud_api":
         raise ValueError(f"不支持自动续跑的非云调用审批类型: {record.get('kind')!r}")
 

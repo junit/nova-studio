@@ -681,24 +681,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     }
   }
 
-  const handleEditUserMessage = (msg: ChatMessage) => {
-    setInputMessage(msg.content)
-    const command = msg.metadata?.command
-    setSlashArguments(command ? { [command.id]: { ...command.arguments } } : {})
-    setIsSlashMenuOpen(false)
-    if (msg.attachments && msg.attachments.length > 0) {
-      setAttachedFiles(msg.attachments)
-    }
-    showToast({ type: 'info', message: '已载入输入框，修改后回车即可重新发送' })
-    setTimeout(() => {
-      const textarea = textareaRef.current
-      if (textarea) {
-        textarea.focus()
-        textarea.setSelectionRange(textarea.value.length, textarea.value.length)
-      }
-    }, 50)
-  }
-
   // 资产右侧抽屉 / Tab
   const [activeTab, setActiveTab] = useState<AgentAssetTab>('prompt')
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false)
@@ -3947,7 +3929,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                   setBrowserViewMode('expanded')
                 }}
                 activeLiveSessionId={activeLiveBrowser?.session_id || ''}
-                handleEditUserMessage={handleEditUserMessage}
                 onEditAndResend={handleInlineEditResend}
                 onOpenRewindTimeline={(msg) => {
                   setRewindDialogInitial({

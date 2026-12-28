@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx2
 import openai
 
 from ..runtime_context import runtime_capability_cancelled

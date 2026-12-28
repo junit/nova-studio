@@ -2,28 +2,16 @@
 
 from __future__ import annotations
 
-import ast
-import concurrent.futures
-import contextvars
-import inspect
-import json
 import logging
-import queue
 import re
-import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from ..runtime_context import (
-    handle_registry_scope,
-    is_read_only_mode,
-    runtime_tool_call_id,
-)
+from ..runtime_context import handle_registry_scope
 from .handle_registry import SessionHandleRegistry
 from .compaction import (
     FileOpsLedger,
@@ -40,23 +28,15 @@ from .compaction import (
     split_turn_prefix,
 )
 from .execution_guard import RepeatedActionGuard
-from .llm_types import TokenUsage
 from .loop_hooks import AgentLoopHook, LoopHookContext, LoopHookRunner
 from .prefix_divergence import PrefixDivergenceTracker
 from .tool_dispatch import (
-    MAX_SPILLED_TOOL_OUTPUT_CHARS,
     TRUNCATED_ARGUMENTS_ERROR,
-    _balance_json_brackets,
     _canonical_action_signature,
     _coerce_tool_arguments,
     _format_tool_display_code,
     _run_tool_call_in_worker,
-    _serialize_tool_output,
     _spill_and_truncate_output,
-    _spill_to_work_dir,
-    _strip_code_fences,
-    _try_parse_json_value,
-    partition_tool_call_batches,
     repair_tool_arguments_json,
 )
 
@@ -99,19 +79,12 @@ from .native_events import (
 )
 from .native_tool_batch import execute_tool_batches
 from .native_tools import (
-    _CORE_SANDBOX_SIGNATURES,
     _CORE_TOOL_NAMES,
-    _JSON_SCHEMA_TYPE_MAP,
-    _MISSING_MODULE_RE,
-    _STR_NOT_DICT_RE,
     NativeToolCallDeltaProxy,
     RunPythonTool,
     SearchToolsTool,
     _adapt_tool_call_deltas,
-    _ends_with_bare_expression,
     _format_sandbox_signature_hints,
-    _normalize_schema_property,
-    _sandbox_failure_hint,
     _supports_kwarg,
     tool_to_openai_schema,
 )

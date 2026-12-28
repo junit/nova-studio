@@ -8,29 +8,23 @@ Agent 异步执行与流式会话恢复管理器 (AgentRunManager)
 4. 手动停止与资源清理
 """
 
-import asyncio
-import json
 import logging
 import os
 import socket
 import threading
 import time
 import uuid
-from collections import deque
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional
 
 from .constants import MAX_CACHED_RUNS, RUN_TTL_SECONDS
 from .questions import (
-    DEFAULT_QUESTION_TIMEOUT_SECONDS,
-    MAX_QUESTIONS_PER_RUN,
     QUESTION_ACTIONS,
     QuestionValidationError,
     validate_answers,
     validate_reply_text,
 )
-from .run_event_persister import RunEventPersister
 from .run_state_store import (
     RUN_HEARTBEAT_INTERVAL_SECONDS,
     RUN_HEARTBEAT_TTL_SECONDS,
@@ -38,13 +32,7 @@ from .run_state_store import (
 )
 from ..db_pubsub import CHANNEL_RUN_COMMANDS, get_notification_hub
 from ..runtime_context import (
-    AuthScope,
     runtime_auth_scope,
-    runtime_agent_invocation,
-    runtime_openapi_env_pins,
-    runtime_root_bot_id,
-    runtime_is_admin,
-    runtime_is_operator,
     runtime_user_id,
 )
 

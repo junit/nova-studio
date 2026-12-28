@@ -21,14 +21,11 @@ from core.agent.browser.policy import BrowserAccessError
 from core.agent.browser.quarantine import build_clamav_scanner
 from core.agent.browser.remote_client import (
     RemoteBrowserGatewayClient,
-    close_browser_sessions_for_bot,
     is_remote_browser_enabled,
 )
 from core.agent.browser.rfb import (
-    BLOCKED_WHEN_READ_ONLY_TYPES as _BLOCKED_WHEN_READ_ONLY_TYPES,
     HTML_EXTENSIONS as _HTML_EXTENSIONS,
     MAX_NOVNC_ASSET_BYTES,
-    MAX_RFB_BUFFER_BYTES,
     MAX_RFB_CUT_TEXT_BYTES,
     NOVNC_ASSET_CONTENT_TYPES as _NOVNC_ASSET_CONTENT_TYPES,
     RfbClientFramer as _RfbClientFramer,

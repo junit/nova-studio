@@ -19,13 +19,11 @@ from ..llm_types import (
     ChatMessage,
     ChatMessageStreamDelta,
     ChatMessageToolCallStreamDelta,
-    TokenUsage,
 )
 from ..model_catalog import normalize_reasoning_effort
 from ..model_streaming import (
     DEFAULT_MAX_CONTENT_CHARS,
     DEFAULT_MAX_REASONING_CHARS,
-    DEFAULT_MAX_STREAM_DURATION_SECONDS,
     DEFAULT_MAX_TOOL_ARGS_CHARS,
     NativeModelResponse,
     NativeStreamDelta,
