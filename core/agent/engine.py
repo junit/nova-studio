@@ -1794,6 +1794,14 @@ class AgentEngine:
                     "ratio": context_ratio,
                 },
             }
+            from .citation_guard import audit_answer_citations
+
+            audited_citations, citation_audit = audit_answer_citations(
+                final_answer, list(citations_collector or [])
+            )
+            has_citation_audit = bool(
+                citation_audit.get("referenced_count") or citation_audit.get("unverified_count")
+            )
             persisted_message_id = None
             with self.manager._history_storage_lock(bot_id), commit_guard() as can_commit:
                 # 检查若已被用户中止，跳过历史持久化与指标记录
@@ -1829,7 +1837,8 @@ class AgentEngine:
                             "orchestrations": accumulated_orchestrations,
                             "interactions": accumulated_interactions,
                             **({"browser_events": accumulated_browser_events} if accumulated_browser_events else {}),
-                            **({"citations": list(citations_collector)} if citations_collector else {}),
+                            **({"citations": audited_citations} if audited_citations else {}),
+                            **({"citation_audit": citation_audit} if has_citation_audit else {}),
                             **({"read_only_mode": True} if read_only_mode else {}),
                             **({"plan": list(latest_plan)} if latest_plan else {}),
                             **({"command": command} if command else {}),
@@ -1925,7 +1934,8 @@ class AgentEngine:
                     "code_blocks": len(accumulated_code_blocks),
                     "orchestrations": accumulated_orchestrations,
                     **({"browser_events": accumulated_browser_events} if accumulated_browser_events else {}),
-                    **({"citations": list(citations_collector)} if citations_collector else {}),
+                    **({"citations": audited_citations} if audited_citations else {}),
+                    **({"citation_audit": citation_audit} if has_citation_audit else {}),
                     **({"read_only_mode": True} if read_only_mode else {}),
                     **({"plan": list(latest_plan)} if latest_plan else {}),
                     "metrics": metrics,

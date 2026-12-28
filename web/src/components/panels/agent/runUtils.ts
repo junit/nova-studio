@@ -29,6 +29,7 @@ export function mapHistoryEntryToChatMessage(
     orchestrations: metadata.orchestrations || [],
     browserEvents: metadata.browser_events || [],
     citations: metadata.citations || [],
+    citationAudit: metadata.citation_audit,
     plan: metadata.plan || [],
     metadata,
     timestamp: history?.timestamp,

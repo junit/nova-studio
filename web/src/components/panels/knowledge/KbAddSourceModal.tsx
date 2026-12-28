@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  Eye,
   FileText,
   FolderUp,
   Globe,
@@ -215,6 +216,24 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
   const [faqAnswer, setFaqAnswer] = useState('')
   const [faqBulkText, setFaqBulkText] = useState('')
 
+  // Chunker preview state
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [chunkPreview, setChunkPreview] = useState<{
+    total_chunks: number
+    avg_chars: number
+    max_chars: number
+    truncated: boolean
+    chunks: Array<{
+      index: number
+      title: string
+      content: string
+      char_count: number
+      token_count: number
+      has_code_block: boolean
+      has_table: boolean
+    }>
+  } | null>(null)
+
   useEffect(() => {
     if (!open) return
     setTab(initialTab || (kb.kb_type === 'faq' ? 'faq' : 'upload'))
@@ -235,7 +254,13 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
     setFaqNegative('')
     setFaqAnswer('')
     setFaqBulkText('')
+    setChunkPreview(null)
+    setPreviewLoading(false)
   }, [open, kb.kb_id, kb.kb_type, initialTab])
+
+  useEffect(() => {
+    setChunkPreview(null)
+  }, [tab])
 
   useEffect(() => {
     if (!open) return
@@ -370,6 +395,39 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const handlePreviewManualChunks = async () => {
+    if (!manualContent.trim() || previewLoading) return
+    setPreviewLoading(true)
+    try {
+      const res = await fetch('/api/agent/knowledge/chunker/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: manualContent,
+          filename: `${manualTitle.trim() || 'preview'}.md`,
+          chunk_size: kb.chunk_size || 650,
+          chunk_overlap_lines: typeof kb.chunk_overlap_lines === 'number' ? kb.chunk_overlap_lines : 2,
+          kb_type: kb.kb_type || 'document',
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : '预览切片失败')
+      }
+      setChunkPreview({
+        total_chunks: Number(data?.total_chunks || 0),
+        avg_chars: Number(data?.avg_chars || 0),
+        max_chars: Number(data?.max_chars || 0),
+        truncated: Boolean(data?.truncated),
+        chunks: Array.isArray(data?.chunks) ? data.chunks : [],
+      })
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setPreviewLoading(false)
     }
   }
 
@@ -737,6 +795,66 @@ export const KbAddSourceModal: React.FC<KbAddSourceModalProps> = ({
                 disabled={submitting}
                 label="Markdown 文档正文"
               />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={previewLoading || !manualContent.trim()}
+                  onClick={() => void handlePreviewManualChunks()}
+                  className="h-7 gap-1 text-[11px] cursor-pointer"
+                >
+                  {previewLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Eye className="h-3 w-3" />}
+                  <span>预览切片</span>
+                </Button>
+                {chunkPreview && (
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                    共 {chunkPreview.total_chunks} 块 · 平均 {chunkPreview.avg_chars} 字 · 最长 {chunkPreview.max_chars} 字
+                    {chunkPreview.truncated ? '（仅展示前 100 块）' : ''}
+                  </span>
+                )}
+              </div>
+              {chunkPreview && (
+                <div className="max-h-56 space-y-2 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                  {chunkPreview.chunks.length === 0 ? (
+                    <div className="py-4 text-center text-[11px] text-slate-400">未切出有效内容块</div>
+                  ) : (
+                    chunkPreview.chunks.map((chk) => (
+                      <div
+                        key={chk.index}
+                        className="rounded-lg border border-slate-200/80 bg-white p-2 text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              #{chk.index + 1}
+                            </span>
+                            <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                              {chk.title || '无标题'}
+                            </span>
+                            {chk.has_code_block && (
+                              <span className="rounded bg-sky-50 px-1 py-0.5 text-[9px] text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
+                                代码
+                              </span>
+                            )}
+                            {chk.has_table && (
+                              <span className="rounded bg-amber-50 px-1 py-0.5 text-[9px] text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
+                                表格
+                              </span>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                            {chk.char_count} 字 · {chk.token_count} tok
+                          </span>
+                        </div>
+                        <p className="line-clamp-3 whitespace-pre-wrap break-words text-[10px] leading-relaxed text-slate-600 dark:text-slate-300">
+                          {chk.content}
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
           )}
 

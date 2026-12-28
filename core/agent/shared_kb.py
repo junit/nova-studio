@@ -151,6 +151,8 @@ def _clamp_kb_config(
     kb_type: str | None = None,
     chunk_size: int | None = None,
     chunk_overlap_lines: int | None = None,
+    retrieval_top_k: int | None = None,
+    retrieval_min_score: float | None = None,
     base: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = dict(base or {})
@@ -164,6 +166,10 @@ def _clamp_kb_config(
         else chunk_overlap_lines
     )
     cfg["chunk_overlap_lines"] = max(0, min(6, int(raw_overlap)))
+    raw_top_k = cfg.get("retrieval_top_k", 4) if retrieval_top_k is None else retrieval_top_k
+    cfg["retrieval_top_k"] = max(1, min(20, int(raw_top_k or 4)))
+    raw_min_score = cfg.get("retrieval_min_score", 0.05) if retrieval_min_score is None else retrieval_min_score
+    cfg["retrieval_min_score"] = round(max(0.0, min(1.0, float(0.05 if raw_min_score is None else raw_min_score))), 4)
     return cfg
 
 
@@ -249,6 +255,8 @@ class SharedKnowledgeService:
             "kb_type": cfg["kb_type"],
             "chunk_size": cfg["chunk_size"],
             "chunk_overlap_lines": cfg["chunk_overlap_lines"],
+            "retrieval_top_k": cfg["retrieval_top_k"],
+            "retrieval_min_score": cfg["retrieval_min_score"],
             "docs_count": int(docs_count),
             "chunks_count": int(chunks_count),
             "linked_bots_count": int(linked_bots_count),
@@ -358,6 +366,8 @@ class SharedKnowledgeService:
         kb_type: str = "document",
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         chunk_overlap_lines: int = DEFAULT_CHUNK_OVERLAP_LINES,
+        retrieval_top_k: int = 4,
+        retrieval_min_score: float = 0.05,
         owner_subject: str = "",
         issuer: str | None = None,
         tenant_id: str | None = None,
@@ -373,6 +383,8 @@ class SharedKnowledgeService:
             kb_type=kb_type,
             chunk_size=chunk_size,
             chunk_overlap_lines=chunk_overlap_lines,
+            retrieval_top_k=retrieval_top_k,
+            retrieval_min_score=retrieval_min_score,
         )
         with self._lock:
             conn = open_database(self._db_path)
@@ -411,6 +423,8 @@ class SharedKnowledgeService:
         kb_type: str | None = None,
         chunk_size: int | None = None,
         chunk_overlap_lines: int | None = None,
+        retrieval_top_k: int | None = None,
+        retrieval_min_score: float | None = None,
         issuer: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
@@ -427,10 +441,14 @@ class SharedKnowledgeService:
             kb_type=kb_type,
             chunk_size=chunk_size,
             chunk_overlap_lines=chunk_overlap_lines,
+            retrieval_top_k=retrieval_top_k,
+            retrieval_min_score=retrieval_min_score,
             base={
                 "kb_type": existing.get("kb_type", "document"),
                 "chunk_size": existing.get("chunk_size", DEFAULT_CHUNK_SIZE),
                 "chunk_overlap_lines": existing.get("chunk_overlap_lines", DEFAULT_CHUNK_OVERLAP_LINES),
+                "retrieval_top_k": existing.get("retrieval_top_k", 4),
+                "retrieval_min_score": existing.get("retrieval_min_score", 0.05),
             },
         )
         with self._lock:
@@ -866,11 +884,13 @@ class SharedKnowledgeService:
                         # Document was deleted while indexing; never resurrect it.
                         return
                     latest_meta = json.loads(latest_row["metadata_json"] or "{}")
+                    restore_enabled = bool(latest_meta.pop("_restore_enabled", True))
+                    next_status = "ENABLED" if restore_enabled else "DISABLED"
                     latest_meta.update(
                         {
                             "chunks_count": len(chunks_data),
-                            "enabled": True,
-                            "status": "ENABLED",
+                            "enabled": restore_enabled,
+                            "status": next_status,
                             "index_status": "ready",
                             "vector_indexed": vector_indexed,
                             "embedding_model": embedding_model,
@@ -879,8 +899,8 @@ class SharedKnowledgeService:
                         }
                     )
                     conn.execute(
-                        "UPDATE shared_kb_documents SET status='ENABLED', metadata_json=?, updated_at=? WHERE document_key=?",
-                        (json.dumps(latest_meta, ensure_ascii=False), now, doc_key),
+                        "UPDATE shared_kb_documents SET status=?, metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
+                        (next_status, json.dumps(latest_meta, ensure_ascii=False), now, doc_key),
                     )
                     conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (doc_key,))
                     for chk in chunks_data:
@@ -918,7 +938,7 @@ class SharedKnowledgeService:
                         }
                     )
                     conn.execute(
-                        "UPDATE shared_kb_documents SET status='FAILED', metadata_json=?, updated_at=? WHERE document_key=?",
+                        "UPDATE shared_kb_documents SET status='FAILED', metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                         (json.dumps(latest_meta, ensure_ascii=False), now, doc_key),
                     )
                     conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (doc_key,))
@@ -962,7 +982,7 @@ class SharedKnowledgeService:
                 }
                 now = _now_iso()
                 conn.execute(
-                    "UPDATE shared_kb_documents SET status='INDEXING', metadata_json=?, updated_at=? WHERE document_key=?",
+                    "UPDATE shared_kb_documents SET status='INDEXING', metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                     (json.dumps(retrying_meta, ensure_ascii=False), now, row["document_key"]),
                 )
                 conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (row["document_key"],))
@@ -1087,7 +1107,7 @@ class SharedKnowledgeService:
                     meta["tags"] = [str(t).strip()[:32] for t in tags if str(t).strip()][:16]
                 now = _now_iso()
                 conn.execute(
-                    "UPDATE shared_kb_documents SET name=?, metadata_json=?, updated_at=? WHERE document_key=?",
+                    "UPDATE shared_kb_documents SET name=?, metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                     (next_name, json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
                 )
                 conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (row["document_key"],))
@@ -1386,7 +1406,7 @@ class SharedKnowledgeService:
                 meta["preview"] = text[:200].strip()
                 now = _now_iso()
                 conn.execute(
-                    "UPDATE shared_kb_documents SET metadata_json=?, updated_at=? WHERE document_key=?",
+                    "UPDATE shared_kb_documents SET metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                     (json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
                 )
                 conn.execute("DELETE FROM shared_kb_chunks WHERE document_key=?", (row["document_key"],))
@@ -1467,6 +1487,93 @@ class SharedKnowledgeService:
             "reparsed_chunks": reparsed_chunks,
         }
 
+    def reparse_documents_batch_async(
+        self,
+        kb_id: str,
+        doc_ids: list[str] | None = None,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """将共享知识库批量或全量重解析任务提交到后台线程池执行。"""
+        kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
+        if kb is None:
+            raise LookupError("共享知识库不存在")
+        iss, ten = _scope_pair(issuer, tenant_id)
+        all_docs = self.list_documents(kb_id, issuer=iss, tenant_id=ten)
+        if doc_ids is not None:
+            requested = list(
+                dict.fromkeys(str(d or "").strip() for d in doc_ids if str(d or "").strip())
+            )
+            docs_by_id = {str(d.get("id") or ""): d for d in all_docs}
+            targets = [docs_by_id[did] for did in requested if did in docs_by_id]
+        else:
+            targets = list(all_docs)
+
+        queued_docs = 0
+        skipped_docs = 0
+        failed_docs: list[dict[str, str]] = []
+
+        for doc in targets:
+            doc_id = str(doc.get("id") or "")
+            doc_name = str(doc.get("name") or doc_id)
+            if (
+                str(doc.get("index_status") or "").lower() == "indexing"
+                or str(doc.get("status") or "").upper() == "INDEXING"
+            ):
+                skipped_docs += 1
+                continue
+            with self._kb_lock(kb_id):
+                conn = open_database(self._db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT document_key, status, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
+                        (kb_id, doc_id, iss, ten),
+                    ).fetchone()
+                    if row is None:
+                        skipped_docs += 1
+                        continue
+                    cur_status = str(row["status"] or "").upper()
+                    meta = json.loads(row["metadata_json"] or "{}")
+                    if cur_status == "INDEXING" or str(meta.get("index_status") or "").lower() == "indexing":
+                        skipped_docs += 1
+                        continue
+                    stored_name = os.path.basename(str(meta.get("stored_name") or ""))
+                    dest_path = os.path.join(self._kb_files_dir(kb_id), stored_name) if stored_name else ""
+                    if not dest_path or not os.path.isfile(dest_path):
+                        failed_docs.append(
+                            {"doc_id": doc_id, "name": doc_name, "error": "未找到原始文件，无法重新解析"}
+                        )
+                        continue
+                    restore_enabled = bool(meta.get("enabled", True)) and cur_status != "DISABLED"
+                    meta["_restore_enabled"] = restore_enabled
+                    meta["enabled"] = False
+                    meta["status"] = "INDEXING"
+                    meta["index_status"] = "indexing"
+                    meta["error_message"] = ""
+                    now = _now_iso()
+                    conn.execute(
+                        "UPDATE shared_kb_documents SET status='INDEXING', metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
+                        (json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
+                    )
+                    conn.execute(
+                        "UPDATE shared_knowledge_bases SET updated_at=? WHERE kb_id=? AND issuer=? AND tenant_id=?",
+                        (now, kb_id, iss, ten),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._submit_index_worker(kb_id, doc_id, iss, ten)
+            queued_docs += 1
+
+        return {
+            "async_reparsing": True,
+            "total_docs": len(targets),
+            "queued_docs": queued_docs,
+            "skipped_docs": skipped_docs,
+            "failed_docs": failed_docs,
+        }
+
     def toggle_document(self, kb_id: str, doc_id: str, enabled: bool, *, issuer: str | None = None, tenant_id: str | None = None) -> dict[str, Any] | None:
         iss, ten = _scope_pair(issuer, tenant_id)
         with self._kb_lock(kb_id):
@@ -1486,7 +1593,7 @@ class SharedKnowledgeService:
                 meta["status"] = "ENABLED" if enabled else "DISABLED"
                 now = _now_iso()
                 conn.execute(
-                    "UPDATE shared_kb_documents SET status=?, metadata_json=?, updated_at=? WHERE document_key=?",
+                    "UPDATE shared_kb_documents SET status=?, metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                     (meta["status"], json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
                 )
                 conn.execute(
@@ -1593,25 +1700,57 @@ class SharedKnowledgeService:
         finally:
             conn.close()
 
-    def search_kb(self, kb_id: str, query: str, *, top_k: int = 4, min_score: float = 0.05, issuer: str | None = None, tenant_id: str | None = None) -> list[dict[str, Any]]:
+    def search_kb(
+        self,
+        kb_id: str,
+        query: str,
+        *,
+        top_k: int | None = None,
+        min_score: float | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         clean_query = str(query or "").strip()
         if not clean_query:
             return []
         iss, ten = _scope_pair(issuer, tenant_id)
+        if top_k is None or min_score is None:
+            kb = self.get_kb(kb_id, issuer=iss, tenant_id=ten)
+            eff_top_k = int(kb["retrieval_top_k"]) if (kb and top_k is None) else int(4 if top_k is None else top_k)
+            eff_min_score = (
+                float(kb["retrieval_min_score"])
+                if (kb and min_score is None)
+                else float(0.05 if min_score is None else min_score)
+            )
+        else:
+            eff_top_k = int(top_k)
+            eff_min_score = float(min_score)
         fast_fn = getattr(self._rag, "_search_scoped_sqlite", None)
         if callable(fast_fn):
             fast_results = fast_fn(
                 clean_query,
-                top_k=top_k,
-                min_score=min_score,
+                top_k=eff_top_k,
+                min_score=eff_min_score,
                 shared_kb_ids=[kb_id],
                 shared_issuer=iss,
                 shared_tenant_id=ten,
             )
             if fast_results is not None:
                 return fast_results
+        pg_fn = getattr(self._rag, "_search_scoped_postgres", None)
+        if callable(pg_fn):
+            pg_results = pg_fn(
+                clean_query,
+                top_k=eff_top_k,
+                min_score=eff_min_score,
+                shared_kb_ids=[kb_id],
+                shared_issuer=iss,
+                shared_tenant_id=ten,
+            )
+            if pg_results is not None:
+                return pg_results
         chunks = self.list_chunks_for_kbs([kb_id], issuer=issuer, tenant_id=tenant_id)
-        return self._rag._score_chunks(chunks, clean_query, top_k=top_k, min_score=min_score)
+        return self._rag._score_chunks(chunks, clean_query, top_k=eff_top_k, min_score=eff_min_score)
 
     def collect_kb_warnings(self, kb_id: str, *, issuer: str | None = None, tenant_id: str | None = None) -> list[str]:
         chunks = self.list_chunks_for_kbs([kb_id], issuer=issuer, tenant_id=tenant_id)
@@ -1662,7 +1801,7 @@ class SharedKnowledgeService:
                 meta["vector_indexed"] = True
                 meta["embedding_model"] = target_model
                 conn.execute(
-                    "UPDATE shared_kb_documents SET metadata_json=?, updated_at=? WHERE document_key=?",
+                    "UPDATE shared_kb_documents SET metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                     (json.dumps(meta, ensure_ascii=False), _now_iso(), drow["document_key"]),
                 )
                 updated_docs += 1
@@ -1760,7 +1899,7 @@ class SharedKnowledgeService:
                         meta = {}
                     meta["folder_path"] = clean_folder
                     conn.execute(
-                        "UPDATE shared_kb_documents SET metadata_json=?, updated_at=? WHERE document_key=?",
+                        "UPDATE shared_kb_documents SET metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                         (json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
                     )
                     updated += 1
@@ -1818,7 +1957,7 @@ class SharedKnowledgeService:
                         continue
                     meta["folder_path"] = next_fp
                     conn.execute(
-                        "UPDATE shared_kb_documents SET metadata_json=?, updated_at=? WHERE document_key=?",
+                        "UPDATE shared_kb_documents SET metadata_json=?, updated_at=?, version=COALESCE(version,1)+1 WHERE document_key=?",
                         (json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
                     )
                     updated += 1

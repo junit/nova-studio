@@ -3,6 +3,8 @@ import {
   AlertCircle,
   AlertTriangle,
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   Database,
   Download,
   ExternalLink,
@@ -12,6 +14,7 @@ import {
   Plus,
   RotateCw,
   Search,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,6 +26,7 @@ import { KbAddSourceModal } from '../../knowledge/KbAddSourceModal'
 import { KbDocDetailDrawer } from '../../knowledge/KbDocDetailDrawer'
 import { KbFolderTree } from '../../knowledge/KbFolderTree'
 import type { KbFolderNode, KbFolderTree as KbFolderTreeData, SharedKbItem } from '../../knowledge/types'
+import type { KnowledgeRetrievalSettings } from '../useAgentKnowledge'
 import { KnowledgeDoc } from './types'
 
 interface AgentKnowledgeTabProps {
@@ -42,6 +46,9 @@ interface AgentKnowledgeTabProps {
     rerank_configured?: boolean
     stale_vector_docs_count?: number
   } | null
+  knowledgeRetrievalSettings?: KnowledgeRetrievalSettings
+  isSavingRetrievalSettings?: boolean
+  onSaveRetrievalSettings?: (patch: Partial<KnowledgeRetrievalSettings>) => Promise<boolean> | void
   hasSearchedKnowledge: boolean
   knowledgeFileInputRef: React.RefObject<HTMLInputElement | null>
   onUploadKnowledge: (e: React.ChangeEvent<HTMLInputElement>) => void
@@ -83,6 +90,9 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   knowledgeSearchResults,
   knowledgeSearchWarnings = [],
   knowledgeRetrievalStatus = null,
+  knowledgeRetrievalSettings,
+  isSavingRetrievalSettings = false,
+  onSaveRetrievalSettings,
   hasSearchedKnowledge,
   knowledgeFileInputRef,
   onUploadKnowledge,
@@ -109,6 +119,20 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   const [addModalOpen, setAddModalOpen] = useState(false)
   const [detailDocId, setDetailDocId] = useState<string | null>(null)
   const [folderDialog, setFolderDialog] = useState<{ mode: 'rename' | 'move'; oldPath?: string; value: string } | null>(null)
+  const [showRetrievalSettings, setShowRetrievalSettings] = useState(false)
+  const [draftSettings, setDraftSettings] = useState<KnowledgeRetrievalSettings>({
+    auto_recall_enabled: true,
+    top_k: 4,
+    min_score: 0.05,
+    auto_recall_top_k: 3,
+    auto_recall_min_score: 0.15,
+  })
+
+  useEffect(() => {
+    if (knowledgeRetrievalSettings) {
+      setDraftSettings(knowledgeRetrievalSettings)
+    }
+  }, [knowledgeRetrievalSettings])
 
   const privateApiBase = `/api/agent/bots/${encodeURIComponent(activeBotId)}/knowledge`
   const syntheticKb = useMemo<SharedKbItem>(
@@ -531,6 +555,128 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
             >
               {isReindexingKnowledge ? '补建中...' : '立即补建'}
             </Button>
+          )}
+        </div>
+      )}
+
+      {/* 可折叠检索参数设置 */}
+      {onSaveRetrievalSettings && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+          <button
+            type="button"
+            onClick={() => setShowRetrievalSettings((v) => !v)}
+            aria-expanded={showRetrievalSettings}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500" />
+              <span>检索参数设置</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-slate-500">
+              <span className="font-mono tabular-nums">
+                {draftSettings.auto_recall_enabled ? '自动召回开' : '自动召回关'} · Top {draftSettings.top_k} · 阈值 {draftSettings.min_score}
+              </span>
+              {showRetrievalSettings ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </span>
+          </button>
+          {showRetrievalSettings && (
+            <div className="space-y-2.5 border-t border-slate-200/80 px-3 pb-3 pt-2.5 text-[11px] dark:border-slate-800">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">每轮对话前自动召回（寒暄与确认词自动跳过）</span>
+                <input
+                  type="checkbox"
+                  checked={draftSettings.auto_recall_enabled}
+                  onChange={(e) =>
+                    setDraftSettings((prev) => ({ ...prev, auto_recall_enabled: e.target.checked }))
+                  }
+                  className="h-3.5 w-3.5 rounded accent-sky-600 cursor-pointer"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-slate-500">工具召回条数 (top_k, 1-20)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={draftSettings.top_k}
+                    onChange={(e) =>
+                      setDraftSettings((prev) => ({
+                        ...prev,
+                        top_k: Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 4))),
+                      }))
+                    }
+                    className="h-7 w-full rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-500">工具最低分数 (min_score, 0-1)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={draftSettings.min_score}
+                    onChange={(e) => {
+                      const v = Number(e.target.value)
+                      setDraftSettings((prev) => ({
+                        ...prev,
+                        min_score: Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.05)),
+                      }))
+                    }}
+                    className="h-7 w-full rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-500">自动召回条数 (1-10)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={draftSettings.auto_recall_top_k}
+                    onChange={(e) =>
+                      setDraftSettings((prev) => ({
+                        ...prev,
+                        auto_recall_top_k: Math.max(1, Math.min(10, Math.round(Number(e.target.value) || 3))),
+                      }))
+                    }
+                    className="h-7 w-full rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-500">自动召回阈值 (0-1)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={draftSettings.auto_recall_min_score}
+                    onChange={(e) => {
+                      const v = Number(e.target.value)
+                      setDraftSettings((prev) => ({
+                        ...prev,
+                        auto_recall_min_score: Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.15)),
+                      }))
+                    }}
+                    className="h-7 w-full rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isSavingRetrievalSettings}
+                  onClick={() => void onSaveRetrievalSettings(draftSettings)}
+                  className="h-7 bg-sky-600 px-3 text-[11px] text-white hover:bg-sky-500 cursor-pointer"
+                >
+                  {isSavingRetrievalSettings ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
+                  保存参数
+                </Button>
+              </div>
+            </div>
           )}
         </div>
       )}

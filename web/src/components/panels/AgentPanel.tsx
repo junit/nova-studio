@@ -1587,6 +1587,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setKnowledgeSearchResults,
     knowledgeSearchWarnings,
     knowledgeRetrievalStatus,
+    knowledgeRetrievalSettings,
+    isSavingRetrievalSettings,
     isSearchingKnowledge,
     setIsSearchingKnowledge,
     hasSearchedKnowledge,
@@ -1600,6 +1602,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
     handleBatchReparseKnowledge,
+    handleSaveRetrievalSettings,
     handleTestSearchKnowledge,
   } = useAgentKnowledge({
     activeBotId,
@@ -3928,6 +3931,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           knowledgeSearchResults,
           knowledgeSearchWarnings,
           knowledgeRetrievalStatus,
+          knowledgeRetrievalSettings,
+          isSavingRetrievalSettings,
           hasSearchedKnowledge,
           knowledgeFileInputRef,
           onUploadKnowledge: handleUploadKnowledge,
@@ -3937,6 +3942,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           onBatchDeleteKnowledgeDocs: handleBatchDeleteKnowledgeDocs,
           onReindexKnowledge: handleReindexKnowledge,
           onBatchReparseKnowledge: handleBatchReparseKnowledge,
+          onSaveRetrievalSettings:
+            activeBot?.permissions?.can_edit_definition !== false
+              ? handleSaveRetrievalSettings
+              : undefined,
           onTestSearchKnowledge: handleTestSearchKnowledge,
           onRefreshKnowledge: () => void fetchKnowledgeDocs(activeBotId),
           onSharedKbsChanged: () => setSharedKbsRefresh((v) => v + 1),

@@ -2,6 +2,22 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'reac
 import { extractApiError } from '@/lib/http'
 import type { KnowledgeDoc } from './drawer/types'
 
+export interface KnowledgeRetrievalSettings {
+  auto_recall_enabled: boolean
+  top_k: number
+  min_score: number
+  auto_recall_top_k: number
+  auto_recall_min_score: number
+}
+
+const DEFAULT_RETRIEVAL_SETTINGS: KnowledgeRetrievalSettings = {
+  auto_recall_enabled: true,
+  top_k: 4,
+  min_score: 0.05,
+  auto_recall_top_k: 3,
+  auto_recall_min_score: 0.15,
+}
+
 interface UseAgentKnowledgeOptions {
   activeBotId: string
   requestEpochRef: { current: number }
@@ -36,6 +52,10 @@ export function useAgentKnowledge({
     rerank_configured?: boolean
     stale_vector_docs_count?: number
   } | null>(null)
+  const [knowledgeRetrievalSettings, setKnowledgeRetrievalSettings] = useState<KnowledgeRetrievalSettings>(
+    DEFAULT_RETRIEVAL_SETTINGS,
+  )
+  const [isSavingRetrievalSettings, setIsSavingRetrievalSettings] = useState(false)
   const [isSearchingKnowledge, setIsSearchingKnowledge] = useState(false)
   const [hasSearchedKnowledge, setHasSearchedKnowledge] = useState(false)
   const knowledgeFileInputRef = useRef<HTMLInputElement>(null)
@@ -50,6 +70,8 @@ export function useAgentKnowledge({
     setIsReindexingKnowledge(false)
     setIsReparsingKnowledge(false)
     setIsUploadingKnowledge(false)
+    setIsSavingRetrievalSettings(false)
+    setKnowledgeRetrievalSettings(DEFAULT_RETRIEVAL_SETTINGS)
     return () => {
       searchAbortRef.current?.abort()
       searchAbortRef.current = null
@@ -82,6 +104,15 @@ export function useAgentKnowledge({
                 embedding_model: String(data.retrieval_status.embedding_model || ''),
                 rerank_configured: Boolean(data.retrieval_status.rerank_configured),
                 stale_vector_docs_count: Number(data.retrieval_status.stale_vector_docs_count || 0),
+              })
+            }
+            if (data.retrieval_settings && typeof data.retrieval_settings === 'object') {
+              setKnowledgeRetrievalSettings({
+                auto_recall_enabled: data.retrieval_settings.auto_recall_enabled !== false,
+                top_k: Number(data.retrieval_settings.top_k ?? 4),
+                min_score: Number(data.retrieval_settings.min_score ?? 0.05),
+                auto_recall_top_k: Number(data.retrieval_settings.auto_recall_top_k ?? 3),
+                auto_recall_min_score: Number(data.retrieval_settings.auto_recall_min_score ?? 0.15),
               })
             }
           }
@@ -351,7 +382,7 @@ export function useAgentKnowledge({
     }
     try {
       setIsReparsingKnowledge(true)
-      const response = await fetch(`/api/agent/bots/${botId}/knowledge/reparse-all`, {
+      const response = await fetch(`/api/agent/bots/${botId}/knowledge/reparse-all?async_reparse=true`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(uniqueIds ? { doc_ids: uniqueIds } : {}),
@@ -359,16 +390,27 @@ export function useAgentKnowledge({
       if (response.ok) {
         const data = await response.json()
         if (isCurrentBotRequest(botId, requestEpoch)) {
-          const reparsedDocs = Number(data.reparsed_docs || 0)
           const skippedDocs = Number(data.skipped_docs || 0)
           const failedCount = Array.isArray(data.failed_docs) ? data.failed_docs.length : 0
-          const parts = [`已重解析 ${reparsedDocs} 份`]
-          if (failedCount > 0) parts.push(`失败 ${failedCount} 份`)
-          if (skippedDocs > 0) parts.push(`跳过 ${skippedDocs} 份`)
-          showToast?.({
-            type: failedCount > 0 ? 'error' : reparsedDocs > 0 ? 'success' : 'info',
-            message: parts.join('，'),
-          })
+          if (data?.async_reparsing) {
+            const queuedDocs = Number(data.queued_docs || 0)
+            const parts = [`已提交 ${queuedDocs} 份文档后台重解析，状态将自动刷新`]
+            if (failedCount > 0) parts.push(`失败 ${failedCount} 份`)
+            if (skippedDocs > 0) parts.push(`跳过 ${skippedDocs} 份`)
+            showToast?.({
+              type: failedCount > 0 ? 'error' : 'info',
+              message: parts.join('，'),
+            })
+          } else {
+            const reparsedDocs = Number(data.reparsed_docs || 0)
+            const parts = [`已重解析 ${reparsedDocs} 份`]
+            if (failedCount > 0) parts.push(`失败 ${failedCount} 份`)
+            if (skippedDocs > 0) parts.push(`跳过 ${skippedDocs} 份`)
+            showToast?.({
+              type: failedCount > 0 ? 'error' : reparsedDocs > 0 ? 'success' : 'info',
+              message: parts.join('，'),
+            })
+          }
           await fetchKnowledgeDocs(botId, requestEpoch)
         }
         return true
@@ -380,6 +422,43 @@ export function useAgentKnowledge({
     } finally {
       if (isCurrentBotRequest(botId, requestEpoch)) {
         setIsReparsingKnowledge(false)
+      }
+    }
+    return false
+  }
+
+  const handleSaveRetrievalSettings = async (patch: Partial<KnowledgeRetrievalSettings>): Promise<boolean> => {
+    const botId = activeBotId
+    const requestEpoch = requestEpochRef.current
+    if (!botId || isSavingRetrievalSettings) return false
+    try {
+      setIsSavingRetrievalSettings(true)
+      const response = await fetch(`/api/agent/bots/${botId}/knowledge/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      if (response.ok) {
+        const data = await response.json()
+        if (isCurrentBotRequest(botId, requestEpoch) && data?.retrieval_settings) {
+          setKnowledgeRetrievalSettings({
+            auto_recall_enabled: data.retrieval_settings.auto_recall_enabled !== false,
+            top_k: Number(data.retrieval_settings.top_k ?? 4),
+            min_score: Number(data.retrieval_settings.min_score ?? 0.05),
+            auto_recall_top_k: Number(data.retrieval_settings.auto_recall_top_k ?? 3),
+            auto_recall_min_score: Number(data.retrieval_settings.auto_recall_min_score ?? 0.15),
+          })
+          showToast?.({ type: 'success', message: '检索参数已保存' })
+        }
+        return true
+      }
+      showToast?.({ type: 'error', message: await extractApiError(response, '保存检索参数失败') })
+    } catch (error) {
+      console.error('Save retrieval settings error:', error)
+      showToast?.({ type: 'error', message: '保存检索参数异常' })
+    } finally {
+      if (isCurrentBotRequest(botId, requestEpoch)) {
+        setIsSavingRetrievalSettings(false)
       }
     }
     return false
@@ -448,6 +527,8 @@ export function useAgentKnowledge({
     setKnowledgeSearchResults,
     knowledgeSearchWarnings,
     knowledgeRetrievalStatus,
+    knowledgeRetrievalSettings,
+    isSavingRetrievalSettings,
     isSearchingKnowledge,
     setIsSearchingKnowledge,
     hasSearchedKnowledge,
@@ -461,6 +542,7 @@ export function useAgentKnowledge({
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
     handleBatchReparseKnowledge,
+    handleSaveRetrievalSettings,
     handleTestSearchKnowledge,
   }
 }

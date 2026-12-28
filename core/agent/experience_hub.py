@@ -63,6 +63,72 @@ def _clip(text: str, limit: int) -> str:
     return clean[: max(0, limit - 1)].rstrip() + "…"
 
 
+_AUTO_RECALL_CHITCHAT_PHRASES = frozenset(
+    {
+        "hi",
+        "hello",
+        "hey",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "thanks",
+        "thank you",
+        "thx",
+        "bye",
+        "good",
+        "great",
+        "cool",
+        "nice",
+        "sure",
+        "continue",
+        "go on",
+        "你好",
+        "您好",
+        "嗨",
+        "哈喽",
+        "在吗",
+        "早",
+        "早上好",
+        "下午好",
+        "晚上好",
+        "谢谢",
+        "感谢",
+        "多谢",
+        "好的",
+        "嗯",
+        "嗯嗯",
+        "行",
+        "可以",
+        "收到",
+        "明白",
+        "了解",
+        "知道了",
+        "没问题",
+        "继续",
+        "接着说",
+        "再见",
+        "拜拜",
+        "辛苦了",
+        "哈哈",
+        "哈哈哈",
+    }
+)
+
+
+def should_auto_recall_knowledge(query: str) -> bool:
+    """Lightweight intent gate skipping auto RAG recall on greetings and short acks."""
+    q = str(query or "").strip().lower()
+    q = re.sub(r"^[\s!！?？。.,，~～…·、]+|[\s!！?？。.,，~～…·、]+$", "", q)
+    if len(q) <= 1:
+        return False
+    if q in _AUTO_RECALL_CHITCHAT_PHRASES:
+        return False
+    if not tokenize_for_relevance(q):
+        return False
+    return True
+
+
 def recall_unified_experience(
     *,
     query: str,
@@ -75,6 +141,9 @@ def recall_unified_experience(
     prompt_enabled: bool = True,
     skills_enabled: bool = True,
     knowledge_enabled: bool = True,
+    knowledge_top_k: int = 3,
+    knowledge_min_score: float = 0.15,
+    respect_intent_gate: bool = True,
     sources_filter: Sequence[str] | None = None,
     skip_static_dedup: bool = False,
     max_total_chars: int = 3600,
@@ -185,9 +254,28 @@ def recall_unified_experience(
                 )
 
     # 4. Knowledge Base (RAG)
-    if knowledge_enabled and "knowledge" in allowed_sources and rag_manager_obj is not None and str(query or "").strip():
+    allow_auto_rag = (
+        not respect_intent_gate
+        or skip_static_dedup
+        or should_auto_recall_knowledge(query)
+    )
+    if (
+        knowledge_enabled
+        and allow_auto_rag
+        and "knowledge" in allowed_sources
+        and rag_manager_obj is not None
+        and str(query or "").strip()
+    ):
         try:
-            chunks = rag_manager_obj.search(bot_id, query, top_k=3, min_score=0.15) or []
+            chunks = (
+                rag_manager_obj.search(
+                    bot_id,
+                    query,
+                    top_k=max(1, int(knowledge_top_k)),
+                    min_score=max(0.0, float(knowledge_min_score)),
+                )
+                or []
+            )
         except Exception:
             chunks = []
         if chunks:
@@ -211,6 +299,7 @@ def recall_unified_experience(
                     extra={
                         "doc_name": doc_name,
                         "retrieval_mode": chk.get("retrieval_mode") or "bm25",
+                        "faq_direct_hit": bool(chk.get("faq_direct_hit")),
                     },
                 )
             )
@@ -278,7 +367,11 @@ def _format_unified_prompt_section(
     _append_group(
         "### 📚 关联知识库片段",
         [
-            f"- **[{h.title}]** ({(h.extra.get('retrieval_mode') or 'bm25').upper()}): {h.snippet}"
+            (
+                f"- **[{h.title}]** ({(h.extra.get('retrieval_mode') or 'bm25').upper()}) "
+                f"{'【FAQ 高置信标准答案：请优先直接采用以下标准回答，勿随意改写关键结论】 ' if h.extra.get('faq_direct_hit') else ''}"
+                f"{h.snippet}"
+            )
             for h in grouped["knowledge"]
         ],
     )

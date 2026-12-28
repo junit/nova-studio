@@ -630,6 +630,14 @@ class SearchKnowledgePayload(BaseModel):
     min_score: Optional[float] = Field(default=0.05, ge=0, le=1_000_000, description="最低相关度分数阈值")
 
 
+class KnowledgeRetrievalSettingsPayload(BaseModel):
+    auto_recall_enabled: Optional[bool] = None
+    top_k: Optional[int] = Field(default=None, ge=1, le=20)
+    min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    auto_recall_top_k: Optional[int] = Field(default=None, ge=1, le=10)
+    auto_recall_min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
 class ApprovalDecisionPayload(BaseModel):
     decision: Literal["approve", "always", "reject"] = Field(..., description="决策：'approve'、'always' 或 'reject'")
 
@@ -700,6 +708,14 @@ class BatchDeleteKnowledgePayload(BaseModel):
 
 class BatchReparseDocsPayload(BaseModel):
     doc_ids: Optional[List[str]] = Field(default=None, max_length=500)
+
+
+class ChunkerPreviewPayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=200_000)
+    filename: str = Field(default="preview.md", max_length=160)
+    chunk_size: int = Field(default=650, ge=200, le=2000)
+    chunk_overlap_lines: int = Field(default=2, ge=0, le=6)
+    kb_type: Literal["document", "faq"] = "document"
 
 
 class BatchDeleteFilesPayload(BaseModel):

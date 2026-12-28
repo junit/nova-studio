@@ -102,6 +102,16 @@ class BotCapabilities(BaseModel):
     default_read_only: bool = Field(default=False, description="进入会话时默认开启只读安全模式")
 
 
+class KnowledgeRetrievalConfig(BaseModel):
+    """单智能体知识库检索参数配置。"""
+
+    auto_recall_enabled: bool = Field(default=True, description="是否在每轮对话前自动召回知识库")
+    top_k: int = Field(default=4, ge=1, le=20, description="search_knowledge 工具默认返回条数")
+    min_score: float = Field(default=0.05, ge=0.0, le=1.0, description="search_knowledge 最低相关度阈值")
+    auto_recall_top_k: int = Field(default=3, ge=1, le=10, description="自动召回返回条数")
+    auto_recall_min_score: float = Field(default=0.15, ge=0.0, le=1.0, description="自动召回最低相关度阈值")
+
+
 class BotStats(BaseModel):
     """智能体运行与消耗统计数据"""
 
@@ -155,6 +165,10 @@ class BotConfig(BaseModel):
     capabilities: BotCapabilities = Field(
         default_factory=BotCapabilities,
         description="单智能体能力开关覆写（仅收紧不越权；轻量模式允许豁免全局已启用的能力）",
+    )
+    knowledge_retrieval: KnowledgeRetrievalConfig = Field(
+        default_factory=KnowledgeRetrievalConfig,
+        description="知识库检索与每轮自动召回参数",
     )
     stats: BotStats = Field(
         default_factory=BotStats, description="累计执行与 Token 消耗统计"

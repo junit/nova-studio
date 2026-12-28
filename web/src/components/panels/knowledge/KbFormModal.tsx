@@ -1,7 +1,28 @@
 import React, { useEffect, useState } from 'react'
-import { BookOpen, ChevronDown, ChevronUp, HelpCircle, Loader2, X } from 'lucide-react'
+import { BookOpen, ChevronDown, ChevronUp, Eye, HelpCircle, Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { parseTagsInput, type SharedKbItem } from './types'
+
+const SAMPLE_PREVIEW_MARKDOWN = `# 部署与回滚指南
+
+在执行线上变更前，请先确认监控大盘与灰度比例。
+
+## 回滚步骤
+
+执行以下命令将服务回滚到上一稳定版本：
+
+\`\`\`bash
+kubectl rollout undo deployment/api-gateway -n prod
+kubectl rollout status deployment/api-gateway -n prod
+\`\`\`
+
+## 关键指标阈值
+
+| 指标 | 正常范围 | 告警阈值 |
+| --- | --- | --- |
+| P99 延迟 | < 120ms | >= 300ms |
+| 错误率 | < 0.1% | >= 1.0% |
+`
 
 interface KbFormModalProps {
   open: boolean
@@ -25,8 +46,17 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
   const [kbType, setKbType] = useState<'document' | 'faq'>('document')
   const [chunkSize, setChunkSize] = useState(650)
   const [chunkOverlapLines, setChunkOverlapLines] = useState(2)
+  const [retrievalTopK, setRetrievalTopK] = useState(4)
+  const [retrievalMinScore, setRetrievalMinScore] = useState(0.05)
   const [showChunkOptions, setShowChunkOptions] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [samplePreview, setSamplePreview] = useState<{
+    total_chunks: number
+    avg_chars: number
+    max_chars: number
+    titles: string[]
+  } | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -34,13 +64,19 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
       const nextSize = Number(initialKb.chunk_size) || 650
       const nextOverlap =
         typeof initialKb.chunk_overlap_lines === 'number' ? initialKb.chunk_overlap_lines : 2
+      const nextTopK =
+        typeof initialKb.retrieval_top_k === 'number' ? initialKb.retrieval_top_k : 4
+      const nextMinScore =
+        typeof initialKb.retrieval_min_score === 'number' ? initialKb.retrieval_min_score : 0.05
       setName(initialKb.name)
       setDescription(initialKb.description || '')
       setTagsText((initialKb.tags || []).join(', '))
       setKbType(initialKb.kb_type === 'faq' ? 'faq' : 'document')
       setChunkSize(nextSize)
       setChunkOverlapLines(nextOverlap)
-      setShowChunkOptions(nextSize !== 650 || nextOverlap !== 2)
+      setRetrievalTopK(nextTopK)
+      setRetrievalMinScore(nextMinScore)
+      setShowChunkOptions(nextSize !== 650 || nextOverlap !== 2 || nextTopK !== 4 || nextMinScore !== 0.05)
     } else {
       setName('')
       setDescription('')
@@ -48,8 +84,11 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
       setKbType('document')
       setChunkSize(650)
       setChunkOverlapLines(2)
+      setRetrievalTopK(4)
+      setRetrievalMinScore(0.05)
       setShowChunkOptions(false)
     }
+    setSamplePreview(null)
   }, [open, initialKb])
 
   useEffect(() => {
@@ -65,11 +104,50 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
 
   if (!open) return null
 
+  const handleTestChunkerSample = async () => {
+    if (previewLoading) return
+    const clampedSize = Math.max(200, Math.min(2000, Math.round(Number(chunkSize) || 650)))
+    const clampedOverlap = Math.max(0, Math.min(6, Math.round(Number(chunkOverlapLines) || 0)))
+    setPreviewLoading(true)
+    try {
+      const res = await fetch('/api/agent/knowledge/chunker/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: SAMPLE_PREVIEW_MARKDOWN,
+          filename: 'sample.md',
+          chunk_size: clampedSize,
+          chunk_overlap_lines: clampedOverlap,
+          kb_type: 'document',
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : '测试切片失败')
+      }
+      setSamplePreview({
+        total_chunks: Number(data?.total_chunks || 0),
+        avg_chars: Number(data?.avg_chars || 0),
+        max_chars: Number(data?.max_chars || 0),
+        titles: Array.isArray(data?.chunks)
+          ? data.chunks.map((c: any) => String(c?.title || '无标题'))
+          : [],
+      })
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
+
   const handleSubmit = async () => {
     const cleanName = name.trim()
     if (!cleanName || saving) return
     const clampedChunkSize = Math.max(200, Math.min(2000, Math.round(Number(chunkSize) || 650)))
     const clampedOverlap = Math.max(0, Math.min(6, Math.round(Number(chunkOverlapLines) || 0)))
+    const clampedTopK = Math.max(1, Math.min(20, Math.round(Number(retrievalTopK) || 4)))
+    const parsedMinScore = Number(retrievalMinScore)
+    const clampedMinScore = Math.max(0, Math.min(1, Number.isFinite(parsedMinScore) ? parsedMinScore : 0.05))
     setSaving(true)
     try {
       const url = isEdit
@@ -85,6 +163,8 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
           kb_type: kbType,
           chunk_size: kbType === 'faq' ? 650 : clampedChunkSize,
           chunk_overlap_lines: kbType === 'faq' ? 2 : clampedOverlap,
+          retrieval_top_k: clampedTopK,
+          retrieval_min_score: clampedMinScore,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -195,63 +275,121 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
             />
           </label>
 
-          {kbType !== 'faq' && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
-              <button
-                type="button"
-                onClick={() => setShowChunkOptions((v) => !v)}
-                aria-expanded={showChunkOptions}
-                className="flex w-full items-center justify-between px-3 py-2.5 text-left cursor-pointer"
-              >
-                <span className="font-semibold text-slate-700 dark:text-slate-200">
-                  高级切片设置
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+            <button
+              type="button"
+              onClick={() => setShowChunkOptions((v) => !v)}
+              aria-expanded={showChunkOptions}
+              className="flex w-full items-center justify-between px-3 py-2.5 text-left cursor-pointer"
+            >
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                检索与切片设置
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+                <span className="font-mono tabular-nums">
+                  {kbType !== 'faq' ? `${chunkSize} 字 / ` : ''}Top {retrievalTopK} / 阈值 {retrievalMinScore}
                 </span>
-                <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
-                  <span className="font-mono">
-                    {chunkSize} 字 / 重叠 {chunkOverlapLines} 行
-                  </span>
-                  {showChunkOptions ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </span>
-              </button>
-              {showChunkOptions && (
-                <div className="space-y-2 border-t border-slate-200/80 px-3 pb-3 pt-2.5 dark:border-slate-800">
-                  <div className="grid grid-cols-2 gap-3">
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-slate-500">切片目标长度 (200-2000 字符)</span>
-                      <input
-                        type="number"
-                        min={200}
-                        max={2000}
-                        step={50}
-                        value={chunkSize}
-                        onChange={(e) => setChunkSize(Number(e.target.value))}
-                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-slate-500">上下文重叠行数 (0-6 行)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={6}
-                        step={1}
-                        value={chunkOverlapLines}
-                        onChange={(e) => setChunkOverlapLines(Number(e.target.value))}
-                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    调整切片策略后，对新添加资料生效；已有文档可在详情抽屉点击「重新切片」应用新配置。
-                  </p>
+                {showChunkOptions ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+            {showChunkOptions && (
+              <div className="space-y-3 border-t border-slate-200/80 px-3 pb-3 pt-2.5 dark:border-slate-800">
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-500">默认召回条数 (Top-K, 1-20)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      step={1}
+                      value={retrievalTopK}
+                      onChange={(e) => setRetrievalTopK(Number(e.target.value))}
+                      className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-500">最低相关度阈值 (0-1)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={retrievalMinScore}
+                      onChange={(e) => setRetrievalMinScore(Number(e.target.value))}
+                      className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
                 </div>
-              )}
-            </div>
-          )}
+                {kbType !== 'faq' && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">切片目标长度 (200-2000 字符)</span>
+                        <input
+                          type="number"
+                          min={200}
+                          max={2000}
+                          step={50}
+                          value={chunkSize}
+                          onChange={(e) => setChunkSize(Number(e.target.value))}
+                          className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">上下文重叠行数 (0-6 行)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={6}
+                          step={1}
+                          value={chunkOverlapLines}
+                          onChange={(e) => setChunkOverlapLines(Number(e.target.value))}
+                          className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      调整切片策略后，对新添加资料生效；已有文档可在列表点击「全部重解析」或详情抽屉点击「重新切片」应用新配置。
+                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={previewLoading}
+                        onClick={() => void handleTestChunkerSample()}
+                        className="h-7 gap-1 text-[11px] cursor-pointer"
+                      >
+                        {previewLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Eye className="h-3 w-3" />}
+                        <span>测试切片效果</span>
+                      </Button>
+                      {samplePreview && (
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          样例切出 {samplePreview.total_chunks} 块 · 平均 {samplePreview.avg_chars} 字 · 最长 {samplePreview.max_chars} 字
+                        </span>
+                      )}
+                    </div>
+                    {samplePreview && samplePreview.titles.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {samplePreview.titles.map((t, i) => (
+                          <span
+                            key={`${t}-${i}`}
+                            className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                          >
+                            #{i + 1} {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex justify-end gap-2 pt-1">

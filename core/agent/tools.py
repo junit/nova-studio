@@ -1920,6 +1920,8 @@ class SearchKnowledgeTool(Tool):
         allow_private_knowledge: bool = True,
         selected_shared_kb_ids: list[str] | None = None,
         include_private_kb: bool = True,
+        top_k: int = 4,
+        min_score: float = 0.05,
     ):
         super().__init__()
         from .rag_manager import rag_manager
@@ -1934,6 +1936,8 @@ class SearchKnowledgeTool(Tool):
                 else None
             ),
             include_private_kb=bool(include_private_kb),
+            top_k=max(1, min(20, int(top_k))),
+            min_score=max(0.0, min(1.0, float(min_score))),
         )
 
     def forward(self, query: str) -> str:
@@ -1943,12 +1947,15 @@ class SearchKnowledgeTool(Tool):
         rag_mgr = _get_tool_dep(self, "rag_mgr")
         selected_shared_kb_ids = _get_tool_dep(self, "selected_shared_kb_ids", None)
         include_private_kb = bool(_get_tool_dep(self, "include_private_kb", True))
+        top_k = max(1, min(20, int(_get_tool_dep(self, "top_k", 4))))
+        min_score = max(0.0, min(1.0, float(_get_tool_dep(self, "min_score", 0.05))))
         if not include_private_kb and selected_shared_kb_ids is not None and len(selected_shared_kb_ids) == 0:
             return "当前会话已临时关闭所有知识库检索（未选择私有库或共享库）。"
         results = rag_mgr.search(
             bot_id,
             query,
-            top_k=4,
+            top_k=top_k,
+            min_score=min_score,
             shared_kb_ids=selected_shared_kb_ids,
             include_private=include_private_kb,
         )
@@ -1989,6 +1996,8 @@ class SearchKnowledgeTool(Tool):
                 f"【{idx}】({source_tag}) {citation} - {r.get('title')} "
                 f"(相关度: {r.get('score')}, {id_hint}{range_hint}):"
             )
+            if r.get("faq_direct_hit"):
+                lines.append("【FAQ 高置信标准答案：请优先直接采用以下标准回答，勿随意改写关键结论】")
             lines.append(f"{r.get('content')}\n")
         lines.append("提示：如需查看某篇命中文档的完整相邻章节，可调用 `read_knowledge_doc(doc_id=..., kb_scope=..., kb_id=..., start_chunk=...)`。")
         return "\n".join(lines)

@@ -6,6 +6,8 @@ export interface SharedKbItem {
   kb_type: 'document' | 'faq'
   chunk_size: number
   chunk_overlap_lines: number
+  retrieval_top_k?: number
+  retrieval_min_score?: number
   docs_count: number
   chunks_count: number
   linked_bots_count: number

@@ -332,7 +332,7 @@ async def chat_with_bot_stream(
     bot_id: str,
     payload: ChatPayload,
     user: CurrentUser = Depends(current_user),
-    request: Request = Depends(_optional_request),
+    request: Any = Depends(_optional_request),
 ):
     """与指定智能体进行流式对话。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
@@ -447,7 +447,7 @@ async def chat_with_bot_stream(
 async def regenerate_bot_stream(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
-    request: Request = Depends(_optional_request),
+    request: Any = Depends(_optional_request),
 ):
     """重新生成最后一条助手回复。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)
@@ -1082,7 +1082,7 @@ def start_new_bot_topic(
 async def resume_chat_stream(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
-    request: Request = Depends(_optional_request),
+    request: Any = Depends(_optional_request),
 ):
     """断线恢复当前正在进行中的会话流（支持跨节点中继）。"""
     mgr = agent_dependencies.agent_run_manager
@@ -1146,7 +1146,7 @@ async def resume_bot_run_from_checkpoint(
     bot_id: str,
     run_id: str,
     user: CurrentUser = Depends(current_user),
-    request: Request = Depends(_optional_request),
+    request: Any = Depends(_optional_request),
 ):
     """从安全活跃检查点原子认领并流式续跑已中断的任务。"""
     bot = agent_dependencies.bot_manager.get_bot(bot_id)

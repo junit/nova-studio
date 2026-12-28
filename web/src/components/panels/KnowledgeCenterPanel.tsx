@@ -408,7 +408,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
     setReparsingAll(true)
     try {
       const res = await fetch(
-        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/reparse-all`,
+        `/api/agent/knowledge-bases/${encodeURIComponent(selectedKb.kb_id)}/reparse-all?async_reparse=true`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -417,16 +417,27 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       )
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '批量重解析失败')
-      const reparsed = Number(data?.reparsed_docs || 0)
       const skipped = Number(data?.skipped_docs || 0)
       const failedCount = Array.isArray(data?.failed_docs) ? data.failed_docs.length : 0
-      const parts = [`已重解析 ${reparsed} 篇`]
-      if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
-      if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
-      showToast({
-        type: failedCount > 0 ? 'error' : reparsed > 0 ? 'success' : 'info',
-        message: parts.join('，'),
-      })
+      if (data?.async_reparsing) {
+        const queued = Number(data?.queued_docs || 0)
+        const parts = [`已提交 ${queued} 篇文档后台重解析，状态将自动刷新`]
+        if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
+        if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
+        showToast({
+          type: failedCount > 0 ? 'error' : queued > 0 ? 'info' : 'info',
+          message: parts.join('，'),
+        })
+      } else {
+        const reparsed = Number(data?.reparsed_docs || 0)
+        const parts = [`已重解析 ${reparsed} 篇`]
+        if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
+        if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
+        showToast({
+          type: failedCount > 0 ? 'error' : reparsed > 0 ? 'success' : 'info',
+          message: parts.join('，'),
+        })
+      }
       if (targetDocIds) setSelectedDocIds([])
       await Promise.all([loadDocs(selectedKb.kb_id), loadKbs()])
     } catch (err: any) {

@@ -93,6 +93,46 @@ _FAQ_SCORE_BOOST = 1.15
 _MMR_LAMBDA = 0.7
 _SHORT_CHUNK_EXPAND_THRESHOLD = 350
 _NEIGHBOR_EXPAND_MAX_CHARS = 900
+_SECTION_EXPAND_MAX_CHARS = 1400
+_FAQ_DIRECT_HIT_SCORE_THRESHOLD = 0.85
+
+
+def _faq_exact_question_match(content: str, clean_query: str) -> bool:
+    """Return True if an FAQ chunk's standard or similar question matches the query verbatim."""
+    def _norm(val: str) -> str:
+        s = _normalize_negative_q(val)
+        return re.sub(r"[？?！!。.,，、；;：:~～…]+$", "", s)
+
+    norm_q = _norm(clean_query)
+    if not norm_q:
+        return False
+    in_similar_section = False
+    for raw_line in str(content or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            in_similar_section = False
+            continue
+        low = line.lower()
+        for prefix in ("问题：", "问题:", "标准问题：", "标准问题:", "q:", "q：", "### ", "## ", "# "):
+            if low.startswith(prefix):
+                candidate = line[len(prefix) :].strip()
+                if candidate and _norm(candidate) == norm_q:
+                    return True
+                in_similar_section = False
+                break
+        else:
+            if low.startswith(("相似问：", "相似问:", "相似问题：", "相似问题:")):
+                tail = line.split("：", 1)[-1].split(":", 1)[-1].strip()
+                if tail and _norm(tail) == norm_q:
+                    return True
+                in_similar_section = True
+            elif in_similar_section and line.startswith(("-", "*", "•")):
+                cand = line.lstrip("-*• ").strip()
+                if cand and _norm(cand) == norm_q:
+                    return True
+            elif low.startswith(("答案：", "答案:", "a:", "a：")):
+                in_similar_section = False
+    return False
 _BM25_NORM_PIVOT = 4.0
 
 
@@ -176,29 +216,70 @@ _CJK_STOP_CHARS = frozenset(
     "的了是在有和与及或也就都而但把被让给对从到为以之其这那哪么吗呢啊吧呀哦嗯很太更最每各几放"
 )
 
+_JIEBA_LOAD_LOCK = threading.Lock()
+_JIEBA_MODULE: Any = None
+_JIEBA_PROBED = False
+
+
+def _get_jieba() -> Any | None:
+    """Lazy-load optional ``jieba`` tokenizer controlled by ``NOVA_RAG_TOKENIZER``."""
+    global _JIEBA_MODULE, _JIEBA_PROBED
+    mode = str(os.getenv("NOVA_RAG_TOKENIZER", "auto") or "auto").strip().lower()
+    if mode == "ngram":
+        return None
+    if not _JIEBA_PROBED:
+        with _JIEBA_LOAD_LOCK:
+            if not _JIEBA_PROBED:
+                try:
+                    import jieba as _jb  # type: ignore[import-not-found]
+
+                    if hasattr(_jb, "setLogLevel"):
+                        _jb.setLogLevel(logging.WARNING)
+                    _JIEBA_MODULE = _jb
+                except Exception:
+                    _JIEBA_MODULE = None
+                _JIEBA_PROBED = True
+    return _JIEBA_MODULE
+
+
+def get_active_tokenizer_name() -> str:
+    """Return active Chinese tokenizer backend: ``jieba`` or ``ngram``."""
+    return "jieba" if _get_jieba() is not None else "ngram"
+
 
 def tokenize(text: str) -> List[str]:
     """
     中英文混合分词：
     - 英文、数字及下划线标识符切分
-    - 中文字符单字 (unigram，过滤高频停用虚字) + 二元连续字 (bi-gram)，兼顾召回与降噪
+    - 中文优先使用可选依赖 jieba (cut_for_search)，未安装或显式指定 ngram 时自动回退为单字 + 二元连续字
     """
     if not text:
         return []
     clean = text.lower()
-    tokens = []
+    tokens: List[str] = []
 
     # 1. 英文、数字与代码标识符
     words = re.findall(r"[a-z0-9_\-\./:]+", clean)
     tokens.extend(words)
 
-    # 2. 中文单字与二元相邻字
-    cn_chars = re.findall(r"[\u4e00-\u9fa5]", clean)
-    for i, ch in enumerate(cn_chars):
-        if ch not in _CJK_STOP_CHARS:
-            tokens.append(ch)
-        if i < len(cn_chars) - 1:
-            tokens.append(ch + cn_chars[i + 1])
+    # 2. 中文分词（jieba 优先，无依赖时回退单字 + 二元字）
+    jb = _get_jieba()
+    if jb is not None:
+        for seg in re.findall(r"[\u4e00-\u9fa5]+", clean):
+            for piece in jb.cut_for_search(seg):
+                tok = str(piece or "").strip()
+                if not tok:
+                    continue
+                if len(tok) == 1 and tok in _CJK_STOP_CHARS:
+                    continue
+                tokens.append(tok)
+    else:
+        cn_chars = re.findall(r"[\u4e00-\u9fa5]", clean)
+        for i, ch in enumerate(cn_chars):
+            if ch not in _CJK_STOP_CHARS:
+                tokens.append(ch)
+            if i < len(cn_chars) - 1:
+                tokens.append(ch + cn_chars[i + 1])
 
     return tokens
 
@@ -1038,16 +1119,20 @@ class RagManager:
                 if latest is None:
                     # User deleted the document while indexing; never resurrect it.
                     return
+                restore_enabled = bool(latest.get("_restore_enabled", True))
+                cleaned_latest = {k: v for k, v in latest.items() if k != "_restore_enabled"}
                 updated_meta = {
-                    **latest,
+                    **cleaned_latest,
                     "chunks_count": len(chunks_data),
-                    "enabled": True,
-                    "status": "ENABLED",
+                    "enabled": restore_enabled,
+                    "status": "ENABLED" if restore_enabled else "DISABLED",
                     "index_status": "ready",
                     "vector_indexed": vector_indexed,
                     "embedding_model": embedding_model,
                     "error_message": "",
                     "preview": text[:200].strip(),
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                    "version": int(latest.get("version") or 1) + 1,
                 }
                 self.metadata_store.replace_rag_document(
                     bot_id=bot_id,
@@ -1722,6 +1807,91 @@ class RagManager:
             "reparsed_chunks": reparsed_chunks,
         }
 
+    def reparse_documents_batch_async(
+        self,
+        bot_id: str,
+        doc_ids: list[str] | None = None,
+    ) -> Dict[str, Any]:
+        """将批量或全量重解析任务提交到后台线程池执行，立即返回排队结果。"""
+        if not self._bot_scope_matches_runtime(bot_id):
+            raise PermissionError("当前认证范围无权访问该智能体的知识库")
+        scope = self._metadata_scope(bot_id)
+        all_docs = self.metadata_store.list_rag_documents(bot_id, **scope)
+        if doc_ids is not None:
+            requested = list(
+                dict.fromkeys(str(d or "").strip() for d in doc_ids if str(d or "").strip())
+            )
+            docs_by_id = {str(d.get("id") or ""): d for d in all_docs}
+            targets = [docs_by_id[did] for did in requested if did in docs_by_id]
+        else:
+            targets = list(all_docs)
+
+        queued_docs = 0
+        skipped_docs = 0
+        failed_docs: list[dict[str, str]] = []
+        blob_store = self._shared_blob_store()
+
+        for doc in targets:
+            doc_id = str(doc.get("id") or "")
+            doc_name = str(doc.get("name") or doc_id)
+            if (
+                str(doc.get("index_status") or "").lower() == "indexing"
+                or str(doc.get("status") or "").upper() == "INDEXING"
+            ):
+                skipped_docs += 1
+                continue
+            stored_name = str(doc.get("stored_name") or "")
+            with self._storage_lock(bot_id):
+                latest = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
+                if latest is None:
+                    skipped_docs += 1
+                    continue
+                if (
+                    str(latest.get("index_status") or "").lower() == "indexing"
+                    or str(latest.get("status") or "").upper() == "INDEXING"
+                ):
+                    skipped_docs += 1
+                    continue
+                self._get_kb_dir(bot_id)
+                stored_path = self._safe_document_file_path(bot_id, stored_name) if stored_name else None
+                if stored_path and not os.path.lexists(stored_path) and blob_store.enabled:
+                    blob_uri = str(latest.get("blob_uri") or self._document_blob_uri(bot_id, stored_name))
+                    blob_store.hydrate_to_path(blob_uri, stored_path)
+                if not stored_path or not os.path.isfile(stored_path):
+                    failed_docs.append(
+                        {"doc_id": doc_id, "name": doc_name, "error": "未找到原始文件，无法重新解析"}
+                    )
+                    continue
+                restore_enabled = bool(latest.get("enabled", True))
+                queued_meta = {
+                    **latest,
+                    "_restore_enabled": restore_enabled,
+                    "chunks_count": 0,
+                    "enabled": False,
+                    "status": "INDEXING",
+                    "index_status": "indexing",
+                    "error_message": "",
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                    "version": int(latest.get("version") or 1) + 1,
+                }
+                self.metadata_store.replace_rag_document(
+                    bot_id=bot_id,
+                    document=queued_meta,
+                    chunks=[],
+                    blob_uri=latest.get("blob_uri") or self._document_blob_uri(bot_id, stored_name),
+                    **scope,
+                )
+            self._submit_index_worker(bot_id, doc_id)
+            queued_docs += 1
+
+        return {
+            "async_reparsing": True,
+            "total_docs": len(targets),
+            "queued_docs": queued_docs,
+            "skipped_docs": skipped_docs,
+            "failed_docs": failed_docs,
+        }
+
     def search(
         self,
         bot_id: str,
@@ -1853,6 +2023,9 @@ class RagManager:
         from .rag_index import (
             compute_private_fingerprint,
             compute_shared_fingerprint,
+            iter_doc_index_batches,
+            list_private_doc_fingerprints,
+            list_shared_doc_fingerprints,
             make_chunk_key,
             parse_chunk_key,
             private_scope_key,
@@ -1906,52 +2079,70 @@ class RagManager:
                 fingerprints[s_key] = fp
                 all_scope_keys.append(s_key)
 
-                def _load_fts_rows(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc):
+                def _load_doc_fps(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc):
                     if _is_shared:
-                        rows = _conn.execute(
-                            """
-                            SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
-                            FROM shared_kb_chunks c
-                            JOIN shared_kb_documents d ON d.document_key = c.document_key
-                            WHERE d.kb_id = ? AND d.issuer = ? AND d.tenant_id = ? AND d.status = 'ENABLED'
-                            """,
-                            (_tid, _sc["issuer"], _sc["tenant_id"]),
-                        ).fetchall()
-                    else:
-                        rows = _conn.execute(
-                            """
-                            SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
-                            FROM rag_chunks c
-                            JOIN rag_documents d ON d.document_key = c.document_key
-                            WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
-                              AND d.owner_subject = ? AND d.status = 'ENABLED'
-                            """,
-                            (_tid, _sc["issuer"], _sc["tenant_id"], _sc["owner_subject"]),
-                        ).fetchall()
-                    out_rows: list[tuple[str, str, str]] = []
-                    for r in rows:
-                        try:
-                            meta = json.loads(r[3] or "{}")
-                            if not isinstance(meta, dict):
-                                meta = {}
-                        except Exception:
-                            meta = {}
-                        if meta.get("enabled") is False:
-                            continue
-                        ck = make_chunk_key(_is_shared, str(r[0]), int(r[1]))
-                        title_str = str(meta.get("title") or r[4] or "")
-                        body_str = str(r[2] or "")
-                        title_toks = " ".join(tokenize(title_str))
-                        stored_tokens = meta.get("tokens")
-                        body_toks = (
-                            " ".join(str(t) for t in stored_tokens)
-                            if isinstance(stored_tokens, list) and stored_tokens
-                            else " ".join(tokenize(body_str))
+                        return list_shared_doc_fingerprints(
+                            _conn, _tid, issuer=_sc["issuer"], tenant_id=_sc["tenant_id"]
                         )
-                        out_rows.append((ck, title_toks, body_toks))
+                    return list_private_doc_fingerprints(
+                        _conn,
+                        _tid,
+                        issuer=_sc["issuer"],
+                        tenant_id=_sc["tenant_id"],
+                        owner_subject=_sc["owner_subject"],
+                    )
+
+                def _load_fts_docs(changed_keys: list[str], _conn=conn, _is_shared=is_shared):
+                    out_rows: list[tuple[str, str, str, str]] = []
+                    for start in range(0, len(changed_keys), 200):
+                        batch = changed_keys[start : start + 200]
+                        ph = ",".join("?" for _ in batch)
+                        if _is_shared:
+                            rows = _conn.execute(
+                                f"""
+                                SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                                FROM shared_kb_chunks c
+                                JOIN shared_kb_documents d ON d.document_key = c.document_key
+                                WHERE c.document_key IN ({ph}) AND d.status = 'ENABLED'
+                                """,
+                                tuple(batch),
+                            ).fetchall()
+                        else:
+                            rows = _conn.execute(
+                                f"""
+                                SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                                FROM rag_chunks c
+                                JOIN rag_documents d ON d.document_key = c.document_key
+                                WHERE c.document_key IN ({ph}) AND d.status = 'ENABLED'
+                                """,
+                                tuple(batch),
+                            ).fetchall()
+                        for r in rows:
+                            try:
+                                meta = json.loads(r[3] or "{}")
+                                if not isinstance(meta, dict):
+                                    meta = {}
+                            except Exception:
+                                meta = {}
+                            if meta.get("enabled") is False:
+                                continue
+                            dk = str(r[0])
+                            ck = make_chunk_key(_is_shared, dk, int(r[1]))
+                            title_str = str(meta.get("title") or r[4] or "")
+                            body_str = str(r[2] or "")
+                            title_toks = " ".join(tokenize(title_str))
+                            stored_tokens = meta.get("tokens")
+                            body_toks = (
+                                " ".join(str(t) for t in stored_tokens)
+                                if isinstance(stored_tokens, list) and stored_tokens
+                                else " ".join(tokenize(body_str))
+                            )
+                            out_rows.append((ck, dk, title_toks, body_toks))
                     return out_rows
 
-                rag_fts_index.sync_scope_if_stale(conn, db_path, s_key, fp, _load_fts_rows)
+                rag_fts_index.sync_scope_incremental(
+                    conn, db_path, s_key, fp, _load_doc_fps, _load_fts_docs
+                )
 
             fts_hits = rag_fts_index.search_scopes(conn, db_path, all_scope_keys, query_tokens, limit=candidate_limit)
             if fts_hits is None:
@@ -2062,16 +2253,22 @@ class RagManager:
             candidate_chunks: list[dict[str, Any]] = []
             precomputed_vec_by_cid: dict[str, float] = {}
 
-            for doc_key, idx_set in private_needed.items():
-                placeholders = ",".join("?" for _ in idx_set)
+            for batch in iter_doc_index_batches(private_needed, max_params=200):
+                or_clauses: list[str] = []
+                params: list[Any] = []
+                for doc_key, idx_list in batch:
+                    placeholders = ",".join("?" for _ in idx_list)
+                    or_clauses.append(f"(c.document_key = ? AND c.chunk_index IN ({placeholders}))")
+                    params.append(doc_key)
+                    params.extend(idx_list)
                 rows = conn.execute(
                     f"""
                     SELECT c.document_key, c.document_id, c.chunk_index, c.content, c.metadata_json, d.name
                     FROM rag_chunks c
                     JOIN rag_documents d ON d.document_key = c.document_key
-                    WHERE c.document_key = ? AND c.chunk_index IN ({placeholders}) AND d.status = 'ENABLED'
+                    WHERE d.status = 'ENABLED' AND ({' OR '.join(or_clauses)})
                     """,
-                    (doc_key, *sorted(idx_set)),
+                    tuple(params),
                 ).fetchall()
                 for r in rows:
                     try:
@@ -2110,17 +2307,385 @@ class RagManager:
                     if ck in vec_scores_by_ckey:
                         precomputed_vec_by_cid[cid] = vec_scores_by_ckey[ck]
 
-            for doc_key, idx_set in shared_needed.items():
-                placeholders = ",".join("?" for _ in idx_set)
+            for batch in iter_doc_index_batches(shared_needed, max_params=200):
+                or_clauses = []
+                params = []
+                for doc_key, idx_list in batch:
+                    placeholders = ",".join("?" for _ in idx_list)
+                    or_clauses.append(f"(c.document_key = ? AND c.chunk_index IN ({placeholders}))")
+                    params.append(doc_key)
+                    params.extend(idx_list)
                 rows = conn.execute(
                     f"""
                     SELECT c.document_key, c.chunk_index, c.metadata_json, d.kb_id, k.name AS kb_name
                     FROM shared_kb_chunks c
                     JOIN shared_kb_documents d ON d.document_key = c.document_key
                     JOIN shared_knowledge_bases k ON k.kb_id = d.kb_id
-                    WHERE c.document_key = ? AND c.chunk_index IN ({placeholders}) AND d.status = 'ENABLED'
+                    WHERE d.status = 'ENABLED' AND ({' OR '.join(or_clauses)})
                     """,
-                    (doc_key, *sorted(idx_set)),
+                    tuple(params),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        chk = json.loads(r[2] or "{}")
+                    except Exception:
+                        continue
+                    if not isinstance(chk, dict) or chk.get("enabled", True) is False:
+                        continue
+                    c_idx = int(r[1])
+                    cid = str(chk.get("chunk_id") or f"{chk.get('doc_id', 'sdoc')}_c{c_idx}")
+                    chk["chunk_id"] = cid
+                    chk["kb_scope"] = "shared"
+                    chk["kb_id"] = str(r[3])
+                    chk["kb_name"] = str(r[4])
+                    candidate_chunks.append(chk)
+                    ck = make_chunk_key(True, str(r[0]), c_idx)
+                    if ck in vec_scores_by_ckey:
+                        precomputed_vec_by_cid[cid] = vec_scores_by_ckey[ck]
+        finally:
+            conn.close()
+
+        return self._score_chunks(
+            candidate_chunks,
+            clean_query,
+            top_k=top_k,
+            min_score=min_score,
+            precomputed_vector_scores=precomputed_vec_by_cid if vector_search_executed else None,
+            skip_vector_search=vector_search_executed,
+        )
+
+    def _search_scoped_postgres(
+        self,
+        clean_query: str,
+        *,
+        top_k: int,
+        min_score: float,
+        bot_id: str | None = None,
+        private_scope: dict[str, str] | None = None,
+        shared_kb_ids: list[str] | None = None,
+        shared_issuer: str = "",
+        shared_tenant_id: str = "",
+    ) -> List[Dict[str, Any]] | None:
+        """Fast PostgreSQL path using sidecar tsvector/GIN and optional pgvector."""
+        from core.persistence import open_database
+
+        from .rag_index import (
+            compute_private_fingerprint,
+            compute_shared_fingerprint,
+            iter_doc_index_batches,
+            list_private_doc_fingerprints,
+            list_shared_doc_fingerprints,
+            make_chunk_key,
+            parse_chunk_key,
+            private_scope_key,
+            rag_vector_cache,
+            shared_scope_key,
+        )
+        from .rag_pg_index import rag_pg_index
+
+        db_path = str(self.database_path)
+        if not rag_pg_index.is_enabled_for(db_path):
+            return None
+
+        active_scopes: list[tuple[bool, str, str, dict[str, str]]] = []
+        if bot_id is not None and private_scope is not None:
+            p_iss = str(private_scope.get("issuer") or "")
+            p_ten = str(private_scope.get("tenant_id") or "")
+            p_own = str(private_scope.get("owner_subject") or "")
+            s_key = private_scope_key(p_iss, p_ten, p_own, str(bot_id))
+            active_scopes.append((False, str(bot_id), s_key, {"issuer": p_iss, "tenant_id": p_ten, "owner_subject": p_own}))
+        for kid in shared_kb_ids or []:
+            s_key = shared_scope_key(shared_issuer, shared_tenant_id, str(kid))
+            active_scopes.append((True, str(kid), s_key, {"issuer": shared_issuer, "tenant_id": shared_tenant_id}))
+
+        if not active_scopes:
+            return []
+
+        candidate_limit = max(top_k * 12, 60)
+        query_tokens = tokenize(clean_query)
+        emb_cfg, _ = self._resolve_rag_configs()
+        emb_enabled = bool(emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"))
+        target_model = str(emb_cfg.get("model_name") or "").strip() if emb_enabled else ""
+
+        conn = open_database(db_path)
+        try:
+            fingerprints: dict[str, str] = {}
+            all_scope_keys: list[str] = []
+            pgvec_ok = rag_pg_index.ensure_tables(conn, db_path)
+
+            for is_shared, target_id, s_key, sc in active_scopes:
+                if is_shared:
+                    fp = compute_shared_fingerprint(conn, target_id, issuer=sc["issuer"], tenant_id=sc["tenant_id"])
+                else:
+                    fp = compute_private_fingerprint(
+                        conn,
+                        target_id,
+                        issuer=sc["issuer"],
+                        tenant_id=sc["tenant_id"],
+                        owner_subject=sc["owner_subject"],
+                    )
+                fingerprints[s_key] = fp
+                all_scope_keys.append(s_key)
+
+                def _load_doc_fps(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc):
+                    if _is_shared:
+                        return list_shared_doc_fingerprints(_conn, _tid, issuer=_sc["issuer"], tenant_id=_sc["tenant_id"])
+                    return list_private_doc_fingerprints(
+                        _conn,
+                        _tid,
+                        issuer=_sc["issuer"],
+                        tenant_id=_sc["tenant_id"],
+                        owner_subject=_sc["owner_subject"],
+                    )
+
+                def _load_pg_docs(changed_keys: list[str], _conn=conn, _is_shared=is_shared, _pgvec=pgvec_ok, _model=target_model):
+                    out_rows: list[tuple[Any, ...]] = []
+                    for start in range(0, len(changed_keys), 200):
+                        batch = changed_keys[start : start + 200]
+                        ph = ",".join("?" for _ in batch)
+                        if _is_shared:
+                            rows = _conn.execute(
+                                f"""
+                                SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                                FROM shared_kb_chunks c
+                                JOIN shared_kb_documents d ON d.document_key = c.document_key
+                                WHERE c.document_key IN ({ph}) AND d.status = 'ENABLED'
+                                """,
+                                tuple(batch),
+                            ).fetchall()
+                        else:
+                            rows = _conn.execute(
+                                f"""
+                                SELECT c.document_key, c.chunk_index, c.content, c.metadata_json, d.name
+                                FROM rag_chunks c
+                                JOIN rag_documents d ON d.document_key = c.document_key
+                                WHERE c.document_key IN ({ph}) AND d.status = 'ENABLED'
+                                """,
+                                tuple(batch),
+                            ).fetchall()
+                        for r in rows:
+                            try:
+                                meta = json.loads(r[3] or "{}")
+                                if not isinstance(meta, dict):
+                                    meta = {}
+                            except Exception:
+                                meta = {}
+                            if meta.get("enabled") is False:
+                                continue
+                            dk = str(r[0])
+                            ck = make_chunk_key(_is_shared, dk, int(r[1]))
+                            title_str = str(meta.get("title") or r[4] or "")
+                            body_str = str(r[2] or "")
+                            title_toks = " ".join(tokenize(title_str))
+                            stored_tokens = meta.get("tokens")
+                            body_toks = (
+                                " ".join(str(t) for t in stored_tokens)
+                                if isinstance(stored_tokens, list) and stored_tokens
+                                else " ".join(tokenize(body_str))
+                            )
+                            if _pgvec and _model and str(meta.get("embedding_model") or "") == _model:
+                                decoded = decode_vector_b64(str(meta.get("embedding_b64") or ""))
+                                if decoded is not None:
+                                    out_rows.append((ck, dk, title_toks, body_toks, _model, decoded))
+                                    continue
+                            out_rows.append((ck, dk, title_toks, body_toks))
+                    return out_rows
+
+                rag_pg_index.sync_scope_incremental(
+                    conn, db_path, s_key, fp, _load_doc_fps, _load_pg_docs
+                )
+
+            lex_hits = rag_pg_index.search_scopes(conn, db_path, all_scope_keys, query_tokens, limit=candidate_limit)
+            if lex_hits is None:
+                return None
+
+            matched_chunk_keys: set[str] = {ck for ck, _ in lex_hits}
+            vec_scores_by_ckey: dict[str, float] = {}
+            vector_search_executed = False
+
+            if emb_enabled and target_model:
+                try:
+                    q_vecs = embed_texts(
+                        [clean_query],
+                        model_name=target_model,
+                        base_url=str(emb_cfg["base_url"]),
+                        api_key=str(emb_cfg.get("api_key") or ""),
+                        db_path=self.database_path,
+                        http_client=self._http_client,
+                    )
+                    if q_vecs:
+                        q_vec = q_vecs[0]
+                        vector_search_executed = True
+                        pgvec_hits = rag_pg_index.search_vectors_pgvector(
+                            conn,
+                            db_path,
+                            all_scope_keys,
+                            target_model,
+                            q_vec,
+                            limit=candidate_limit,
+                            min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                        )
+                        if pgvec_hits is not None:
+                            for ck, sim in pgvec_hits:
+                                matched_chunk_keys.add(ck)
+                                prev = vec_scores_by_ckey.get(ck)
+                                if prev is None or sim > prev:
+                                    vec_scores_by_ckey[ck] = sim
+                        else:
+                            for is_shared, target_id, s_key, sc in active_scopes:
+                                fp = fingerprints[s_key]
+
+                                def _load_vec_matrix(_conn=conn, _is_shared=is_shared, _tid=target_id, _sc=sc, _model=target_model):
+                                    if _is_shared:
+                                        rows = _conn.execute(
+                                            """
+                                            SELECT c.document_key, c.chunk_index, c.metadata_json
+                                            FROM shared_kb_chunks c
+                                            JOIN shared_kb_documents d ON d.document_key = c.document_key
+                                            WHERE d.kb_id = ? AND d.issuer = ? AND d.tenant_id = ? AND d.status = 'ENABLED'
+                                            """,
+                                            (_tid, _sc["issuer"], _sc["tenant_id"]),
+                                        ).fetchall()
+                                    else:
+                                        rows = _conn.execute(
+                                            """
+                                            SELECT c.document_key, c.chunk_index, c.metadata_json
+                                            FROM rag_chunks c
+                                            JOIN rag_documents d ON d.document_key = c.document_key
+                                            WHERE d.bot_id = ? AND d.issuer = ? AND d.tenant_id = ?
+                                              AND d.owner_subject = ? AND d.status = 'ENABLED'
+                                            """,
+                                            (_tid, _sc["issuer"], _sc["tenant_id"], _sc["owner_subject"]),
+                                        ).fetchall()
+                                    keys_out: list[str] = []
+                                    vecs_out: list[np.ndarray] = []
+                                    exp_dim: int | None = None
+                                    for r in rows:
+                                        try:
+                                            meta = json.loads(r[2] or "{}")
+                                        except Exception:
+                                            continue
+                                        if not isinstance(meta, dict) or meta.get("enabled") is False:
+                                            continue
+                                        if str(meta.get("embedding_model") or "") != _model:
+                                            continue
+                                        decoded = decode_vector_b64(str(meta.get("embedding_b64") or ""), expected_dim=exp_dim)
+                                        if decoded is None:
+                                            continue
+                                        if exp_dim is None:
+                                            exp_dim = int(decoded.size)
+                                        keys_out.append(make_chunk_key(_is_shared, str(r[0]), int(r[1])))
+                                        vecs_out.append(decoded)
+                                    if not vecs_out:
+                                        return [], np.zeros((0, 0), dtype=np.float32)
+                                    return keys_out, np.vstack(vecs_out)
+
+                                hits = rag_vector_cache.search_scope(
+                                    db_path,
+                                    s_key,
+                                    target_model,
+                                    fp,
+                                    q_vec,
+                                    _load_vec_matrix,
+                                    top_n=candidate_limit,
+                                    min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                                )
+                                for ck, sim in hits:
+                                    matched_chunk_keys.add(ck)
+                                    prev = vec_scores_by_ckey.get(ck)
+                                    if prev is None or sim > prev:
+                                        vec_scores_by_ckey[ck] = sim
+                except Exception as exc:
+                    logger.warning("RAG PostgreSQL vector search failed (falling back to lexical): %s", exc)
+                    vector_search_executed = True
+
+            if not matched_chunk_keys:
+                return []
+
+            private_needed: dict[str, set[int]] = {}
+            shared_needed: dict[str, set[int]] = {}
+            for ck in matched_chunk_keys:
+                parsed = parse_chunk_key(ck)
+                if parsed is None:
+                    continue
+                is_shared, doc_key, c_idx = parsed
+                target_map = shared_needed if is_shared else private_needed
+                idx_set = target_map.setdefault(doc_key, set())
+                idx_set.add(c_idx)
+                if c_idx > 0:
+                    idx_set.add(c_idx - 1)
+                idx_set.add(c_idx + 1)
+
+            candidate_chunks: list[dict[str, Any]] = []
+            precomputed_vec_by_cid: dict[str, float] = {}
+
+            for batch in iter_doc_index_batches(private_needed, max_params=200):
+                or_clauses: list[str] = []
+                params: list[Any] = []
+                for doc_key, idx_list in batch:
+                    placeholders = ",".join("?" for _ in idx_list)
+                    or_clauses.append(f"(c.document_key = ? AND c.chunk_index IN ({placeholders}))")
+                    params.append(doc_key)
+                    params.extend(idx_list)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.document_key, c.document_id, c.chunk_index, c.content, c.metadata_json, d.name
+                    FROM rag_chunks c
+                    JOIN rag_documents d ON d.document_key = c.document_key
+                    WHERE d.status = 'ENABLED' AND ({' OR '.join(or_clauses)})
+                    """,
+                    tuple(params),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        meta = json.loads(r[4] or "{}")
+                        if not isinstance(meta, dict):
+                            meta = {}
+                    except Exception:
+                        meta = {}
+                    if meta.get("enabled") is False:
+                        continue
+                    c_idx = int(r[2])
+                    cid = str(meta.get("chunk_id") or f"{r[1]}_c{c_idx}")
+                    chk_dict: dict[str, Any] = {
+                        "chunk_id": cid,
+                        "doc_id": str(r[1]),
+                        "doc_name": str(meta.get("doc_name") or r[5] or ""),
+                        "index": c_idx,
+                        "title": str(meta.get("title") or r[5] or ""),
+                        "content": str(r[3] or ""),
+                        "tokens": meta.get("tokens") if isinstance(meta.get("tokens"), list) else [],
+                        "token_count": int(meta.get("token_count") or 0),
+                        "enabled": True,
+                        "kb_scope": "private",
+                        "kb_name": "私有知识库",
+                    }
+                    if meta.get("source_type"):
+                        chk_dict["source_type"] = str(meta["source_type"])
+                    if isinstance(meta.get("negative_questions"), list) and meta.get("negative_questions"):
+                        chk_dict["negative_questions"] = list(meta["negative_questions"])
+                    candidate_chunks.append(chk_dict)
+                    ck = make_chunk_key(False, str(r[0]), c_idx)
+                    if ck in vec_scores_by_ckey:
+                        precomputed_vec_by_cid[cid] = vec_scores_by_ckey[ck]
+
+            for batch in iter_doc_index_batches(shared_needed, max_params=200):
+                or_clauses = []
+                params = []
+                for doc_key, idx_list in batch:
+                    placeholders = ",".join("?" for _ in idx_list)
+                    or_clauses.append(f"(c.document_key = ? AND c.chunk_index IN ({placeholders}))")
+                    params.append(doc_key)
+                    params.extend(idx_list)
+                rows = conn.execute(
+                    f"""
+                    SELECT c.document_key, c.chunk_index, c.metadata_json, d.kb_id, k.name AS kb_name
+                    FROM shared_kb_chunks c
+                    JOIN shared_kb_documents d ON d.document_key = c.document_key
+                    JOIN shared_knowledge_bases k ON k.kb_id = d.kb_id
+                    WHERE d.status = 'ENABLED' AND ({' OR '.join(or_clauses)})
+                    """,
+                    tuple(params),
                 ).fetchall()
                 for r in rows:
                     try:
@@ -2214,7 +2779,21 @@ class RagManager:
         if fast_results is not None:
             return fast_results
 
-        # Fallback path: PostgreSQL / non-FTS5 SQLite
+        # Fast path: PostgreSQL sidecar tsvector/GIN (+ optional pgvector)
+        pg_results = self._search_scoped_postgres(
+            clean_query,
+            top_k=top_k,
+            min_score=min_score,
+            bot_id=bot_id if include_private else None,
+            private_scope=scope if include_private else None,
+            shared_kb_ids=linked_ids if include_shared else [],
+            shared_issuer=str(scope.get("issuer") or ""),
+            shared_tenant_id=str(scope.get("tenant_id") or ""),
+        )
+        if pg_results is not None:
+            return pg_results
+
+        # Fallback path: non-FTS5 / degraded backend
         combined: list[dict[str, Any]] = []
         if include_private:
             private_chunks = self.metadata_store.list_rag_chunks(
@@ -2356,6 +2935,7 @@ class RagManager:
         rerank_scores: dict[str, float],
         faq_boosted_ids: set[str],
         retrieval_mode: str,
+        clean_query: str = "",
     ) -> List[Dict[str, Any]]:
         """Merge consecutive hit chunks from the same doc and expand short chunks with neighbors."""
         if not selected_pairs:
@@ -2446,6 +3026,28 @@ class RagManager:
                                 expanded_end += 1
                     merged_content = cur_text
 
+                # Same-section parent completion for non-FAQ hits sharing exact heading breadcrumb.
+                base_title = str(base_c.get("title") or "").strip()
+                if doc_id and not is_faq and base_title and len(merged_content) < _SECTION_EXPAND_MAX_CHARS:
+                    cur_text = merged_content
+                    prev_c = doc_chunk_lookup.get((scope, kb_id, doc_id, expanded_start - 1))
+                    if prev_c is not None and str(prev_c.get("title") or "").strip() == base_title:
+                        prev_text = str(prev_c.get("content") or "").strip()
+                        if prev_text and len(cur_text) + len(prev_text) + 2 <= _SECTION_EXPAND_MAX_CHARS:
+                            joined = _join_text_with_overlap([prev_text, cur_text])
+                            if joined != cur_text:
+                                cur_text = joined
+                                expanded_start -= 1
+                    next_c = doc_chunk_lookup.get((scope, kb_id, doc_id, expanded_end + 1))
+                    if next_c is not None and str(next_c.get("title") or "").strip() == base_title:
+                        next_text = str(next_c.get("content") or "").strip()
+                        if next_text and len(cur_text) + len(next_text) + 2 <= _SECTION_EXPAND_MAX_CHARS:
+                            joined = _join_text_with_overlap([cur_text, next_text])
+                            if joined != cur_text:
+                                cur_text = joined
+                                expanded_end += 1
+                    merged_content = cur_text
+
                 doc_name = str(base_c.get("doc_name") or "知识文档")
                 kb_name = str(base_c.get("kb_name") or ("共享知识库" if scope == "shared" else "私有知识库"))
                 citation = (
@@ -2476,6 +3078,13 @@ class RagManager:
                     entry["expanded_range"] = [expanded_start, expanded_end]
                 if any(t[1] in faq_boosted_ids for t in run):
                     entry["faq_boosted"] = True
+                if is_faq and (
+                    _faq_exact_question_match(merged_content, clean_query)
+                    or rerank_scores.get(best_cid, 0.0) >= 0.85
+                    or vector_scores.get(best_cid, 0.0) >= 0.88
+                    or (retrieval_mode != "bm25" and best_score >= _FAQ_DIRECT_HIT_SCORE_THRESHOLD)
+                ):
+                    entry["faq_direct_hit"] = True
                 if str(base_c.get("source_type") or ""):
                     entry["source_type"] = str(base_c.get("source_type"))
                 merged_entries.append((best_score, best_rank, entry))
@@ -2716,6 +3325,7 @@ class RagManager:
             rerank_scores=rerank_scores,
             faq_boosted_ids=faq_boosted_ids,
             retrieval_mode=retrieval_mode,
+            clean_query=clean_query,
         )
 
     def format_chunks_for_prompt(self, chunks: List[Dict[str, Any]]) -> str:

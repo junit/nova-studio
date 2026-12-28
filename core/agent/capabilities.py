@@ -863,11 +863,17 @@ def _knowledge_tools(c):
         return []
     selected_shared_kb_ids = getattr(c, "selected_shared_kb_ids", None)
     include_private_kb = bool(getattr(c, "include_private_kb", True))
+    bot = c.manager.get_bot(c.bot_id)
+    kr = getattr(bot, "knowledge_retrieval", None) if bot is not None else None
+    top_k = int(kr.top_k) if kr is not None else 4
+    min_score = float(kr.min_score) if kr is not None else 0.05
     return [
         SearchKnowledgeTool(
             c.bot_id,
             selected_shared_kb_ids=selected_shared_kb_ids,
             include_private_kb=include_private_kb,
+            top_k=top_k,
+            min_score=min_score,
         ),
         ReadKnowledgeDocTool(
             c.bot_id,

@@ -443,6 +443,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             <CitationPopoverBar
               citations={msg.citations}
               content={msg.content}
+              citationAudit={msg.citationAudit || msg.metadata?.citation_audit}
               onOpenSourceDoc={onOpenCitationDoc}
             />
 

@@ -95,6 +95,14 @@ export interface CitationItem {
   kb_scope?: 'private' | 'shared' | string
   kb_id?: string
   kb_name?: string
+  verified_in_answer?: boolean
+}
+
+export interface CitationAudit {
+  referenced_count: number
+  verified_count: number
+  unverified_count: number
+  unverified_refs: string[]
 }
 
 export interface ChatMetadata {
@@ -103,6 +111,7 @@ export interface ChatMetadata {
   orchestrations?: OrchestrationEvent[]
   browser_events?: BrowserEventItem[]
   citations?: CitationItem[]
+  citation_audit?: CitationAudit
   read_only_mode?: boolean
   plan?: PlanTodoItem[]
   metrics?: MessageMetrics
@@ -135,6 +144,7 @@ export interface ChatMessage {
   orchestrations?: any[]
   browserEvents?: BrowserEventItem[]
   citations?: CitationItem[]
+  citationAudit?: CitationAudit
   plan?: PlanTodoItem[]
   queuedSteers?: string[]
   queuedFollowUps?: string[]

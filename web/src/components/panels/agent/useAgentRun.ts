@@ -580,6 +580,10 @@ export function useAgentRun({
                 if (Array.isArray(payload.citations) && payload.citations.length > 0) {
                   updated.citations = payload.citations
                 }
+                if (payload.citation_audit && typeof payload.citation_audit === 'object') {
+                  updated.citationAudit = payload.citation_audit
+                  updated.metadata = { ...updated.metadata, citation_audit: payload.citation_audit }
+                }
                 if (Array.isArray(payload.plan)) {
                   updated.plan = payload.plan
                 }

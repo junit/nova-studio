@@ -770,6 +770,10 @@ class HierarchicalMemoryManager:
                 rag_mgr = _rag_mgr
             except Exception as e:
                 logger.warning("RAG manager import error: %s", str(e))
+        kr = getattr(bot, "knowledge_retrieval", None)
+        auto_recall_enabled = bool(kr.auto_recall_enabled) if kr is not None else True
+        auto_recall_top_k = int(kr.auto_recall_top_k) if kr is not None else 3
+        auto_recall_min_score = float(kr.auto_recall_min_score) if kr is not None else 0.15
         from .experience_hub import recall_unified_experience
         exp_res = recall_unified_experience(
             query=user_message,
@@ -781,7 +785,9 @@ class HierarchicalMemoryManager:
             memory_enabled=enabled("memory") or MEMORY_SECTION_TITLE in system_prompt,
             prompt_enabled=enabled("prompt"),
             skills_enabled=enabled("script_skills") or SCRIPT_SKILL_SECTION_TITLE in system_prompt,
-            knowledge_enabled=knowledge_ok,
+            knowledge_enabled=knowledge_ok and auto_recall_enabled,
+            knowledge_top_k=auto_recall_top_k,
+            knowledge_min_score=auto_recall_min_score,
         )
         if exp_res.get("prompt_section"):
             dynamic_sections.append(str(exp_res["prompt_section"]))

@@ -9,10 +9,12 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import agent_dependencies
-from .agent_dependencies import require_bot_access
+from .agent_dependencies import require_bot_access, require_bot_definition_editor
 from .agent_schemas import (
     BatchDeleteKnowledgePayload,
     BatchReparseDocsPayload,
+    ChunkerPreviewPayload,
+    KnowledgeRetrievalSettingsPayload,
     SearchKnowledgePayload,
     ToggleKnowledgePayload,
 )
@@ -56,7 +58,39 @@ def list_bot_knowledge_docs(bot_id: str):
             ),
             "stale_vector_docs_count": stale_docs,
         },
+        "retrieval_settings": bot.knowledge_retrieval.model_dump(),
     }
+
+
+@router.get(
+    "/bots/{bot_id}/knowledge/settings",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_knowledge_settings(bot_id: str):
+    """获取当前智能体的知识库检索与自动召回参数"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    return {"retrieval_settings": bot.knowledge_retrieval.model_dump()}
+
+
+@router.put(
+    "/bots/{bot_id}/knowledge/settings",
+    dependencies=[Depends(require_bot_definition_editor)],
+)
+def update_bot_knowledge_settings(
+    bot_id: str,
+    payload: KnowledgeRetrievalSettingsPayload,
+):
+    """更新当前智能体的知识库检索与自动召回参数"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="智能体不存在")
+    updates = payload.model_dump(exclude_none=True)
+    if updates:
+        bot.knowledge_retrieval = bot.knowledge_retrieval.model_copy(update=updates)
+        agent_dependencies.bot_manager.save_bot(bot)
+    return {"success": True, "retrieval_settings": bot.knowledge_retrieval.model_dump()}
 
 
 @router.post(
@@ -268,12 +302,18 @@ def reindex_bot_knowledge_embeddings(bot_id: str):
 async def reparse_bot_knowledge_docs_batch(
     bot_id: str,
     payload: BatchReparseDocsPayload | None = None,
+    async_reparse: bool = Query(default=False, description="是否交由后台异步队列执行重解析"),
 ):
     """批量或全量从原文件重新解析当前智能体知识库文档"""
     doc_ids = payload.doc_ids if payload is not None else None
     try:
+        target_fn = (
+            agent_dependencies.rag_manager.reparse_documents_batch_async
+            if async_reparse
+            else agent_dependencies.rag_manager.reparse_documents_batch
+        )
         summary = await run_in_threadpool(
-            agent_dependencies.rag_manager.reparse_documents_batch,
+            target_fn,
             bot_id,
             doc_ids,
         )
@@ -318,11 +358,23 @@ def test_search_bot_knowledge(
     payload: SearchKnowledgePayload,
 ):
     """在线检索与召回调试。"""
+    bot = agent_dependencies.bot_manager.get_bot(bot_id)
+    kr = getattr(bot, "knowledge_retrieval", None) if bot is not None else None
+    eff_top_k = (
+        payload.top_k
+        if ("top_k" in payload.model_fields_set and payload.top_k is not None)
+        else (int(kr.top_k) if kr is not None else 4)
+    )
+    eff_min_score = (
+        payload.min_score
+        if ("min_score" in payload.model_fields_set and payload.min_score is not None)
+        else (float(kr.min_score) if kr is not None else 0.05)
+    )
     results = agent_dependencies.rag_manager.search(
         bot_id=bot_id,
         query=payload.query,
-        top_k=payload.top_k or 4,
-        min_score=payload.min_score or 0.05,
+        top_k=eff_top_k,
+        min_score=eff_min_score,
     )
     warnings = agent_dependencies.rag_manager.collect_search_warnings(bot_id)
     return {
@@ -367,6 +419,8 @@ class SharedKbPayload(BaseModel):
     kb_type: Literal["document", "faq"] = "document"
     chunk_size: int = Field(default=650, ge=200, le=2000)
     chunk_overlap_lines: int = Field(default=2, ge=0, le=6)
+    retrieval_top_k: int = Field(default=4, ge=1, le=20)
+    retrieval_min_score: float = Field(default=0.05, ge=0.0, le=1.0)
 
 
 class UpdateSharedKbPayload(BaseModel):
@@ -376,6 +430,8 @@ class UpdateSharedKbPayload(BaseModel):
     kb_type: Literal["document", "faq"] | None = None
     chunk_size: int | None = Field(default=None, ge=200, le=2000)
     chunk_overlap_lines: int | None = Field(default=None, ge=0, le=6)
+    retrieval_top_k: int | None = Field(default=None, ge=1, le=20)
+    retrieval_min_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ManualDocPayload(BaseModel):
@@ -444,6 +500,53 @@ def _shared_kb_svc():
     return SharedKnowledgeService(agent_dependencies.rag_manager)
 
 
+@router.post("/knowledge/chunker/preview")
+def preview_knowledge_chunks(
+    payload: ChunkerPreviewPayload,
+    _user: CurrentUser = Depends(current_user),
+):
+    """预览文本在指定切片参数下的分块结果（不落库、不触发向量化）。"""
+    import re
+    from core.agent.rag_manager import tokenize
+
+    eff_size = 2000 if payload.kb_type == "faq" else int(payload.chunk_size)
+    raw_chunks = agent_dependencies.rag_manager.chunk_text(
+        payload.content,
+        payload.filename,
+        chunk_size=eff_size,
+        overlap_lines=int(payload.chunk_overlap_lines),
+    )
+    table_sep_re = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$", re.MULTILINE)
+    all_lens = [len(str(rc.get("content") or "")) for rc in raw_chunks]
+    total_chunks = len(raw_chunks)
+    avg_chars = round(sum(all_lens) / total_chunks, 1) if total_chunks else 0.0
+    max_chars = max(all_lens) if total_chunks else 0
+    truncated = total_chunks > 100
+    previews = []
+    for idx, rc in enumerate(raw_chunks[:100]):
+        c_text = str(rc.get("content") or "")
+        c_title = str(rc.get("title") or "")
+        previews.append(
+            {
+                "index": idx,
+                "title": c_title,
+                "content": c_text,
+                "char_count": len(c_text),
+                "token_count": len(tokenize(f"{c_title} {c_text}")),
+                "has_code_block": "```" in c_text,
+                "has_table": bool(table_sep_re.search(c_text)),
+            }
+        )
+    return {
+        "success": True,
+        "total_chunks": total_chunks,
+        "avg_chars": avg_chars,
+        "max_chars": max_chars,
+        "truncated": truncated,
+        "chunks": previews,
+    }
+
+
 @router.get("/knowledge-bases")
 def list_shared_knowledge_bases(_user: CurrentUser = Depends(current_user)):
     from core.agent.rag_embeddings import resolve_rag_runtime_configs
@@ -473,6 +576,8 @@ def create_shared_knowledge_base(payload: SharedKbPayload, user: CurrentUser = D
             kb_type=payload.kb_type,
             chunk_size=payload.chunk_size,
             chunk_overlap_lines=payload.chunk_overlap_lines,
+            retrieval_top_k=payload.retrieval_top_k,
+            retrieval_min_score=payload.retrieval_min_score,
             owner_subject=user.subject,
         )
     except ValueError as exc:
@@ -491,6 +596,8 @@ def update_shared_knowledge_base(kb_id: str, payload: UpdateSharedKbPayload, _us
             kb_type=payload.kb_type,
             chunk_size=payload.chunk_size,
             chunk_overlap_lines=payload.chunk_overlap_lines,
+            retrieval_top_k=payload.retrieval_top_k,
+            retrieval_min_score=payload.retrieval_min_score,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -879,7 +986,12 @@ def search_shared_kb_docs(kb_id: str, payload: SearchKnowledgePayload, _user: Cu
     svc = _shared_kb_svc()
     if svc.get_kb(kb_id) is None:
         raise HTTPException(status_code=404, detail="共享知识库不存在")
-    results = svc.search_kb(kb_id, payload.query, top_k=payload.top_k or 4, min_score=payload.min_score or 0.05)
+    results = svc.search_kb(
+        kb_id,
+        payload.query,
+        top_k=payload.top_k if "top_k" in payload.model_fields_set else None,
+        min_score=payload.min_score if "min_score" in payload.model_fields_set else None,
+    )
     warnings = svc.collect_kb_warnings(kb_id)
     return {"query": payload.query, "count": len(results), "results": results, "warnings": warnings}
 
@@ -897,13 +1009,20 @@ def reindex_shared_kb_docs(kb_id: str, _user: CurrentUser = Depends(current_user
 async def reparse_shared_kb_docs_batch(
     kb_id: str,
     payload: BatchReparseDocsPayload | None = None,
+    async_reparse: bool = Query(default=False, description="是否交由后台异步队列执行重解析"),
     _user: CurrentUser = Depends(current_user),
 ):
     """批量或全量从原文件重新解析共享知识库文档"""
     doc_ids = payload.doc_ids if payload is not None else None
     try:
+        svc = _shared_kb_svc()
+        target_fn = (
+            svc.reparse_documents_batch_async
+            if async_reparse
+            else svc.reparse_documents_batch
+        )
         summary = await run_in_threadpool(
-            _shared_kb_svc().reparse_documents_batch,
+            target_fn,
             kb_id,
             doc_ids,
         )

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { BookOpen, ExternalLink, FileText, X } from 'lucide-react'
-import type { CitationItem } from './types'
+import { AlertTriangle, BookOpen, ExternalLink, FileText, X } from 'lucide-react'
+import type { CitationAudit, CitationItem } from './types'
 
 interface CitationPopoverBarProps {
   citations?: CitationItem[]
   content?: string
+  citationAudit?: CitationAudit
   onOpenSourceDoc?: (citation: CitationItem) => void
 }
 
-export function CitationPopoverBar({ citations, content, onOpenSourceDoc }: CitationPopoverBarProps) {
+export function CitationPopoverBar({ citations, content, citationAudit, onOpenSourceDoc }: CitationPopoverBarProps) {
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -32,7 +33,9 @@ export function CitationPopoverBar({ citations, content, onOpenSourceDoc }: Cita
     }
   }, [activeCitation])
 
-  if (!citations || citations.length === 0) {
+  const unverifiedRefs = citationAudit?.unverified_refs || []
+  const hasCitations = Boolean(citations && citations.length > 0)
+  if (!hasCitations && unverifiedRefs.length === 0) {
     return null
   }
 
@@ -40,14 +43,26 @@ export function CitationPopoverBar({ citations, content, onOpenSourceDoc }: Cita
 
   return (
     <div ref={containerRef} className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 not-prose space-y-2">
+      {unverifiedRefs.length > 0 && (
+        <div
+          role="status"
+          className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="break-words">
+            含 <span className="font-mono font-semibold tabular-nums">{unverifiedRefs.length}</span> 处未核实引用（本次检索未命中）：{unverifiedRefs.join('、')}
+          </span>
+        </div>
+      )}
+      {hasCitations && (
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400 mr-0.5">
           <BookOpen className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-          <span>知识引用 ({citations.length})</span>
+          <span>知识引用 ({citations!.length})</span>
         </span>
-        {citations.map((item, idx) => {
+        {citations!.map((item, idx) => {
           const isOpen = activeCitation?.citation === item.citation
-          const referenced = Boolean(item.citation && bodyText.includes(item.citation))
+          const referenced = Boolean(item.verified_in_answer) || Boolean(item.citation && bodyText.includes(item.citation))
           return (
             <button
               key={`${item.citation}-${idx}`}
@@ -68,6 +83,7 @@ export function CitationPopoverBar({ citations, content, onOpenSourceDoc }: Cita
           )
         })}
       </div>
+      )}
 
       {activeCitation && (
         <div
