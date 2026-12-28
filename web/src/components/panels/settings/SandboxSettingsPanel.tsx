@@ -37,8 +37,22 @@ interface SandboxRuntimeSettings {
   browser_idle_ttl_seconds: number
 }
 
+interface GatewayProbeEntry {
+  url: string
+  health_url?: string | null
+  gateway_id?: string
+  gateway_status?: string
+  reachable: boolean
+  status: string
+  active_sessions?: number
+  warm_pool_size?: number
+  warm_pool_ready?: number
+  error?: string | null
+}
+
 interface SandboxDeployment {
   backend: 'docker' | 'remote'
+  discovery_mode?: 'registry' | 'static'
   image: string
   docker_runtime: string
   allow_runc_in_production: boolean
@@ -49,6 +63,7 @@ interface SandboxDeployment {
   timezone: string
   env_timezone: string
   remote_url: string
+  remote_urls?: string[]
   remote_token_configured: boolean
   warm_pool_size: number
   warm_pool_ttl_seconds: number
@@ -70,11 +85,15 @@ interface SandboxSmokeTest {
 interface SandboxStatusResponse {
   health: {
     status: 'healthy' | 'degraded' | 'unavailable'
+    discovery_mode?: 'registry' | 'static'
     docker_installed?: boolean
     daemon_reachable?: boolean
     docker_version?: string
     image_ready?: boolean
     gateway_reachable?: boolean
+    gateway_count?: number
+    healthy_gateway_count?: number
+    gateways?: GatewayProbeEntry[]
     gateway_health?: {
       image: string
       runtime: string
@@ -91,6 +110,13 @@ interface SandboxStatusResponse {
   }
   deployment: SandboxDeployment | null
   browser_sandbox?: {
+    backend?: 'docker' | 'remote'
+    discovery_mode?: 'registry' | 'static'
+    remote_urls?: string[]
+    gateway_reachable?: boolean
+    gateway_count?: number
+    healthy_gateway_count?: number
+    gateways?: GatewayProbeEntry[]
     image: string
     image_ready: boolean
     capability_enabled?: boolean | null
@@ -611,27 +637,74 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
             </div>
           </div>
 
-          {dep.backend === 'remote' && (
-            <div className="rounded-lg border border-blue-200/70 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="space-y-1 min-w-0">
-                <div className="text-slate-500">远程沙箱网关地址</div>
-                <div className="font-mono text-slate-800 dark:text-slate-200 break-all">{dep.remote_url || '未配置'}</div>
-                <div className="text-[11px] text-slate-500">
-                  Bearer Token：{dep.remote_token_configured ? '已配置' : '未配置（仅建议内网使用）'}
-                </div>
-              </div>
-              {health?.gateway_health && (
-                <div className="flex items-center gap-3 shrink-0">
-                  <div className="text-right">
-                    <div className="text-[11px] text-slate-500">预热池水位</div>
-                    <div className="font-mono text-sm font-semibold text-blue-700 dark:text-blue-300">
-                      {health.gateway_health.warm_pool_ready} / {health.gateway_health.warm_pool_size}
+          {dep.backend === 'remote' && (() => {
+            const isRegistryMode =
+              dep.discovery_mode === 'registry' || health?.discovery_mode === 'registry'
+            const gwList = health?.gateways ?? []
+            const healthyCount = health?.healthy_gateway_count ?? 0
+            const totalCount = health?.gateway_count ?? gwList.length
+            return (
+              <div className="rounded-lg border border-blue-200/70 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-slate-500">远程沙箱网关</span>
+                      <Badge
+                        variant="outline"
+                        className="border-blue-200 bg-white/80 text-blue-700 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-300 text-[10px] px-1.5 py-0"
+                      >
+                        {isRegistryMode ? '数据库自注册发现' : '静态网关配置'}
+                      </Badge>
+                    </div>
+                    <div className="font-mono text-slate-800 dark:text-slate-200 break-all">
+                      {isRegistryMode
+                        ? `自动发现（在线 ${healthyCount} / ${totalCount} 台网关）`
+                        : dep.remote_url || '未配置'}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Bearer Token：{dep.remote_token_configured ? '已配置' : '未配置（仅建议内网使用）'}
                     </div>
                   </div>
+                  {health?.gateway_health && (
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-500">预热池水位</div>
+                        <div className="font-mono text-sm font-semibold text-blue-700 dark:text-blue-300">
+                          {health.gateway_health.warm_pool_ready} / {health.gateway_health.warm_pool_size}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          )}
+                {gwList.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-blue-200/60 dark:border-blue-900/50">
+                    {gwList.map((gw) => (
+                      <span
+                        key={`${gw.gateway_id || ''}:${gw.url}`}
+                        title={gw.error || gw.url}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                          gw.reachable
+                            ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            : 'border-rose-200 bg-rose-50/80 text-rose-700 dark:border-rose-800/70 dark:bg-rose-950/40 dark:text-rose-300'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${gw.reachable ? 'bg-emerald-500' : 'bg-rose-500'}`}
+                        />
+                        <span>{gw.gateway_id || gw.url}</span>
+                        <span className="text-[10px] opacity-80">{gw.reachable ? '在线' : '离线'}</span>
+                        {gw.gateway_status === 'draining' && (
+                          <span className="rounded bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 px-1 text-[10px]">
+                            draining
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
 
           <div className="rounded-lg border border-slate-200/80 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30">
             <button
@@ -690,7 +763,22 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
         </section>
       )}
 
-      {statusData?.browser_sandbox && (
+      {statusData?.browser_sandbox && (() => {
+        const bs = statusData.browser_sandbox
+        const isRemoteBrowser = bs.backend === 'remote'
+        const browserGwList = bs.gateways ?? []
+        const browserOnline = Boolean(bs.gateway_reachable ?? bs.image_ready)
+        const browserBadgeOk = isRemoteBrowser ? browserOnline : bs.image_ready
+        const browserBadgeText = isRemoteBrowser
+          ? browserOnline
+            ? `远程网关在线 (${bs.healthy_gateway_count ?? 0}/${bs.gateway_count ?? browserGwList.length})`
+            : '远程网关离线'
+          : bs.image_ready
+          ? '镜像就绪'
+          : '未构建镜像'
+        const browserDiscoveryLabel =
+          bs.discovery_mode === 'registry' ? '数据库自注册发现' : '静态地址'
+        return (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xs space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -701,16 +789,24 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
               <Badge
                 variant="outline"
                 className={
-                  statusData.browser_sandbox.image_ready
+                  browserBadgeOk
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
                     : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                 }
               >
-                {statusData.browser_sandbox.image_ready ? '镜像就绪' : '未构建镜像'}
+                {browserBadgeText}
               </Badge>
-              {statusData.browser_sandbox.image_ready &&
-                (statusData.browser_sandbox.capability_enabled === false ||
-                  statusData.browser_sandbox.policy_mode === 'disabled') && (
+              {isRemoteBrowser && (
+                <Badge
+                  variant="outline"
+                  className="border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
+                >
+                  {browserDiscoveryLabel}
+                </Badge>
+              )}
+              {browserBadgeOk &&
+                (bs.capability_enabled === false ||
+                  bs.policy_mode === 'disabled') && (
                   <Badge
                     variant="outline"
                     className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
@@ -721,15 +817,16 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {(() => {
-                const bs = statusData.browser_sandbox
                 const canStartStandalone = Boolean(
-                  bs.image_ready &&
+                  browserBadgeOk &&
                     bs.capability_enabled !== false &&
                     bs.policy_mode !== 'disabled' &&
                     bs.live_desktop_enabled,
                 )
-                const disabledReason = !bs.image_ready
-                  ? '请先构建浏览器沙箱镜像'
+                const disabledReason = !browserBadgeOk
+                  ? isRemoteBrowser
+                    ? '请确认远程浏览器网关已启动且网络可达'
+                    : '请先构建浏览器沙箱镜像'
                   : bs.capability_enabled === false || bs.policy_mode === 'disabled'
                   ? '请先在「网络访问」开启隔离浏览器'
                   : !bs.live_desktop_enabled
@@ -805,6 +902,34 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
                 : '按需冷启动'}
             </span>
           </div>
+          {isRemoteBrowser && browserGwList.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {browserGwList.map((gw) => (
+                <span
+                  key={`${gw.gateway_id || ''}:${gw.url}`}
+                  title={gw.error || gw.url}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                    gw.reachable
+                      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      : 'border-rose-200 bg-rose-50/80 text-rose-700 dark:border-rose-800/70 dark:bg-rose-950/40 dark:text-rose-300'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${gw.reachable ? 'bg-emerald-500' : 'bg-rose-500'}`}
+                  />
+                  <span>{gw.gateway_id || gw.url}</span>
+                  <span className="text-[10px] opacity-80">
+                    {gw.reachable ? `在线 · 会话 ${gw.active_sessions ?? 0}` : '离线'}
+                  </span>
+                  {gw.gateway_status === 'draining' && (
+                    <span className="rounded bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 px-1 text-[10px]">
+                      draining
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="rounded-lg border border-slate-200/80 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30">
             <button
@@ -906,12 +1031,12 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
               </div>
             )}
           </div>
-          {statusData.browser_sandbox.image_ready &&
-            (statusData.browser_sandbox.capability_enabled === false ||
-              statusData.browser_sandbox.policy_mode === 'disabled') && (
+          {browserBadgeOk &&
+            (bs.capability_enabled === false ||
+              bs.policy_mode === 'disabled') && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/60 dark:border-amber-900/60 dark:bg-amber-950/25 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                 <span>
-                  浏览器沙箱镜像已就绪，但当前策略为关闭状态，智能体尚无法调用 <code className="rounded bg-white/80 dark:bg-slate-900 px-1 py-0.5 font-mono">browser_*</code> 工具。请前往「安全策略 / 网络访问」开启「隔离浏览器」并设置允许访问的域名范围。
+                  {isRemoteBrowser ? '远程浏览器网关已在线' : '浏览器沙箱镜像已就绪'}，但当前策略为关闭状态，智能体尚无法调用 <code className="rounded bg-white/80 dark:bg-slate-900 px-1 py-0.5 font-mono">browser_*</code> 工具。请前往「安全策略 / 网络访问」开启「隔离浏览器」并设置允许访问的域名范围。
                 </span>
                 {(onOpenNetworkSettings || onOpenSecuritySettings) && (
                   <Button
@@ -925,16 +1050,17 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
                 )}
               </div>
             )}
-          {statusData.browser_sandbox.fix_hint && (
+          {bs.fix_hint && (
             <div className="rounded-lg border border-amber-200/80 bg-amber-50/60 dark:border-amber-900/60 dark:bg-amber-950/25 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-              <span>如需真机启用浏览器沙箱，请在项目根目录构建镜像：</span>
+              <span>{isRemoteBrowser ? '远程浏览器网关诊断：' : '如需真机启用浏览器沙箱，请在项目根目录构建镜像：'}</span>
               <code className="ml-1 rounded bg-white/80 dark:bg-slate-900 px-1.5 py-0.5 font-mono">
-                {statusData.browser_sandbox.fix_hint}
+                {bs.fix_hint}
               </code>
             </div>
           )}
         </section>
-      )}
+        )
+      })()}
 
       {/* 轻量运行时配额（可编辑，持久化到数据库） */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xs space-y-4">

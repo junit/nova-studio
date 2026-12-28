@@ -360,3 +360,51 @@ Python 模块白名单不会随目录注册自动扩大。网络、数据库、�
      - `NOVA_STUDIO_SANDBOX_WARM_POOL_TTL_SECONDS`（默认 `600`，过期容器自动回收重建）
      - `NOVA_STUDIO_SANDBOX_PREIMPORT`（逗号分隔模块名，网关开启预热池时默认 `numpy,pandas,matplotlib,openpyxl,PIL`）
    - `GET /healthz` 暴露 `warm_pool_size`、`warm_pool_ready` 与 `preimport` 便于监控与就绪探针观察。
+
+## 9. 无状态多实例部署：网关自注册、按余量调度与远程浏览器
+
+面向多副本无状态业务实例（`app.py`），`nova_sandbox_gateway.py` 同时承接**代码/Shell 持久沙箱**与**隔离浏览器 + noVNC**（`/v1/browser/*`），零新增 Redis / etcd 依赖：
+
+### 9.1 推荐模式：纯 PostgreSQL 自注册发现
+
+每台 `nova_sandbox_gateway` 节点启动时配置：
+
+```bash
+NOVA_STUDIO_DATABASE_URL=postgresql://...
+NOVA_STUDIO_SANDBOX_GATEWAY_HOST=0.0.0.0
+NOVA_STUDIO_SANDBOX_GATEWAY_PORT=8765
+NOVA_STUDIO_SANDBOX_GATEWAY_TOKEN=<shared-secret>
+NOVA_STUDIO_SANDBOX_GATEWAY_ADVERTISE_URL=http://<内网IP或PodIP>:8765
+# 可选：
+# NOVA_STUDIO_SANDBOX_GATEWAY_ID=gw-node-1
+# NOVA_STUDIO_SANDBOX_GATEWAY_CAPABILITIES=code,browser
+# NOVA_STUDIO_SANDBOX_GATEWAY_HEARTBEAT_INTERVAL=5
+```
+
+每台业务实例 `tim` 启动时无需填写网关地址：
+
+```bash
+NOVA_STUDIO_DATABASE_URL=postgresql://...
+NOVA_STUDIO_SANDBOX_BACKEND=remote
+NOVA_STUDIO_SANDBOX_REMOTE_TOKEN=<shared-secret>
+# 可选显式写法：NOVA_STUDIO_SANDBOX_REMOTE_URL=auto
+# 若在某实例强制关闭远程浏览器：NOVA_STUDIO_BROWSER_REMOTE_URL=local
+```
+
+核心行为（`core/agent/sandbox/gateway_registry.py`）：
+- **自注册与心跳**：网关启动写入 `sandbox_gateway_nodes`（含代码/浏览器实时槽位与 `active`/`draining` 状态），退出时自动注销；心跳超过 `NOVA_STUDIO_SANDBOX_GATEWAY_HEARTBEAT_TTL_SECONDS`（默认 `30` 秒）自动摘除。
+- **老会话 0 漂移 + 新会话按余量调度**：`sandbox_session_routes` 固化 `(kind, session_key) -> gateway_id` 绑定，扩容新增网关不影响存量会话；新会话按真实剩余容量与负载率挑选最优节点；故障转移后会改绑新节点避免恢复后横跳。
+- **优雅排空（发版/缩容）**：携带 `Bearer` Token 调用 `POST /v1/gateway/drain` 停止接新会话（已有会话继续执行完）；`POST /v1/gateway/activate` 恢复接流。
+
+### 9.2 兼容模式：静态多网关地址（HRW 一致性哈希）
+
+未启用数据库注册表时，仍支持在环境变量中直接逗号分隔填写多个网关地址（自动按 `session_key` 执行 HRW 一致性哈希并支持故障转移与删除广播）：
+
+```bash
+NOVA_STUDIO_SANDBOX_REMOTE_URL=ws://gw1:8765/v1/sandbox/sessions,ws://gw2:8765/v1/sandbox/sessions
+NOVA_STUDIO_BROWSER_REMOTE_URL=http://gw1:8765,http://gw2:8765
+```
+
+### 9.3 跨节点工作区与影子 Git 快照
+
+PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_WORKSPACE_STORAGE=db|s3` 显式配置）。工作区文件与影子 Git `git bundle`（单包上限 20 MiB）均按需写穿云端与跨节点水合，支持无共享存储卷场景下的 `/rewind --workspace`、快照对比与分支工作区恢复。

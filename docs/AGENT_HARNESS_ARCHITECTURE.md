@@ -27,7 +27,8 @@
 
 核心模块：`core/agent/checkpoint_store.py`、`core/agent/auto_resume_scheduler.py`、`core/agent/mutation_receipts.py`
 
-- **安全边界检查点（`StepCheckpointStore`）**：每步完成后持久化 `step_completed` 安全检查点，并将 `update_plan` 进度随检查点一并持久化恢复；进入有副作用工具调用前标记 `UNSAFE_BOUNDARY_KIND`，拒绝盲目重放。
+- **安全边界检查点与统一 HITL（`StepCheckpointStore`）**：高危审批、MCP OAuth 授权等待与 `ask_user` 主动提问全部统一挂起至 `agent_step_checkpoints`（`waiting_approval` / `waiting_oauth` / `waiting_human_help`），按精确 `BlockedIndex` 冻结与恢复，杜绝重放前置工具与两套状态机割裂；每步完成后持久化 `step_completed` 安全检查点，并将 `update_plan` 进度与 `SessionHandleRegistry` 句柄状态随检查点一并持久化恢复。
+- **句柄边界隔离与泄漏扫描（`core/agent/handle_registry.py`）**：文档、URL 与 MCP 资源统一映射为会话级不透明句柄（如 `res_N`），从源头阻止模型伪造外部 ID，并在最终回答输出前按服务端内部根路径扫描脱敏。
 - **双队列会话控制**：运行中同时支持即时纠偏（`steering`）与任务后排队（`follow_up`）双队列，前端输入框可直接向运行中任务排队追加指令。
 - **恢复策略**：
   - **`HANDOFF`（人工接管）**：非限流中断或非安全边界时，前端展示「从第 N 步继续」按钮；
@@ -47,15 +48,15 @@
 
 核心模块：`core/agent/memory.py`、`core/agent/evolution/`、`core/agent/skill_distill.py`、`core/agent/evolution/eval_gate.py`、`core/agent/proactive_patrol.py`
 
-- **SQLite FTS5 / BM25 记忆召回**：长期记忆支持关键词与 BM25 排序检索。
-- **可逆定时 `memory_sleep` 与 14 天防复写**：每次睡眠整合记录完整快照到 `agent_memory_consolidation_history`，支持一键撤销（`POST .../consolidate/{history_id}/undo`）；被清理条目在 14 天窗口内受 `ReaddGuard` 拦截（数值变化时自动放行）。
+- **混合记忆召回、可逆 `memory_sleep` 与遗忘墓碑**：长期记忆结合 SQLite FTS5 / BM25 与向量混合召回；支持遗忘墓碑（HTTP API + UI 可查看/解封）与可逆睡眠整合（`agent_memory_consolidation_history` 快照撤销 + 14 天 `ReaddGuard`）。
 - **LLM 技能蒸馏 + 隔离沙箱门禁（`evolution/eval_gate.py`）**：`after_turn` 反思链路（`engine_post_run.py`）支持安全回退的 LLM 技能蒸馏；新草稿通过独立 `python -I` 隔离沙箱子进程回放门禁验证（可通过 `NOVA_STUDIO_SKILL_SANDBOX_EVAL_ENABLED=false` 关闭）并接入 `EvalStore`。
 - **只读主动巡逻（`proactive_patrol.py`）**：强制 `read_only_mode=True`、`skip_history_persist=True`、`skip_user_append=True`，去重后的建议写入 `agent_proactive_suggestions` 并支持静默信封防噪（可通过 `NOVA_STUDIO_PATROL_SCHEDULER_ENABLED=false` 关闭）。
 
 ## 6. 隔离代码沙箱、可视化浏览器与网页能力
 
-- **代码与脚本沙箱（`core/agent/sandbox/` + `Dockerfile.sandbox`）**：`run_python`、脚本技能与 `sandbox_shell` 统一运行在 `--network=none`、`--read-only`、`--cap-drop=ALL` 容器内，支持 `docker` 与 `remote`（`nova_sandbox_gateway.py`）双后端及预热池。
-- **可视化浏览器沙箱（`core/agent/browser/` + `Dockerfile.browser`）**：独立受控容器支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面模式（悬浮小窗观察 / 大窗接管交互），经 `egress_proxy.py` 强制 SSRF、DNS 固定、域名规则与流量配额校验，并配合浏览器技能与下载隔离扫描（`quarantine.py`）。
+- **代码与脚本沙箱（`core/agent/sandbox/` + `Dockerfile.sandbox`）**：`run_python`、脚本技能与 `sandbox_shell` 统一运行在 `--network=none`、`--read-only`、`--cap-drop=ALL` 容器内，支持 `docker` 与 `remote`（`nova_sandbox_gateway.py`）双后端、跨轮持久会话、异步后台 Shell 作业及预热池。
+- **可视化浏览器沙箱（`core/agent/browser/` + `Dockerfile.browser`）**：独立受控容器支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面模式（悬浮小窗观察 / 大窗接管交互），经 `egress_proxy.py` 强制 SSRF、DNS 固定、域名规则与流量配额校验，并配合浏览器技能与下载隔离扫描（`quarantine.py`）；多实例部署可通过 `nova_sandbox_gateway.py` 挂载的 `/v1/browser/*` 远程路由实现无粘性跨节点接管与 noVNC 代理。
+- **纯 PostgreSQL 网关自注册与按余量调度（`core/agent/sandbox/gateway_registry.py`）**：多节点下零新增 Redis/etcd，依托 `sandbox_gateway_nodes` 与 `sandbox_session_routes` 实现网关启动自注册、心跳保活、老会话 0 漂移路由、新会话按真实剩余容量调度、故障转移防横跳以及 `POST /v1/gateway/drain` 优雅排空（同时保留静态逗号分隔 URL 的 HRW 一致性哈希兜底）。
 - **联网搜索与网页抽取（`core/agent/web_search.py`、`core/agent/web_extract.py`、`core/agent/web_access.py`）**：`web_search` 支持 Tavily / 博查 / Brave / SearXNG；`web_fetch` 集成 WebXtract 正文抽取，输出干净 Markdown 并自动触发 `untrusted_web_taint` 污点标记。
 
 ## 7. 评测回放、可观测与每日自动清理
@@ -97,7 +98,7 @@
   - `db`：依托 `SharedBlobStore` 写穿数据库并按需懒加载水合（带 SHA-256 校验）；
   - `s3`：纯标准库 + `httpx2` SigV4 签名，兼容 AWS S3、阿里云 OSS、腾讯云 COS、MinIO、Cloudflare R2（相关环境变量：`NOVA_STUDIO_WORKSPACE_S3_ENDPOINT`、`BUCKET`、`REGION`、`PREFIX`、`ACCESS_KEY`、`SECRET_KEY`、`PATH_STYLE`）。
 - **全文件工具统一识别 `workspace://`**：`read_file`（含 CSV/XLSX/PDF/DOCX 结构化解析）、`grep_files`（自动对镜像文件按 `(size, sha256)` 去重）、`read_file_lines`、`query_table`、`sandbox_shell(sync_files=...)`、`run_python` 内的 `open()` 以及 `write/edit/delete_workspace_file` 全部统一打通；聊天顶栏提供独立直达「工作区」按钮与「上传资料」入口。
-- **精准影子 Git 快照与无损会话分支**：`.shadow-git` 独立目录跟踪 `workspace/`（排除 `inputs/` 与 >5 MiB 大文件，仅在工作区变更类工具时触发），支持 Diff 查看、一键可撤销回退与非破坏性对话分叉。
+- **精准影子 Git 快照、`/rewind` 时间线回退与无损会话分支**：`.shadow-git` 独立目录跟踪 `workspace/`（排除 `inputs/` 与 >5 MiB 大文件，仅在工作区变更类工具时触发），启用 `db`/`s3` 云存储时自动打包 `git bundle` 同步云端（单包上限 20 MiB），支持任意节点按需水合 Diff、可撤销回退、`/rewind` 会话回退（含单轮精准删除）与非破坏性对话分叉。
 
 ## 11. 企业级双向 IM 网关与 OpenAPI 精准回复
 
