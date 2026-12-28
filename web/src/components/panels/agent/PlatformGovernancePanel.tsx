@@ -17,6 +17,7 @@ export type PlatformGovernanceSection = 'model' | 'network' | 'security'
 
 export function PlatformGovernancePanel(props: {
   section: PlatformGovernanceSection
+  defaultOpenDeployment?: boolean
   onNavigateSection?: (next: PlatformGovernanceSection) => void
   onDirtyChange?: (dirty: boolean) => void
 }) {
@@ -31,6 +32,7 @@ export function PlatformGovernancePanel(props: {
   return (
     <PlatformNetworkSecurityPanel
       section={props.section}
+      defaultOpenDeployment={props.defaultOpenDeployment}
       onNavigateSection={props.onNavigateSection}
       onDirtyChange={props.onDirtyChange}
     />
@@ -39,10 +41,12 @@ export function PlatformGovernancePanel(props: {
 
 function PlatformNetworkSecurityPanel({
   section,
+  defaultOpenDeployment = false,
   onNavigateSection,
   onDirtyChange,
 }: {
   section: 'network' | 'security'
+  defaultOpenDeployment?: boolean
   onNavigateSection?: (next: PlatformGovernanceSection) => void
   onDirtyChange?: (dirty: boolean) => void
 }) {
@@ -274,10 +278,11 @@ function PlatformNetworkSecurityPanel({
               onPageChange={() => onNavigateSection?.('network')}
               disabled={isBusySaving}
               errorField={errorField}
-              defaultOpenDeployment={typeof window !== 'undefined' && window.location.hash.toLowerCase() === '#network-settings'}
+              defaultOpenDeployment={defaultOpenDeployment}
               hideCapabilityWebLink
               webSearchRef={webSearchRef}
               onWebSearchDirtyChange={setWebSearchDirty}
+              onSaveAllWebSearch={handleUnifiedSave}
               onChange={(next) => {
                 changed()
                 setDraft(next)

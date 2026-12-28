@@ -229,14 +229,35 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
     }
   }
 
-  // 打开未同步官方文档时静默触发一次自动同步（每接口仅一次，避免重复请求）
+  // 打开未同步官方文档时静默防抖触发一次自动同步（避免并发请求及与批量同步撞车）
+  const syncSingleApiRef = useRef(docSync.syncSingleApi)
+  syncSingleApiRef.current = docSync.syncSingleApi
+
   useEffect(() => {
     if (!docConfig.supportsDocScraper || isLoading || !doc) return
     if (doc.api_id !== api.api_id || doc.status !== 'not_synced') return
-    if (isSyncingThis || autoSyncedRef.current.has(api.api_id)) return
-    autoSyncedRef.current.add(api.api_id)
-    void handleSingleSync()
-  }, [docConfig.supportsDocScraper, isLoading, doc, api.api_id, isSyncingThis])
+    if (docSync.syncingApiId || docSync.syncStatus?.is_running) return
+    if (autoSyncedRef.current.has(api.api_id)) return
+    const targetApi = api
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current || activeApiIdRef.current !== targetApi.api_id) return
+      if (autoSyncedRef.current.has(targetApi.api_id)) return
+      autoSyncedRef.current.add(targetApi.api_id)
+      void syncSingleApiRef.current(targetApi, 'auto', { silent: true }).then((updated) => {
+        if (updated && activeApiIdRef.current === targetApi.api_id && mountedRef.current) {
+          setDoc(updated)
+        }
+      })
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [
+    docConfig.supportsDocScraper,
+    isLoading,
+    doc,
+    api,
+    docSync.syncingApiId,
+    docSync.syncStatus?.is_running,
+  ])
 
   const handleApplyExampleToRequest = (example: ExampleItem) => {
     if (onApplyExample) {

@@ -211,7 +211,7 @@ export const CloudPresetWizard: React.FC<CloudPresetWizardProps> = ({
                 <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-200">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   <span>
-                    已就绪阿里云共享凭据：<strong>{aliyunProfiles[0].name}</strong>
+                    已就绪阿里云共享凭据：<strong>{(aliyunProfiles.find((p) => p.is_active) || aliyunProfiles[0]).name}</strong>
                     {aliyunProfiles.length > 1 ? ` 等 ${aliyunProfiles.length} 组` : ''}，接入后自动共用
                   </span>
                 </div>

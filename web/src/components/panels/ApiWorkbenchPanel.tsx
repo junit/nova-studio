@@ -154,7 +154,7 @@ function readSavedResponseSplit(): number {
 
 interface ApiWorkbenchPanelProps {
   onSwitchToBatch?: () => void
-  onNavigateToSettings?: () => void
+  onNavigateToSettings?: (serviceId?: string) => void
 }
 
 export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
@@ -168,6 +168,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
     activeTabId,
     activeServiceId,
     cloudServices,
+    unifiedProviderProfiles,
     loadingServiceApis,
     attemptedServices,
     isSidebarOpen,
@@ -1290,13 +1291,32 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
 
       {(() => {
         if (isAdhocTab || isPreviewMode) return null
+        const targetServiceId = activeService?.id || activeServiceId
+        const envProfileId = (activeServiceEnv as { provider_profile_id?: string } | null)?.provider_profile_id
+        const providerHint =
+          activeService?.provider ||
+          (activeService?.protocol === 'aliyun_acs3'
+            ? 'alibaba_cloud'
+            : activeService?.protocol === 'api3' || activeService?.protocol === 'rest'
+            ? 'tencent_cloud'
+            : '')
+        const hasInheritedProviderCreds =
+          Boolean(
+            envProfileId &&
+              unifiedProviderProfiles.some((p) => p.profile_id === envProfileId && p.has_credentials)
+          ) ||
+          Boolean(
+            providerHint &&
+              unifiedProviderProfiles.some((p) => p.provider === providerHint && p.has_credentials)
+          )
         const envNeedsCreds =
+          !hasInheritedProviderCreds &&
           Boolean(activeServiceEnv?.auth_type && activeServiceEnv.auth_type !== 'none') &&
           'has_credentials' in (activeServiceEnv || {}) &&
           (activeServiceEnv as { has_credentials?: boolean }).has_credentials === false
         const missingUrl = Boolean(endpointDisplay.missingBaseUrl)
         if (!missingUrl && !envNeedsCreds) return null
-        const readinessKey = `${activeServiceId}::${activeServiceEnv?.id || 'default'}`
+        const readinessKey = `${targetServiceId}::${activeServiceEnv?.id || 'default'}`
         if (dismissedReadinessKeys[readinessKey]) return null
         const reasonText =
           missingUrl && envNeedsCreds
@@ -1313,7 +1333,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
               {onNavigateToSettings && (
                 <button
                   type="button"
-                  onClick={onNavigateToSettings}
+                  onClick={() => onNavigateToSettings(targetServiceId)}
                   className="rounded-md border border-amber-300 bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer"
                 >
                   去配置服务环境

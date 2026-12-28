@@ -35,6 +35,7 @@ interface WebSearchSettingsCardProps {
   onToggleEnabled: (checked: boolean) => void
   disabled?: boolean
   onDirtyChange?: (dirty: boolean) => void
+  onSaveAll?: () => Promise<void>
 }
 
 const inputClass =
@@ -54,6 +55,7 @@ export const WebSearchSettingsCard = forwardRef<WebSearchSettingsCardHandle, Web
       onToggleEnabled,
       disabled = false,
       onDirtyChange,
+      onSaveAll,
     },
     ref,
   ) {
@@ -374,7 +376,7 @@ export const WebSearchSettingsCard = forwardRef<WebSearchSettingsCardHandle, Web
                 type="button"
                 size="sm"
                 disabled={saving || disabled}
-                onClick={() => void handleSave()}
+                onClick={() => void (onSaveAll ? onSaveAll() : handleSave())}
                 className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer"
               >
                 {saving ? '保存中…' : '保存搜索配置'}

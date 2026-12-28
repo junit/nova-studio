@@ -1517,8 +1517,8 @@ def _is_channel_usable_without_key(ch) -> bool:
         return False
     if str(getattr(ch, "provider_type", "") or "").lower() == "ollama":
         return True
-    base = str(getattr(ch, "base_url", "") or "").strip().lower()
-    return any(host in base for host in ("127.0.0.1", "localhost", "[::1]"))
+    base = str(getattr(ch, "base_url", "") or "").strip()
+    return bool(base) and _is_local_model_base_url(base)
 
 
 def _channel_has_auth(ch) -> bool:
@@ -1582,8 +1582,12 @@ def create_registered_model(
     models.append(new_item)
     defaults = (saved.role_defaults or ModelRoleDefaults()).model_copy(deep=True)
     if new_item.kind == "chat" and new_item.enabled and (
-        payload.set_as_default_chat
-        or (_channel_has_auth(ch) and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or []))
+        payload.set_as_default_chat is True
+        or (
+            payload.set_as_default_chat is None
+            and _channel_has_auth(ch)
+            and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or [])
+        )
     ):
         defaults.chat_model_id = new_item.id
 
@@ -1652,8 +1656,12 @@ def batch_create_registered_models(
 
     defaults = (saved.role_defaults or ModelRoleDefaults()).model_copy(deep=True)
     if first_new_chat_id and (
-        payload.set_as_default_chat
-        or (_channel_has_auth(ch) and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or []))
+        payload.set_as_default_chat is True
+        or (
+            payload.set_as_default_chat is None
+            and _channel_has_auth(ch)
+            and _should_auto_assign_chat_default(defaults, saved.registered_models or [], saved.model_channels or [])
+        )
     ):
         defaults.chat_model_id = first_new_chat_id
 

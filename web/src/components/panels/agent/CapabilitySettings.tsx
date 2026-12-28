@@ -134,6 +134,7 @@ type Props = {
   hideCapabilityWebLink?: boolean
   webSearchRef?: React.Ref<WebSearchSettingsCardHandle>
   onWebSearchDirtyChange?: (dirty: boolean) => void
+  onSaveAllWebSearch?: () => Promise<void>
 }
 
 export function CapabilitySettings({
@@ -148,6 +149,7 @@ export function CapabilitySettings({
   hideCapabilityWebLink: _hideCapabilityWebLink = false,
   webSearchRef,
   onWebSearchDirtyChange,
+  onSaveAllWebSearch,
 }: Props) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [deploymentOpen, setDeploymentOpen] = useState(Boolean(defaultOpenDeployment))
@@ -465,6 +467,7 @@ export function CapabilitySettings({
               enabled={selected('web_search')}
               disabled={disabled}
               onDirtyChange={onWebSearchDirtyChange}
+              onSaveAll={onSaveAllWebSearch}
               onToggleEnabled={(checked) => onChange(toggleCapability(catalog, draft, 'web_search', checked))}
             />
           )}

@@ -195,3 +195,75 @@ def test_draft_channel_discover_endpoint_returns_candidates(tmp_path, monkeypatc
     assert len(body["models"]) == 2
     assert body["models"][0]["kind"] == "chat"
     assert body["models"][1]["kind"] == "embedding"
+
+
+def test_explicit_false_set_as_default_chat_does_not_overwrite_placeholder(tmp_path, monkeypatch):
+    manager, client = _setup_app(tmp_path, monkeypatch)
+    saved = manager.get_llm_config()
+    manager.save_llm_config(
+        saved.model_copy(
+            update={
+                "model_channels": [
+                    ModelChannel(
+                        id="deepseek",
+                        name="DeepSeek",
+                        provider_type="deepseek",
+                        base_url="https://api.deepseek.com/v1",
+                        api_key="",
+                    )
+                ],
+                "registered_models": [
+                    RegisteredModel(
+                        id="ds-placeholder",
+                        channel_id="deepseek",
+                        model_name="deepseek-chat",
+                        kind="chat",
+                    )
+                ],
+                "role_defaults": ModelRoleDefaults(chat_model_id="ds-placeholder"),
+            }
+        )
+    )
+
+    ch_res = client.post(
+        "/api/agent/models/channels",
+        json={
+            "name": "Local Ollama",
+            "provider_type": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_protocol": "auto",
+        },
+    )
+    assert ch_res.status_code == 200
+    ollama_ch_id = ch_res.json()["channel_id"]
+
+    add_res = client.post(
+        "/api/agent/models/items",
+        json={
+            "channel_id": ollama_ch_id,
+            "model_name": "qwen2.5:7b",
+            "kind": "chat",
+            "set_as_default_chat": False,
+        },
+    )
+    assert add_res.status_code == 200
+    assert add_res.json()["registry"]["role_defaults"]["chat_model_id"] == "ds-placeholder"
+
+
+def test_is_channel_usable_without_key_rejects_spoofed_localhost_domain():
+    spoofed = ModelChannel(
+        id="spoof",
+        name="Spoof",
+        provider_type="custom",
+        base_url="https://localhost.example.com/v1",
+        api_key="",
+    )
+    assert runtime_routes._is_channel_usable_without_key(spoofed) is False
+    local = ModelChannel(
+        id="local",
+        name="Local",
+        provider_type="custom",
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="",
+    )
+    assert runtime_routes._is_channel_usable_without_key(local) is True

@@ -93,7 +93,14 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   const [savingPatrol, setSavingPatrol] = useState(false)
 
   React.useEffect(() => {
+    setShowPatrolPanel(Boolean(patrolConfig?.enabled))
+  }, [activeBot?.id])
+
+  React.useEffect(() => {
     setPatrolEnabled(Boolean(patrolConfig?.enabled))
+    if (patrolConfig?.enabled) {
+      setShowPatrolPanel(true)
+    }
     setPatrolInterval(patrolConfig?.interval_minutes || 240)
     setPatrolFocus(patrolConfig?.focus || '')
   }, [patrolConfig?.enabled, patrolConfig?.interval_minutes, patrolConfig?.focus])

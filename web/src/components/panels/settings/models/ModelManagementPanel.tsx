@@ -155,9 +155,17 @@ export const ModelManagementPanel: React.FC<Props> = ({
   const defaultChatIsLocal = Boolean(
     defaultChatChannel &&
       (defaultChatChannel.provider_type === 'ollama' ||
-        /(?:localhost|127\.0\.0\.1|\[::1\])/i.test(defaultChatChannel.base_url || '')),
+        (() => {
+          try {
+            const host = new URL(defaultChatChannel.base_url || '').hostname.toLowerCase()
+            return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+          } catch {
+            return false
+          }
+        })()),
   )
-  const defaultChatNeedsSetup = !defaultChat || (!defaultChatChannel?.has_api_key && !defaultChatIsLocal)
+  const defaultChatNeedsSetup =
+    !defaultChat || !defaultChat.enabled || (!defaultChatChannel?.has_api_key && !defaultChatIsLocal)
   const enabledCount = registry.models.filter((m) => m.enabled).length
 
   const openAddChannel = (presetId?: string) => {
@@ -354,7 +362,11 @@ export const ModelManagementPanel: React.FC<Props> = ({
         {defaultChatNeedsSetup && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200">
             <span>
-              当前默认对话模型尚未配置 API Key，填入任意渠道密钥（或连接本地模型）后即可开始聊天。
+              {!defaultChat
+                ? '尚未指定默认对话模型，添加渠道并导入模型后即可开始聊天。'
+                : !defaultChat.enabled
+                ? `当前默认对话模型「${defaultChat.display_name || defaultChat.model_name}」已被停用，请重新启用或切换默认模型。`
+                : '当前默认对话模型尚未配置 API Key，填入任意渠道密钥（或连接本地模型）后即可开始聊天。'}
             </span>
             <div className="flex items-center gap-2">
               {defaultChatChannel && (

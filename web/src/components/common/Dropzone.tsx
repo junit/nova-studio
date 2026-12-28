@@ -1,6 +1,6 @@
-import React, { useState, useRef } from 'react'
+import React, { useEffect, useState, useRef } from 'react'
 import { motion } from 'framer-motion'
-import { AlertCircle, Upload, FileSpreadsheet, CheckCircle2, RefreshCw } from 'lucide-react'
+import { AlertCircle, Upload, FileSpreadsheet, CheckCircle2, RefreshCw, X } from 'lucide-react'
 import { useBatchStore } from '@/stores/batchStore'
 import { useApiStore } from '@/stores/apiStore'
 import { authHeaders } from '@/lib/auth'
@@ -16,6 +16,10 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
   const [isDragOver, setIsDragOver] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    setUploadError(null)
+  }, [items.length, fileName])
 
   const reportError = (msg: string, prefix = '解析失败: ') => {
     setUploadError(msg)
@@ -153,10 +157,20 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onFileUploaded }) => {
       {uploadError && (
         <div
           role="alert"
-          className="flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/80 px-3 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+          className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/80 px-3 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
         >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span className="break-all">{uploadError}</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="break-all">{uploadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUploadError(null)}
+            aria-label="关闭上传错误提示"
+            className="rounded p-0.5 text-rose-500 hover:bg-rose-200/60 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+          >
+            <X className="h-3 w-3" />
+          </button>
         </div>
       )}
     </div>

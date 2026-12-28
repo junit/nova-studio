@@ -34,7 +34,11 @@ export interface UseDocSyncResult {
     opts?: { mode?: DocSyncMode; concurrency?: number }
   ) => Promise<void>
   cancelBatchSync: () => Promise<void>
-  syncSingleApi: (targetApi: ApiMeta, modeOverride?: DocSyncMode) => Promise<StructuredDoc | null>
+  syncSingleApi: (
+    targetApi: ApiMeta,
+    modeOverride?: DocSyncMode,
+    options?: { silent?: boolean }
+  ) => Promise<StructuredDoc | null>
   syncCatalogTree: () => Promise<void>
 }
 
@@ -273,8 +277,13 @@ export function useDocSync({
   }, [enabled, serviceId, showToast, pollStatus])
 
   const syncSingleApi = useCallback(
-    async (targetApi: ApiMeta, modeOverride?: DocSyncMode): Promise<StructuredDoc | null> => {
+    async (
+      targetApi: ApiMeta,
+      modeOverride?: DocSyncMode,
+      options?: { silent?: boolean }
+    ): Promise<StructuredDoc | null> => {
       if (!enabled) return null
+      const silent = Boolean(options?.silent)
       const modeToUse = modeOverride || syncMode
       setSyncingApiId(targetApi.api_id)
       try {
@@ -287,18 +296,22 @@ export function useDocSync({
         if (json.status === 'success') {
           const docData = json.data as StructuredDoc
           const srcLabel = docData?.source_mode === 'html' ? '静态网页 HTML' : '动态接口 API'
-          showToast({
-            type: 'success',
-            message: `接口「${targetApi.name}」官方文档已通过【${srcLabel}】同步成功！`,
-          })
+          if (!silent) {
+            showToast({
+              type: 'success',
+              message: `接口「${targetApi.name}」官方文档已通过【${srcLabel}】同步成功！`,
+            })
+          }
           void fetchSummary()
           onSingleSyncedRef.current?.(targetApi.api_id, docData)
           return docData
         }
-        showToast({ type: 'warning', message: json.detail || '同步官方文档遇到问题' })
+        if (!silent) {
+          showToast({ type: 'warning', message: json.detail || '同步官方文档遇到问题' })
+        }
         return null
       } catch (e: any) {
-        if (mountedRef.current) {
+        if (mountedRef.current && !silent) {
           showToast({ type: 'warning', message: `同步异常: ${e.message}` })
         }
         return null

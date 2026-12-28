@@ -156,11 +156,11 @@ export function AgentAssetDrawer({
               const filesCount = activeBot?.files_count ?? files.botFiles.length
               return (
                 <>
-                  <div className="grid grid-cols-4 gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs">
+                  <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                     <button
                       type="button"
                       onClick={() => onSelectTab('prompt')}
-                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                      className={`flex-1 min-w-fit whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
                         activeTab === 'prompt'
                           ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                           : 'text-slate-500 hover:text-slate-700'
@@ -175,7 +175,7 @@ export function AgentAssetDrawer({
                       onClick={() => {
                         if (!isToolsGroup) onSelectTab(extensions ? 'extensions' : 'knowledge')
                       }}
-                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                      className={`flex-1 min-w-fit whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
                         isToolsGroup
                           ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                           : 'text-slate-500 hover:text-slate-700'
@@ -190,7 +190,7 @@ export function AgentAssetDrawer({
                       onClick={() => {
                         if (!isMemoryGroup) onSelectTab('memory')
                       }}
-                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                      className={`flex-1 min-w-fit whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
                         isMemoryGroup
                           ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                           : 'text-slate-500 hover:text-slate-700'
@@ -203,7 +203,7 @@ export function AgentAssetDrawer({
                     <button
                       type="button"
                       onClick={() => onSelectTab('files')}
-                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                      className={`flex-1 min-w-fit whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
                         activeTab === 'files'
                           ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
                           : 'text-slate-500 hover:text-slate-700'

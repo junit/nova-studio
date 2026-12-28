@@ -131,7 +131,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
 
       {list.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-200 py-4 text-center text-[11px] text-slate-400 dark:border-slate-800">
-          暂无{title}，可前往「系统配置 → 扩展技能」添加并配置。
+          暂无{title}，可前往「系统配置 → MCP 与技能」添加并配置。
         </div>
       ) : (
         <div className="space-y-1.5">
@@ -212,7 +212,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
                       ? !item.enabled
                         ? '已停用，启用后才可挂载'
                         : kind === 'mcp'
-                        ? '共享模板需先在「系统配置 → 扩展技能」创建个人连接'
+                        ? '共享模板需先在「系统配置 → MCP 与技能」创建个人连接'
                         : '请先安装个人版本'
                       : isPersonal
                       ? '解除关联'
@@ -251,7 +251,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
               type="button"
               onClick={() => onOpenExtensionsCenter()}
               className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[10px] font-medium text-white hover:bg-blue-500 cursor-pointer"
-              title="前往系统配置 → 扩展技能"
+              title="前往系统配置 → MCP 与技能"
             >
               <span>全局管理</span>
               <ExternalLink className="h-2.5 w-2.5" />

@@ -260,7 +260,7 @@ export function App() {
         return
       }
       if (hash === 'network-settings') {
-        useApiStore.getState().setSettingsTarget({ section: 'network' })
+        useApiStore.getState().setSettingsTarget({ section: 'network', openDeployment: true })
         setActiveTab('settings')
         return
       }
@@ -323,7 +323,7 @@ export function App() {
     if (status === 'success') {
       showToast({
         type: 'success',
-        message: 'MCP OAuth 授权已完成，请在「系统配置 → 扩展技能」中点击对应服务同步工具目录。',
+        message: 'MCP OAuth 授权已完成，请在「系统配置 → MCP 与技能」中点击对应服务同步工具目录。',
       }, 8000)
     } else if (status === 'unavailable') {
       showToast({
@@ -333,7 +333,7 @@ export function App() {
     } else {
       showToast({
         type: 'error',
-        message: 'MCP OAuth 授权未完成或已过期，请在「系统配置 → 扩展技能」中重试。',
+        message: 'MCP OAuth 授权未完成或已过期，请在「系统配置 → MCP 与技能」中重试。',
       }, 8000)
     }
     params.delete('extension_oauth')
@@ -462,8 +462,11 @@ export function App() {
                 <LazyBoundary fallback={<PanelFallback label="接口工作台加载中…" />}>
                   <ApiWorkbenchPanel
                     onSwitchToBatch={() => setActiveTab('batch')}
-                    onNavigateToSettings={() => {
-                      useApiStore.getState().setSettingsTarget({ section: 'services' })
+                    onNavigateToSettings={(serviceId) => {
+                      useApiStore.getState().setSettingsTarget({
+                        section: 'services',
+                        ...(serviceId ? { serviceId } : {}),
+                      })
                       requestSelectTab('settings')
                     }}
                   />

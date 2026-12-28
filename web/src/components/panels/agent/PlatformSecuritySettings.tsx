@@ -130,6 +130,8 @@ export const PlatformSecuritySettings = forwardRef<
   const [showKeywords, setShowKeywords] = useState(false)
   const [showPermRules, setShowPermRules] = useState(false)
   const initializedPermRulesRef = useRef(false)
+  const prevKeywordsDirtyRef = useRef(false)
+  const prevPermDirtyRef = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -215,6 +217,20 @@ export const PlatformSecuritySettings = forwardRef<
   useEffect(() => {
     onDirtyChange?.(anyDirty)
   }, [anyDirty, onDirtyChange])
+
+  useEffect(() => {
+    if (keywordsDirty && !prevKeywordsDirtyRef.current) {
+      setShowKeywords(true)
+    }
+    prevKeywordsDirtyRef.current = keywordsDirty
+  }, [keywordsDirty])
+
+  useEffect(() => {
+    if (permDirty && !prevPermDirtyRef.current) {
+      setShowPermRules(true)
+    }
+    prevPermDirtyRef.current = permDirty
+  }, [permDirty])
 
   function addKeyword() {
     const trimmed = keywordInput.trim()
@@ -506,7 +522,7 @@ export const PlatformSecuritySettings = forwardRef<
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div
           className={`flex flex-wrap items-start justify-between gap-2 ${
-            showKeywords || keywordsDirty ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
+            showKeywords ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
           }`}
         >
           <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -531,12 +547,12 @@ export const PlatformSecuritySettings = forwardRef<
               type="button"
               size="sm"
               variant="outline"
-              aria-expanded={showKeywords || keywordsDirty}
+              aria-expanded={showKeywords}
               onClick={() => setShowKeywords((v) => !v)}
               className="h-7 px-2 text-[11px] gap-1 cursor-pointer"
             >
-              <span>{showKeywords || keywordsDirty ? '收起' : '展开'}</span>
-              {showKeywords || keywordsDirty ? (
+              <span>{showKeywords ? '收起' : '展开'}</span>
+              {showKeywords ? (
                 <ChevronUp className="h-3 w-3" />
               ) : (
                 <ChevronDown className="h-3 w-3" />
@@ -545,7 +561,7 @@ export const PlatformSecuritySettings = forwardRef<
           </div>
         </div>
 
-        {(showKeywords || keywordsDirty) && (
+        {showKeywords && (
         <>
         <div className="flex flex-wrap gap-1.5">
           {keywords.length === 0 ? (
@@ -637,7 +653,7 @@ export const PlatformSecuritySettings = forwardRef<
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div
           className={`flex flex-wrap items-start justify-between gap-2 ${
-            showPermRules || permDirty ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
+            showPermRules ? 'border-b border-slate-100 pb-3 dark:border-slate-800' : ''
           }`}
         >
           <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -662,12 +678,12 @@ export const PlatformSecuritySettings = forwardRef<
               type="button"
               size="sm"
               variant="outline"
-              aria-expanded={showPermRules || permDirty}
+              aria-expanded={showPermRules}
               onClick={() => setShowPermRules((v) => !v)}
               className="h-7 px-2 text-[11px] gap-1 cursor-pointer"
             >
-              <span>{showPermRules || permDirty ? '收起' : '展开'}</span>
-              {showPermRules || permDirty ? (
+              <span>{showPermRules ? '收起' : '展开'}</span>
+              {showPermRules ? (
                 <ChevronUp className="h-3 w-3" />
               ) : (
                 <ChevronDown className="h-3 w-3" />
@@ -676,7 +692,7 @@ export const PlatformSecuritySettings = forwardRef<
           </div>
         </div>
 
-        {(showPermRules || permDirty) && (
+        {showPermRules && (
         <>
         <fieldset disabled={controlsDisabled} className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">

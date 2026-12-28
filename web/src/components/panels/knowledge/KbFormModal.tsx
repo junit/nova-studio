@@ -83,8 +83,8 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
           description: description.trim(),
           tags: parseTagsInput(tagsText),
           kb_type: kbType,
-          chunk_size: clampedChunkSize,
-          chunk_overlap_lines: clampedOverlap,
+          chunk_size: kbType === 'faq' ? 650 : clampedChunkSize,
+          chunk_overlap_lines: kbType === 'faq' ? 2 : clampedOverlap,
         }),
       })
       const data = await res.json().catch(() => ({}))

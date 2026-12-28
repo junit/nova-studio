@@ -27,6 +27,7 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
   isProductionEnvTag,
 }) => {
   const {
+    unifiedProviderProfiles,
     fetchServices,
     fetchServiceApis,
     fetchUnifiedEnvironments,
@@ -70,8 +71,27 @@ export const UnifiedEnvSwitcher: React.FC<UnifiedEnvSwitcherProps> = ({
   const currentTag = activeEnv?.tag || activeService.activeEnvTag || 'PROD'
   const currentName = activeEnv?.name || activeService.activeEnvName || '默认环境'
   const currentHost = getHost(activeEnv?.base_url || activeService.baseUrl)
-  const missingUrl = !(activeEnv?.base_url || activeService.baseUrl || '').trim()
+  const requiresExplicitBaseUrl =
+    activeService.protocol === 'openapi' || activeService.protocol === 'custom_http_rpc'
+  const missingUrl = requiresExplicitBaseUrl && !(activeEnv?.base_url || activeService.baseUrl || '').trim()
+  const hasInheritedProviderCreds = (() => {
+    const profileId = (activeEnv as { provider_profile_id?: string })?.provider_profile_id
+    if (profileId && unifiedProviderProfiles.some((p) => p.profile_id === profileId && p.has_credentials)) {
+      return true
+    }
+    const providerHint =
+      activeService.provider ||
+      (activeService.protocol === 'aliyun_acs3'
+        ? 'alibaba_cloud'
+        : activeService.protocol === 'api3' || activeService.protocol === 'rest'
+        ? 'tencent_cloud'
+        : '')
+    return Boolean(
+      providerHint && unifiedProviderProfiles.some((p) => p.provider === providerHint && p.has_credentials)
+    )
+  })()
   const needsCreds =
+    !hasInheritedProviderCreds &&
     Boolean(activeEnv?.auth_type && activeEnv.auth_type !== 'none') &&
     'has_credentials' in (activeEnv || {}) &&
     (activeEnv as { has_credentials?: boolean }).has_credentials === false

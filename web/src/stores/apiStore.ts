@@ -347,6 +347,7 @@ export interface SettingsNavigationTarget {
   serviceId?: string
   subTab?: string
   extensionAssetId?: string
+  openDeployment?: boolean
 }
 
 interface ApiState {

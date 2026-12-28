@@ -977,6 +977,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       is_default?: boolean
     }>
   }>({ profiles: [] })
+  const [availableModelsLoaded, setAvailableModelsLoaded] = useState(false)
   const [sessionModelOverrides, setSessionModelOverrides] = useState<Record<string, { model_id?: string; provider?: string; model_name?: string }>>(() => {
     try {
       const raw = typeof window !== 'undefined' ? window.sessionStorage.getItem('nova:session-model-overrides') : null
@@ -1025,6 +1026,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         })
       })
       .catch(() => {})
+      .finally(() => {
+        if (isCurrentPanel()) setAvailableModelsLoaded(true)
+      })
   }, [])
 
   useEffect(() => {
@@ -2859,6 +2863,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     if (ok) {
       setCopiedCodeId(id)
       copyTimer.current = setTimeout(() => setCopiedCodeId(null), 2000)
+      if (id.endsWith('-diag')) {
+        showToast({ type: 'success', message: '已复制排障定位信息' })
+      }
     } else {
       showToast({ type: 'error', message: '复制失败，请检查剪贴板权限后重试' })
     }
@@ -3289,9 +3296,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
               </div>
             ) : (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 max-w-xl mx-auto">
-              {!llmConfig.has_api_key &&
-                !quickstartDismissed &&
-                !/(?:localhost|127\.0\.0\.1|\[::1\])/i.test(String((llmConfig as any).base_url || '')) && (
+              {(() => {
+                const hasReadyCatalogModel =
+                  Boolean(availableModelCatalog.models && availableModelCatalog.models.length > 0) ||
+                  availableModelCatalog.profiles.some(
+                    (p) => Boolean(p.has_api_key) || String(p.provider || '').toLowerCase() === 'ollama'
+                  )
+                const showQuickstart =
+                  availableModelsLoaded && !hasReadyCatalogModel && !quickstartDismissed
+                if (!showQuickstart) return null
+                return (
                   <div className="mb-6 w-full rounded-2xl border border-blue-200 bg-blue-50/60 p-4 text-left shadow-xs dark:border-blue-900/70 dark:bg-blue-950/30">
                     <div className="flex items-start justify-between gap-2">
                       <div>
@@ -3299,7 +3313,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                           3 步快速开始
                         </h4>
                         <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                          首次使用只需填好模型密钥，就能立即开始对话与调用工具。
+                          {isAdminUser
+                            ? '首次使用只需填好模型密钥，就能立即开始对话与调用工具。'
+                            : '当前尚未检测到可用大模型，请联系管理员完成配置后即可开始对话。'}
                         </p>
                       </div>
                       <button
@@ -3307,7 +3323,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                         onClick={() => {
                           setQuickstartDismissed(true)
                           try { localStorage.setItem('nova_quickstart_dismissed', '1') } catch { /* ignore */ }
-                          showToast({ type: 'info', message: '已收起快速开始卡片，可随时在左下角点击「配置」设置模型' })
+                          showToast({
+                            type: 'info',
+                            message: isAdminUser
+                              ? '已收起快速开始卡片，可随时在左下角点击「配置」设置模型'
+                              : '已收起快速开始卡片',
+                          })
                         }}
                         className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/70 hover:text-slate-600 dark:hover:bg-slate-800 cursor-pointer"
                       >
@@ -3317,7 +3338,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                     <ol className="mt-3 space-y-2 text-xs">
                       <li className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/90 px-3 py-2 dark:bg-slate-900/70">
                         <span className="font-medium text-slate-800 dark:text-slate-100">
-                          1. 配置一个大模型密钥（DeepSeek / OpenAI / 本地 Ollama）
+                          {isAdminUser
+                            ? '1. 配置一个大模型密钥（DeepSeek / OpenAI / 本地 Ollama）'
+                            : '1. 联系管理员完成大模型密钥配置'}
                         </span>
                         {isAdminUser && (
                           <button
@@ -3334,13 +3357,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                           2. 按需接入业务 API 或 MCP 工具（可选）
                         </span>
                         <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={openServiceSettings}
-                            className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 cursor-pointer"
-                          >
-                            接服务
-                          </button>
+                          {isAdminUser && (
+                            <button
+                              type="button"
+                              onClick={openServiceSettings}
+                              className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 cursor-pointer"
+                            >
+                              接服务
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onNavigateToExtensions?.({ tab: 'mcp' })}
@@ -3355,7 +3380,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                       </li>
                     </ol>
                   </div>
-                )}
+                )
+              })()}
               <div className="h-16 w-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-blue-500/20 mb-4">
                 <Bot className="h-8 w-8" />
               </div>

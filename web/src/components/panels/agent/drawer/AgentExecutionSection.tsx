@@ -43,11 +43,10 @@ export const AgentExecutionSection: React.FC<Props> = ({
   const [showLimits, setShowLimits] = useState<boolean>(false)
 
   useEffect(() => {
-    const profile = activeBot?.runtime_profile || {}
-    if (profile.max_steps || profile.max_context_turns || profile.context_budget) {
-      setShowLimits(true)
-    }
-  }, [activeBot?.id])
+    setShowLimits(
+      Boolean(activeBot?.max_steps || activeBot?.max_context_turns || activeBot?.context_budget),
+    )
+  }, [activeBot?.id, activeBot?.max_steps, activeBot?.max_context_turns, activeBot?.context_budget])
 
   const modelOptions = useMemo<Array<ModelSelectorOption & { modelId?: string; provider: string }>>(() => {
     const out: Array<ModelSelectorOption & { modelId?: string; provider: string }> = []
@@ -285,6 +284,7 @@ export const AgentExecutionSection: React.FC<Props> = ({
               高级执行限制
               <span className="ml-2 font-normal text-slate-400">
                 最多 {maxSteps || llmConfig.max_steps || 30} 步 · 记忆 {maxTurns || llmConfig.max_context_turns || 25} 轮
+                {contextBudget ? ` · 预算 ${contextBudget} 字符` : ''}
               </span>
             </span>
             {showLimits ? <ChevronDown className="h-3.5 w-3.5 text-slate-400" /> : <ChevronRight className="h-3.5 w-3.5 text-slate-400" />}

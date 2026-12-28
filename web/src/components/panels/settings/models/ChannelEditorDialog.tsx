@@ -67,6 +67,7 @@ export const ChannelEditorDialog: React.FC<Props> = ({
   const [selectedNames, setSelectedNames] = useState<string[]>([])
   const [candidateFilter, setCandidateFilter] = useState('')
   const [setAsDefaultChat, setSetAsDefaultChat] = useState(defaultChatNeedsSetup)
+  const [createdChannelId, setCreatedChannelId] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -78,6 +79,7 @@ export const ChannelEditorDialog: React.FC<Props> = ({
     setShowKey(false)
     setApiKey('')
     setClearApiKey(false)
+    setCreatedChannelId(null)
     setSetAsDefaultChat(defaultChatNeedsSetup)
     if (editingChannel) {
       setProviderType(editingChannel.provider_type || 'custom')
@@ -94,7 +96,8 @@ export const ChannelEditorDialog: React.FC<Props> = ({
       setBaseUrl(preset?.default_base_url || '')
       setApiProtocol('auto')
     }
-  }, [open, editingChannel, initialPresetId, presets, defaultChatNeedsSetup])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingChannel?.id, initialPresetId])
 
   useEffect(() => {
     if (!open) return
@@ -134,10 +137,21 @@ export const ChannelEditorDialog: React.FC<Props> = ({
     setSaving(true)
     setError('')
     try {
-      let latestRegistry: ModelRegistrySnapshot
+      let latestRegistry: ModelRegistrySnapshot | null = null
       let channelId: string
       if (editingChannel) {
         const res = await updateModelChannel(editingChannel.id, {
+          name: cleanName,
+          provider_type: providerType,
+          base_url: baseUrl.trim(),
+          api_key: apiKey.trim() ? apiKey.trim() : undefined,
+          clear_api_key: clearApiKey,
+          api_protocol: apiProtocol,
+        })
+        latestRegistry = res.registry
+        channelId = res.channel_id
+      } else if (createdChannelId) {
+        const res = await updateModelChannel(createdChannelId, {
           name: cleanName,
           provider_type: providerType,
           base_url: baseUrl.trim(),
@@ -162,6 +176,7 @@ export const ChannelEditorDialog: React.FC<Props> = ({
         })
         latestRegistry = res.registry
         channelId = res.channel_id
+        setCreatedChannelId(channelId)
       }
 
       let importedCount = 0
@@ -206,8 +221,20 @@ export const ChannelEditorDialog: React.FC<Props> = ({
     setTestResult(null)
     setError('')
     try {
-      // Use draft discovery when creating a channel or when user typed new key / changed URL
-      const canUseDraft = !editingChannel || Boolean(apiKey.trim()) || baseUrl.trim() !== (editingChannel.base_url || '').trim()
+      const urlChanged = Boolean(editingChannel) && baseUrl.trim() !== (editingChannel?.base_url || '').trim()
+      const protocolChanged = Boolean(editingChannel) && apiProtocol !== (editingChannel?.api_protocol || 'auto')
+      const hasTypedNewKey = Boolean(apiKey.trim())
+      const keepsExistingSavedKey = Boolean(editingChannel?.has_api_key && !hasTypedNewKey && !clearApiKey)
+
+      if (editingChannel && keepsExistingSavedKey && (urlChanged || protocolChanged)) {
+        setTestResult({
+          ok: false,
+          text: '修改地址或协议后请先保存渠道，或重新填写 API Key 再测试连通',
+        })
+        return
+      }
+
+      const canUseDraft = !editingChannel || hasTypedNewKey || clearApiKey || urlChanged
       if (canUseDraft) {
         const res = await discoverDraftChannelModels({
           provider_type: providerType,
@@ -218,7 +245,9 @@ export const ChannelEditorDialog: React.FC<Props> = ({
         if (res.success) {
           const list = Array.isArray(res.models) ? res.models : []
           setCandidates(list)
-          setSelectedNames(list.slice(0, 3).map((m) => m.model_name))
+          const chatOnly = list.filter((m) => m.kind === 'chat')
+          const defaultPicks = (chatOnly.length > 0 ? chatOnly : list).slice(0, 3)
+          setSelectedNames(defaultPicks.map((m) => m.model_name))
           setTestResult({
             ok: true,
             text: res.message || `连通成功，发现 ${list.length} 个模型`,
@@ -521,15 +550,17 @@ export const ChannelEditorDialog: React.FC<Props> = ({
                   )
                 })}
               </div>
-              <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  className="accent-blue-600"
-                  checked={setAsDefaultChat}
-                  onChange={(e) => setSetAsDefaultChat(e.target.checked)}
-                />
-                <span>同时将选中的首个对话模型设为全局默认对话模型</span>
-              </label>
+              {candidates.some((c) => c.kind === 'chat' && selectedNames.includes(c.model_name)) && (
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[11px] text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    className="accent-blue-600"
+                    checked={setAsDefaultChat}
+                    onChange={(e) => setSetAsDefaultChat(e.target.checked)}
+                  />
+                  <span>同时将选中的首个对话模型设为全局默认对话模型</span>
+                </label>
+              )}
             </div>
           )}
         </div>

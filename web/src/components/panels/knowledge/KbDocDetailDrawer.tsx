@@ -49,6 +49,8 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
   const [chunkFilter, setChunkFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [reparsing, setReparsing] = useState(false)
   const initializedTabDocRef = useRef<string | null>(null)
+  const loadSeqRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
 
   // Inline chunk editing
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
@@ -63,38 +65,50 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
 
   const loadDetail = useCallback(async () => {
     if (!kbId || !docId) return
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
+    const seq = ++loadSeqRef.current
+    const targetDocId = docId
     setLoading(true)
     try {
       const res = await fetch(
-        `${resolvedApiBase}/docs/${encodeURIComponent(docId)}`,
-        { cache: 'no-store' },
+        `${resolvedApiBase}/docs/${encodeURIComponent(targetDocId)}`,
+        { cache: 'no-store', signal: controller.signal },
       )
       const data = await res.json().catch(() => ({}))
+      if (controller.signal.aborted || seq !== loadSeqRef.current) return
       if (!res.ok) {
         throw new Error(typeof data?.detail === 'string' ? data.detail : '无法读取文档详情')
       }
       setDetail(data as SharedKbDocDetail)
       setEditDocTitle(String(data?.doc?.name || '').replace(/\.(md|txt)$/i, ''))
       setEditDocContent(String(data?.content || ''))
-      if (initializedTabDocRef.current !== docId) {
-        initializedTabDocRef.current = docId
+      if (initializedTabDocRef.current !== targetDocId) {
+        initializedTabDocRef.current = targetDocId
         setTab(data?.editable ? 'content' : 'chunks')
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted || seq !== loadSeqRef.current) return
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [resolvedApiBase, kbId, docId, showToast])
 
   useEffect(() => {
     if (!open || !docId) return
     initializedTabDocRef.current = null
-    setTab('chunks')
+    setDetail(null)
     setChunkQuery('')
     setChunkFilter('all')
     setEditingIndex(null)
     void loadDetail()
+    return () => {
+      loadAbortRef.current?.abort()
+    }
   }, [open, docId, loadDetail])
 
   useEffect(() => {
@@ -332,6 +346,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
           </div>
         </header>
 
+        {detail && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-5 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
           <div className="flex items-center gap-1">
             {detail?.editable && (
@@ -385,6 +400,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
             </div>
           )}
         </div>
+        )}
 
         <div className="flex-1 overflow-y-auto p-5 text-xs">
           {loading ? (

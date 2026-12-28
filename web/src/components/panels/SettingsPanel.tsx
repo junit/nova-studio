@@ -57,8 +57,14 @@ export const SettingsPanel: React.FC = () => {
   const [evalsSubTab, setEvalsSubTab] = useState<'evals' | 'tracing'>('evals')
   const [extensionsTab, setExtensionsTab] = useState<'mcp' | 'skill_package'>('mcp')
   const [focusExtensionAssetId, setFocusExtensionAssetId] = useState<string | undefined>(undefined)
+  const [openNetworkDeployment, setOpenNetworkDeployment] = useState(false)
   const [sectionDirty, setSectionDirty] = useState(false)
-  const [pendingSection, setPendingSection] = useState<SettingsSection | null>(null)
+  const [pendingNav, setPendingNav] = useState<{
+    section: SettingsSection
+    subTab?: 'services' | 'accounts'
+    serviceId?: string
+    openDeployment?: boolean
+  } | null>(null)
 
   useEffect(() => {
     setSettingsDirty(sectionDirty)
@@ -70,52 +76,64 @@ export const SettingsPanel: React.FC = () => {
     }
   }, [setSettingsDirty])
 
-  const requestSectionChange = (next: SettingsSection) => {
-    if (next === 'accounts') {
-      if (activeSection !== 'services') {
-        if (sectionDirty) {
-          setPendingSection('accounts')
-          return
-        }
-        setSectionDirty(false)
-        setActiveSection('services')
-      }
-      setServicesSubTab('accounts')
+  const requestSectionChange = (
+    next: SettingsSection,
+    opts?: { subTab?: 'services' | 'accounts'; serviceId?: string; openDeployment?: boolean },
+  ) => {
+    const normalizedSection: SettingsSection = next === 'accounts' ? 'services' : next
+    const normalizedSubTab: 'services' | 'accounts' | undefined =
+      next === 'accounts' ? 'accounts' : opts?.subTab
+
+    if (normalizedSection === activeSection) {
+      if (normalizedSubTab) setServicesSubTab(normalizedSubTab)
+      if (opts?.serviceId) setFocusServiceId(opts.serviceId)
+      if (typeof opts?.openDeployment === 'boolean') setOpenNetworkDeployment(opts.openDeployment)
       return
     }
-    if (next === activeSection) return
-    const stayInGovernance = isGovernanceSection(activeSection) && isGovernanceSection(next)
+    const stayInGovernance = isGovernanceSection(activeSection) && isGovernanceSection(normalizedSection)
     if (sectionDirty && !stayInGovernance) {
-      setPendingSection(next)
+      setPendingNav({
+        section: normalizedSection,
+        subTab: normalizedSubTab,
+        serviceId: opts?.serviceId,
+        openDeployment: opts?.openDeployment,
+      })
       return
     }
     if (!stayInGovernance) {
       setSectionDirty(false)
     }
-    setActiveSection(next)
+    setActiveSection(normalizedSection)
+    if (normalizedSubTab) setServicesSubTab(normalizedSubTab)
+    if (opts?.serviceId) setFocusServiceId(opts.serviceId)
+    setOpenNetworkDeployment(Boolean(normalizedSection === 'network' && opts?.openDeployment))
   }
 
   useEffect(() => {
     try {
       if (typeof localStorage !== 'undefined') {
-        writeAppStorage(localStorage, SETTINGS_SECTION_STORAGE_KEY, activeSection)
+        const persistedValue =
+          activeSection === 'services' && servicesSubTab === 'accounts' ? 'accounts' : activeSection
+        writeAppStorage(localStorage, SETTINGS_SECTION_STORAGE_KEY, persistedValue)
       }
     } catch {
       // Ignore storage access errors in restricted environments.
     }
-  }, [activeSection])
+  }, [activeSection, servicesSubTab])
 
   useEffect(() => {
     if (!settingsTarget) return
     if (settingsTarget.section === 'accounts') {
-      requestSectionChange('accounts')
+      requestSectionChange('accounts', { serviceId: settingsTarget.serviceId })
     } else if (settingsTarget.section === 'services') {
-      if (activeSection !== 'services') {
-        requestSectionChange('services')
-      }
-      setServicesSubTab(settingsTarget.subTab === 'accounts' ? 'accounts' : 'services')
-    } else if (settingsTarget.section && settingsTarget.section !== activeSection) {
-      requestSectionChange(settingsTarget.section)
+      requestSectionChange('services', {
+        subTab: settingsTarget.subTab === 'accounts' ? 'accounts' : 'services',
+        serviceId: settingsTarget.serviceId,
+      })
+    } else if (settingsTarget.section === 'network') {
+      requestSectionChange('network', { openDeployment: Boolean(settingsTarget.openDeployment) })
+    } else if (settingsTarget.section) {
+      requestSectionChange(settingsTarget.section, { serviceId: settingsTarget.serviceId })
     }
     if (settingsTarget.section === 'evals' && (settingsTarget.subTab === 'tracing' || settingsTarget.subTab === 'evals')) {
       setEvalsSubTab(settingsTarget.subTab)
@@ -127,9 +145,6 @@ export const SettingsPanel: React.FC = () => {
       if (settingsTarget.extensionAssetId) {
         setFocusExtensionAssetId(settingsTarget.extensionAssetId)
       }
-    }
-    if (settingsTarget.serviceId) {
-      setFocusServiceId(settingsTarget.serviceId)
     }
     clearSettingsTarget()
   }, [settingsTarget, clearSettingsTarget, activeSection])
@@ -270,29 +285,28 @@ export const SettingsPanel: React.FC = () => {
         ) : (
           <PlatformGovernancePanel
             section={activeSection}
+            defaultOpenDeployment={openNetworkDeployment}
             onNavigateSection={(next) => requestSectionChange(next)}
             onDirtyChange={setSectionDirty}
           />
         )}
       </div>
 
-      {pendingSection && (
+      {pendingNav && (
         <ConfirmationDialog
           title="放弃当前页面的未保存更改？"
           description="切换配置模块将卸载当前页面，未保存的修改将会丢失。"
           confirmLabel="放弃并切换"
           destructive
-          onCancel={() => setPendingSection(null)}
+          onCancel={() => setPendingNav(null)}
           onConfirm={() => {
-            const next = pendingSection
-            setPendingSection(null)
+            const next = pendingNav
+            setPendingNav(null)
             setSectionDirty(false)
-            if (next === 'accounts') {
-              setActiveSection('services')
-              setServicesSubTab('accounts')
-            } else {
-              setActiveSection(next)
-            }
+            setActiveSection(next.section)
+            if (next.subTab) setServicesSubTab(next.subTab)
+            if (next.serviceId) setFocusServiceId(next.serviceId)
+            setOpenNetworkDeployment(Boolean(next.section === 'network' && next.openDeployment))
           }}
         />
       )}
