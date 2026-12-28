@@ -550,15 +550,34 @@ def test_explicit_skill_reaches_real_agent_and_ask_user_round_trip(tmp_path, mon
             time.sleep(0.01)
         assert predicate(), run.to_dict()
 
+    from core.agent.checkpoint_store import StepCheckpointStore
+
     try:
-        wait_for(lambda: run.pending_question is not None or run.status != "running")
-        pending = run.to_dict()["pending_question"]
-        assert pending and run.stream_status == "waiting_input", run.error
-        assert run.to_dict()["command"] == selected
-        assert runs.resolve_question(context.bot_id, run.run_id, pending["question_id"], "answer",
-            answers=[{"question_id": "q1", "selected": ["正确性"]}], user_id="local", issuer="", tenant_id="") == "resolved"
         wait_for(lambda: run.status != "running")
         assert run.status == "done", run.error
+        assert run.to_dict()["command"] == selected
+        names = [event["event"] for event in run.events]
+        assert names.index("question_required") < names.index("suspended") < names.index("done")
+        pending = next(event["data"] for event in run.events if event["event"] == "question_required")
+        assert pending["durable"] is True
+
+        ckpt_store = StepCheckpointStore(manager.metadata_store.path)
+        outcome, claimed = ckpt_store.resolve_question_atomic(
+            pending["question_id"],
+            bot_id=context.bot_id,
+            action="answer",
+            answers=[{"question_id": "q1", "selected": ["正确性"]}],
+            owner_subject="local",
+        )
+        assert outcome == "resolved" and claimed is not None
+
+        resumed = runs.resume_checkpoint_run(
+            claimed, engine, manager, user_id="local", issuer="", tenant_id=""
+        )
+        deadline = time.monotonic() + 30
+        while resumed.status == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert resumed.status == "done", resumed.error
         history = manager.get_history(context.bot_id)
         assert history[-2]["metadata"]["command"] == selected
         assert history[-1]["metadata"]["command"] == selected

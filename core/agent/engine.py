@@ -911,6 +911,8 @@ class AgentEngine:
             def tool_question_requester(request: dict[str, Any]) -> dict[str, Any]:
                 if executor is not None and getattr(executor, "_in_worker", False):
                     return {"status": "unavailable"}
+                if executor is not None and getattr(executor, "_in_rpc_dispatch", False) and question_requester is not None:
+                    return question_requester(request)
                 return _hitl_question_requester(request)
         elif question_requester:
             def tool_question_requester(request: dict[str, Any]) -> dict[str, Any]:
@@ -1252,8 +1254,16 @@ class AgentEngine:
 
         # 挂载跨轮已留存的沙箱变量环境（轻量模式下休眠但不清除）
         all_history = self.manager.get_history(bot_id, limit=500)
-        needs_interview_context = not question_followup and missing_interview_context(
-            user_message, command, all_history, has_attachments=bool(attachments),
+        has_resume_checkpoint = (
+            isinstance(resume_checkpoint, dict)
+            and isinstance(resume_checkpoint.get("state"), dict)
+        )
+        needs_interview_context = (
+            not question_followup
+            and not has_resume_checkpoint
+            and missing_interview_context(
+                user_message, command, all_history, has_attachments=bool(attachments),
+            )
         )
         saved_state = (
             {}
@@ -1790,6 +1800,7 @@ class AgentEngine:
                         "plan": _get_latest_plan(),
                         "auto_resume_attempts": int(getattr(agent, "_auto_resume_attempts", 0) or 0),
                         "question_count": int(getattr(agent, "_question_count", 0) or 0),
+                        "command": dict(command) if isinstance(command, dict) else None,
                     }
 
                     if step.boundary_kind == "waiting_human_help":
@@ -1974,8 +1985,10 @@ class AgentEngine:
                     )
                     live_streamed_answer = False
 
+            from .handle_registry import SessionHandleRegistry
+
             handle_reg = getattr(agent, "_handle_registry", None)
-            if handle_reg is not None and hasattr(handle_reg, "sanitize_final_answer"):
+            if isinstance(handle_reg, SessionHandleRegistry):
                 internal_roots: list[str] = []
                 data_dir = getattr(self.manager, "data_dir", None)
                 if isinstance(data_dir, (str, os.PathLike)) and str(data_dir).strip():

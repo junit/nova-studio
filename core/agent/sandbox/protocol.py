@@ -316,6 +316,7 @@ class BaseRpcSandboxExecutor(PythonExecutor):
         self._approval_wait_callback: Callable[[bool], Any] | None = None
         self._orchestration_callback: Any | None = None
         self._in_worker = False
+        self._in_rpc_dispatch = False
 
     # ------------------------------------------------------------------
     # Backend transport hooks (implemented by Docker / Remote backends)
@@ -443,27 +444,32 @@ class BaseRpcSandboxExecutor(PythonExecutor):
         name = str(message.get("name") or "")
         args = tuple(message.get("args") or ())
         kwargs = dict(message.get("kwargs") or {})
-        with capability_cancellation(lambda: self._closed):
-            if kind == "tool_call":
-                tool = self.tools.get(name)
-                if tool is None:
-                    raise PermissionError(f"工具 '{name}' 未授权或不存在")
-                if hasattr(tool, "forward"):
-                    return tool.forward(*args, **kwargs)
-                return tool(*args, **kwargs)
-            if kind == "function_call":
-                if name == FILE_OPERATION:
-                    if not args:
-                        raise ValueError("缺少文件操作句柄")
-                    return self._file_broker.call(str(args[0]), str(args[1]), *args[2:])
-                fn = self.additional_functions.get(name)
-                if fn is None:
-                    raise PermissionError(f"宿主函数 '{name}' 未授权或不存在")
-                result = fn(*args, **kwargs)
-                if name == "open":
-                    return self._file_broker.register(result)
-                return result
-        raise ValueError(f"不支持的 RPC 调用类型: {kind}")
+        prev_rpc_dispatch = self._in_rpc_dispatch
+        self._in_rpc_dispatch = True
+        try:
+            with capability_cancellation(lambda: self._closed):
+                if kind == "tool_call":
+                    tool = self.tools.get(name)
+                    if tool is None:
+                        raise PermissionError(f"工具 '{name}' 未授权或不存在")
+                    if hasattr(tool, "forward"):
+                        return tool.forward(*args, **kwargs)
+                    return tool(*args, **kwargs)
+                if kind == "function_call":
+                    if name == FILE_OPERATION:
+                        if not args:
+                            raise ValueError("缺少文件操作句柄")
+                        return self._file_broker.call(str(args[0]), str(args[1]), *args[2:])
+                    fn = self.additional_functions.get(name)
+                    if fn is None:
+                        raise PermissionError(f"宿主函数 '{name}' 未授权或不存在")
+                    result = fn(*args, **kwargs)
+                    if name == "open":
+                        return self._file_broker.register(result)
+                    return result
+            raise ValueError(f"不支持的 RPC 调用类型: {kind}")
+        finally:
+            self._in_rpc_dispatch = prev_rpc_dispatch
 
     def _apply_state(self, snapshot: Any, *, replace: bool = False) -> None:
         if not isinstance(snapshot, dict):

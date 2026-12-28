@@ -882,6 +882,7 @@ class AgentRunManager:
             is_operator=is_operator,
             issuer=issuer,
             tenant_id=tenant_id,
+            command=deepcopy(state.get("command")) if isinstance(state.get("command"), dict) else None,
             resume_checkpoint=claimed_checkpoint,
         )
 
