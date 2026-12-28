@@ -579,6 +579,10 @@ class RewindHistoryPayload(BaseModel):
     message_id: Optional[str] = Field(default=None, max_length=128, description="回退到此消息之前（移除该消息及后续全部轮次）")
     turns: int = Field(default=1, ge=1, le=50, description="未指定 message_id 时，默认撤回最近 N 轮用户问答")
     restore_workspace: bool = Field(default=False, description="是否尝试同步恢复该轮之前的影子 Git 工作区快照")
+    strict_workspace: bool = Field(
+        default=True,
+        description="当 restore_workspace=True 时，若缺少可用快照或恢复失败则拒绝整个回退请求（避免对话已删而文件未回滚）",
+    )
 
 
 class DeleteTurnPayload(BaseModel):

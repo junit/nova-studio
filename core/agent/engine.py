@@ -146,6 +146,19 @@ _active_commit_guard_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 
 
+def _collect_internal_path_roots(manager: Any, bot_id: str) -> list[str]:
+    roots: list[str] = []
+    data_dir = getattr(manager, "data_dir", None)
+    if isinstance(data_dir, (str, os.PathLike)) and str(data_dir).strip():
+        roots.append(str(data_dir))
+    if hasattr(manager, "_runtime_dir"):
+        with suppress(Exception):
+            rt_dir = manager._runtime_dir(bot_id)
+            if isinstance(rt_dir, (str, os.PathLike)) and str(rt_dir).strip():
+                roots.append(str(rt_dir))
+    return roots
+
+
 class AgentEngine:
     def __init__(self, manager: BotManager | None = None):
         self.manager = manager or bot_manager
@@ -1509,6 +1522,20 @@ class AgentEngine:
             )
             if hasattr(agent_stream, "close"):
                 resources.callback(_close_agent_stream, agent_stream)
+            from .handle_registry import SessionHandleRegistry, StreamingAnswerSanitizer
+
+            handle_reg = getattr(agent, "_handle_registry", None)
+            if isinstance(handle_reg, SessionHandleRegistry):
+                internal_roots = _collect_internal_path_roots(self.manager, bot_id)
+                stream_sanitizer: StreamingAnswerSanitizer | None = StreamingAnswerSanitizer(
+                    handle_reg,
+                    internal_path_roots=internal_roots,
+                )
+            else:
+                internal_roots = []
+                stream_sanitizer = None
+            streamed_answer_parts: list[str] = []
+
             for step in cast(Iterable[Any], agent_stream):
                 if stop_checker and stop_checker():
                     if ckpt_db_path and run_id:
@@ -1526,6 +1553,14 @@ class AgentEngine:
                     logger.info("Agent run %s was stopped by user request.", bot_id)
                     return
 
+                # Flush any held-back answer tail before transitioning to non-delta events
+                if stream_sanitizer is not None and not isinstance(step, (AnswerDelta, AnswerStart)):
+                    tail = stream_sanitizer.flush()
+                    if tail:
+                        live_streamed_answer = True
+                        streamed_answer_parts.append(tail)
+                        yield {"event": "chunk", "data": {"delta": tail}}
+
                 # 1. 模型推理思考增量 (ReasoningDelta)
                 if isinstance(step, ReasoningDelta):
                     if step.delta:
@@ -1537,6 +1572,16 @@ class AgentEngine:
 
                 # 2. 原生最终回复开始 / 增量 (AnswerStart / AnswerDelta)
                 elif isinstance(step, AnswerStart):
+                    if step.reset:
+                        if stream_sanitizer is not None:
+                            stream_sanitizer.reset()
+                        streamed_answer_parts.clear()
+                    elif stream_sanitizer is not None:
+                        tail = stream_sanitizer.flush()
+                        if tail:
+                            live_streamed_answer = True
+                            streamed_answer_parts.append(tail)
+                            yield {"event": "chunk", "data": {"delta": tail}}
                     answer_started = True
                     yield {
                         "event": "answer_start",
@@ -1544,8 +1589,15 @@ class AgentEngine:
                     }
                 elif isinstance(step, AnswerDelta):
                     if step.delta:
-                        live_streamed_answer = True
-                        yield {"event": "chunk", "data": {"delta": step.delta}}
+                        safe_delta = (
+                            stream_sanitizer.feed(step.delta)
+                            if stream_sanitizer is not None
+                            else step.delta
+                        )
+                        if safe_delta:
+                            live_streamed_answer = True
+                            streamed_answer_parts.append(safe_delta)
+                            yield {"event": "chunk", "data": {"delta": safe_delta}}
 
                 # 3. 发起工具调用或 run_python (ToolCallPreparing / ToolCallStart)
                 elif isinstance(step, ToolCallPreparing):
@@ -1951,7 +2003,13 @@ class AgentEngine:
                 for plan_items in _drain_plans():
                     yield {"event": "plan_updated", "data": {"todos": plan_items}}
 
-            # 结算残余协同事件与任务计划事件
+            # 结算残余流式脱敏缓冲、协同事件与任务计划事件
+            if stream_sanitizer is not None:
+                tail = stream_sanitizer.flush()
+                if tail:
+                    live_streamed_answer = True
+                    streamed_answer_parts.append(tail)
+                    yield {"event": "chunk", "data": {"delta": tail}}
             for orch_item in _drain_orchestrations():
                 _upsert_orchestration(accumulated_orchestrations, orch_item)
                 yield {"event": "orchestration", "data": orch_item}
@@ -1985,26 +2043,15 @@ class AgentEngine:
                     )
                     live_streamed_answer = False
 
-            from .handle_registry import SessionHandleRegistry
-
-            handle_reg = getattr(agent, "_handle_registry", None)
             if isinstance(handle_reg, SessionHandleRegistry):
-                internal_roots: list[str] = []
-                data_dir = getattr(self.manager, "data_dir", None)
-                if isinstance(data_dir, (str, os.PathLike)) and str(data_dir).strip():
-                    internal_roots.append(str(data_dir))
-                if hasattr(self.manager, "_runtime_dir"):
-                    with suppress(Exception):
-                        rt_dir = self.manager._runtime_dir(bot_id)
-                        if isinstance(rt_dir, (str, os.PathLike)) and str(rt_dir).strip():
-                            internal_roots.append(str(rt_dir))
                 sanitized_answer, redactions = handle_reg.sanitize_final_answer(
                     final_answer,
                     internal_path_roots=internal_roots,
                 )
                 if redactions:
                     final_answer = sanitized_answer
-                    live_streamed_answer = False
+                    if not live_streamed_answer or "".join(streamed_answer_parts) != final_answer:
+                        live_streamed_answer = False
                     summary = ", ".join(
                         f"{r.get('kind', 'unknown')}x{r.get('count', '1')}" for r in redactions
                     )

@@ -2374,6 +2374,57 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
+    def preview_rewind_conversation(
+        self,
+        *,
+        bot_id: str,
+        message_id: str | None = None,
+        turns: int = 1,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> dict[str, Any] | None:
+        session_id = self.session_id(
+            bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        connection = self._open()
+        try:
+            rows = connection.execute(
+                """
+                SELECT sequence, message_id, role, created_at
+                FROM conversation_messages
+                WHERE session_id = ?
+                ORDER BY sequence ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            if not rows:
+                return None
+
+            target = None
+            if message_id:
+                target_id = str(message_id)
+                target = next((r for r in rows if str(r["message_id"]) == target_id), None)
+                if target is None:
+                    return None
+            else:
+                user_rows = [r for r in rows if str(r["role"]) == "user"]
+                if not user_rows:
+                    return None
+                n_turns = max(1, min(int(turns or 1), len(user_rows)))
+                target = user_rows[-n_turns]
+
+            return {
+                "target_message_id": str(target["message_id"]),
+                "target_role": str(target["role"]),
+                "target_created_at": str(target["created_at"] or ""),
+            }
+        finally:
+            connection.close()
+
     def rewind_conversation(
         self,
         *,

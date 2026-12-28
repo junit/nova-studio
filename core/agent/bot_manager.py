@@ -72,6 +72,10 @@ class ResourceQuotaExceeded(ValueError):
     """A mutable BOT resource has reached its scope quota."""
 
 
+class RewindWorkspaceError(RuntimeError):
+    """Raised in strict rewind mode when workspace snapshot restoration fails before history deletion."""
+
+
 def normalize_guideline_instruction(value: Any) -> str:
     normalized = unicodedata.normalize("NFKC", str(value or ""))
     return " ".join(normalized.split()).casefold()
@@ -2648,22 +2652,127 @@ class BotManager:
         message_id: str | None = None,
         turns: int = 1,
         restore_workspace: bool = False,
+        strict_workspace: bool = True,
         user_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """回退会话至指定消息之前（或撤回最近 N 轮），同步清理摘要、沙箱与挂起审批，可选恢复工作区快照。"""
+        """回退会话至指定消息之前（或撤回最近 N 轮），同步清理摘要、沙箱与挂起审批，可选原子恢复工作区快照。"""
         with self._history_storage_lock(bot_id, user_id):
-            with self._lock:
-                runtime_dir = self._runtime_dir(bot_id, user_id)
-                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
-                scope = self._metadata_scope(bot_id, user_id=user_id)
-                res = self.metadata_store.rewind_conversation(
+            scope = self._metadata_scope(bot_id, user_id=user_id)
+            db_path = getattr(self.metadata_store, "path", None)
+            owner_subj = str(
+                user_id if user_id is not None else runtime_user_id.get() or "local"
+            )
+            workspace_restored = False
+            restored_snapshot_id: str | None = None
+            backup_snapshot_id: str | None = None
+            workspace_restore_error: str | None = None
+            resolved_message_id: str | None = message_id
+
+            if restore_workspace:
+                preview = self.metadata_store.preview_rewind_conversation(
                     bot_id=bot_id,
                     message_id=message_id,
                     turns=turns,
                     **scope,
                 )
-            if res is None:
-                return None
+                if preview is None:
+                    return None
+                resolved_message_id = preview["target_message_id"]
+                try:
+                    if not (isinstance(db_path, str) and db_path.strip()):
+                        raise RewindWorkspaceError("工作区快照存储未就绪，无法执行严格工作区回退")
+                    from .workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+                    if not ShadowGitRepo.is_available():
+                        raise RewindWorkspaceError("当前环境未检测到 git，无法恢复工作区快照")
+                    raw_created = str(preview.get("target_created_at") or "").strip()
+                    cutoff_ts: float | None = None
+                    if raw_created:
+                        iso = raw_created.replace("Z", "+00:00")
+                        parsed_dt = datetime.fromisoformat(iso)
+                        if parsed_dt.tzinfo is None:
+                            parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                        cutoff_ts = parsed_dt.timestamp()
+                    if cutoff_ts is None:
+                        raise RewindWorkspaceError("目标轮次缺少有效时间戳，无法匹配工作区快照")
+                    snap_store = WorkspaceSnapshotStore(db_path)
+                    snaps = snap_store.list_snapshots(
+                        bot_id,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        owner_subject=owner_subj,
+                        limit=50,
+                    )
+                    candidate = next(
+                        (
+                            s
+                            for s in snaps
+                            if float(s.get("created_at") or 0.0) <= cutoff_ts + 1.0
+                        ),
+                        None,
+                    )
+                    if candidate is None:
+                        raise RewindWorkspaceError(
+                            "未找到该轮次之前的可用工作区快照，已拒绝本次回退以避免对话与文件状态不一致"
+                        )
+                    work_tree = self.get_workspace_dir(bot_id, user_id=user_id)
+                    git_dir = self.get_shadow_git_dir(bot_id, user_id=user_id)
+                    revert_res = snap_store.revert_to_snapshot(
+                        candidate["snapshot_id"],
+                        work_tree,
+                        git_dir,
+                        bot_id=bot_id,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        owner_subject=owner_subj,
+                    )
+                    workspace_restored = True
+                    restored_snapshot_id = str(candidate["snapshot_id"])
+                    backup_row = revert_res.get("backup_snapshot") if isinstance(revert_res, dict) else None
+                    if isinstance(backup_row, dict) and backup_row.get("snapshot_id"):
+                        backup_snapshot_id = str(backup_row["snapshot_id"])
+                except Exception as exc:
+                    if strict_workspace:
+                        if isinstance(exc, RewindWorkspaceError):
+                            raise
+                        raise RewindWorkspaceError(f"工作区快照恢复失败，已拒绝本次回退：{exc}") from exc
+                    workspace_restore_error = str(exc)
+
+            def _compensate_workspace() -> None:
+                if not (workspace_restored and backup_snapshot_id and isinstance(db_path, str) and db_path.strip()):
+                    return
+                with suppress(Exception):
+                    from .workspace_snapshot import WorkspaceSnapshotStore
+
+                    work_tree = self.get_workspace_dir(bot_id, user_id=user_id)
+                    git_dir = self.get_shadow_git_dir(bot_id, user_id=user_id)
+                    WorkspaceSnapshotStore(db_path).revert_to_snapshot(
+                        backup_snapshot_id,
+                        work_tree,
+                        git_dir,
+                        bot_id=bot_id,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        owner_subject=owner_subj,
+                    )
+
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                try:
+                    res = self.metadata_store.rewind_conversation(
+                        bot_id=bot_id,
+                        message_id=resolved_message_id,
+                        turns=turns,
+                        **scope,
+                    )
+                except Exception:
+                    _compensate_workspace()
+                    raise
+                if res is None:
+                    _compensate_workspace()
+                    return None
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+
             with suppress(Exception):
                 from .engine import agent_engine
 
@@ -2676,10 +2785,6 @@ class BotManager:
                     runtime_dir,
                     manager=self,
                 )
-            db_path = getattr(self.metadata_store, "path", None)
-            owner_subj = str(
-                user_id if user_id is not None else runtime_user_id.get() or "local"
-            )
             if isinstance(db_path, str) and db_path.strip():
                 with suppress(Exception):
                     from .checkpoint_store import StepCheckpointStore
@@ -2690,57 +2795,15 @@ class BotManager:
                         issuer=scope["issuer"],
                         tenant_id=scope["tenant_id"],
                     )
-            workspace_restored = False
-            restored_snapshot_id: str | None = None
-            if restore_workspace and isinstance(db_path, str) and db_path.strip():
-                with suppress(Exception):
-                    from .workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
-
-                    if ShadowGitRepo.is_available():
-                        cutoff_ts: float | None = None
-                        raw_created = str(res.get("target_created_at") or "").strip()
-                        if raw_created:
-                            iso = raw_created.replace("Z", "+00:00")
-                            parsed_dt = datetime.fromisoformat(iso)
-                            if parsed_dt.tzinfo is None:
-                                parsed_dt = parsed_dt.replace(tzinfo=UTC)
-                            cutoff_ts = parsed_dt.timestamp()
-                        if cutoff_ts is not None:
-                            snap_store = WorkspaceSnapshotStore(db_path)
-                            snaps = snap_store.list_snapshots(
-                                bot_id,
-                                issuer=scope["issuer"],
-                                tenant_id=scope["tenant_id"],
-                                owner_subject=owner_subj,
-                                limit=50,
-                            )
-                            candidate = next(
-                                (
-                                    s
-                                    for s in snaps
-                                    if float(s.get("created_at") or 0.0) <= cutoff_ts + 1.0
-                                ),
-                                None,
-                            )
-                            if candidate is not None:
-                                work_tree = self.get_workspace_dir(bot_id, user_id=user_id)
-                                git_dir = self.get_shadow_git_dir(bot_id, user_id=user_id)
-                                snap_store.revert_to_snapshot(
-                                    candidate["snapshot_id"],
-                                    work_tree,
-                                    git_dir,
-                                    bot_id=bot_id,
-                                    issuer=scope["issuer"],
-                                    tenant_id=scope["tenant_id"],
-                                    owner_subject=owner_subj,
-                                )
-                                workspace_restored = True
-                                restored_snapshot_id = str(candidate["snapshot_id"])
-            return {
+            result: dict[str, Any] = {
                 **res,
                 "workspace_restored": workspace_restored,
                 "restored_snapshot_id": restored_snapshot_id,
+                "strict_workspace": bool(strict_workspace),
             }
+            if workspace_restore_error:
+                result["workspace_restore_error"] = workspace_restore_error
+            return result
 
     def delete_history_turn(
         self,

@@ -676,3 +676,156 @@ def test_engine_sanitizes_leaked_doc_id_and_host_path_before_emitting_message(
     assert f"{manager._runtime_dir(bot.id)}/secret.db" not in msg_ev
     assert "[内部路径已脱敏]" in msg_ev
     assert "/Users/bob/project/main.py" in msg_ev
+
+
+def test_streaming_answer_sanitizer_blocks_split_chunk_leaks_and_preserves_safe_urls() -> None:
+    from core.agent.handle_registry import StreamingAnswerSanitizer
+
+    reg = SessionHandleRegistry()
+    reg.mint_doc(doc_id="secret-uuid-987654", kb_scope="private", doc_name="Runbook.md")
+    reg.mint_doc(doc_id="shared-doc-112233", kb_scope="shared", kb_id="kb-private-998877", doc_name="FAQ.md")
+    reg.mint_mcp_resource(extension_id="ext-1", uri="internal://vault/prod-secret-42", name="生产密钥")
+
+    full_text = (
+        "请查看 secret-uuid-987654 详情，以及共享库 kb-private-998877 和 internal://vault/prod-secret-42。"
+        " 文件位于 /srv/nova/data/uploads/report.csv 。"
+        " 下载链接 /api/agent/bots/b1/files/secret-uuid-987654?download=true 必须保留。"
+        " 用户路径 /Users/alice/work/main.py 必须保留。"
+        " 嵌入标识 prefixsecret-uuid-987654suffix 不应误伤。"
+    )
+    expected, _ = reg.sanitize_final_answer(full_text, internal_path_roots=["/srv/nova/data"])
+    forbidden = [
+        "kb-private-998877",
+        "internal://vault/prod-secret-42",
+        "/srv/nova/data",
+    ]
+
+    # Mode 1: 1-character streaming
+    s_char = StreamingAnswerSanitizer(reg, internal_path_roots=["/srv/nova/data"])
+    emitted_char: list[str] = []
+    for ch in full_text:
+        out = s_char.feed(ch)
+        if out:
+            emitted_char.append(out)
+        joined = "".join(emitted_char)
+        for token in forbidden:
+            assert token not in joined
+        # Raw doc_id must never appear outside the protected /api/agent/ link
+        stripped = joined.replace("/api/agent/bots/b1/files/secret-uuid-987654?download=true", "")
+        stripped = stripped.replace("prefixsecret-uuid-987654suffix", "")
+        assert "secret-uuid-987654" not in stripped
+    tail = s_char.flush()
+    if tail:
+        emitted_char.append(tail)
+    assert "".join(emitted_char) == expected
+
+    # Mode 2: adversarial boundary splits
+    chunks = [
+        "请查看 ",
+        "secret-uu",
+        "id-987654",
+        " 详情，以及共享库 kb-pri",
+        "vate-998877 和 internal://vau",
+        "lt/prod-secret-42。 文件位于 /srv/no",
+        "va/data/uploads/report.csv 。 下载链接 /api/ag",
+        "ent/bots/b1/files/secret-uuid-987654?download=true ",
+        "必须保留。 用户路径 /Users/alice/work/main.py 必须保留。",
+        " 嵌入标识 prefixsecret-uuid-987654suffix 不应误伤。",
+    ]
+    s_adv = StreamingAnswerSanitizer(reg, internal_path_roots=["/srv/nova/data"])
+    emitted_adv: list[str] = []
+    for chunk in chunks:
+        out = s_adv.feed(chunk)
+        if out:
+            emitted_adv.append(out)
+        joined = "".join(emitted_adv)
+        for token in forbidden:
+            assert token not in joined
+        stripped = joined.replace("/api/agent/bots/b1/files/secret-uuid-987654?download=true", "")
+        stripped = stripped.replace("prefixsecret-uuid-987654suffix", "")
+        assert "secret-uuid-987654" not in stripped
+    tail_adv = s_adv.flush()
+    if tail_adv:
+        emitted_adv.append(tail_adv)
+    assert "".join(emitted_adv) == expected
+    assert "《Runbook.md》" in expected
+    assert "[共享知识库]" in expected
+    assert "生产密钥" in expected
+    assert "[工作区文件: report.csv]" in expected
+    assert "/api/agent/bots/b1/files/secret-uuid-987654?download=true" in expected
+    assert "/Users/alice/work/main.py" in expected
+    assert "prefixsecret-uuid-987654suffix" in expected
+
+
+def test_engine_streaming_redacts_internal_doc_id_in_live_chunks_without_leaking_sse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.agent.engine as engine_mod
+    from core.agent.bot_manager import BotManager
+    from core.runtime_context import runtime_handle_registry as _rt_reg
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    bot = manager.create_bot("stream_sanitize_bot", "Stream Sanitize Bot")
+
+    class _SeedDocTool(BaseTool):
+        name = "seed_doc"
+        description = "seed doc handle"
+        inputs = {}
+        output_type = "string"
+
+        def forward(self) -> str:
+            reg = _rt_reg.get()
+            h = reg.mint_doc(doc_id="secret_stream_id_7788", kb_scope="private", doc_name="Runbook.md")
+            return f"found {h}"
+
+    monkeypatch.setattr(engine_mod, "build_bot_tools", lambda *_a, **_kw: [_SeedDocTool()])
+
+    class _SplitLeakyModel:
+        model_id = "mock"
+        _provider = "openai"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def generate_native_stream(self, _messages, **_kw):
+            self.turn += 1
+            if self.turn == 1:
+                yield NativeStreamDelta(
+                    tool_calls=[NativeToolCallDelta(index=0, id="sd1", name="seed_doc", arguments="{}")],
+                    finish_reason="tool_calls",
+                )
+            else:
+                yield NativeStreamDelta(content="请参考 ")
+                yield NativeStreamDelta(content="secret_stream_")
+                yield NativeStreamDelta(content="id_7788 完成操作。")
+                yield NativeStreamDelta(finish_reason="stop")
+
+    engine = engine_mod.AgentEngine(manager)
+    monkeypatch.setattr(engine, "create_model", lambda *_a, **_kw: _SplitLeakyModel())
+    monkeypatch.setattr(
+        engine,
+        "get_effective_llm_config",
+        lambda _: SimpleNamespace(
+            model_name="mock",
+            provider="openai",
+            max_steps=4,
+            api_key="k",
+            base_url="",
+            topic_idle_timeout_minutes=0,
+            reasoning_effort="",
+        ),
+    )
+
+    events = list(engine.run_agent_stream(bot.id, "查一下 Runbook", run_id="run_stream_sanitize_1"))
+    chunk_deltas = [e["data"]["delta"] for e in events if e["event"] == "chunk"]
+    assert chunk_deltas
+    for delta in chunk_deltas:
+        assert "secret_stream_id_7788" not in delta
+        assert "secret_stream_" not in delta
+    combined_chunks = "".join(chunk_deltas)
+    assert "secret_stream_id_7788" not in combined_chunks
+    assert "《Runbook.md》" in combined_chunks
+    msg_ev = next(e["data"]["content"] for e in events if e["event"] == "message")
+    assert "secret_stream_id_7788" not in msg_ev
+    assert "《Runbook.md》" in msg_ev

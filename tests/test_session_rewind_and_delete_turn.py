@@ -319,3 +319,125 @@ def test_fork_branch_include_target_false_excludes_user_message_and_handles_firs
     mgr.switch_session_branch(bot.id, main_branch["branch_id"])
     assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
     assert stopped == [bot.id, bot.id]
+
+
+def test_rewind_strict_workspace_rejects_without_deleting_history_when_snapshot_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.agent.bot_manager import RewindWorkspaceError
+
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    bot = mgr.create_bot("strict_rewind_bot", "Strict Rewind Bot", owner_id="local")
+    _append_msg(mgr, bot.id, "user", "Q1")
+    _append_msg(mgr, bot.id, "assistant", "A1")
+    q2 = _append_msg(mgr, bot.id, "user", "Q2")
+    _append_msg(mgr, bot.id, "assistant", "A2")
+
+    mgr.metadata_store.upsert_summary(bot_id=bot.id, summary={"summary": "keep me"})
+    ckpt_store = StepCheckpointStore(mgr.metadata_store.path)
+    ckpt = ckpt_store.save_checkpoint(
+        run_id="run_keep_hitl",
+        bot_id=bot.id,
+        step_number=1,
+        boundary_kind="waiting_approval",
+        state={"pending_hitl": {"approval_id": "appr_keep"}},
+        owner_subject="local",
+    )
+
+    with pytest.raises(RewindWorkspaceError, match="未找到"):
+        mgr.rewind_history(bot.id, message_id=q2, restore_workspace=True)
+
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+    summary = mgr.metadata_store.get_summary(bot.id)
+    assert summary is not None and summary.get("summary") == "keep me"
+    saved_ckpt = ckpt_store.get_by_id(ckpt["checkpoint_id"])
+    assert saved_ckpt is not None and saved_ckpt["status"] != "cancelled"
+
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(
+        agent_dependencies,
+        "agent_run_manager",
+        SimpleNamespace(stop_run=lambda *_a, **_kw: None),
+    )
+    app = FastAPI()
+    app.include_router(agent_chat_routes.router, prefix="/api/agent")
+    app.dependency_overrides[current_user] = lambda: CurrentUser(
+        subject="local",
+        roles=frozenset({"operator"}),
+        claims={},
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        f"/api/agent/bots/{bot.id}/rewind",
+        json={"message_id": q2, "restore_workspace": True},
+    )
+    assert resp.status_code == 409
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+
+    relaxed = mgr.rewind_history(
+        bot.id,
+        message_id=q2,
+        restore_workspace=True,
+        strict_workspace=False,
+    )
+    assert relaxed is not None
+    assert relaxed["workspace_restored"] is False
+    assert relaxed["strict_workspace"] is False
+    assert relaxed.get("workspace_restore_error")
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1"]
+
+
+def test_rewind_strict_workspace_rejects_on_revert_exception_and_compensates_on_db_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not ShadowGitRepo.is_available():
+        pytest.skip("git executable unavailable for ShadowGitRepo")
+
+    from core.agent.bot_manager import RewindWorkspaceError
+
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    bot = mgr.create_bot("Compensate Rewind Bot", "test")
+    work_tree = Path(mgr.get_workspace_dir(bot.id))
+    git_dir = mgr.get_shadow_git_dir(bot.id)
+    work_tree.mkdir(parents=True, exist_ok=True)
+    snap_store = WorkspaceSnapshotStore(mgr.metadata_store.path)
+
+    base_dt = datetime.now(UTC) - timedelta(seconds=20)
+    _append_msg(mgr, bot.id, "user", "Q1", timestamp=base_dt.isoformat())
+    _append_msg(mgr, bot.id, "assistant", "A1", timestamp=(base_dt + timedelta(seconds=1)).isoformat())
+
+    target_file = work_tree / "note.txt"
+    target_file.write_text("v1-before-turn2", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr("core.agent.workspace_snapshot.time.time", lambda: (base_dt + timedelta(seconds=2)).timestamp())
+        snap_before = snap_store.capture_snapshot(str(work_tree), git_dir, bot_id=bot.id, label="before-q2")
+    assert snap_before is not None
+
+    q2 = _append_msg(mgr, bot.id, "user", "Q2", timestamp=(base_dt + timedelta(seconds=5)).isoformat())
+    _append_msg(mgr, bot.id, "assistant", "A2", timestamp=(base_dt + timedelta(seconds=6)).isoformat())
+    target_file.write_text("v2-after-turn2", encoding="utf-8")
+
+    # Part 1: revert failure rejects before touching history
+    with monkeypatch.context() as mp:
+        def _boom(*_a, **_kw):
+            raise RuntimeError("corrupt bundle")
+
+        mp.setattr(WorkspaceSnapshotStore, "revert_to_snapshot", _boom)
+        with pytest.raises(RewindWorkspaceError, match="corrupt bundle"):
+            mgr.rewind_history(bot.id, message_id=q2, restore_workspace=True)
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+    assert target_file.read_text(encoding="utf-8") == "v2-after-turn2"
+
+    # Part 2: DB rewind failure after workspace revert compensates workspace back to pre-rewind backup
+    with monkeypatch.context() as mp:
+        def _db_fail(**_kw):
+            raise RuntimeError("db write failed")
+
+        mp.setattr(mgr.metadata_store, "rewind_conversation", _db_fail)
+        with pytest.raises(RuntimeError, match="db write failed"):
+            mgr.rewind_history(bot.id, message_id=q2, restore_workspace=True)
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+    assert target_file.read_text(encoding="utf-8") == "v2-after-turn2"

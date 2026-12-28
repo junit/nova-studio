@@ -19,7 +19,12 @@ HANDLE_PATTERN = re.compile(r"^(doc|url|file|res)_([1-9]\d*)$")
 _URL_EXTRACT_RE = re.compile(
     r"https?://[^\s<>\"'\]\)\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+"
 )
+_PROTECTED_API_PREFIX = "/api/agent/"
 _PROTECTED_API_URL_RE = re.compile(r"/api/agent/[^\s\)\"'<>]+")
+_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_PATH_STOP_RE = re.compile(r"[\s\)\]`'\"，,；;。：:<>?\u3000-\u303f\uff00-\uffef]")
+_API_URL_STOP_RE = re.compile(r"[\s\)\"'<>]")
+_MAX_UNCLOSED_SPAN = 512
 _TRAILING_URL_PUNCT = ".,;:!?）」。，；：、）】》\"'"
 MAX_HANDLES_PER_KIND = 500
 
@@ -75,6 +80,7 @@ class SessionHandleRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._version: int = 0
         self._next_ids: dict[str, int] = {"doc": 1, "url": 1, "file": 1, "res": 1}
         self._docs: dict[str, dict[str, str]] = {}
         self._doc_rev: dict[tuple[str, str, str], str] = {}
@@ -84,6 +90,11 @@ class SessionHandleRegistry:
         self._file_rev: dict[str, str] = {}
         self._mcp_resources: dict[str, dict[str, str]] = {}
         self._mcp_res_rev: dict[tuple[str, str], str] = {}
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
 
     def _evict_oldest_if_full(
         self,
@@ -124,6 +135,7 @@ class SessionHandleRegistry:
             if existing and existing in self._docs:
                 if clean_name and not self._docs[existing].get("doc_name"):
                     self._docs[existing]["doc_name"] = clean_name
+                    self._version += 1
                 return existing
             self._evict_oldest_if_full(
                 self._docs,
@@ -138,6 +150,7 @@ class SessionHandleRegistry:
                 "doc_name": clean_name,
             }
             self._doc_rev[rev_key] = handle
+            self._version += 1
             return handle
 
     def resolve_doc(self, handle_or_id: str) -> dict[str, str]:
@@ -258,10 +271,15 @@ class SessionHandleRegistry:
             existing = self._mcp_res_rev.get(rev_key)
             if existing and existing in self._mcp_resources:
                 entry = self._mcp_resources[existing]
+                updated = False
                 if clean_name and not entry.get("name"):
                     entry["name"] = clean_name
+                    updated = True
                 if clean_mime and not entry.get("mime_type"):
                     entry["mime_type"] = clean_mime
+                    updated = True
+                if updated:
+                    self._version += 1
                 return existing
             self._evict_oldest_if_full(
                 self._mcp_resources,
@@ -276,6 +294,7 @@ class SessionHandleRegistry:
                 "mime_type": clean_mime,
             }
             self._mcp_res_rev[rev_key] = handle
+            self._version += 1
             return handle
 
     def resolve_mcp_resource(
@@ -310,6 +329,43 @@ class SessionHandleRegistry:
             raise HandleResolutionError(
                 f"MCP 资源 `{clean}` 未在当前会话目录中登记，请先调用 list-resources 并使用返回的 res_N 句柄。"
             )
+
+    def _redaction_triggers(
+        self,
+        internal_path_roots: Sequence[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Return (sensitive_literals, normalized_internal_roots) used by streaming redaction."""
+        with self._lock:
+            docs_snapshot = list(self._docs.values())
+            res_snapshot = list(self._mcp_resources.values())
+        literals: set[str] = set()
+        for entry in docs_snapshot:
+            doc_id = str(entry.get("doc_id") or "").strip()
+            if len(doc_id) >= 6:
+                literals.add(doc_id)
+            if entry.get("kb_scope") == "shared":
+                kb_id = str(entry.get("kb_id") or "").strip()
+                if len(kb_id) >= 8:
+                    literals.add(kb_id)
+        for entry in res_snapshot:
+            uri = str(entry.get("uri") or "").strip()
+            if len(uri) < 8:
+                continue
+            scheme = urlsplit(uri).scheme.lower()
+            if scheme in {"http", "https"} or not scheme:
+                continue
+            literals.add(uri)
+
+        normalized_roots: set[str] = set()
+        for raw_root in internal_path_roots or ():
+            clean_root = str(raw_root or "").strip()
+            if not clean_root:
+                continue
+            for candidate in (os.path.abspath(clean_root), os.path.realpath(clean_root)):
+                norm = candidate.rstrip("/")
+                if len(norm) >= 4 and norm != "/":
+                    normalized_roots.add(norm)
+        return sorted(literals, key=len, reverse=True), sorted(normalized_roots, key=len, reverse=True)
 
     def sanitize_final_answer(
         self,
@@ -534,11 +590,137 @@ class SessionHandleRegistry:
         return reg
 
 
+class StreamingAnswerSanitizer:
+    """Incremental holdback filter preventing split-chunk leaks of internal IDs/paths."""
+
+    def __init__(
+        self,
+        registry: SessionHandleRegistry,
+        *,
+        internal_path_roots: Sequence[str] | None = None,
+    ) -> None:
+        self._registry = registry
+        self._internal_roots = tuple(internal_path_roots or ())
+        self._buffer = ""
+        self._seen_version = -1
+        self._literals: list[str] = []
+        self._roots: list[str] = []
+        self._triggers: list[str] = []
+        self._redactions: list[dict[str, str]] = []
+
+    def _refresh_targets(self) -> None:
+        current_ver = self._registry.version
+        if self._seen_version == current_ver:
+            return
+        self._literals, self._roots = self._registry._redaction_triggers(self._internal_roots)
+        self._triggers = (
+            [*self._literals, *self._roots, _PROTECTED_API_PREFIX]
+            if (self._literals or self._roots)
+            else []
+        )
+        self._seen_version = current_ver
+
+    @property
+    def redactions(self) -> list[dict[str, str]]:
+        return list(self._redactions)
+
+    def reset(self) -> None:
+        self._buffer = ""
+        self._redactions.clear()
+
+    def _compute_holdback(self, buf: str) -> int:
+        if not buf or not self._triggers:
+            return 0
+        holdback = 0
+
+        # Case 1: unclosed /api/agent/... download link must stay intact so it is never redacted
+        api_idx = buf.rfind(_PROTECTED_API_PREFIX)
+        if (
+            api_idx != -1
+            and (len(buf) - api_idx) <= _MAX_UNCLOSED_SPAN
+            and not _API_URL_STOP_RE.search(buf[api_idx:])
+        ):
+            holdback = max(holdback, len(buf) - api_idx)
+
+        # Case 2: unclosed server-internal path starting with a configured root
+        for root in self._roots:
+            r_idx = buf.rfind(root)
+            if (
+                r_idx != -1
+                and (len(buf) - r_idx) <= _MAX_UNCLOSED_SPAN
+                and not _PATH_STOP_RE.search(buf[r_idx:])
+            ):
+                holdback = max(holdback, len(buf) - r_idx)
+
+        # Case 3: complete sensitive literal at end whose right word boundary is undecided
+        for lit in self._literals:
+            if _WORD_CHAR_RE.match(lit[-1]) and buf.endswith(lit):
+                holdback = max(holdback, len(lit))
+
+        # Case 4: partial suffix matching a proper prefix of any trigger
+        for trig in self._triggers:
+            max_k = min(len(buf), len(trig) - 1)
+            for k in range(max_k, holdback, -1):
+                if buf.endswith(trig[:k]):
+                    holdback = k
+                    break
+
+        # Case 5: left word-boundary guard so embedded tokens like prefix<id>suffix stay intact
+        emit_end = len(buf) - holdback
+        while (
+            emit_end > 0
+            and (len(buf) - emit_end) < _MAX_UNCLOSED_SPAN
+            and _WORD_CHAR_RE.match(buf[emit_end - 1])
+        ):
+            emit_end -= 1
+        holdback = len(buf) - emit_end
+
+        return min(holdback, len(buf))
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._refresh_targets()
+        if not self._triggers and not self._buffer:
+            return delta
+        self._buffer += delta
+        holdback = self._compute_holdback(self._buffer)
+        emit_end = len(self._buffer) - holdback
+        if emit_end <= 0:
+            return ""
+        safe_raw = self._buffer[:emit_end]
+        self._buffer = self._buffer[emit_end:]
+        sanitized, reds = self._registry.sanitize_final_answer(
+            safe_raw,
+            internal_path_roots=self._internal_roots,
+        )
+        if reds:
+            self._redactions.extend(reds)
+        return sanitized
+
+    def flush(self) -> str:
+        if not self._buffer:
+            return ""
+        self._refresh_targets()
+        raw = self._buffer
+        self._buffer = ""
+        if not self._triggers:
+            return raw
+        sanitized, reds = self._registry.sanitize_final_answer(
+            raw,
+            internal_path_roots=self._internal_roots,
+        )
+        if reds:
+            self._redactions.extend(reds)
+        return sanitized
+
+
 __all__ = [
     "HANDLE_PATTERN",
     "HandleResolutionError",
     "MAX_HANDLES_PER_KIND",
     "SessionHandleRegistry",
+    "StreamingAnswerSanitizer",
     "extract_urls_from_text",
     "is_handle",
 ]

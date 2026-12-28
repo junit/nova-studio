@@ -14,6 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from core.agent.bot_manager import RewindWorkspaceError
 from core.agent.checkpoint_store import (
     StepCheckpointStore,
     UncertainExecutionError,
@@ -556,13 +557,17 @@ def rewind_bot_history(
             user.issuer,
             user.tenant_id,
         )
-        result = agent_dependencies.bot_manager.rewind_history(
-            bot_id,
-            message_id=payload.message_id,
-            turns=payload.turns,
-            restore_workspace=payload.restore_workspace,
-            user_id=user.subject,
-        )
+        try:
+            result = agent_dependencies.bot_manager.rewind_history(
+                bot_id,
+                message_id=payload.message_id,
+                turns=payload.turns,
+                restore_workspace=payload.restore_workspace,
+                strict_workspace=payload.strict_workspace,
+                user_id=user.subject,
+            )
+        except RewindWorkspaceError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="没有可回退的会话记录或未找到指定消息")
     return {"success": True, **result}
