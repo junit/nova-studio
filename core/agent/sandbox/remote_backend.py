@@ -15,6 +15,11 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
 from ..executor_transport import decode_message, encode_message
+from .gateway_registry import (
+    SandboxGatewayRegistryStore,
+    is_auto_gateway_url,
+    is_gateway_registry_enabled,
+)
 from .protocol import (
     DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
     MAX_IPC_BYTES,
@@ -47,15 +52,48 @@ def _build_remote_ws_url(
 
 def parse_remote_sandbox_urls(raw: str | None) -> tuple[str, ...]:
     """Parse comma-separated remote sandbox gateway URLs, deduplicating while preserving order."""
+    if is_auto_gateway_url(raw):
+        return ()
     result: list[str] = []
     seen: set[str] = set()
     for part in str(raw or "").split(","):
         url = part.strip()
-        if not url or url in seen:
+        if not url or is_auto_gateway_url(url) or url in seen:
             continue
         seen.add(url)
         result.append(url)
     return tuple(result)
+
+
+def _resolve_code_candidates(
+    config: SandboxConfig,
+    session_key: str | None = None,
+    *,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> tuple[list[dict[str, Any]], SandboxGatewayRegistryStore | None]:
+    static_urls = select_remote_gateway_urls(config.remote_url, session_key=session_key)
+    if static_urls:
+        return (
+            [
+                {
+                    "gateway_id": "",
+                    "base_url": _derive_remote_http_base(url) or "",
+                    "ws_url": url,
+                    "status": "active",
+                    "from_route": False,
+                }
+                for url in static_urls
+            ],
+            None,
+        )
+    if (
+        registry_store is not None
+        or is_auto_gateway_url(config.remote_url)
+        or is_gateway_registry_enabled()
+    ):
+        store = registry_store if registry_store is not None else SandboxGatewayRegistryStore()
+        return store.resolve_code_candidates(session_key=session_key), store
+    return [], None
 
 
 def select_remote_gateway_urls(
@@ -97,14 +135,28 @@ def close_remote_sandbox_session(
     session_key: str,
     *,
     timeout: float = 5.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> bool:
-    """Best-effort delete a persistent session across all configured remote sandbox gateways."""
+    """Best-effort delete a persistent session across configured or DB-registered sandbox gateways."""
     clean_key = str(session_key or "").strip()
     if not clean_key or config.backend != "remote":
         return False
-    candidates = select_remote_gateway_urls(config.remote_url, session_key=clean_key)
-    if not candidates:
-        return False
+    static_urls = select_remote_gateway_urls(config.remote_url, session_key=clean_key)
+    store: SandboxGatewayRegistryStore | None = None
+    candidates: list[str] = []
+    if static_urls:
+        candidates = static_urls
+    elif registry_store is not None or is_auto_gateway_url(config.remote_url) or is_gateway_registry_enabled():
+        store = registry_store if registry_store is not None else SandboxGatewayRegistryStore()
+        seen: set[str] = set()
+        routed = store.get_route("code", clean_key)
+        if routed is not None and routed["ws_url"]:
+            candidates.append(routed["ws_url"])
+            seen.add(routed["ws_url"])
+        for node in store.list_live_nodes(kind="code", include_draining=True):
+            if node["ws_url"] not in seen:
+                seen.add(node["ws_url"])
+                candidates.append(node["ws_url"])
     headers: dict[str, str] = {}
     token = (config.remote_token or "").strip()
     if token:
@@ -123,6 +175,9 @@ def close_remote_sandbox_session(
                     deleted_any = True
         except Exception as exc:
             logger.debug("Failed to close remote sandbox session %s on %s: %s", clean_key, remote_url, exc)
+    if store is not None:
+        with suppress(Exception):
+            store.delete_route("code", clean_key)
     return deleted_any
 
 
@@ -131,14 +186,20 @@ def close_remote_sandbox_prefix(
     prefix: str,
     *,
     timeout: float = 5.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> int:
-    """Best-effort delete all persistent sessions matching ``prefix`` across all configured gateways."""
+    """Best-effort delete all persistent sessions matching ``prefix`` across all gateways."""
     clean_prefix = str(prefix or "").strip()
     if not clean_prefix or config.backend != "remote":
         return 0
-    urls = parse_remote_sandbox_urls(config.remote_url)
-    if not urls:
-        return 0
+    static_urls = list(parse_remote_sandbox_urls(config.remote_url))
+    store: SandboxGatewayRegistryStore | None = None
+    urls: list[str] = []
+    if static_urls:
+        urls = static_urls
+    elif registry_store is not None or is_auto_gateway_url(config.remote_url) or is_gateway_registry_enabled():
+        store = registry_store if registry_store is not None else SandboxGatewayRegistryStore()
+        urls = [node["ws_url"] for node in store.list_live_nodes(kind="code", include_draining=True)]
     headers: dict[str, str] = {}
     token = (config.remote_token or "").strip()
     if token:
@@ -157,6 +218,9 @@ def close_remote_sandbox_prefix(
                 total_deleted += int(payload.get("deleted_count") or 0)
         except Exception as exc:
             logger.debug("Failed to close remote sandbox prefix %s on %s: %s", clean_prefix, remote_url, exc)
+    if store is not None:
+        with suppress(Exception):
+            store.delete_routes_by_prefix("code", clean_prefix)
     return total_deleted
 
 
@@ -171,6 +235,7 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
         timeout_seconds: float | None = DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
         session_key: str | None = None,
         persistent_session: bool = False,
+        registry_store: SandboxGatewayRegistryStore | None = None,
     ) -> None:
         super().__init__(
             max_print_outputs_length=max_print_outputs_length,
@@ -179,27 +244,31 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
         self.config = config or load_sandbox_config()
         self._session_key = str(session_key or "").strip() or None
         self._persistent_session = bool(persistent_session and self._session_key)
+        self._registry_store = registry_store
         self._ws: Any | None = None
         self._ws_stack: ExitStack | None = None
         self._connected_remote_url: str = ""
+        self._connected_gateway_id: str = ""
 
     def _start_backend(self) -> None:
-        candidates = select_remote_gateway_urls(
-            self.config.remote_url,
+        candidates, store = _resolve_code_candidates(
+            self.config,
             session_key=self._session_key,
+            registry_store=self._registry_store,
         )
         if not candidates:
             raise SandboxUnavailableError(
-                "已选择 remote 沙箱后端，但未配置 NOVA_STUDIO_SANDBOX_REMOTE_URL。"
+                "已选择 remote 沙箱后端，但未配置 NOVA_STUDIO_SANDBOX_REMOTE_URL 且数据库注册表中无可用沙箱网关。"
             )
         headers: dict[str, str] = {}
         token = (self.config.remote_token or "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
         errors: list[tuple[str, Exception]] = []
-        for base_url in candidates:
+        for entry in candidates:
+            base_ws_url = str(entry["ws_url"])
             url = _build_remote_ws_url(
-                base_url,
+                base_ws_url,
                 session_key=self._session_key,
                 persistent_session=self._persistent_session,
             )
@@ -214,15 +283,26 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
                     )
                 )
                 self._ws_stack = stack
-                self._connected_remote_url = base_url
+                self._connected_remote_url = base_ws_url
+                self._connected_gateway_id = str(entry.get("gateway_id") or "")
+                if self._persistent_session and self._session_key and store is not None:
+                    with suppress(Exception):
+                        store.bind_route(
+                            "code",
+                            self._session_key,
+                            gateway_id=self._connected_gateway_id,
+                            base_url=str(entry.get("base_url") or ""),
+                            ws_url=base_ws_url,
+                        )
                 return
             except Exception as exc:
                 self._ws = None
                 self._ws_stack = None
                 self._connected_remote_url = ""
-                errors.append((base_url, exc))
+                self._connected_gateway_id = ""
+                errors.append((base_ws_url, exc))
                 if len(candidates) > 1:
-                    logger.warning("Remote sandbox gateway %s failed, trying next candidate: %s", base_url, exc)
+                    logger.warning("Remote sandbox gateway %s failed, trying next candidate: %s", base_ws_url, exc)
         tried = ", ".join(url for url, _ in errors)
         last_exc = errors[-1][1]
         raise SandboxUnavailableError(
@@ -283,6 +363,7 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
         self._ws_stack = None
         self._ws = None
         self._connected_remote_url = ""
+        self._connected_gateway_id = ""
         if stack is not None:
             with suppress(Exception):
                 stack.close()

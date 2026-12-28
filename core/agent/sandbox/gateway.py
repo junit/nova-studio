@@ -27,6 +27,11 @@ from .docker_backend import (
     validate_docker_runtime_policy,
     verify_docker_image,
 )
+from .gateway_registry import (
+    DEFAULT_GATEWAY_HEARTBEAT_INTERVAL_SECONDS,
+    SandboxGatewayRegistryStore,
+    derive_gateway_id,
+)
 from .protocol import (
     MAX_IPC_BYTES,
     SandboxConfig,
@@ -497,6 +502,11 @@ def create_sandbox_gateway_app(
     bind_host: str = "127.0.0.1",
     max_sessions: int | None = None,
     session_idle_ttl_seconds: float | None = None,
+    advertise_url: str | None = None,
+    gateway_id: str | None = None,
+    registry_db_path: str | None = None,
+    capabilities: tuple[str, ...] = ("code", "browser"),
+    heartbeat_interval_seconds: float = DEFAULT_GATEWAY_HEARTBEAT_INTERVAL_SECONDS,
     container_spawner: Callable[[], Awaitable[tuple[str, asyncio.subprocess.Process, bytes]]] | None = None,
     container_disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]] | None = None,
 ) -> FastAPI:
@@ -508,6 +518,14 @@ def create_sandbox_gateway_app(
         )
     effective_max_sessions = _resolve_max_sessions(max_sessions)
     effective_idle_ttl = _resolve_idle_ttl_seconds(session_idle_ttl_seconds)
+    eff_advertise_url = str(advertise_url or "").strip()
+    eff_gateway_id = derive_gateway_id(eff_advertise_url or uuid.uuid4().hex, gateway_id)
+    eff_capabilities = tuple(
+        c for c in (str(x or "").strip().lower() for x in capabilities) if c in {"code", "browser"}
+    ) or ("code", "browser")
+    eff_hb_interval = max(0.05, float(heartbeat_interval_seconds or DEFAULT_GATEWAY_HEARTBEAT_INTERVAL_SECONDS))
+    drain_state = {"status": "active"}
+    registry_store = SandboxGatewayRegistryStore(registry_db_path) if eff_advertise_url else None
     active_ephemeral = 0
     active_lock = asyncio.Lock()
     session_registry = GatewaySessionRegistry(idle_ttl_seconds=effective_idle_ttl)
@@ -584,30 +602,76 @@ def create_sandbox_gateway_app(
 
     browser_registry: Any | None = None
     browser_pool: Any | None = None
+    eff_browser_max = 8
     with suppress(Exception):
         from ..browser.gateway import create_browser_gateway_router
         from ..browser.live_registry import BrowserLiveRegistry
-        from ..browser.session import PersistentBrowserSessionPool
+        from ..browser.session import PersistentBrowserSessionPool, _resolve_max_active_sessions
 
+        eff_browser_max = int(_resolve_max_active_sessions())
         browser_registry = BrowserLiveRegistry()
         browser_pool = PersistentBrowserSessionPool(live_registry=browser_registry)
+
+    def _publish_heartbeat_sync() -> None:
+        if registry_store is None or not eff_advertise_url:
+            return
+        code_active = active_ephemeral + session_registry.total_count
+        browser_active = int(browser_pool.stats()["active_sessions"]) if browser_pool is not None else 0
+        registry_store.heartbeat_node(
+            gateway_id=eff_gateway_id,
+            advertise_url=eff_advertise_url,
+            capabilities=eff_capabilities,
+            status=drain_state["status"],
+            code_active=code_active,
+            code_max=effective_max_sessions,
+            browser_active=browser_active,
+            browser_max=eff_browser_max,
+            image=cfg.image,
+            runtime=cfg.docker_runtime or "default",
+            warm_pool_size=pool.target_size,
+            warm_pool_ready=pool.ready_count,
+        )
+
+    async def _heartbeat_loop() -> None:
+        while True:
+            await asyncio.sleep(eff_hb_interval)
+            with suppress(Exception):
+                await asyncio.to_thread(_publish_heartbeat_sync)
+            if registry_store is not None:
+                with suppress(Exception):
+                    await asyncio.to_thread(registry_store.prune_expired_routes)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if container_spawner is None:
             validate_docker_runtime_policy(cfg)
             await pool.start()
+        if registry_store is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(_publish_heartbeat_sync)
         reaper_task = asyncio.create_task(_reaper_loop(), name="GatewaySessionReaper")
+        hb_task = (
+            asyncio.create_task(_heartbeat_loop(), name="GatewayRegistryHeartbeat")
+            if registry_store is not None
+            else None
+        )
         try:
             yield
         finally:
             reaper_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await reaper_task
+            if hb_task is not None:
+                hb_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await hb_task
             await session_registry.close_all()
             if browser_pool is not None:
                 with suppress(Exception):
                     browser_pool.close_all()
+            if registry_store is not None:
+                with suppress(Exception):
+                    await asyncio.to_thread(registry_store.deregister_node, eff_gateway_id)
             if container_spawner is None:
                 await pool.close()
 
@@ -626,6 +690,9 @@ def create_sandbox_gateway_app(
         pstats = session_registry.stats()
         return {
             "status": "ok",
+            "gateway_id": eff_gateway_id,
+            "gateway_status": drain_state["status"],
+            "capabilities": list(eff_capabilities),
             "backend": "docker",
             "image": cfg.image,
             "runtime": cfg.docker_runtime,
@@ -635,7 +702,38 @@ def create_sandbox_gateway_app(
             "max_sessions": effective_max_sessions,
             "persistent_sessions": pstats,
             "browser_active_sessions": int(browser_pool.stats()["active_sessions"]) if browser_pool is not None else 0,
+            "browser_max_sessions": eff_browser_max,
             "preimport": list(cfg.preimport_modules),
+        }
+
+    @app.post("/v1/gateway/drain")
+    async def drain_gateway(request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        drain_state["status"] = "draining"
+        if registry_store is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(_publish_heartbeat_sync)
+        return {
+            "ok": True,
+            "gateway_id": eff_gateway_id,
+            "status": "draining",
+            "code_sessions": active_ephemeral + session_registry.total_count,
+            "browser_sessions": int(browser_pool.stats()["active_sessions"]) if browser_pool is not None else 0,
+        }
+
+    @app.post("/v1/gateway/activate")
+    async def activate_gateway(request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        drain_state["status"] = "active"
+        if registry_store is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(_publish_heartbeat_sync)
+        return {
+            "ok": True,
+            "gateway_id": eff_gateway_id,
+            "status": "active",
         }
 
     @app.delete("/v1/sandbox/sessions/{session_key}")

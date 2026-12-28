@@ -31,6 +31,11 @@ from .protocol import (
     _TIMEZONE_RE,
     load_sandbox_config,
 )
+from .gateway_registry import (
+    SandboxGatewayRegistryStore,
+    is_auto_gateway_url,
+    is_gateway_registry_enabled,
+)
 from .remote_backend import (
     RemoteSandboxExecutor,
     _derive_remote_http_base,
@@ -371,17 +376,36 @@ def probe_sandbox_status(
             "fix_hint": fix_hint,
         }
     else:
-        remote_urls = list(parse_remote_sandbox_urls(cfg.remote_url))
+        static_urls = list(parse_remote_sandbox_urls(cfg.remote_url))
+        node_meta: dict[str, dict[str, Any]] = {}
+        if static_urls:
+            discovery_mode = "static"
+            remote_urls = static_urls
+        elif is_auto_gateway_url(cfg.remote_url) or is_gateway_registry_enabled():
+            discovery_mode = "registry"
+            live_nodes = SandboxGatewayRegistryStore().list_live_nodes(kind="code", include_draining=True)
+            remote_urls = [node["ws_url"] for node in live_nodes]
+            node_meta = {node["ws_url"]: node for node in live_nodes}
+        else:
+            discovery_mode = "static"
+            remote_urls = []
+        deployment["discovery_mode"] = discovery_mode
+        deployment["remote_urls"] = remote_urls
         gateways: list[dict[str, Any]] = []
         gateway_health: dict[str, Any] | None = None
         first_error: str | None = None
         fix_hint: str | None = None
         if not remote_urls:
-            first_error = "未配置有效的远程沙箱网关地址（需为 ws:// 或 wss://）。"
-            fix_hint = "请检查环境变量 NOVA_STUDIO_SANDBOX_REMOTE_URL。"
+            if discovery_mode == "registry":
+                first_error = "数据库注册表中暂无可用远程沙箱网关。"
+                fix_hint = "请确认 nova_sandbox_gateway.py 已配置 NOVA_STUDIO_SANDBOX_GATEWAY_ADVERTISE_URL 与数据库地址并上报心跳。"
+            else:
+                first_error = "未配置有效的远程沙箱网关地址（需为 ws:// 或 wss://）。"
+                fix_hint = "请检查环境变量 NOVA_STUDIO_SANDBOX_REMOTE_URL（可填 auto 启用数据库自注册发现）。"
         else:
             with httpx2.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
                 for raw_url in remote_urls:
+                    meta = node_meta.get(raw_url, {})
                     health_url = _derive_gateway_health_url(raw_url)
                     if not health_url:
                         err = f"无效的远程沙箱网关地址 ({raw_url})，需为 ws:// 或 wss://。"
@@ -392,6 +416,8 @@ def probe_sandbox_status(
                             {
                                 "url": raw_url,
                                 "health_url": None,
+                                "gateway_id": str(meta.get("gateway_id") or ""),
+                                "gateway_status": str(meta.get("status") or ""),
                                 "reachable": False,
                                 "status": "unavailable",
                                 "image": "",
@@ -411,6 +437,8 @@ def probe_sandbox_status(
                             gw_entry = {
                                 "url": raw_url,
                                 "health_url": health_url,
+                                "gateway_id": str(payload.get("gateway_id") or meta.get("gateway_id") or ""),
+                                "gateway_status": str(payload.get("gateway_status") or meta.get("status") or "active"),
                                 "reachable": True,
                                 "status": "healthy",
                                 "image": str(payload.get("image", "") or ""),
@@ -440,6 +468,8 @@ def probe_sandbox_status(
                                 {
                                     "url": raw_url,
                                     "health_url": health_url,
+                                    "gateway_id": str(meta.get("gateway_id") or ""),
+                                    "gateway_status": str(meta.get("status") or ""),
                                     "reachable": False,
                                     "status": "unavailable",
                                     "image": "",
@@ -459,6 +489,8 @@ def probe_sandbox_status(
                             {
                                 "url": raw_url,
                                 "health_url": health_url,
+                                "gateway_id": str(meta.get("gateway_id") or ""),
+                                "gateway_status": str(meta.get("status") or ""),
                                 "reachable": False,
                                 "status": "unavailable",
                                 "image": "",
@@ -484,6 +516,7 @@ def probe_sandbox_status(
 
         health = {
             "status": agg_status,
+            "discovery_mode": discovery_mode,
             "gateway_reachable": healthy_count > 0,
             "gateway_count": len(gateways),
             "healthy_gateway_count": healthy_count,
@@ -669,7 +702,8 @@ def probe_sandbox_status(
     if remote_browser_enabled and remote_browser_probe is not None:
         browser_sandbox.update(
             {
-                "remote_urls": remote_browser_urls,
+                "discovery_mode": str(remote_browser_probe.get("discovery_mode") or "static"),
+                "remote_urls": list(remote_browser_probe.get("remote_urls") or remote_browser_urls),
                 "gateway_reachable": bool(remote_browser_probe.get("gateway_reachable")),
                 "gateway_count": int(remote_browser_probe.get("gateway_count", 0) or 0),
                 "healthy_gateway_count": int(remote_browser_probe.get("healthy_gateway_count", 0) or 0),

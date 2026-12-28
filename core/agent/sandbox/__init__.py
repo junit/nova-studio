@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 from .docker_backend import DockerSandboxExecutor, validate_docker_runtime_policy
+from .gateway_registry import (
+    SandboxGatewayRegistryStore,
+    is_auto_gateway_url,
+    is_gateway_registry_enabled,
+    normalize_gateway_urls,
+    reset_gateway_registry_schema_cache,
+)
 from .protocol import (
     DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS,
     DEFAULT_MAX_LEN_OUTPUT,
@@ -96,18 +103,23 @@ __all__ = [
     "SANDBOX_PREINSTALLED_PACKAGES",
     "SANDBOX_SETTINGS_KEY",
     "SandboxConfig",
+    "SandboxGatewayRegistryStore",
     "SandboxRuntimeSettings",
     "SandboxUnavailableError",
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
     "create_sandbox_executor",
     "effective_sandbox_config",
+    "is_auto_gateway_url",
+    "is_gateway_registry_enabled",
     "is_persistent_sandbox_enabled",
     "load_sandbox_config",
     "load_sandbox_runtime_settings",
+    "normalize_gateway_urls",
     "parse_remote_sandbox_urls",
     "persistent_sandbox_pool",
     "probe_sandbox_status",
+    "reset_gateway_registry_schema_cache",
     "sandbox_config_fingerprint",
     "save_sandbox_runtime_settings",
     "select_remote_gateway_urls",

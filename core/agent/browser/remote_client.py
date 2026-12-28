@@ -18,7 +18,12 @@ from typing import Any
 import httpx2
 
 from core.agent.sandbox.container_runtime import BrowserContainerConfig, load_browser_container_config
-from core.agent.sandbox.protocol import SandboxUnavailableError
+from core.agent.sandbox.gateway_registry import (
+    SandboxGatewayRegistryStore,
+    is_auto_gateway_url,
+    is_gateway_registry_enabled,
+)
+from core.agent.sandbox.protocol import SandboxUnavailableError, load_sandbox_config
 from core.namespace import get_env
 from core.runtime_context import (
     mark_untrusted_web_tainted,
@@ -36,6 +41,7 @@ from .session import DEFAULT_BROWSER_IDLE_TTL_SECONDS, _resolve_idle_ttl_seconds
 logger = logging.getLogger("tim.agent.browser.remote")
 
 _SHARDED_SESSION_ID_RE = re.compile(r"^bsess_([0-9a-f]{8})_[0-9a-f]+$")
+_DISABLED_BROWSER_REMOTE_VALUES = frozenset({"local", "off", "false", "0", "disabled"})
 
 
 def _normalize_browser_base_url(raw: str | None) -> str:
@@ -59,9 +65,14 @@ def _normalize_browser_base_url(raw: str | None) -> str:
 
 def parse_remote_browser_urls(raw: str | None) -> tuple[str, ...]:
     """Parse comma-separated remote browser gateway URLs into normalized http(s) base URLs."""
+    text = str(raw or "").strip()
+    if is_auto_gateway_url(text) or text.lower() in _DISABLED_BROWSER_REMOTE_VALUES:
+        return ()
     result: list[str] = []
     seen: set[str] = set()
-    for part in str(raw or "").split(","):
+    for part in text.split(","):
+        if is_auto_gateway_url(part) or part.strip().lower() in _DISABLED_BROWSER_REMOTE_VALUES:
+            continue
         norm = _normalize_browser_base_url(part)
         if not norm or norm in seen:
             continue
@@ -135,8 +146,24 @@ def load_remote_browser_config() -> RemoteBrowserConfig:
     return RemoteBrowserConfig(remote_url=url, remote_token=token)
 
 
-def is_remote_browser_enabled() -> bool:
-    return bool(parse_remote_browser_urls(load_remote_browser_config().remote_url))
+def is_remote_browser_enabled(*, registry_store: SandboxGatewayRegistryStore | None = None) -> bool:
+    raw = str(load_remote_browser_config().remote_url or "").strip()
+    if raw.lower() in _DISABLED_BROWSER_REMOTE_VALUES:
+        return False
+    if parse_remote_browser_urls(raw):
+        return True
+    if is_auto_gateway_url(raw):
+        return True
+    if not raw:
+        try:
+            sb_cfg = load_sandbox_config()
+        except SandboxUnavailableError:
+            return False
+        if sb_cfg.backend == "remote" and (registry_store is not None or is_gateway_registry_enabled()):
+            store = registry_store if registry_store is not None else SandboxGatewayRegistryStore()
+            with suppress(Exception):
+                return bool(store.list_live_nodes(kind="browser", include_draining=True))
+    return False
 
 
 def _raise_for_gateway_error(resp: httpx2.Response) -> None:
@@ -167,10 +194,21 @@ class RemoteBrowserGatewayClient:
         *,
         timeout_seconds: float = 35.0,
         http_client_factory: Callable[[str], httpx2.Client] | None = None,
+        registry_store: SandboxGatewayRegistryStore | None = None,
     ) -> None:
         self.config = config if config is not None else load_remote_browser_config()
         self.timeout_seconds = float(timeout_seconds)
         self._http_client_factory = http_client_factory
+        self._registry_store = registry_store
+
+    def _effective_registry(self) -> SandboxGatewayRegistryStore | None:
+        if parse_remote_browser_urls(self.config.remote_url):
+            return None
+        if self._registry_store is not None:
+            return self._registry_store
+        if is_auto_gateway_url(self.config.remote_url) or is_gateway_registry_enabled():
+            return SandboxGatewayRegistryStore()
+        return None
 
     def _headers(self) -> dict[str, str]:
         token = (self.config.remote_token or "").strip()
@@ -212,9 +250,13 @@ class RemoteBrowserGatewayClient:
         return data if isinstance(data, dict) else {}
 
     def _scope_urls(self, issuer: str, tenant_id: str, owner_subject: str, bot_id: str) -> list[str]:
+        scope = browser_scope_key(issuer, tenant_id, owner_subject, bot_id)
+        reg = self._effective_registry()
+        if reg is not None:
+            return [c["base_url"] for c in reg.resolve_browser_candidates(scope_key=scope)]
         return select_browser_gateway_urls(
             self.config.remote_url,
-            scope_key=browser_scope_key(issuer, tenant_id, owner_subject, bot_id),
+            scope_key=scope,
         )
 
     def _session_urls(
@@ -226,11 +268,21 @@ class RemoteBrowserGatewayClient:
         owner_subject: str = "local",
         bot_id: str = "",
     ) -> list[str]:
+        scope = browser_scope_key(issuer, tenant_id, owner_subject, bot_id) if bot_id else ""
+        reg = self._effective_registry()
+        if reg is not None:
+            return [c["base_url"] for c in reg.resolve_browser_candidates(scope_key=scope, session_id=session_id)]
         return select_browser_gateway_for_session(
             self.config.remote_url,
             session_id,
-            scope_key=browser_scope_key(issuer, tenant_id, owner_subject, bot_id) if bot_id else "",
+            scope_key=scope,
         )
+
+    def _all_live_urls(self) -> list[str]:
+        reg = self._effective_registry()
+        if reg is not None:
+            return [node["base_url"] for node in reg.list_live_nodes(kind="browser", include_draining=True)]
+        return list(parse_remote_browser_urls(self.config.remote_url))
 
     def acquire_session(
         self,
@@ -249,7 +301,16 @@ class RemoteBrowserGatewayClient:
     ) -> tuple[str, dict[str, Any]]:
         candidates = self._scope_urls(issuer, tenant_id, owner_subject, bot_id)
         if not candidates:
-            raise SandboxUnavailableError("未配置有效的远程浏览器网关地址（NOVA_STUDIO_BROWSER_REMOTE_URL）。")
+            raise SandboxUnavailableError(
+                "未配置有效的远程浏览器网关地址（NOVA_STUDIO_BROWSER_REMOTE_URL）且数据库注册表中无可用浏览器网关。"
+            )
+        reg = self._effective_registry()
+        scope = browser_scope_key(issuer, tenant_id, owner_subject, bot_id)
+        eff_ttl = float(
+            idle_ttl_seconds
+            if idle_ttl_seconds and idle_ttl_seconds > 0
+            else max(policy.max_session_seconds, DEFAULT_BROWSER_IDLE_TTL_SECONDS)
+        )
         overrides: dict[str, Any] = {}
         if container_config is not None:
             overrides = {
@@ -275,7 +336,17 @@ class RemoteBrowserGatewayClient:
             }
             try:
                 res = self._request_json(base_url, "POST", "/v1/browser/sessions/acquire", json_body=body)
-                return base_url, (res or {})
+                data = res or {}
+                if reg is not None:
+                    with suppress(Exception):
+                        reg.bind_route(
+                            "browser",
+                            scope,
+                            base_url=base_url,
+                            session_id=str(data.get("session_id") or ""),
+                            ttl_seconds=eff_ttl,
+                        )
+                return base_url, data
             except (BrowserAccessError, SandboxUnavailableError):
                 raise
             except (httpx2.HTTPError, OSError, TimeoutError, RuntimeError) as exc:
@@ -331,7 +402,14 @@ class RemoteBrowserGatewayClient:
         issuer: str,
         tenant_id: str,
     ) -> dict[str, Any]:
-        candidates = self._scope_urls(issuer, tenant_id, owner_subject, bot_id)
+        candidates = list(self._scope_urls(issuer, tenant_id, owner_subject, bot_id))
+        reg = self._effective_registry()
+        if reg is not None:
+            seen = set(candidates)
+            for url in self._all_live_urls():
+                if url not in seen:
+                    seen.add(url)
+                    candidates.append(url)
         for base_url in candidates:
             try:
                 res = self._request_json(
@@ -458,6 +536,10 @@ class RemoteBrowserGatewayClient:
                     closed_any = True
             except Exception as exc:
                 logger.debug("Remote browser close_session failed on %s: %s", base_url, exc)
+        reg = self._effective_registry()
+        if reg is not None:
+            with suppress(Exception):
+                reg.delete_route_by_session_id("browser", session_id)
         return closed_any
 
     def close_for_bot(
@@ -476,12 +558,16 @@ class RemoteBrowserGatewayClient:
         if tenant_id is not None:
             params["tenant_id"] = tenant_id
         total = 0
-        for base_url in parse_remote_browser_urls(self.config.remote_url):
+        for base_url in self._all_live_urls():
             try:
                 res = self._request_json(base_url, "DELETE", "/v1/browser/sessions", params=params)
                 total += int((res or {}).get("closed_count") or 0)
             except Exception as exc:
                 logger.debug("Remote browser close_for_bot failed on %s: %s", base_url, exc)
+        reg = self._effective_registry()
+        if reg is not None and owner_subject is not None and issuer is not None and tenant_id is not None:
+            with suppress(Exception):
+                reg.delete_route("browser", browser_scope_key(issuer, tenant_id, owner_subject, bot_id))
         return total
 
     def close_all(
@@ -496,7 +582,7 @@ class RemoteBrowserGatewayClient:
         if tenant_id is not None:
             params["tenant_id"] = tenant_id
         total = 0
-        for base_url in parse_remote_browser_urls(self.config.remote_url):
+        for base_url in self._all_live_urls():
             try:
                 res = self._request_json(base_url, "DELETE", "/v1/browser/sessions", params=params)
                 total += int((res or {}).get("closed_count") or 0)
@@ -558,11 +644,24 @@ class RemoteBrowserGatewayClient:
         return url, self._headers()
 
     def probe_health(self) -> dict[str, Any]:
-        urls = list(parse_remote_browser_urls(self.config.remote_url))
+        reg = self._effective_registry()
+        discovery_mode = "registry" if reg is not None else "static"
+        node_meta: dict[str, dict[str, Any]] = {}
+        if reg is not None:
+            live_nodes = reg.list_live_nodes(kind="browser", include_draining=True)
+            urls = [node["base_url"] for node in live_nodes]
+            node_meta = {node["base_url"]: node for node in live_nodes}
+        else:
+            urls = list(parse_remote_browser_urls(self.config.remote_url))
         gateways: list[dict[str, Any]] = []
         total_active = 0
-        first_error: str | None = None
+        first_error: str | None = (
+            "数据库注册表中暂无可用浏览器网关，请确认 nova_sandbox_gateway.py 已启动并上报心跳。"
+            if (reg is not None and not urls)
+            else None
+        )
         for base_url in urls:
+            meta = node_meta.get(base_url, {})
             health_url = f"{base_url}/v1/browser/healthz"
             try:
                 res = self._request_json(base_url, "GET", "/v1/browser/healthz")
@@ -573,6 +672,8 @@ class RemoteBrowserGatewayClient:
                         {
                             "url": base_url,
                             "health_url": health_url,
+                            "gateway_id": str(meta.get("gateway_id") or ""),
+                            "gateway_status": str(meta.get("status") or "active"),
                             "reachable": True,
                             "status": "healthy",
                             "active_sessions": active,
@@ -587,6 +688,8 @@ class RemoteBrowserGatewayClient:
                         {
                             "url": base_url,
                             "health_url": health_url,
+                            "gateway_id": str(meta.get("gateway_id") or ""),
+                            "gateway_status": str(meta.get("status") or ""),
                             "reachable": False,
                             "status": "unavailable",
                             "active_sessions": 0,
@@ -601,6 +704,8 @@ class RemoteBrowserGatewayClient:
                     {
                         "url": base_url,
                         "health_url": health_url,
+                        "gateway_id": str(meta.get("gateway_id") or ""),
+                        "gateway_status": str(meta.get("status") or ""),
                         "reachable": False,
                         "status": "unavailable",
                         "active_sessions": 0,
@@ -619,6 +724,8 @@ class RemoteBrowserGatewayClient:
             error = first_error
         return {
             "status": status,
+            "discovery_mode": discovery_mode,
+            "remote_urls": urls,
             "gateway_reachable": healthy_count > 0,
             "gateway_count": len(gateways),
             "healthy_gateway_count": healthy_count,

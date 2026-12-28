@@ -23,6 +23,14 @@ def main() -> None:
         raw_preimport = _DEFAULT_PREIMPORT if warm_pool_size > 0 else ""
     preimport_modules = _parse_module_list(raw_preimport)
     max_sessions = max(1, _non_negative_int(os.getenv("NOVA_STUDIO_SANDBOX_MAX_SESSIONS", "16"), 16))
+    advertise_url = (os.getenv("NOVA_STUDIO_SANDBOX_GATEWAY_ADVERTISE_URL") or "").strip() or None
+    gateway_id = (os.getenv("NOVA_STUDIO_SANDBOX_GATEWAY_ID") or "").strip() or None
+    raw_caps = (os.getenv("NOVA_STUDIO_SANDBOX_GATEWAY_CAPABILITIES") or "code,browser").strip()
+    capabilities = tuple(part.strip().lower() for part in raw_caps.split(",") if part.strip()) or ("code", "browser")
+    heartbeat_interval = _positive_float(
+        os.getenv("NOVA_STUDIO_SANDBOX_GATEWAY_HEARTBEAT_INTERVAL", "5"),
+        5.0,
+    )
     app = create_sandbox_gateway_app(
         auth_token=token,
         warm_pool_size=warm_pool_size,
@@ -30,6 +38,10 @@ def main() -> None:
         preimport_modules=preimport_modules,
         bind_host=host,
         max_sessions=max_sessions,
+        advertise_url=advertise_url,
+        gateway_id=gateway_id,
+        capabilities=capabilities,
+        heartbeat_interval_seconds=heartbeat_interval,
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
