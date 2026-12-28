@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   FileText,
+  FolderOpen,
   GitBranch,
   Globe,
   History,
@@ -67,6 +68,7 @@ export interface AgentChatHeaderProps {
   onOpenTopology: () => void
   onOpenApprovalHistory: () => void
   onOpenHistorySearch: () => void
+  onOpenWorkspace?: () => void
   onOpenBranchesAndSnapshots?: () => void
   onOpenAutomations: () => void
   onExportChat: (format: 'html' | 'markdown') => void
@@ -107,6 +109,7 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
   onOpenTopology,
   onOpenApprovalHistory,
   onOpenHistorySearch,
+  onOpenWorkspace,
   onOpenBranchesAndSnapshots,
   onOpenAutomations,
   onExportChat,
@@ -436,6 +439,20 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
           <History className="h-3.5 w-3.5 sm:mr-1" />
           <span className="hidden sm:inline">{isClearingHistory ? '正在清空' : '清空'}</span>
         </Button>
+
+        {activeBotId && onOpenWorkspace && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onOpenWorkspace}
+            className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+            aria-label="打开智能体工作区"
+            title="打开智能体工作区（持久化笔记、草稿、脚本、产出与云端同步）"
+          >
+            <FolderOpen className="h-3.5 w-3.5 sm:mr-1 text-indigo-500" />
+            <span className="hidden sm:inline">工作区</span>
+          </Button>
+        )}
 
         <Button
           variant="outline"

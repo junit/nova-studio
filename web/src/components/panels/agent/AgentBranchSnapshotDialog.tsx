@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Save,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -69,6 +70,10 @@ export interface WorkspaceStorageStatus {
   backend: string
   is_cloud: boolean
   configured: boolean
+  endpoint?: string
+  bucket?: string
+  region?: string
+  prefix?: string
   file_count: number
   total_bytes: number
   areas?: Record<string, number>
@@ -156,6 +161,7 @@ export function AgentBranchSnapshotDialog({
 
   const epochRef = useRef(0)
   const identityRef = useRef(getAccessToken())
+  const wsUploadInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (isOpen) {
@@ -450,6 +456,34 @@ export function AgentBranchSnapshotDialog({
     }
   }
 
+  async function handleUploadWsFile(file: File | null) {
+    if (!file || busyKey) return
+    setBusyKey('ws_upload')
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/upload`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        body: formData,
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '上传资料失败')
+      await loadAll()
+      await onReloadFiles?.()
+      const wsPath = data.file?.workspace_path
+      showToast({
+        type: 'success',
+        message: wsPath ? `已上传并同步至工作区：${wsPath}` : `已上传资料：${data.file?.name || file.name}`,
+      })
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : '上传资料失败' })
+    } finally {
+      setBusyKey(null)
+      if (wsUploadInputRef.current) wsUploadInputRef.current.value = ''
+    }
+  }
+
   if (!isOpen) return null
 
   const filteredWsFiles = wsArea === 'all' ? wsFiles : wsFiles.filter((f) => f.area === wsArea)
@@ -464,17 +498,28 @@ export function AgentBranchSnapshotDialog({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="会话分支与工作区快照"
+        aria-label={tab === 'workspace' ? '智能体工作区' : '会话分支与工作区快照'}
         className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
           <div className="min-w-0">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              <GitBranch className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              <span>会话分支与工作区快照</span>
+              {tab === 'workspace' ? (
+                <>
+                  <FolderOpen className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>智能体工作区</span>
+                </>
+              ) : (
+                <>
+                  <GitBranch className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>会话分支与工作区快照</span>
+                </>
+              )}
             </h3>
             <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-              {activeBotName} · 无损分叉对话、查看文件 Diff 与一键回退
+              {tab === 'workspace'
+                ? `${activeBotName} · 持久化输入资料、笔记沉淀、草稿脚本与云端同步产物`
+                : `${activeBotName} · 无损分叉对话、查看文件 Diff 与一键回退`}
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -556,47 +601,85 @@ export function AgentBranchSnapshotDialog({
           ) : tab === 'workspace' ? (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/40">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-                    <Cloud className="h-3 w-3" />
-                    {STORAGE_BACKEND_LABELS[wsStorage?.backend || 'local'] || wsStorage?.backend || '本地存储'}
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {wsStorage?.file_count ?? wsFiles.length} 个文件 · {formatBytes(wsStorage?.total_bytes ?? 0)}
-                  </span>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={Boolean(busyKey)}
-                  onClick={() => void handleSyncWorkspace()}
-                  className="h-7 rounded-lg px-2.5 text-[11px] cursor-pointer"
-                >
-                  {busyKey === 'ws_sync' ? (
-                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                  ) : (
-                    <Cloud className="mr-1 h-3 w-3" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                      <Cloud className="h-3 w-3" />
+                      {STORAGE_BACKEND_LABELS[wsStorage?.backend || 'local'] || wsStorage?.backend || '本地存储'}
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {wsStorage?.file_count ?? wsFiles.length} 个文件 · {formatBytes(wsStorage?.total_bytes ?? 0)}
+                    </span>
+                    {wsStorage?.backend === 's3' && wsStorage.bucket && (
+                      <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        s3://{wsStorage.bucket}/{wsStorage.prefix || ''}
+                      </span>
+                    )}
+                  </div>
+                  {wsStorage?.backend === 'local' && (
+                    <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                      本地缓存模式 · 可通过 <code className="font-mono">NOVA_STUDIO_WORKSPACE_STORAGE=db|s3</code> 开启云端同步
+                    </div>
                   )}
-                  云同步
-                </Button>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <input
+                    ref={wsUploadInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => void handleUploadWsFile(e.target.files?.[0] || null)}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => wsUploadInputRef.current?.click()}
+                    className="h-7 rounded-lg px-2.5 text-[11px] cursor-pointer"
+                  >
+                    {busyKey === 'ws_upload' ? (
+                      <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                    ) : (
+                      <Upload className="mr-1 h-3 w-3" />
+                    )}
+                    上传资料
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => void handleSyncWorkspace()}
+                    className="h-7 rounded-lg px-2.5 text-[11px] cursor-pointer"
+                  >
+                    {busyKey === 'ws_sync' ? (
+                      <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                    ) : (
+                      <Cloud className="mr-1 h-3 w-3" />
+                    )}
+                    云同步
+                  </Button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {(['all', 'notes', 'drafts', 'scripts', 'outputs', 'inputs'] as const).map((area) => (
-                  <button
-                    key={area}
-                    type="button"
-                    onClick={() => setWsArea(area)}
-                    className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
-                      wsArea === area
-                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
-                    }`}
-                  >
-                    {WORKSPACE_AREA_LABELS[area]}
-                  </button>
-                ))}
+                {(['all', 'notes', 'drafts', 'scripts', 'outputs', 'inputs'] as const).map((area) => {
+                  const areaCount = area === 'all' ? wsFiles.length : (wsStorage?.areas?.[area] ?? wsFiles.filter((f) => f.area === area).length)
+                  return (
+                    <button
+                      key={area}
+                      type="button"
+                      onClick={() => setWsArea(area)}
+                      className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                        wsArea === area
+                          ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {WORKSPACE_AREA_LABELS[area]} ({areaCount})
+                    </button>
+                  )
+                })}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">

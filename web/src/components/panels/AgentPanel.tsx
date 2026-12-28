@@ -699,6 +699,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [showAutomationsDialog, setShowAutomationsDialog] = useState<boolean>(false)
   const [showHistorySearchDialog, setShowHistorySearchDialog] = useState<boolean>(false)
   const [showBranchSnapshotDialog, setShowBranchSnapshotDialog] = useState<boolean>(false)
+  const [branchSnapshotInitialTab, setBranchSnapshotInitialTab] = useState<'workspace' | 'branches' | 'snapshots'>('workspace')
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const modeMenuRef = useRef<HTMLDivElement>(null)
@@ -3220,7 +3221,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
             void fetchApprovalHistory(activeBotId, botRequestEpochRef.current)
           }}
           onOpenHistorySearch={() => setShowHistorySearchDialog(true)}
-          onOpenBranchesAndSnapshots={() => setShowBranchSnapshotDialog(true)}
+          onOpenWorkspace={() => {
+            setBranchSnapshotInitialTab('workspace')
+            setShowBranchSnapshotDialog(true)
+          }}
+          onOpenBranchesAndSnapshots={() => {
+            setBranchSnapshotInitialTab('branches')
+            setShowBranchSnapshotDialog(true)
+          }}
           onOpenAutomations={() => setShowAutomationsDialog(true)}
           onExportChat={handleExportChat}
           onPreviewHtml={handlePreviewHtml}
@@ -4019,6 +4027,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           setInputMessage((prev) => (prev ? `${prev.trimEnd()}\n\n${quoted}` : quoted))
         }}
         showBranchSnapshotDialog={showBranchSnapshotDialog}
+        branchSnapshotInitialTab={branchSnapshotInitialTab}
         onCloseBranchSnapshotDialog={() => setShowBranchSnapshotDialog(false)}
         onReloadHistory={() =>
           activeBotId ? loadBotHistory(activeBotId, botRequestEpochRef.current) : undefined

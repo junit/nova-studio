@@ -49,6 +49,7 @@ export interface AgentPanelModalsProps {
   onCloseHistorySearchDialog: () => void
   onInsertHistoryQuote: (quoted: string) => void
   showBranchSnapshotDialog?: boolean
+  branchSnapshotInitialTab?: 'workspace' | 'branches' | 'snapshots'
   onCloseBranchSnapshotDialog?: () => void
   onReloadHistory?: () => Promise<void> | void
   onReloadFiles?: () => Promise<void> | void
@@ -90,6 +91,7 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
   onCloseHistorySearchDialog,
   onInsertHistoryQuote,
   showBranchSnapshotDialog = false,
+  branchSnapshotInitialTab = 'workspace',
   onCloseBranchSnapshotDialog,
   onReloadHistory,
   onReloadFiles,
@@ -307,6 +309,7 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
           isOpen={showBranchSnapshotDialog}
           activeBotId={activeBotId}
           activeBotName={activeBotName}
+          initialTab={branchSnapshotInitialTab}
           onClose={onCloseBranchSnapshotDialog}
           onReloadHistory={onReloadHistory}
           onReloadFiles={onReloadFiles}
