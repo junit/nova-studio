@@ -158,6 +158,7 @@ export function CapabilitySettings({
           'deployment-fake-ip',
           'local-model-ports',
           'private-model-hosts',
+          'extension-trusted-networks',
           'extension-origins',
           'web-origins',
         ].includes(errorField))
@@ -626,6 +627,43 @@ export function CapabilitySettings({
                           {hostsLocked
                             ? `由${hostsSource === 'environment' ? '环境变量 NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS / ALLOW_PRIVATE_MODEL_HOSTS ' : '部署配置文件'}锁定，在对应来源修改。`
                             : '用于放行内网自建 vLLM、Ollama、SearXNG、OTLP 或 Langfuse；每行一个 IP、CIDR 或准确域名（不含协议与端口），仍严格禁止云元数据与环回地址。'}
+                        </p>
+                      </div>
+                    )
+                  })()}
+
+                  {(() => {
+                    const trustedSource = draft.deploymentPolicy!.sources.extension_trusted_networks || 'default'
+                    const trustedLocked = trustedSource === 'environment' || trustedSource === 'file'
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label htmlFor="extension-trusted-networks" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            可信内网网段与域名后缀（批量放行内部 OpenAPI / MCP / 私有化 IM）
+                          </label>
+                          {trustedLocked && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                              {trustedSource === 'environment' ? '环境变量锁定' : '配置文件锁定'}
+                            </span>
+                          )}
+                        </div>
+                        <textarea
+                          id="extension-trusted-networks"
+                          value={draft.extensionTrustedNetworksText}
+                          readOnly={trustedLocked}
+                          disabled={trustedLocked || disabled}
+                          aria-invalid={errorField === 'extension-trusted-networks'}
+                          rows={3}
+                          maxLength={8192}
+                          spellCheck={false}
+                          onChange={(event) => onChange({ ...draft, extensionTrustedNetworksText: event.target.value })}
+                          placeholder={'10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n*.corp.internal\n*.svc.cluster.local'}
+                          className={`${textareaClass} font-mono ${trustedLocked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
+                        />
+                        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                          {trustedLocked
+                            ? `由${trustedSource === 'environment' ? '环境变量 NOVA_STUDIO_EXTENSION_TRUSTED_NETWORKS ' : '部署配置文件'}锁定，在对应来源修改。`
+                            : '适合企业内网部署：一次放行网段或域名后缀下的 HTTP/HTTPS 业务接口、MCP 服务与私有化 IM（无需逐条登记）。仍严格禁止公网 CIDR、云元数据、环回地址、高危基础设施端口（22/3306/5432/6379 等）及显式黑名单域名；不影响 web_fetch 与隔离浏览器。'}
                         </p>
                       </div>
                     )

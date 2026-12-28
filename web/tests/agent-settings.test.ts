@@ -487,3 +487,32 @@ test('privateModelHostsText normalizes, validates before writes, and respects en
     (error) => error instanceof SettingsValidationError && error.field === 'private-model-hosts',
   )
 })
+
+test('extensionTrustedNetworksText normalizes, validates before writes, and respects environment locks', async () => {
+  const { options, writes } = fixture()
+  const saved = deploymentFixture(options)
+  options.draft.extensionTrustedNetworksText = '10.0.0.0/8, .corp.internal\n*.svc.cluster.local.'
+  assert.equal(deploymentChanged(options.catalog, options.draft), true)
+  await saveSettings(options)
+  assert.deepEqual(writes.map((entry) => entry.path), ['/api/agent/network/deployment'])
+  assert.deepEqual(writes[0].body.extension_trusted_networks, ['10.0.0.0/8', '*.corp.internal', '*.svc.cluster.local'])
+
+  writes.length = 0
+  for (const invalid of ['0.0.0.0/0', '8.8.8.0/24', '127.0.0.0/8', '169.254.0.0/16', '*', 'http://10.0.0.0/8']) {
+    options.draft.extensionTrustedNetworksText = invalid
+    await assert.rejects(
+      saveSettings(options),
+      (error) => error instanceof SettingsValidationError && error.field === 'extension-trusted-networks',
+    )
+    assert.equal(writes.length, 0, invalid)
+  }
+
+  saved.sources.extension_trusted_networks = 'environment'
+  saved.values.extension_trusted_networks = ['10.0.0.0/8']
+  options.draft = capabilityDraft(options.catalog)
+  options.draft.extensionTrustedNetworksText = '192.168.0.0/16'
+  await assert.rejects(
+    saveSettings(options),
+    (error) => error instanceof SettingsValidationError && error.field === 'extension-trusted-networks',
+  )
+})

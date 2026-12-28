@@ -7,6 +7,7 @@ export type DeploymentNetwork = {
   version: number
   values: {
     extension_private_origins: string[]
+    extension_trusted_networks?: string[]
     web_private_origins: string[]
     allow_proxy_fake_ip?: boolean
     local_model_allowed_ports?: string
@@ -14,6 +15,7 @@ export type DeploymentNetwork = {
   }
   sources: {
     extension_private_origins: 'environment' | 'file' | 'database' | 'default'
+    extension_trusted_networks?: 'environment' | 'file' | 'database' | 'default'
     web_private_origins: 'environment' | 'file' | 'database' | 'default'
     allow_proxy_fake_ip?: 'environment' | 'file' | 'database' | 'default'
     local_model_allowed_ports?: 'environment' | 'file' | 'database' | 'default'
@@ -85,6 +87,7 @@ export type CapabilityDraft = {
   browserDeniedText: string
   deploymentPolicy: DeploymentNetwork | null
   extensionOriginText: string
+  extensionTrustedNetworksText: string
   webOriginText: string
   allowProxyFakeIp: boolean
   localModelAllowedPorts: string
@@ -152,6 +155,7 @@ export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
     browserDeniedText: (browser.denied_domains || []).join('\n'),
     deploymentPolicy: catalog.deployment_network || null,
     extensionOriginText: catalog.deployment_network?.values.extension_private_origins.join('\n') || '',
+    extensionTrustedNetworksText: (catalog.deployment_network?.values.extension_trusted_networks || []).join('\n'),
     webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
     allowProxyFakeIp: Boolean(catalog.deployment_network?.values.allow_proxy_fake_ip),
     localModelAllowedPorts: catalog.deployment_network?.values.local_model_allowed_ports || '',
@@ -277,6 +281,72 @@ export function parsePrivateModelHosts(text: string): string[] {
   return out
 }
 
+export function parseTrustedNetworks(text: string): string[] {
+  const errMsg = '可信内网规则仅支持私网 CIDR/IP、*.域名后缀 或准确内网域名（不含协议、端口或路径）'
+  const rawItems = text.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean)
+  if (rawItems.length > 64) {
+    throw new SettingsValidationError('可信内网网段与域名后缀最多配置 64 项', 'web', 'extension-trusted-networks')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of rawItems) {
+    let entry = item.toLowerCase().replace(/\.+$/, '')
+    if (!entry || entry.length > 253 || entry.includes('//') || /[%@?#\\\s]/.test(entry)) {
+      throw new SettingsValidationError(errMsg, 'web', 'extension-trusted-networks')
+    }
+    if (entry.startsWith('[') && entry.endsWith(']')) {
+      entry = entry.slice(1, -1)
+    }
+    if (entry.includes('/')) {
+      if (entry.includes('*') || !/^[0-9a-f.:]+\/\d{1,3}$/i.test(entry)) {
+        throw new SettingsValidationError(`无效的内网 CIDR 网段：${item}`, 'web', 'extension-trusted-networks')
+      }
+      const [ipPart, prefixStr] = entry.split('/')
+      const prefix = Number(prefixStr)
+      const isPrivateV4 =
+        /^10\./.test(ipPart) ||
+        /^192\.168\./.test(ipPart) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(ipPart) ||
+        /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(ipPart)
+      const isPrivateV6 = /^f[cd][0-9a-f]{0,2}:/i.test(ipPart)
+      if ((!isPrivateV4 && !isPrivateV6) || ipPart === '0.0.0.0' || prefix < 8 || ipPart.startsWith('127.') || ipPart.startsWith('169.254.')) {
+        throw new SettingsValidationError('可信内网 CIDR 必须是私有网段，禁止公网、0.0.0.0/0、环回或云元数据网段', 'web', 'extension-trusted-networks')
+      }
+    } else if (entry.startsWith('*.') || entry.startsWith('.')) {
+      const suffix = entry.startsWith('*.') ? entry.slice(2) : entry.slice(1)
+      const labels = suffix.split('.')
+      if (!suffix || suffix.includes('*') || suffix.includes(':') || suffix === 'localhost' || suffix.endsWith('.localhost') || labels.length < 2 || labels.some((l) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) {
+        throw new SettingsValidationError('内网域名后缀至少包含两段有效域名，如 *.corp.internal 或 *.svc.cluster.local', 'web', 'extension-trusted-networks')
+      }
+      entry = `*.${suffix}`
+    } else if (entry.includes('*')) {
+      throw new SettingsValidationError('通配符仅支持域名前缀 *.example.internal', 'web', 'extension-trusted-networks')
+    } else if (entry.includes(':') && !/^[0-9a-f:]+$/i.test(entry)) {
+      throw new SettingsValidationError(errMsg, 'web', 'extension-trusted-networks')
+    } else if (/^\d+\.\d+\.\d+\.\d+$/.test(entry)) {
+      const isPrivateV4 =
+        /^10\./.test(entry) ||
+        /^192\.168\./.test(entry) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(entry) ||
+        /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(entry)
+      if (!isPrivateV4 || entry.startsWith('127.') || entry.startsWith('169.254.') || entry === '100.100.100.200') {
+        throw new SettingsValidationError('可信内网 IP 必须是私有地址，禁止公网、环回或云元数据地址', 'web', 'extension-trusted-networks')
+      }
+    } else if (!entry.includes(':')) {
+      const labels = entry.split('.')
+      if (entry === 'localhost' || entry.endsWith('.localhost') || labels.length < 2 || labels.some((l) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) {
+        throw new SettingsValidationError(`无效的内网域名：${item}`, 'web', 'extension-trusted-networks')
+      }
+    }
+    if (seen.has(entry)) {
+      throw new SettingsValidationError('可信内网网段与域名后缀不能重复', 'web', 'extension-trusted-networks')
+    }
+    seen.add(entry)
+    out.push(entry)
+  }
+  return out
+}
+
 export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
   const saved = catalog.deployment_network
   if (!saved) return false
@@ -294,12 +364,20 @@ export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityD
   } catch {
     hostsChanged = draft.privateModelHostsText.trim() !== savedHosts.join('\n')
   }
+  const savedTrusted = saved.values.extension_trusted_networks || []
+  let trustedChanged = false
+  try {
+    trustedChanged = JSON.stringify(parseTrustedNetworks(draft.extensionTrustedNetworksText)) !== JSON.stringify(savedTrusted)
+  } catch {
+    trustedChanged = draft.extensionTrustedNetworksText.trim() !== savedTrusted.join('\n')
+  }
   return (
     JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
     JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins) ||
     draft.allowProxyFakeIp !== Boolean(saved.values.allow_proxy_fake_ip) ||
     portsChanged ||
-    hostsChanged
+    hostsChanged ||
+    trustedChanged
   )
 }
 
@@ -654,6 +732,24 @@ function validateSettings(
     } else {
       parsePrivateModelHosts(draft.privateModelHostsText)
     }
+    const savedTrusted = draft.deploymentPolicy.values.extension_trusted_networks || []
+    if (['environment', 'file'].includes(draft.deploymentPolicy.sources.extension_trusted_networks || '')) {
+      let matchesTrusted = false
+      try {
+        matchesTrusted = JSON.stringify(parseTrustedNetworks(draft.extensionTrustedNetworksText)) === JSON.stringify(savedTrusted)
+      } catch {
+        matchesTrusted = draft.extensionTrustedNetworksText.trim() === savedTrusted.join('\n')
+      }
+      if (!matchesTrusted) {
+        throw new SettingsValidationError(
+          '可信内网网段与域名后缀已由部署环境或配置文件锁定，不能在页面覆盖',
+          'web',
+          'extension-trusted-networks',
+        )
+      }
+    } else {
+      parseTrustedNetworks(draft.extensionTrustedNetworksText)
+    }
     for (const [text, key, field] of [[draft.extensionOriginText, 'extension_private_origins', 'extension-origins'],
       [draft.webOriginText, 'web_private_origins', 'web-origins']] as const) {
       const values = lines(text)
@@ -783,6 +879,7 @@ export async function saveSettings(options: SaveSettingsOptions) {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, signal,
         body: JSON.stringify({ expected_version: draft.deploymentPolicy.version,
           extension_private_origins: lines(draft.extensionOriginText),
+          extension_trusted_networks: parseTrustedNetworks(draft.extensionTrustedNetworksText),
           web_private_origins: lines(draft.webOriginText),
           allow_proxy_fake_ip: draft.allowProxyFakeIp,
           local_model_allowed_ports: parseLocalModelAllowedPorts(draft.localModelAllowedPorts),

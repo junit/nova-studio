@@ -383,6 +383,7 @@ export function usePlatformGovernanceForm(options: UsePlatformGovernanceFormOpti
               ? {
                   deploymentPolicy: current.deploymentPolicy,
                   extensionOriginText: current.extensionOriginText,
+                  extensionTrustedNetworksText: current.extensionTrustedNetworksText,
                   webOriginText: current.webOriginText,
                   allowProxyFakeIp: current.allowProxyFakeIp,
                   localModelAllowedPorts: current.localModelAllowedPorts,
@@ -399,6 +400,7 @@ export function usePlatformGovernanceForm(options: UsePlatformGovernanceFormOpti
                   ...current,
                   deploymentPolicy: next,
                   extensionOriginText: next.values.extension_private_origins.join('\n'),
+                  extensionTrustedNetworksText: (next.values.extension_trusted_networks || []).join('\n'),
                   webOriginText: next.values.web_private_origins.join('\n'),
                   allowProxyFakeIp: Boolean(next.values.allow_proxy_fake_ip),
                   localModelAllowedPorts: next.values.local_model_allowed_ports || '',
