@@ -372,12 +372,228 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
                 ws.close()
 
 
+def _derive_terminal_ws_url(base_ws_url: str, session_key: str, *, rows: int = 24, cols: int = 80) -> str:
+    parsed = urllib.parse.urlsplit(str(base_ws_url or "").strip())
+    path = parsed.path.rstrip("/")
+    suffix = "/v1/sandbox/sessions"
+    if path.endswith(suffix):
+        path = path[: -len(suffix)]
+    term_path = f"{path.rstrip('/')}/v1/sandbox/terminal"
+    query = urllib.parse.urlencode(
+        {"session_key": str(session_key).strip(), "rows": int(rows), "cols": int(cols)}
+    )
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, term_path, query, ""))
+
+
+def _auth_headers(config: SandboxConfig) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    token = (config.remote_token or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def ensure_remote_terminal_session(
+    config: SandboxConfig,
+    session_key: str,
+    *,
+    timeout: float = 20.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> dict[str, Any]:
+    """Ensure a persistent container exists on a selected/routed remote gateway."""
+    clean_key = str(session_key or "").strip()
+    if not clean_key:
+        raise ValueError("session_key 不能为空")
+    candidates, store = _resolve_code_candidates(
+        config,
+        session_key=clean_key,
+        registry_store=registry_store,
+    )
+    if not candidates:
+        raise SandboxUnavailableError("未找到可用的远程沙箱网关")
+    headers = _auth_headers(config)
+    errors: list[tuple[str, Exception]] = []
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for entry in candidates:
+            ws_url = str(entry["ws_url"])
+            base_url = str(entry.get("base_url") or _derive_remote_http_base(ws_url) or "").rstrip("/")
+            if not base_url:
+                continue
+            try:
+                resp = client.post(
+                    f"{base_url}/v1/sandbox/terminal/ensure",
+                    json={"session_key": clean_key},
+                    headers=headers,
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                data = resp.json() if resp.content else {}
+                gw_id = str(entry.get("gateway_id") or "")
+                if store is not None:
+                    with suppress(Exception):
+                        store.bind_route(
+                            "code",
+                            clean_key,
+                            gateway_id=gw_id,
+                            base_url=base_url,
+                            ws_url=ws_url,
+                        )
+                return {
+                    "base_url": base_url,
+                    "ws_url": ws_url,
+                    "ws_terminal_url": _derive_terminal_ws_url(ws_url, clean_key),
+                    "gateway_id": gw_id,
+                    "container_name": str(data.get("container_name") or ""),
+                    "created": bool(data.get("created")),
+                    "pty_active": bool(data.get("pty_active")),
+                }
+            except Exception as exc:
+                errors.append((base_url, exc))
+    tried = ", ".join(u for u, _ in errors) or "none"
+    last_exc = errors[-1][1] if errors else RuntimeError("unknown")
+    raise SandboxUnavailableError(f"无法连接远程沙箱网关终端 ({tried}): {last_exc}") from last_exc
+
+
+def resolve_remote_terminal_ws_url(
+    config: SandboxConfig,
+    session_key: str,
+    *,
+    rows: int = 24,
+    cols: int = 80,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Resolve the sticky remote gateway PTY WebSocket URL and Bearer headers."""
+    clean_key = str(session_key or "").strip()
+    candidates, _store = _resolve_code_candidates(
+        config,
+        session_key=clean_key,
+        registry_store=registry_store,
+    )
+    if not candidates:
+        raise SandboxUnavailableError("未找到可用的远程沙箱网关")
+    ws_url = str(candidates[0]["ws_url"])
+    return _derive_terminal_ws_url(ws_url, clean_key, rows=rows, cols=cols), _auth_headers(config)
+
+
+def push_remote_sandbox_work(
+    config: SandboxConfig,
+    session_key: str,
+    files: list[dict[str, str]],
+    *,
+    prune_writable_areas: bool = False,
+    ensure: bool = True,
+    timeout: float = 35.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> dict[str, Any]:
+    """Push host workspace files to a remote gateway session container."""
+    clean_key = str(session_key or "").strip()
+    candidates, store = _resolve_code_candidates(
+        config,
+        session_key=clean_key,
+        registry_store=registry_store,
+    )
+    if not candidates:
+        raise SandboxUnavailableError("未找到可用的远程沙箱网关")
+    headers = _auth_headers(config)
+    encoded_key = urllib.parse.quote(clean_key, safe="")
+    errors: list[tuple[str, Exception]] = []
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for entry in candidates:
+            ws_url = str(entry["ws_url"])
+            base_url = str(entry.get("base_url") or _derive_remote_http_base(ws_url) or "").rstrip("/")
+            if not base_url:
+                continue
+            try:
+                resp = client.post(
+                    f"{base_url}/v1/sandbox/sessions/{encoded_key}/work/push",
+                    json={
+                        "files": list(files or []),
+                        "prune_writable_areas": bool(prune_writable_areas),
+                        "ensure": bool(ensure),
+                    },
+                    headers=headers,
+                )
+                if resp.status_code == 404 and not ensure:
+                    raise FileNotFoundError("远程沙箱容器不存在")
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                if store is not None:
+                    with suppress(Exception):
+                        store.bind_route(
+                            "code",
+                            clean_key,
+                            gateway_id=str(entry.get("gateway_id") or ""),
+                            base_url=base_url,
+                            ws_url=ws_url,
+                        )
+                return dict(resp.json() or {})
+            except FileNotFoundError:
+                raise
+            except Exception as exc:
+                errors.append((base_url, exc))
+    tried = ", ".join(u for u, _ in errors) or "none"
+    last_exc = errors[-1][1] if errors else RuntimeError("unknown")
+    raise SandboxUnavailableError(f"无法向远程沙箱推送工作区 ({tried}): {last_exc}") from last_exc
+
+
+def pull_remote_sandbox_work(
+    config: SandboxConfig,
+    session_key: str,
+    *,
+    timeout: float = 35.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> dict[str, Any]:
+    """Pull eligible files from a remote gateway session container's /work directory."""
+    clean_key = str(session_key or "").strip()
+    candidates, _store = _resolve_code_candidates(
+        config,
+        session_key=clean_key,
+        registry_store=registry_store,
+    )
+    if not candidates:
+        raise SandboxUnavailableError("未找到可用的远程沙箱网关")
+    headers = _auth_headers(config)
+    encoded_key = urllib.parse.quote(clean_key, safe="")
+    errors: list[tuple[str, Exception]] = []
+    saw_404 = False
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for entry in candidates:
+            ws_url = str(entry["ws_url"])
+            base_url = str(entry.get("base_url") or _derive_remote_http_base(ws_url) or "").rstrip("/")
+            if not base_url:
+                continue
+            try:
+                resp = client.post(
+                    f"{base_url}/v1/sandbox/sessions/{encoded_key}/work/pull",
+                    json={},
+                    headers=headers,
+                )
+                if resp.status_code == 404:
+                    saw_404 = True
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                return dict(resp.json() or {})
+            except Exception as exc:
+                errors.append((base_url, exc))
+    if saw_404 and not errors:
+        raise FileNotFoundError("远程沙箱容器不存在或尚未启动")
+    tried = ", ".join(u for u, _ in errors) or "none"
+    last_exc = errors[-1][1] if errors else RuntimeError("unknown")
+    raise SandboxUnavailableError(f"无法从远程沙箱拉取工作区 ({tried}): {last_exc}") from last_exc
+
+
 __all__ = [
     "RemoteSandboxExecutor",
     "_build_remote_ws_url",
     "_derive_remote_http_base",
+    "_derive_terminal_ws_url",
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
+    "ensure_remote_terminal_session",
     "parse_remote_sandbox_urls",
+    "pull_remote_sandbox_work",
+    "push_remote_sandbox_work",
+    "resolve_remote_terminal_ws_url",
     "select_remote_gateway_urls",
 ]

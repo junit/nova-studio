@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, Loader2, Package, Plug, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { getAccessToken } from '@/lib/auth'
 import { formatExtensionErrorDetail } from '../../extensions/types'
+import { BotSecretsSection } from './BotSecretsSection'
 
 interface ExtensionAssetItem {
   id: string
@@ -272,6 +273,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
           {renderGroup('标准技能包 (SKILL.md)', <Package className="h-3.5 w-3.5 text-amber-500" />, skillAssets, 'skill_package')}
         </>
       )}
+      <BotSecretsSection botId={botId} showToast={showToast} />
     </div>
   )
 }

@@ -1098,6 +1098,102 @@ def _run_acceptance(
                 "strict_rewind_status": st_rew,
             }
 
+            # Check 10: Cross-node interactive PTY terminal (single-use PG ticket + resize + /work sync + reset).
+            from websockets.sync.client import connect as ws_connect
+
+            st_t10, t10_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/sandbox/terminal/ticket",
+                method="POST",
+                payload={"sync_workspace": True, "read_only": False},
+                timeout=30.0,
+            )
+            assert st_t10 == 200 and t10_body.get("ticket"), f"node-a issue terminal ticket failed: {st_t10} {t10_body}"
+            t10_ticket = str(t10_body["ticket"])
+            ws_base_b = node_b_url.replace("http://", "ws://").replace("https://", "wss://")
+            ws_url_b = (
+                f"{ws_base_b}/api/agent/bots/{gov_bot_id}/sandbox/terminal/ws"
+                f"?ticket={t10_ticket}&rows=24&cols=80"
+            )
+            output_buf = bytearray()
+            container_name_seen = ""
+            with ws_connect(ws_url_b, open_timeout=20.0) as ws_pty:
+                ready_frame = json.loads(ws_pty.recv(timeout=10.0))
+                assert ready_frame.get("type") == "ready", f"unexpected ready frame: {ready_frame}"
+                container_name_seen = str(ready_frame.get("container_name") or "")
+                ws_pty.send(json.dumps({"type": "resize", "rows": 40, "cols": 120}))
+                time.sleep(0.35)
+                cmd = (
+                    "mkdir -p /work/scripts && "
+                    "printf 'from_pty = 42\\n' > /work/scripts/pty_check.py && "
+                    "printf 'PTY_OK_%s\\n' \"$(stty size)\"\n"
+                )
+                ws_pty.send(cmd.encode("utf-8"))
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and b"PTY_OK_40 120" not in output_buf:
+                    try:
+                        chunk = ws_pty.recv(timeout=1.0)
+                    except TimeoutError:
+                        continue
+                    if isinstance(chunk, (bytes, bytearray)):
+                        output_buf.extend(chunk)
+                    elif isinstance(chunk, str):
+                        output_buf.extend(chunk.encode("utf-8", errors="replace"))
+            assert b"PTY_OK_40 120" in output_buf, (
+                f"PTY output missing PTY_OK_40 120, got: {output_buf.decode('utf-8', errors='replace')[-500:]}"
+            )
+
+            # Single-use replay on node-b must be rejected.
+            replay_rejected = False
+            try:
+                with ws_connect(ws_url_b, open_timeout=5.0) as ws_dup:
+                    ws_dup.recv(timeout=2.0)
+            except Exception:
+                replay_rejected = True
+            assert replay_rejected, "replayed terminal ticket was not rejected"
+
+            # Pull /work from node-a and confirm file synced + snapshot captured.
+            st_pull, pull_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/sandbox/workspace/pull",
+                method="POST",
+                payload={"read_only": False},
+                timeout=30.0,
+            )
+            assert st_pull == 200, f"node-a workspace/pull failed: {st_pull} {pull_body}"
+            assert "scripts/pty_check.py" in (pull_body.get("synced_files") or []), f"missing synced file: {pull_body}"
+            assert pull_body.get("snapshot_id"), f"expected snapshot_id after pull: {pull_body}"
+
+            st_ws_read, ws_read_body = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/workspace/file?path=scripts/pty_check.py",
+                timeout=15.0,
+            )
+            assert st_ws_read == 200 and (ws_read_body.get("file") or {}).get("content") == "from_pty = 42\n", (
+                f"node-b read synced file mismatch: {st_ws_read} {ws_read_body}"
+            )
+
+            # Reset via node-b so no leftover container remains.
+            st_rst, _ = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/sandbox/terminal/reset",
+                method="POST",
+                timeout=20.0,
+            )
+            assert st_rst == 200, f"node-b terminal reset failed: {st_rst}"
+
+            checks["cross_node_pty_terminal_and_workspace_sync"] = True
+            details["cross_node_pty_terminal_and_workspace_sync"] = {
+                "container_name": container_name_seen,
+                "replay_rejected": replay_rejected,
+                "synced_files": pull_body.get("synced_files"),
+                "snapshot_id": pull_body.get("snapshot_id"),
+            }
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -1117,7 +1213,7 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
-        expected_checks = 8 if skip_browser else 9
+        expected_checks = 9 if skip_browser else 10
         return {
             "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),

@@ -27,6 +27,7 @@ import {
   Settings,
   Share2,
   Shield,
+  Terminal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -65,6 +66,10 @@ export interface AgentChatHeaderProps {
   liveBrowserTakeover?: boolean
   startingLiveBrowser?: boolean
   onOpenOrStartBrowser?: () => void
+  showTerminalButton?: boolean
+  terminalOpen?: boolean
+  terminalConnected?: boolean
+  onToggleTerminal?: () => void
   onOpenExtensions: () => void
   onOpenTopology: () => void
   onOpenSubagents?: () => void
@@ -107,6 +112,10 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
   liveBrowserTakeover = false,
   startingLiveBrowser = false,
   onOpenOrStartBrowser,
+  showTerminalButton = false,
+  terminalOpen = false,
+  terminalConnected = false,
+  onToggleTerminal,
   onOpenExtensions,
   onOpenTopology,
   onOpenSubagents,
@@ -398,6 +407,29 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
               </span>
             )}
             <span className="hidden sm:inline">{startingLiveBrowser ? '启动中' : '浏览器'}</span>
+          </Button>
+        )}
+
+        {showTerminalButton && onToggleTerminal && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onToggleTerminal}
+            className={`h-8 px-2 sm:px-2.5 text-xs font-medium cursor-pointer ${
+              terminalOpen
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                : 'text-slate-700 dark:text-slate-300 hover:text-emerald-600 dark:hover:text-emerald-400'
+            }`}
+            aria-label="打开沙箱终端"
+            title="打开交互式沙箱终端（与智能体共享容器 /work）"
+          >
+            <span className="relative inline-flex items-center sm:mr-1">
+              <Terminal className="h-3.5 w-3.5" />
+              {terminalConnected && (
+                <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              )}
+            </span>
+            <span className="hidden sm:inline">终端</span>
           </Button>
         )}
 

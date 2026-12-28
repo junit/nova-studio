@@ -317,6 +317,12 @@ class BaseRpcSandboxExecutor(PythonExecutor):
         self._orchestration_callback: Any | None = None
         self._in_worker = False
         self._in_rpc_dispatch = False
+        self._on_first_ready_callbacks: list[Callable[[Any], None]] = []
+
+    def set_on_first_ready(self, callback: Callable[[Any], None] | None) -> None:
+        """Register a one-shot callback invoked right after a fresh backend starts."""
+        with self._lifecycle_lock:
+            self._on_first_ready_callbacks = [callback] if callable(callback) else []
 
     # ------------------------------------------------------------------
     # Backend transport hooks (implemented by Docker / Remote backends)
@@ -359,7 +365,9 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                 raise RuntimeError("Python 沙箱已关闭或任务已取消")
             if self._is_backend_alive() and self._initialized:
                 return
+            started_fresh = False
             if not self._is_backend_alive():
+                started_fresh = True
                 self._initialized = False
                 self._start_backend()
                 ready_deadline = time.monotonic() + 15.0
@@ -379,6 +387,12 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                     if msg.get("kind") == "ready":
                         break
             self._send_init_locked()
+            if started_fresh and self._on_first_ready_callbacks:
+                callbacks = list(self._on_first_ready_callbacks)
+                self._on_first_ready_callbacks.clear()
+                for cb in callbacks:
+                    with suppress(Exception):
+                        cb(self)
 
     def _send_init_locked(self) -> None:
         self._send_message(

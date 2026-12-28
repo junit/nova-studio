@@ -172,6 +172,21 @@ class AgentEngine:
         self._sandbox_max_entries = DEFAULT_SANDBOX_MAX_ENTRIES
         self._sandbox_lock = threading.Lock()
 
+    def get_sandbox_session_key(
+        self,
+        bot_id: str,
+        user_id: str | None = None,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+    ) -> str:
+        """Public helper returning the canonical sandbox session key shared by Agent and PTY."""
+        return self._sandbox_key(
+            bot_id,
+            user_id=user_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+        )
+
     def _sandbox_key(
         self,
         bot_id: str,
@@ -220,13 +235,14 @@ class AgentEngine:
         with suppress(Exception):
             from .sandbox import (
                 close_remote_sandbox_session,
+                is_gateway_registry_enabled,
                 load_sandbox_config,
                 persistent_sandbox_pool,
             )
 
             persistent_sandbox_pool.close_session(sandbox_key)
             cfg = load_sandbox_config()
-            if cfg.backend == "remote" and (cfg.remote_url or "").strip():
+            if cfg.backend == "remote" and ((cfg.remote_url or "").strip() or is_gateway_registry_enabled()):
                 close_remote_sandbox_session(cfg, sandbox_key)
 
     def clear_bot_sandboxes(self, bot_id: str) -> None:
@@ -242,13 +258,14 @@ class AgentEngine:
         with suppress(Exception):
             from .sandbox import (
                 close_remote_sandbox_prefix,
+                is_gateway_registry_enabled,
                 load_sandbox_config,
                 persistent_sandbox_pool,
             )
 
             persistent_sandbox_pool.close_prefix(prefix)
             cfg = load_sandbox_config()
-            if cfg.backend == "remote" and (cfg.remote_url or "").strip():
+            if cfg.backend == "remote" and ((cfg.remote_url or "").strip() or is_gateway_registry_enabled()):
                 close_remote_sandbox_prefix(cfg, prefix)
 
     def get_effective_llm_config(self, bot: BotConfig) -> LLMConfig:
@@ -776,6 +793,7 @@ class AgentEngine:
                 executor = _make_executor()
                 managed_sandbox = False
             elif persistent_enabled:
+                existed_before = persistent_sandbox_pool.get_executor(sandbox_key) is not None
                 executor, managed_sandbox = persistent_sandbox_pool.acquire(
                     sandbox_key,
                     fingerprint=sandbox_config_fingerprint(sandbox_cfg),
@@ -787,6 +805,49 @@ class AgentEngine:
                             max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
                             timeout_seconds=code_timeout,
                         )
+                if not existed_before and managed_sandbox and callable(getattr(executor, "set_on_first_ready", None)):
+                    # Lazy best-effort hydration: push host workspace files only if/when
+                    # a tool actually boots this fresh persistent container.
+                    _active_scope = runtime_auth_scope.get()
+                    _eff_user = _active_scope.subject or runtime_user_id.get()
+                    _eff_issuer = _active_scope.issuer
+                    _eff_tenant = _active_scope.tenant_id
+
+                    def _hydrate_workspace_on_ready(ready_exec: Any) -> None:
+                        with suppress(Exception):
+                            if not hasattr(self.manager, "get_workspace_dir"):
+                                return
+                            import shutil as _shutil
+                            from .agent_workspace import AgentWorkspaceService as _WS
+                            from .sandbox.work_sync import (
+                                collect_host_workspace_payloads as _collect_ws,
+                                push_files_to_container as _push_ws,
+                            )
+
+                            _c_name = getattr(ready_exec, "container_name", None)
+                            _d_bin = getattr(ready_exec, "docker_bin", None) or _shutil.which("docker")
+                            if not _c_name or not _d_bin:
+                                return
+                            _db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+                            _ws_svc = _WS(
+                                self.manager.get_workspace_dir(bot_id, user_id=_eff_user),
+                                db_path=_db if isinstance(_db, str) and _db.strip() else None,
+                                bot_id=bot_id,
+                                issuer=_eff_issuer,
+                                tenant_id=_eff_tenant,
+                                owner_subject=_eff_user,
+                            )
+                            _payloads, _skipped = _collect_ws(_ws_svc)
+                            if _payloads:
+                                _push_ws(
+                                    _d_bin,
+                                    _c_name,
+                                    _payloads,
+                                    env=getattr(ready_exec, "docker_env", None),
+                                    prune_writable_areas=False,
+                                )
+
+                    executor.set_on_first_ready(_hydrate_workspace_on_ready)
             else:
                 executor = _make_executor()
                 managed_sandbox = False

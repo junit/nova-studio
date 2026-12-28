@@ -423,3 +423,24 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
 | `gateway_shutdown_deregistration` | 网关优雅退出后自动注销，剩余 `gw-1` |
 
 验收同步暴露并修复了 3 个真实 PostgreSQL / 多节点缺陷：冷启动并发 DDL 竞争（`affbb17`，PG advisory lock 串行化）、跨节点回滚后本地工作区缓存陈旧（`1b9c5ad`，读时校验 manifest `sha256`）、以及含 `\x00` 字节的 `browser_scope_key` 导致 PG `TEXT` 报错（`cc7a434`，`_normalize_route_key` 哈希归一化）。
+
+## 10. 交互式 PTY 终端与 `/work` 双向增量同步（阶段 ⑤）
+
+在原有非交互 `run_python` / `sandbox_shell` 持久容器之上，新增人机共进的交互式 PTY 终端与工作区闭环（继续保持零 Redis、零新增第三方容器引擎）：
+
+- **PTY 会话管理器**（`core/agent/sandbox/pty_manager.py`）：
+  - 基于 `pty.openpty()` + `docker exec -it <container> /bin/bash --norc --noprofile -i`（`TERM=xterm-256color`，工作目录 `/work`），完整继承非 root `65534:65534`、只读根文件系统、`--network=none`、`--cap-drop=ALL`、`--pids-limit` 等加固边界；
+  - 使用独立守护线程读取 PTY `master_fd` 并经 `loop.call_soon_threadsafe` 投递到 `asyncio.Queue`（规避 macOS `kqueue` 对 PTY fd 的 `EINVAL`），支持 `64 KiB` 有界 scrollback 重连回放与 `TIOCSWINSZ` + `SIGWINCH` 实时窗口尺寸同步；
+  - 容器在被 PTY 附着期间通过 `pty_pin_count` 防止 reaper 误驱逐，同时显式 reset / `/rewind` / 删除会话时会联动销毁 PTY 与容器。
+- **跨节点单次票据**（`core/agent/sandbox/terminal_tickets.py`）：
+  - SQLite/PostgreSQL 表 `sandbox_terminal_tickets` 仅存 `sha256` 票据哈希，原子单次核销（`used_at IS NULL AND expires_at > now`），支持 Node A 签发、Node B 建立 WebSocket 并防重放。
+- **容器 `/work` 双向增量同步**（`core/agent/sandbox/work_sync.py`）：
+  - 经 `docker exec -i <container> python3 -I -c ...` 执行自包含标准库脚本，无需重建现有 `nova-studio-sandbox:latest` 镜像；
+  - 跳过 `inputs/`、点文件、符号链接与 `__pycache__/`，严格校验路径穿越与大小上限（单文件 `10 MiB`、总量 `25 MiB`、最多 `200` 个文件）；
+  - `POST /api/agent/bots/{bot_id}/sandbox/workspace/pull` 按 `sha256` 增量写回宿主工作区并自动生成 `kind="sandbox_sync"` 的 `ShadowGitRepo` 快照；新建持久容器时自动尽力推送宿主工作区文件进 `/work`，与 `/rewind --workspace` 形成闭环。
+- **远程网关端点**（`core/agent/sandbox/gateway.py`）：
+  - `POST /v1/sandbox/terminal/ensure`、`WS /v1/sandbox/terminal`、`POST /v1/sandbox/sessions/{session_key}/work/push`、`POST /v1/sandbox/sessions/{session_key}/work/pull`（全部沿用 Bearer 鉴权与 PG `sandbox_session_routes` 亲和路由）；`/healthz` 新增 `pty_sessions`。
+- **前端面板**：
+  - `SandboxTerminalDrawer.tsx` 基于 `@xterm/xterm` + `@xterm/addon-fit`，支持明暗双主题自适应、断线重连回放、内联二次确认重置容器、一键同步到工作区 / 从工作区拉入；
+  - `AgentExtensionsTab.tsx` 新增 `BotSecretsSection.tsx`，接入既有 `GET/DELETE /api/agent/bots/{bot_id}/secrets`（仅显示字段名与更新时间，不回显明文）。
+- **实机验收（2026-12-29）**：`scripts/acceptance_pg_docker_multinode.py` 在真实 PostgreSQL 16 + 双网关 + 双业务实例 + 真实 Docker 容器上 **10/10 检查全绿**（含 `cross_node_pty_terminal_and_workspace_sync`：跨节点签发/核销单次票据、重放拒绝、`resize 40x120` → `PTY_OK_40 120`、`/work/scripts/pty_check.py` 增量拉回并生成快照 `snap_652288030a8149b0`、`node_b` 读回一致且退出零残留容器）；Chrome DevTools 实机走查确认桌面深/浅色（xterm 主题实时切换、真实敲命令输出 `LIVE_PTY_UID=65534` / `18 107` / `/work`）与移动端（`390×844`）布局无溢出且零 Console Error。

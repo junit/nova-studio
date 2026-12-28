@@ -90,6 +90,7 @@ class _PoolEntry:
     fingerprint: str
     in_use: bool
     last_used_at: float
+    pty_pin_count: int = 0
 
 
 class PersistentSandboxPool:
@@ -126,7 +127,7 @@ class PersistentSandboxPool:
         ttl = self._idle_ttl()
         to_close: list[Any] = []
         for key, entry in list(self._entries.items()):
-            if entry.in_use:
+            if entry.in_use or entry.pty_pin_count > 0:
                 continue
             if (now - entry.last_used_at) >= ttl or not _executor_is_reusable(entry.executor):
                 self._entries.pop(key, None)
@@ -140,10 +141,153 @@ class PersistentSandboxPool:
         for key, entry in list(self._entries.items()):
             if len(self._entries) < max_sessions:
                 break
-            if not entry.in_use:
+            if not entry.in_use and entry.pty_pin_count <= 0:
                 self._entries.pop(key, None)
                 to_close.append(entry.executor)
         return to_close
+
+    def _close_pty_session(self, session_key: str) -> None:
+        with suppress(Exception):
+            from .pty_manager import sandbox_pty_manager
+
+            sandbox_pty_manager.close_session(session_key)
+
+    def _close_pty_prefix(self, prefix: str) -> None:
+        with suppress(Exception):
+            from .pty_manager import sandbox_pty_manager
+
+            sandbox_pty_manager.close_prefix(prefix)
+
+    def _close_all_pty(self) -> None:
+        with suppress(Exception):
+            from .pty_manager import sandbox_pty_manager
+
+            sandbox_pty_manager.close_all()
+
+    def ensure_container(
+        self,
+        session_key: str,
+        *,
+        fingerprint: str,
+        factory: Callable[[], Any],
+    ) -> tuple[str, bool, Any]:
+        """Ensure a live Docker sandbox container exists for ``session_key``.
+
+        Reuses the running container even if ``in_use=True`` (so an interactive
+        PTY can share ``/work`` with an active agent turn).
+        Returns ``(container_name, created, executor)``.
+        """
+        key = str(session_key or "").strip()
+        if not key:
+            raise ValueError("session_key 不能为空")
+
+        stale: list[Any] = []
+        existing_exec: Any = None
+        with self._lock:
+            stale.extend(self._prune_idle_locked(self._clock()))
+            entry = self._entries.get(key)
+            if entry is not None:
+                c_name = str(getattr(entry.executor, "container_name", "") or "")
+                alive_fn = getattr(entry.executor, "_is_backend_alive", None)
+                is_alive = bool(alive_fn()) if callable(alive_fn) else bool(c_name)
+                if entry.fingerprint == fingerprint and c_name and is_alive:
+                    entry.last_used_at = self._clock()
+                    self._entries.move_to_end(key)
+                    existing_exec = entry.executor
+                elif not entry.in_use and entry.pty_pin_count <= 0:
+                    self._entries.pop(key, None)
+                    stale.append(entry.executor)
+                elif c_name and is_alive:
+                    entry.last_used_at = self._clock()
+                    self._entries.move_to_end(key)
+                    existing_exec = entry.executor
+        for item in stale:
+            _close_quietly(item)
+
+        if existing_exec is not None:
+            return str(getattr(existing_exec, "container_name", "") or ""), False, existing_exec
+
+        executor = factory()
+        ensure_fn = getattr(executor, "ensure_started", None)
+        try:
+            if callable(ensure_fn):
+                container_name = str(ensure_fn() or "")
+            else:
+                container_name = str(getattr(executor, "container_name", "") or "")
+            if not container_name:
+                raise RuntimeError("未能启动持久沙箱容器")
+        except BaseException:
+            _close_quietly(executor)
+            raise
+
+        evicted: list[Any] = []
+        winner_exec: Any = executor
+        created = True
+        with self._lock:
+            now = self._clock()
+            evicted.extend(self._prune_idle_locked(now))
+            current = self._entries.get(key)
+            if current is not None:
+                c_name = str(getattr(current.executor, "container_name", "") or "")
+                if c_name:
+                    winner_exec = current.executor
+                    container_name = c_name
+                    created = False
+                    evicted.append(executor)
+                else:
+                    evicted.append(current.executor)
+                    self._entries[key] = _PoolEntry(
+                        executor=executor,
+                        fingerprint=fingerprint,
+                        in_use=False,
+                        last_used_at=now,
+                    )
+                    self._entries.move_to_end(key)
+            else:
+                max_sessions = self._max_sessions()
+                evicted.extend(self._evict_lru_idle_locked(max_sessions))
+                self._entries[key] = _PoolEntry(
+                    executor=executor,
+                    fingerprint=fingerprint,
+                    in_use=False,
+                    last_used_at=now,
+                )
+                self._entries.move_to_end(key)
+        for item in evicted:
+            _close_quietly(item)
+        return container_name, created, winner_exec
+
+    def get_executor(self, session_key: str) -> Any | None:
+        key = str(session_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry.executor if entry is not None else None
+
+    def pin_pty(self, session_key: str) -> bool:
+        key = str(session_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return False
+            entry.pty_pin_count += 1
+            entry.last_used_at = self._clock()
+            self._entries.move_to_end(key)
+            return True
+
+    def unpin_pty(self, session_key: str) -> None:
+        key = str(session_key or "").strip()
+        if not key:
+            return
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            entry.pty_pin_count = max(0, entry.pty_pin_count - 1)
+            entry.last_used_at = self._clock()
 
     def acquire(
         self,
@@ -264,6 +408,7 @@ class PersistentSandboxPool:
 
     def close_session(self, session_key: str) -> bool:
         key = str(session_key or "").strip()
+        self._close_pty_session(key)
         with self._lock:
             entry = self._entries.pop(key, None)
         if entry is None:
@@ -272,6 +417,7 @@ class PersistentSandboxPool:
         return True
 
     def close_prefix(self, prefix: str) -> int:
+        self._close_pty_prefix(prefix)
         exact = prefix[:-1] if prefix.endswith(":") else prefix
         to_close: list[Any] = []
         with self._lock:
@@ -291,6 +437,7 @@ class PersistentSandboxPool:
         return len(to_close)
 
     def close_all(self) -> int:
+        self._close_all_pty()
         with self._lock:
             to_close = [entry.executor for entry in self._entries.values()]
             self._entries.clear()
@@ -302,7 +449,8 @@ class PersistentSandboxPool:
         with self._lock:
             total = len(self._entries)
             in_use = sum(1 for e in self._entries.values() if e.in_use)
-            return {"total": total, "in_use": in_use, "idle": total - in_use}
+            pty_pinned = sum(1 for e in self._entries.values() if e.pty_pin_count > 0)
+            return {"total": total, "in_use": in_use, "idle": total - in_use, "pty_pinned": pty_pinned}
 
 
 persistent_sandbox_pool = PersistentSandboxPool()

@@ -22,6 +22,7 @@ from .agent_im_routes import router as im_gateway_router
 from .agent_knowledge import router as knowledge_router
 from .agent_lifecycle import router as lifecycle_router
 from .agent_runtime_routes import router as runtime_router
+from .agent_sandbox_terminal import router as sandbox_terminal_router
 
 router = APIRouter(prefix="/api/agent", tags=["AI BOT"])
 
@@ -504,6 +505,7 @@ def get_agent_delegation_tree(
 router.include_router(bot_router)
 router.include_router(chat_router)
 router.include_router(runtime_router)
+router.include_router(sandbox_terminal_router)
 router.include_router(eval_router)
 router.include_router(lifecycle_router)
 router.include_router(knowledge_router)

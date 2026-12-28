@@ -27,13 +27,25 @@ from .protocol import (
     SandboxUnavailableError,
     load_sandbox_config,
 )
+from .pty_manager import (
+    SandboxPtyManager,
+    SandboxPtySession,
+    clamp_terminal_size,
+    sandbox_pty_manager,
+    serve_pty_websocket,
+)
 from .remote_backend import (
     RemoteSandboxExecutor,
     close_remote_sandbox_prefix,
     close_remote_sandbox_session,
+    ensure_remote_terminal_session,
     parse_remote_sandbox_urls,
+    pull_remote_sandbox_work,
+    push_remote_sandbox_work,
+    resolve_remote_terminal_ws_url,
     select_remote_gateway_urls,
 )
+from .terminal_tickets import SandboxTerminalTicketStore
 from .session_pool import (
     PersistentSandboxPool,
     is_persistent_sandbox_enabled,
@@ -104,12 +116,17 @@ __all__ = [
     "SANDBOX_SETTINGS_KEY",
     "SandboxConfig",
     "SandboxGatewayRegistryStore",
+    "SandboxPtyManager",
+    "SandboxPtySession",
     "SandboxRuntimeSettings",
+    "SandboxTerminalTicketStore",
     "SandboxUnavailableError",
+    "clamp_terminal_size",
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
     "create_sandbox_executor",
     "effective_sandbox_config",
+    "ensure_remote_terminal_session",
     "is_auto_gateway_url",
     "is_gateway_registry_enabled",
     "is_persistent_sandbox_enabled",
@@ -119,9 +136,14 @@ __all__ = [
     "parse_remote_sandbox_urls",
     "persistent_sandbox_pool",
     "probe_sandbox_status",
+    "pull_remote_sandbox_work",
+    "push_remote_sandbox_work",
     "reset_gateway_registry_schema_cache",
+    "resolve_remote_terminal_ws_url",
     "sandbox_config_fingerprint",
+    "sandbox_pty_manager",
     "save_sandbox_runtime_settings",
     "select_remote_gateway_urls",
+    "serve_pty_websocket",
     "validate_docker_runtime_policy",
 ]

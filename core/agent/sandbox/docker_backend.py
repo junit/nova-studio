@@ -130,6 +130,26 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
         self._reader_thread: threading.Thread | None = None
         self._env = safe_docker_env()
 
+    @property
+    def container_name(self) -> str | None:
+        return self._container_name
+
+    @property
+    def docker_bin(self) -> str | None:
+        return self._docker_bin
+
+    @property
+    def docker_env(self) -> dict[str, str]:
+        return dict(self._env)
+
+    def ensure_started(self) -> str:
+        """Start the Docker container if not yet running and return its container name."""
+        self._ensure_ready()
+        name = self._container_name
+        if not name:
+            raise SandboxUnavailableError("Docker 沙箱容器未就绪")
+        return name
+
     def _start_backend(self) -> None:
         validate_docker_runtime_policy(self.config)
         docker_bin = shutil.which("docker")

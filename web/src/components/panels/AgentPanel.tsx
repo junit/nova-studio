@@ -76,6 +76,7 @@ import { ExperienceDistillDialog, type ExperienceDistillResult } from './agent/E
 import { ArtifactPreviewDrawer, type PreviewableArtifactFile } from './agent/ArtifactPreviewDrawer'
 import { KbDocDetailDrawer } from './knowledge/KbDocDetailDrawer'
 import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
+import { SandboxTerminalDrawer } from './agent/SandboxTerminalDrawer'
 import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
 import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
@@ -777,6 +778,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       return false
     }
   })
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [terminalExpanded, setTerminalExpanded] = useState(false)
+  const [terminalConnected, setTerminalConnected] = useState(false)
+  useEffect(() => {
+    setTerminalOpen(false)
+    setTerminalExpanded(false)
+    setTerminalConnected(false)
+  }, [activeBotId])
   const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false)
 
   useEffect(() => {
@@ -3679,6 +3688,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
               })
             }
           }}
+          showTerminalButton={!isLightweightMode && Boolean(activeBotId)}
+          terminalOpen={terminalOpen}
+          terminalConnected={terminalConnected}
+          onToggleTerminal={() => setTerminalOpen((prev) => !prev)}
           onOpenExtensions={() => {
             setActiveTab('extensions')
             setIsDrawerOpen(true)
@@ -4281,6 +4294,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           setLiveBrowserSessionId(null)
           setBrowserViewMode('minimized')
         }}
+      />
+
+      <SandboxTerminalDrawer
+        open={terminalOpen && Boolean(activeBotId) && !isLightweightMode}
+        expanded={terminalExpanded}
+        onExpandedChange={setTerminalExpanded}
+        onClose={() => setTerminalOpen(false)}
+        botId={activeBotId}
+        readOnly={isReadOnlyMode}
+        onConnectionChange={setTerminalConnected}
+        onWorkspaceSynced={() => {
+          if (activeBotId) {
+            void fetchBotFiles(activeBotId)
+          }
+        }}
+        showToast={showToast}
       />
 
       <AgentAssetDrawer

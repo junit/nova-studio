@@ -39,6 +39,15 @@ from .protocol import (
     load_sandbox_config,
     unpack_payload,
 )
+from .pty_manager import (
+    DEFAULT_PTY_COLS,
+    DEFAULT_PTY_ROWS,
+    PtySpawner,
+    SandboxPtyManager,
+    serve_pty_websocket,
+    spawn_docker_exec_pty,
+)
+from .work_sync import pull_files_from_container, push_files_to_container
 
 logger = logging.getLogger("tim.agent.sandbox.gateway")
 
@@ -112,6 +121,7 @@ class _GatewayPersistentSession:
     evicted: bool
     last_activity: float
     disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]]
+    pty_pin_count: int = 0
 
 
 class GatewaySessionRegistry:
@@ -162,13 +172,15 @@ class GatewaySessionRegistry:
         proc: asyncio.subprocess.Process,
         ready_payload: bytes,
         disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]],
+        *,
+        attached: bool = True,
     ) -> _GatewayPersistentSession:
         entry = _GatewayPersistentSession(
             session_key=session_key,
             container_name=container_name,
             proc=proc,
             ready_payload=ready_payload,
-            attached=True,
+            attached=attached,
             evicted=False,
             last_activity=time.monotonic(),
             disposer=disposer,
@@ -184,6 +196,42 @@ class GatewaySessionRegistry:
         if old is not None:
             await old.disposer(old.container_name, old.proc)
         return entry
+
+    async def get_entry(self, session_key: str) -> _GatewayPersistentSession | None:
+        stale: _GatewayPersistentSession | None = None
+        async with self._lock:
+            entry = self._sessions.get(session_key)
+            if entry is None:
+                return None
+            if entry.proc.returncode is not None or entry.evicted:
+                self._sessions.pop(session_key, None)
+                entry.evicted = True
+                stale = entry
+            else:
+                entry.last_activity = time.monotonic()
+                self._sessions.move_to_end(session_key)
+                return entry
+        if stale is not None:
+            await stale.disposer(stale.container_name, stale.proc)
+        return None
+
+    async def pin_pty(self, session_key: str) -> _GatewayPersistentSession | None:
+        async with self._lock:
+            entry = self._sessions.get(session_key)
+            if entry is None or entry.proc.returncode is not None or entry.evicted:
+                return None
+            entry.pty_pin_count += 1
+            entry.last_activity = time.monotonic()
+            self._sessions.move_to_end(session_key)
+            return entry
+
+    async def unpin_pty(self, session_key: str) -> None:
+        async with self._lock:
+            entry = self._sessions.get(session_key)
+            if entry is None:
+                return
+            entry.pty_pin_count = max(0, entry.pty_pin_count - 1)
+            entry.last_activity = time.monotonic()
 
     async def detach_or_dispose(
         self,
@@ -217,7 +265,7 @@ class GatewaySessionRegistry:
         target: _GatewayPersistentSession | None = None
         async with self._lock:
             for key, entry in list(self._sessions.items()):
-                if not entry.attached:
+                if not entry.attached and entry.pty_pin_count <= 0:
                     self._sessions.pop(key, None)
                     entry.evicted = True
                     target = entry
@@ -260,7 +308,7 @@ class GatewaySessionRegistry:
         stale: list[_GatewayPersistentSession] = []
         async with self._lock:
             for key, entry in list(self._sessions.items()):
-                if entry.attached:
+                if entry.attached or entry.pty_pin_count > 0:
                     continue
                 if entry.proc.returncode is not None or (now - entry.last_activity) >= self.idle_ttl_seconds:
                     self._sessions.pop(key, None)
@@ -509,6 +557,7 @@ def create_sandbox_gateway_app(
     heartbeat_interval_seconds: float = DEFAULT_GATEWAY_HEARTBEAT_INTERVAL_SECONDS,
     container_spawner: Callable[[], Awaitable[tuple[str, asyncio.subprocess.Process, bytes]]] | None = None,
     container_disposer: Callable[[str, asyncio.subprocess.Process | None], Awaitable[None]] | None = None,
+    pty_spawner: PtySpawner | None = None,
 ) -> FastAPI:
     """Create a standalone FastAPI app that hosts hardened sandbox containers."""
     if not auth_token and not _is_loopback_host(bind_host):
@@ -529,6 +578,11 @@ def create_sandbox_gateway_app(
     active_ephemeral = 0
     active_lock = asyncio.Lock()
     session_registry = GatewaySessionRegistry(idle_ttl_seconds=effective_idle_ttl)
+    pty_manager = SandboxPtyManager(
+        max_sessions=effective_max_sessions,
+        idle_ttl_seconds=effective_idle_ttl,
+        spawner=pty_spawner or spawn_docker_exec_pty,
+    )
 
     cfg = config or load_sandbox_config()
     if cfg.backend != "docker":
@@ -598,6 +652,8 @@ def create_sandbox_gateway_app(
         while True:
             await asyncio.sleep(interval)
             with suppress(Exception):
+                await asyncio.to_thread(pty_manager.prune_idle)
+            with suppress(Exception):
                 await session_registry.prune_idle()
 
     browser_registry: Any | None = None
@@ -665,6 +721,7 @@ def create_sandbox_gateway_app(
                 hb_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await hb_task
+            await asyncio.to_thread(pty_manager.close_all)
             await session_registry.close_all()
             if browser_pool is not None:
                 with suppress(Exception):
@@ -701,6 +758,7 @@ def create_sandbox_gateway_app(
             "active_sessions": active_ephemeral + pstats["attached"],
             "max_sessions": effective_max_sessions,
             "persistent_sessions": pstats,
+            "pty_sessions": pty_manager.stats(),
             "browser_active_sessions": int(browser_pool.stats()["active_sessions"]) if browser_pool is not None else 0,
             "browser_max_sessions": eff_browser_max,
             "preimport": list(cfg.preimport_modules),
@@ -736,6 +794,35 @@ def create_sandbox_gateway_app(
             "status": "active",
         }
 
+    async def _ensure_persistent_container(session_key: str) -> tuple[_GatewayPersistentSession, bool]:
+        nonlocal active_ephemeral
+        await session_registry.prune_idle()
+        existing = await session_registry.get_entry(session_key)
+        if existing is not None:
+            return existing, False
+        docker_bin: str | None = None
+        if container_spawner is None:
+            validate_docker_runtime_policy(cfg)
+            docker_bin = shutil.which("docker")
+            if not docker_bin:
+                raise SandboxUnavailableError("Docker unavailable")
+            await asyncio.to_thread(verify_docker_image, docker_bin, cfg.image, env)
+        async with active_lock:
+            if (active_ephemeral + session_registry.total_count) >= effective_max_sessions:
+                evicted = await session_registry.evict_one_idle()
+                if not evicted or (active_ephemeral + session_registry.total_count) >= effective_max_sessions:
+                    raise RuntimeError("Sandbox capacity exceeded")
+        container_name, proc, ready_payload = await _spawn_container_with_ready(docker_bin)
+        entry = await session_registry.register_attached(
+            session_key,
+            container_name,
+            proc,
+            ready_payload,
+            _default_disposer,
+            attached=False,
+        )
+        return entry, True
+
     @app.delete("/v1/sandbox/sessions/{session_key}")
     async def delete_persistent_session(session_key: str, request: Request) -> dict[str, Any]:
         if not _is_header_authorized(request.headers, auth_token):
@@ -743,6 +830,7 @@ def create_sandbox_gateway_app(
         clean_key = _sanitize_session_key(session_key)
         if not clean_key:
             raise HTTPException(status_code=400, detail="Invalid session_key")
+        await asyncio.to_thread(pty_manager.close_session, clean_key)
         deleted = await session_registry.delete_session(clean_key)
         return {"ok": True, "deleted": deleted, "session_key": clean_key}
 
@@ -756,8 +844,151 @@ def create_sandbox_gateway_app(
         clean_prefix = _sanitize_session_key(prefix)
         if not clean_prefix:
             raise HTTPException(status_code=400, detail="Invalid prefix")
+        await asyncio.to_thread(pty_manager.close_prefix, clean_prefix)
         deleted_count = await session_registry.delete_prefix(clean_prefix)
         return {"ok": True, "deleted_count": deleted_count, "prefix": clean_prefix}
+
+    @app.post("/v1/sandbox/terminal/ensure")
+    async def ensure_terminal_session(request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        body = await request.json()
+        clean_key = _sanitize_session_key(body.get("session_key") if isinstance(body, dict) else "")
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        try:
+            entry, created = await _ensure_persistent_container(clean_key)
+        except SandboxUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "session_key": clean_key,
+            "container_name": entry.container_name,
+            "created": created,
+            "pty_active": pty_manager.get_session(clean_key) is not None,
+        }
+
+    @app.post("/v1/sandbox/sessions/{session_key}/work/push")
+    async def push_session_work(session_key: str, request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_key = _sanitize_session_key(session_key)
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid payload")
+        want_ensure = bool(body.get("ensure", True))
+        prune = bool(body.get("prune_writable_areas", False))
+        files = list(body.get("files") or [])
+        entry = await session_registry.get_entry(clean_key)
+        created = False
+        if entry is None:
+            if not want_ensure:
+                raise HTTPException(status_code=404, detail="Sandbox session not found")
+            try:
+                entry, created = await _ensure_persistent_container(clean_key)
+            except SandboxUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker unavailable")
+        result = await asyncio.to_thread(
+            push_files_to_container,
+            docker_bin,
+            entry.container_name,
+            files,
+            env=env,
+            prune_writable_areas=prune,
+        )
+        return {**result, "container_name": entry.container_name, "created": created}
+
+    @app.post("/v1/sandbox/sessions/{session_key}/work/pull")
+    async def pull_session_work(session_key: str, request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_key = _sanitize_session_key(session_key)
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        entry = await session_registry.get_entry(clean_key)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Sandbox session not found")
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker unavailable")
+        result = await asyncio.to_thread(
+            pull_files_from_container,
+            docker_bin,
+            entry.container_name,
+            env=env,
+        )
+        return {**result, "container_name": entry.container_name}
+
+    @app.websocket("/v1/sandbox/terminal")
+    async def sandbox_terminal(websocket: WebSocket) -> None:
+        if not _is_authorized(websocket, auth_token):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
+        clean_key = _sanitize_session_key(websocket.query_params.get("session_key"))
+        if not clean_key:
+            await websocket.close(code=1008, reason="Invalid session_key")
+            return
+        try:
+            rows = int(websocket.query_params.get("rows") or DEFAULT_PTY_ROWS)
+        except ValueError:
+            rows = DEFAULT_PTY_ROWS
+        try:
+            cols = int(websocket.query_params.get("cols") or DEFAULT_PTY_COLS)
+        except ValueError:
+            cols = DEFAULT_PTY_COLS
+
+        try:
+            entry, _created = await _ensure_persistent_container(clean_key)
+        except SandboxUnavailableError as exc:
+            await websocket.close(code=1011, reason=str(exc)[:120])
+            return
+        except RuntimeError as exc:
+            await websocket.close(code=1013, reason=str(exc)[:120])
+            return
+
+        pinned = await session_registry.pin_pty(clean_key)
+        if pinned is None:
+            await websocket.close(code=1011, reason="Sandbox session unavailable")
+            return
+
+        try:
+            docker_bin = shutil.which("docker") or "docker"
+            if pty_spawner is None and not shutil.which("docker"):
+                await websocket.close(code=1011, reason="Docker unavailable")
+                return
+            try:
+                pty_session, reattached = await asyncio.to_thread(
+                    pty_manager.ensure_session,
+                    clean_key,
+                    pinned.container_name,
+                    docker_bin=docker_bin,
+                    rows=rows,
+                    cols=cols,
+                    env=env,
+                )
+            except Exception as exc:
+                await websocket.close(code=1013, reason=str(exc)[:120])
+                return
+            await websocket.accept()
+            await serve_pty_websocket(
+                websocket,
+                pty_session,
+                reattached=reattached,
+                extra_ready={"gateway_id": eff_gateway_id},
+            )
+        finally:
+            await session_registry.unpin_pty(clean_key)
+            with suppress(Exception):
+                await websocket.close()
 
     @app.websocket("/v1/sandbox/sessions")
     async def sandbox_session(websocket: WebSocket) -> None:
