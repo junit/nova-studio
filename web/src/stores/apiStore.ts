@@ -346,6 +346,7 @@ export interface SettingsNavigationTarget {
   section?: SettingsSection
   serviceId?: string
   subTab?: string
+  extensionAssetId?: string
 }
 
 interface ApiState {

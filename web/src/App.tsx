@@ -478,8 +478,12 @@ export function App() {
             <LazyBoundary fallback={<AgentPanelFallback />}>
               <AgentPanel
                 onNavigateToSettings={() => setActiveTab('settings')}
-                onNavigateToExtensions={() => {
-                  useApiStore.getState().setSettingsTarget({ section: 'extensions' })
+                onNavigateToExtensions={(opts) => {
+                  useApiStore.getState().setSettingsTarget({
+                    section: 'extensions',
+                    ...(opts?.tab ? { subTab: opts.tab } : {}),
+                    ...(opts?.assetId ? { extensionAssetId: opts.assetId } : {}),
+                  })
                   setActiveTab('settings')
                 }}
               />

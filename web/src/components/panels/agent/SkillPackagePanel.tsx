@@ -65,8 +65,10 @@ export function SkillFileBrowser({ assetId, version }: { assetId: string; versio
     setPreview(null); setError(''); setLoading(true)
     const current = () => at === generation.current && identity.current === getAccessToken()
     void fetch(`${root}/resources?${resource}`, { signal: controller.signal, cache: 'no-store' }).then(async response => {
-      const value = await response.json()
-      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '无法读取技能文件')
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) { try { value = JSON.parse(rawText) } catch { value = null } }
+      if (!response.ok) throw new Error(typeof value?.detail === 'string' ? value.detail : typeof value?.detail?.message === 'string' ? value.detail.message : `无法读取技能文件（HTTP ${response.status}）`)
       if (value.path !== path || value.version_id !== version.id) throw new Error('文件版本不匹配，请重试')
       if (current()) setPreview(value)
     }).catch(cause => { if (current()) setError(controller.signal.aborted ? '读取超时，请重试' : cause.message || '无法读取技能文件') })
@@ -128,8 +130,10 @@ export function SkillPackagePanel({ assetId, versions, installedVersion, enabled
     setComparison(null); setError(''); setLoadingDiff(true)
     const params = new URLSearchParams({ before: previous.id, after: version.id })
     void fetch(`/api/extensions/skill-packages/${encodeURIComponent(assetId)}/versions/diff?${params}`, { signal: controller.signal, cache: 'no-store' }).then(async response => {
-      const value = await response.json()
-      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '无法比较技能版本')
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) { try { value = JSON.parse(rawText) } catch { value = null } }
+      if (!response.ok) throw new Error(typeof value?.detail === 'string' ? value.detail : typeof value?.detail?.message === 'string' ? value.detail.message : `无法比较技能版本（HTTP ${response.status}）`)
       if (active && identity.current === getAccessToken()) setComparison(value)
     }).catch(cause => { if (active && identity.current === getAccessToken()) setError(controller.signal.aborted ? '比较超时，请重新选择版本后重试' : cause.message) })
       .finally(() => { clearTimeout(timer); if (active && identity.current === getAccessToken()) setLoadingDiff(false) })
@@ -139,12 +143,12 @@ export function SkillPackagePanel({ assetId, versions, installedVersion, enabled
   const manifest = version.manifest
   const externalTypes: string[] = manifest.runtime?.external_script_types || manifest.runtime?.unsupported_script_types || []
   const missingTypes = externalTypes.filter(suffix => !runtimes?.container_enabled || !runtimes.profiles.some(profile => profile.suffixes.includes(suffix)))
-  const scripts = Object.keys(manifest.files).filter(path => path.startsWith('scripts/') && (/\.(py|js|mjs|cjs|ts|sh|bash|rb|pl|r)$/i.test(path) || runtimes?.profiles.some(profile => profile.suffixes.some(suffix => path.endsWith(suffix)))))
+  const scripts = Object.keys(manifest.files).filter(path => path.startsWith('scripts/') && (/\.(py|js|mjs|cjs|ts|sh|bash|rb|pl|r)$/.test(path) || runtimes?.profiles.some(profile => profile.suffixes.some(suffix => path.endsWith(suffix)))))
   const installed = version.id === installedVersion
   return <section className="min-w-0 space-y-4" aria-label="技能版本详情">
     <div className="flex flex-wrap items-end gap-3">
       <label className="space-y-1 text-sm">查看版本<select aria-label="查看技能版本" className={field + ' block'} value={version.id} disabled={busy} onChange={event => { setChoice(event.target.value); setTab('files'); setComparison(null); setError('') }}>{versions.map((item, at) => <option key={item.id} value={item.id}>版本 {versions.length - at}{at === 0 ? ' · 最新' : ''}{item.id === installedVersion ? ' · 已安装' : ''}</option>)}</select></label>
-      <Button type="button" className="ml-auto" disabled={busy || installed || !enabled} onClick={() => onInstall(version.id)}>{installed ? '此版本已安装' : installedVersion ? '切换安装到此版本' : '安装此版本'}</Button>
+      <Button type="button" className="ml-auto" disabled={busy || installed || !enabled} title={!enabled ? '该技能包已停用，无法安装' : undefined} onClick={() => onInstall(version.id)}>{!enabled ? '技能已停用' : installed ? '此版本已安装' : installedVersion ? '切换安装到此版本' : '安装此版本'}</Button>
     </div>
     {index > 0 && onArchive && <Button type="button" variant="outline" size="sm" disabled={busy || installed} onClick={() => onArchive(version.id)}>归档此历史版本</Button>}
     <p className="text-sm leading-6">{manifest.description}</p>

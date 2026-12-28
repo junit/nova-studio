@@ -175,6 +175,11 @@ export function ScriptSkillReview({ botId, name, sourceRevision, source, actions
       <CodeEditor filename={`${name}.py`} label={`版本 ${revision} 完整源码`} value={historicalSource.code} readOnly />
       <details className="text-xs"><summary className="cursor-pointer">入参契约</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(historicalSource.input_schema || {}, null, 2)}</pre></details>
     </> : sourceMatchesRevision && source}
+    {historical && (
+      <p className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+        提示：下方安全扫描结果仅针对当前生效版本（版本 {versions[0]?.revision}），不代表所选历史版本（版本 {revision}）。
+      </p>
+    )}
     <SkillSecurityReportView
       report={scanReport}
       loading={scanLoading}
@@ -239,9 +244,23 @@ export function SkillReviewPanel({ root, target, scripts, runtimes }: Props) {
     try {
       const response = await fetch('/api/extensions' + url, { method: payload === undefined ? 'GET' : 'POST', signal: controller.signal,
         ...(payload === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }) })
-      const value = await response.json()
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) {
+        try { value = JSON.parse(rawText) } catch { value = null }
+      }
       if (identity.current !== getAccessToken()) throw new Error('登录身份已改变，请重新打开技能')
-      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '技能验证请求失败')
+      if (!response.ok) {
+        const msg =
+          typeof value?.detail === 'string'
+            ? value.detail
+            : typeof value?.detail?.message === 'string'
+            ? value.detail.message
+            : Array.isArray(value?.detail)
+            ? value.detail.map((e: any) => e?.msg || '').filter(Boolean).join('；') || `技能验证请求失败（HTTP ${response.status}）`
+            : `技能验证请求失败（HTTP ${response.status}）`
+        throw new Error(msg)
+      }
       return value
     } finally { clearTimeout(timeout); controllers.current.delete(controller) }
   }

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, Loader2, Package, Plug, RefreshCw } from 'lucide-react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { ExternalLink, Loader2, Package, Plug, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { getAccessToken } from '@/lib/auth'
+import { formatExtensionErrorDetail } from '../../extensions/types'
 
 interface ExtensionAssetItem {
   id: string
@@ -16,7 +17,7 @@ interface Props {
   botId: string
   refreshKey?: number
   onOpenManager: (opts?: { tab?: 'mcp' | 'skill_package'; connectionId?: string; packageId?: string }) => void
-  onOpenExtensionsCenter?: () => void
+  onOpenExtensionsCenter?: (opts?: { tab?: 'mcp' | 'skill_package'; assetId?: string }) => void
   onBindingsChanged?: () => void
   showToast: (toast: { type: 'success' | 'error' | 'info'; message: string }, duration?: number) => void
 }
@@ -35,6 +36,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState('')
   const [error, setError] = useState('')
+  const selfRefreshRef = useRef(false)
 
   const load = useCallback(async () => {
     const token = getAccessToken()
@@ -60,6 +62,10 @@ export const AgentExtensionsTab: React.FC<Props> = ({
   }, [botId])
 
   useEffect(() => {
+    if (selfRefreshRef.current) {
+      selfRefreshRef.current = false
+      return
+    }
     void load()
   }, [load, refreshKey])
 
@@ -74,8 +80,12 @@ export const AgentExtensionsTab: React.FC<Props> = ({
           method: !isLinked ? 'PUT' : 'DELETE',
         },
       )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : '更新绑定失败')
+      const rawText = await res.text()
+      let data: any = null
+      if (rawText) {
+        try { data = JSON.parse(rawText) } catch { data = null }
+      }
+      if (!res.ok) throw new Error(formatExtensionErrorDetail(data, rawText, res.status))
       if (Array.isArray(data?.personal)) {
         setPersonalBindings(data.personal)
       } else {
@@ -86,6 +96,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
       if (Array.isArray(data?.templates)) {
         setTemplateBindings(data.templates)
       }
+      selfRefreshRef.current = true
       onBindingsChanged?.()
       showToast({
         type: 'success',
@@ -111,7 +122,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
         </div>
         <button
           type="button"
-          onClick={() => (onOpenExtensionsCenter ? onOpenExtensionsCenter() : onOpenManager({ tab: kind }))}
+          onClick={() => (onOpenExtensionsCenter ? onOpenExtensionsCenter({ tab: kind }) : onOpenManager({ tab: kind }))}
           className="text-[11px] text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
         >
           管理与授权
@@ -128,7 +139,9 @@ export const AgentExtensionsTab: React.FC<Props> = ({
             const isPersonal = personalBindings.includes(item.id)
             const isTemplate = templateBindings.includes(item.id)
             const linked = isPersonal || isTemplate
-            const canToggle = item.enabled && (kind === 'mcp' ? item.visibility === 'personal' : Boolean(item.install?.enabled))
+            const canToggle =
+              isPersonal ||
+              (item.enabled && (kind === 'mcp' ? item.visibility === 'personal' : Boolean(item.install?.enabled)))
             return (
               <div
                 key={item.id}
@@ -142,7 +155,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
                   type="button"
                   onClick={() =>
                     onOpenExtensionsCenter
-                      ? onOpenExtensionsCenter()
+                      ? onOpenExtensionsCenter({ tab: kind, assetId: item.id })
                       : onOpenManager(
                           kind === 'mcp' ? { tab: 'mcp', connectionId: item.id } : { tab: 'skill_package', packageId: item.id },
                         )
@@ -168,11 +181,24 @@ export const AgentExtensionsTab: React.FC<Props> = ({
                   <div className="truncate text-[10px] text-slate-500 dark:text-slate-400">
                     {kind === 'mcp'
                       ? item.config?.usage_instructions || item.config?.description || '点击配置工具权限与使用说明'
+                      : !item.enabled
+                      ? '已停用，点击前往管理'
                       : item.install?.enabled
                       ? `已安装 · 可在对话中 @${item.name} 或 read_file('skill://${item.name}/SKILL.md')`
                       : '尚未安装个人版本，点击前往安装'}
                   </div>
                 </button>
+                {kind === 'mcp' && isPersonal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenManager({ tab: 'mcp', connectionId: item.id })}
+                    className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                    title="配置此智能体的工具范围"
+                    aria-label={`配置 ${item.name} 的智能体工具范围`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!canToggle || busyId === item.id}
@@ -183,7 +209,9 @@ export const AgentExtensionsTab: React.FC<Props> = ({
                   }`}
                   title={
                     !canToggle
-                      ? kind === 'mcp'
+                      ? !item.enabled
+                        ? '已停用，启用后才可挂载'
+                        : kind === 'mcp'
                         ? '共享模板需先在「系统配置 → 扩展技能」创建个人连接'
                         : '请先安装个人版本'
                       : isPersonal
@@ -221,7 +249,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
           {onOpenExtensionsCenter && (
             <button
               type="button"
-              onClick={onOpenExtensionsCenter}
+              onClick={() => onOpenExtensionsCenter()}
               className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[10px] font-medium text-white hover:bg-blue-500 cursor-pointer"
               title="前往系统配置 → 扩展技能"
             >

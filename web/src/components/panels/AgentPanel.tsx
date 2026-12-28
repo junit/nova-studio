@@ -210,7 +210,7 @@ const inferAvatarFromText = (text: string): string => {
 
 export interface AgentPanelProps {
   onNavigateToSettings?: () => void
-  onNavigateToExtensions?: () => void
+  onNavigateToExtensions?: (opts?: { tab?: 'mcp' | 'skill_package'; assetId?: string }) => void
 }
 
 export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
@@ -1301,7 +1301,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         if (!alive || token !== getAccessToken() || !cat?.assets || !links) return
         const ids = new Set<string>([...(links.personal || []), ...(links.templates || [])])
         const items: MentionExtensionItem[] = cat.assets
-          .filter((a: any) => a && a.enabled && ids.has(a.id) && (a.kind === 'mcp' || a.kind === 'skill_package'))
+          .filter((a: any) => {
+            if (!a || !a.enabled || !ids.has(a.id)) return false
+            if (a.kind === 'mcp') return a.visibility === 'personal'
+            if (a.kind === 'skill_package') return Boolean(a.install?.enabled)
+            return false
+          })
           .map((a: any) => ({
             id: String(a.id),
             name: String(a.name || a.id),
@@ -3728,10 +3733,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           botId: activeBotId,
           refreshKey: packagesRefresh,
           onOpenManager: (opts) => {
-            if (!opts?.connectionId && !opts?.packageId && onNavigateToExtensions) {
-              onNavigateToExtensions()
-              return
-            }
             setExtensionDialog(opts || {})
           },
           onOpenExtensionsCenter: onNavigateToExtensions,
@@ -3750,7 +3751,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           refreshKey: packagesRefresh,
           onOpenPackages: (packageId) =>
             onNavigateToExtensions
-              ? onNavigateToExtensions()
+              ? onNavigateToExtensions({ tab: 'skill_package', assetId: packageId })
               : setExtensionDialog({ tab: 'skill_package', packageId }),
           onEditScriptSkill: (skill) => {
             setSkillDraftPayload(null)

@@ -26,7 +26,7 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
   onCreateScriptSkill,
   onEditScriptSkill, onPackageDraft, botId, refreshKey, onOpenPackages,
 }) => {
-  const [packages, setPackages] = useState<{ id: string; name: string; install?: { enabled: boolean } }[]>([])
+  const [packages, setPackages] = useState<{ id: string; name: string; enabled?: boolean; install?: { enabled: boolean } }[]>([])
   const [error, setError] = useState('')
   useEffect(() => {
     const controller = new AbortController()
@@ -34,7 +34,7 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
     const token = getAccessToken()
     setPackages([]); setError('')
     void Promise.all(['/api/extensions', `/api/extensions/bots/${encodeURIComponent(botId)}/bindings`].map(async path => {
-      const response = await fetch(path, { signal: controller.signal })
+      const response = await fetch(path, { cache: 'no-store', signal: controller.signal })
       if (!response.ok) throw new Error('无法读取已关联技能包')
       return response.json()
     })).then(([catalog, links]) => {
@@ -109,7 +109,7 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
         <p className="text-xs text-slate-500">SKILL.md、参考资料及可选脚本组成的可共享包；可与专属脚本独立使用。</p>
         {error && <p role="alert" className="text-xs text-rose-600">{error}</p>}
         {!packages.length && !error && <p className="text-xs text-slate-400">尚未关联技能包</p>}
-        {packages.map(item => <button type="button" key={item.id} className="block w-full rounded-md border border-slate-200 p-3 text-left text-xs dark:border-slate-800" onClick={() => onOpenPackages(item.id)}>{item.name}<span className="ml-2 text-slate-500">{item.install?.enabled ? '已安装' : '待安装'} · 查看与管理</span></button>)}
+        {packages.map(item => <button type="button" key={item.id} className="block w-full rounded-md border border-slate-200 p-3 text-left text-xs dark:border-slate-800" onClick={() => onOpenPackages(item.id)}>{item.name}<span className="ml-2 text-slate-500">{item.enabled === false ? '已停用' : item.install?.enabled ? '已安装' : '待安装'} · 查看与管理</span></button>)}
       </section>
     </div>
   )

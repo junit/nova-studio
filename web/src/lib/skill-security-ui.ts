@@ -39,7 +39,7 @@ const VERDICT_MAP: Record<string, VerdictPresentation> = {
     tone: 'emerald',
   },
   caution: {
-    label: '高危需复核 (pending_review)',
+    label: '需关注（可保存，建议复核）',
     badgeClass: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
     borderClass: 'border-amber-200 bg-amber-50/40 dark:border-amber-900/70 dark:bg-amber-950/20',
     tone: 'amber',

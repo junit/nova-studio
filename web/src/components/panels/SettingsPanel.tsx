@@ -40,6 +40,8 @@ export const SettingsPanel: React.FC = () => {
   const [focusServiceId, setFocusServiceId] = useState<string | undefined>(undefined)
   const [focusProfileId, setFocusProfileId] = useState<string | undefined>(undefined)
   const [evalsSubTab, setEvalsSubTab] = useState<'evals' | 'tracing'>('evals')
+  const [extensionsTab, setExtensionsTab] = useState<'mcp' | 'skill_package'>('mcp')
+  const [focusExtensionAssetId, setFocusExtensionAssetId] = useState<string | undefined>(undefined)
   const [sectionDirty, setSectionDirty] = useState(false)
   const [pendingSection, setPendingSection] = useState<SettingsSection | null>(null)
 
@@ -83,6 +85,14 @@ export const SettingsPanel: React.FC = () => {
     }
     if (settingsTarget.section === 'evals' && (settingsTarget.subTab === 'tracing' || settingsTarget.subTab === 'evals')) {
       setEvalsSubTab(settingsTarget.subTab)
+    }
+    if (settingsTarget.section === 'extensions') {
+      if (settingsTarget.subTab === 'mcp' || settingsTarget.subTab === 'skill_package') {
+        setExtensionsTab(settingsTarget.subTab)
+      }
+      if (settingsTarget.extensionAssetId) {
+        setFocusExtensionAssetId(settingsTarget.extensionAssetId)
+      }
     }
     if (settingsTarget.serviceId) {
       setFocusServiceId(settingsTarget.serviceId)
@@ -177,7 +187,12 @@ export const SettingsPanel: React.FC = () => {
         ) : activeSection === 'mcp_server' ? (
           <McpServerSettingsCard onDirtyChange={setSectionDirty} />
         ) : activeSection === 'extensions' ? (
-          <ExtensionsCenterPanel />
+          <ExtensionsCenterPanel
+            initialTab={extensionsTab}
+            focusAssetId={focusExtensionAssetId}
+            onClearFocusAsset={() => setFocusExtensionAssetId(undefined)}
+            onDirtyChange={setSectionDirty}
+          />
         ) : activeSection === 'sandbox' ? (
           <SandboxSettingsPanel
             onDirtyChange={setSectionDirty}

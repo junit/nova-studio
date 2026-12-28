@@ -21,6 +21,7 @@ import { CodeEditor } from '@/components/common/CodeEditor'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { dialogStyles } from '@/components/common/dialogStyles'
 import { getAccessToken } from '@/lib/auth'
+import { formatExtensionErrorDetail } from '../extensions/types'
 import {
   buildDefaultDebugArgs,
   buildExampleSchema,
@@ -417,7 +418,8 @@ export function ScriptSkillEditor({
       setError('入参契约必须是 JSON 对象')
       return
     }
-    if (!/^[A-Za-z0-9_]{1,128}$/.test(name) || !code.trim()) {
+    const trimmedName = name.trim()
+    if (!/^[A-Za-z0-9_]{1,128}$/.test(trimmedName) || !code.trim()) {
       setPage('editor')
       setError('请填写合法英文标识及 Python 代码')
       return
@@ -431,7 +433,7 @@ export function ScriptSkillEditor({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name,
+          name: trimmedName,
           description,
           python_code: code,
           schema_format: format,
@@ -439,7 +441,11 @@ export function ScriptSkillEditor({
           expected_revision: revision,
         }),
       })
-      const value = await response.json()
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) {
+        try { value = JSON.parse(rawText) } catch { value = null }
+      }
       if (!response.ok) {
         if (response.status === 422 || response.status === 400) {
           void runDraftSecurityScan(code)
@@ -447,14 +453,13 @@ export function ScriptSkillEditor({
         throw new Error(
           response.status === 409
             ? '已有其他修改，请关闭并重新打开后合并；当前草稿仍保留在编辑器中。'
-            : typeof value.detail === 'string'
-              ? value.detail
-              : '保存失败',
+            : formatExtensionErrorDetail(value, rawText, response.status),
         )
       }
       if (alive.current && identity.current === getAccessToken()) {
+        setName(trimmedName)
         baselineRef.current = {
-          name,
+          name: trimmedName,
           description,
           code,
           format,
@@ -472,8 +477,18 @@ export function ScriptSkillEditor({
     }
   }
 
-  async function handleRollbackToVersion(targetRevision: number) {
+  async function handleRollbackToVersion(targetRevision: number, skipDirtyConfirm = false) {
     if (!skill || rollingBack || identity.current !== getAccessToken()) return
+    if (dirty && !skipDirtyConfirm) {
+      setConfirmState({
+        title: `回滚到版本 ${targetRevision}？`,
+        description: '当前编辑器有未保存修改，回滚将覆盖本地草稿并发布为新版本。',
+        confirmLabel: '确认回滚',
+        destructive: true,
+        action: () => void handleRollbackToVersion(targetRevision, true),
+      })
+      return
+    }
     const latestRevision = versions[0]?.revision || revision
     setRollingBack(true)
     setVersionsError('')
@@ -486,12 +501,17 @@ export function ScriptSkillEditor({
           body: JSON.stringify({ revision: targetRevision, expected_revision: latestRevision }),
         },
       )
-      const value = await response.json()
-      if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '版本回滚失败')
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) {
+        try { value = JSON.parse(rawText) } catch { value = null }
+      }
+      if (!response.ok) throw new Error(formatExtensionErrorDetail(value, rawText, response.status))
       if (alive.current && identity.current === getAccessToken()) {
         setReloadSeq((v) => v + 1)
         setVersionsSeq((v) => v + 1)
         setNotice(`已回滚至历史版本 ${targetRevision} 并发布为新版本`)
+        await onSaved()
       }
     } catch (cause) {
       if (alive.current && identity.current === getAccessToken()) {
@@ -936,6 +956,7 @@ export function ScriptSkillEditor({
                       </div>
                     )}
                     <ScriptSkillDirectTest
+                      key={revision}
                       botId={botId}
                       name={skill.name}
                       revision={revision}
