@@ -1325,7 +1325,7 @@ def trigger_automation(
         if waiting_approval:
             final_status = "waiting_approval"
             body = (
-                f"⚠️ 任务包含待批准的高危操作，已挂起等待人工审批，请前往 Nova Studio 审批卡片确认。\n\n"
+                "⚠️ 任务包含待批准的高危操作，已挂起等待人工审批，请前往 Nova Studio 审批卡片确认。\n\n"
                 + (raw_content or "高危操作已安全暂停。")
             )
         elif run_status == "done":

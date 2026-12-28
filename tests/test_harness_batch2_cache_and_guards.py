@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -18,7 +16,6 @@ from core.agent.loop_hooks import (
     ToolHookDecision,
 )
 from core.agent.model_streaming import (
-    NativeModelResponse,
     NativeStreamDelta,
     NativeToolCallDelta,
     RobustStreamingOpenAIServerModel,

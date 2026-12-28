@@ -116,7 +116,6 @@ def test_native_agent_token_budget_stops_cleanly():
 
 def test_delegation_runner_returns_status_token_usage_and_artifacts(monkeypatch):
     from core.agent import delegation_runner
-    from core.agent.delegations import DelegationAdmission
 
     class _FakeAgent:
         def __init__(self, **kwargs):

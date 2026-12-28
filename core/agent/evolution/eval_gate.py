@@ -7,8 +7,6 @@ rate does not regress and step count does not balloon before surfacing a proposa
 
 from __future__ import annotations
 
-import builtins as _builtins
-import io
 import json
 import os
 import subprocess

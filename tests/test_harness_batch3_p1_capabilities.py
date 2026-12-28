@@ -9,11 +9,9 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
 
 from core.agent.compaction import (
     PreCompactionMemoryFlusher,
-    build_pre_compaction_snapshot,
 )
 from core.agent.context_runtime import ConversationHistoryStep
 from core.agent.memory_search import search_memories, tokenize_for_memory_search
@@ -29,7 +27,6 @@ from core.agent.native_agent import (
 )
 from core.agent.permission_policy import (
     load_permission_policy,
-    parse_permission_policy,
     save_permission_policy,
 )
 from core.agent.run_manager import AgentRun

@@ -15,10 +15,8 @@ from fastapi.testclient import TestClient
 
 from apis import agent_chat_routes, agent_dependencies
 from core.agent import engine as engine_mod
-from core.agent.capabilities import load_capability_snapshot
 from core.agent.collab import (
     BackgroundSubagentManager,
-    BackgroundSubagentStore,
     reset_background_subagent_schema_cache,
 )
 from core.agent.delegation_runner import _narrow_ephemeral_service_scope
@@ -27,7 +25,6 @@ from core.agent.tools import CheckSubagentTool, SpawnSubagentTool
 from core.auth import CurrentUser, current_user
 from core.runtime_context import (
     is_read_only_mode,
-    runtime_auth_scope,
     runtime_user_id,
 )
 
@@ -69,6 +66,7 @@ def test_ephemeral_subagent_executes_without_registered_target_and_enforces_read
     fake_manager.get_bot.side_effect = lambda bid: caller_bot if bid == "lead" else None
     fake_manager.bot_scope_matches.return_value = True
     fake_manager._runtime_dir.return_value = str(tmp_path / "rt")
+    fake_manager._uploads_dir.return_value = str(tmp_path / "uploads")
     fake_manager.settings_store = SimpleNamespace(get=lambda *a, **kw: None)
 
     observed: dict = {}

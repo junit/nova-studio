@@ -136,11 +136,13 @@ def _compose_python_code(
         return "\n".join(body_sections)
 
     safe_summary = redact_secrets(str(assistant_content or "").strip())
-    comment_lines = [
-        f"    # {re.sub(r'\\s+', ' ', line).strip()[:100]}"
-        for line in safe_summary.split("\n")
-        if line.strip()
-    ][:6]
+    comment_lines: list[str] = []
+    for line in safe_summary.split("\n"):
+        cleaned = re.sub(r"\s+", " ", line).strip()[:100]
+        if cleaned:
+            comment_lines.append(f"    # {cleaned}")
+            if len(comment_lines) >= 6:
+                break
     skeleton = [
         "def execute(**kwargs):",
         f'    """从会话总结沉淀：{safe_prompt or "自动化排查草案"}"""',

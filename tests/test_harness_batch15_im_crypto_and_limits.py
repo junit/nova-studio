@@ -21,7 +21,6 @@ from fastapi.testclient import TestClient
 from apis import agent_dependencies, agent_im_routes
 from core.agent.bot_manager import BotManager
 from core.agent.im_gateway import (
-    ImGatewayStore,
     ImWebhookRateLimiter,
     decrypt_feishu_payload,
     decrypt_wecom_payload,

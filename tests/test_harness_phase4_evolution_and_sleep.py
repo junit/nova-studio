@@ -5,8 +5,7 @@ and FastAPI lifecycle endpoints.
 
 from __future__ import annotations
 
-import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -20,7 +19,6 @@ from core.agent.evolution import (
     SkillsIndexDeltaTracker,
     SleepBackoffTracker,
     analyze_turn_for_evolution,
-    apply_sleep_consolidation,
     consolidate_bot_memories,
     detect_skill_revision_target,
     evaluate_skill_proposal,

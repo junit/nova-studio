@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
 
 from core.agent.browser.policy import BrowserPolicy
 from core.agent.browser.session import BrowserSessionManager
@@ -31,11 +29,7 @@ from core.agent.evolution.after_turn import detect_skill_revision_target
 from core.agent.loop_hooks import LoopHookContext
 from core.agent.mutation_receipts import MutationReceiptStore
 from core.agent.native_agent import (
-    NativeToolCallingAgent,
     RunPythonTool,
-    StepCompleted,
-    ToolCallResult,
-    ToolCallStart,
 )
 from core.agent.proactive_patrol import ProactivePatrolStore, run_bot_read_only_patrol
 from core.agent.tool_cloud import CloudCallTool

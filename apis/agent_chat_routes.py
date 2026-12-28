@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -391,7 +392,7 @@ async def chat_with_bot_stream(
                     if recorded_command
                     else None
                 )
-            llm_override: Dict[str, Any] = {}
+            llm_override: dict[str, Any] = {}
             session_model_id = str(payload.session_model_id or "").strip()
             if session_model_id:
                 from core.agent.model_registry import resolve_registered_model

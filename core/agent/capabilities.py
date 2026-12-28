@@ -904,7 +904,6 @@ def _browser_tools(c):
     from contextlib import suppress
     from core.network_settings import proxy_fake_ip_allowed
     from .browser.quarantine import build_clamav_scanner
-    from .browser.session import BrowserSessionManager
     from .browser.tools import build_browser_tools
 
     snapshot = c.snapshot or load_capability_snapshot(c.manager)

@@ -1853,7 +1853,7 @@ class BotManager:
             bot = self.get_bot(bot_id)
             if not bot or not self.can_access_bot(bot):
                 return False
-            s_dir = self._script_skills_dir(bot_id)
+            self._script_skills_dir(bot_id)
             clean_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
             existing = self.get_script_skill(bot_id, clean_name)
             if existing is None:

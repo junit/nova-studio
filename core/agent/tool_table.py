@@ -288,7 +288,7 @@ def run_table_schema(path: str, sheet_name: str | None = None) -> str:
         f"📊 表格结构概览：`{os.path.basename(path)}`（共 {len(tables)} 张表，默认绑定别名 `data` → `{primary_label}`）",
     ]
     for tbl_name, label, df in tables:
-        alias_hint = f"（亦可用 `data` 访问）" if tbl_name == primary_name else ""
+        alias_hint = "（亦可用 `data` 访问）" if tbl_name == primary_name else ""
         lines.append(f"\n### 表 `{tbl_name}` — 来源: {label}（{len(df)} 行 × {len(df.columns)} 列）{alias_hint}")
         col_rows = []
         for col in df.columns:

@@ -1,62 +1,116 @@
 # Nova Studio 智能体 Harness 架构参考
 
-本文汇总重构后的智能体执行内核（`core/agent/`）核心设计、模块边界与运行保障，便于开发、审查与运维快速定位。
+本文汇总当前智能体执行内核（`core/agent/`）核心设计、模块边界、运行保障与关键环境变量，便于开发、审查与运维快速定位。
 
-## 1. 上下文分层与 KV Prompt Cache 稳定前缀
+## 1. 上下文分层、KV Prompt Cache 与容错韧性
 
-核心模块：`core/agent/context_runtime.py`、`core/agent/prefix_divergence.py`、`core/agent/compaction/`
+核心模块：`core/agent/context_runtime.py`、`core/agent/prefix_divergence.py`、`core/agent/compaction/`、`core/agent/error_classifier.py`、`core/agent/model_streaming.py`
 
-- **稳定前缀装配**：`NativeToolCallingAgent` 将系统指令、固定工具 Schema（含延迟展开工具的冻结索引 `search_tools`）与历史消息按只追加方式排列，避免单步状态抖动打碎服务端 KV Prompt Cache。
-- **附加式观测保留与线级折叠**：总工具输出未超过 `MAX_INTRA_RUN_OBSERVATION_CHARS`（36,000 字符）时保持历史轮次原字节不变；超阈值后仅在发送给模型的 wire 序列化层折叠较早步骤的输出（保留最近 `RECENT_FULL_OBSERVATION_STEPS` = 3 步），原始审计与 UI 记录不被修改。
-- **分层压缩管线（`compaction/`）**：
-  - `tool_clear.py`：基于水位线清理陈旧工具输出；
-  - `cutpoint.py`：按 Token 预算选择安全切点（Level-2 超限时即使历史较短也会保底切出 `raw_history[:-2]` 触发语义压缩，压缩器异常/缺失/空输出时才退化到 `build_degraded_archive`）；
-  - `fileops.py`：维护跨压缩保留的文件操作台账；
-  - `gap_check.py`：提取关键标识符校验摘要缺口并修补。
+- **稳定前缀装配与自适应 Cache 保留**：`NativeToolCallingAgent` 按只追加方式排列系统指令、固定工具 Schema（含延迟展开工具冻结索引 `search_tools`）与历史消息，避免单步状态抖动打碎 KV Prompt Cache；支持自适应保留策略（`none`/`short`/`long` + 双级降级）。
+- **断链清洗与 CJK Token 统一估算**：发送前自动清洗悬空 `tool_call` / `tool_result` 配对，使用统一的 CJK 字符感知 Token 估算器。
+- **附加式观测保留与线级折叠**：总工具输出未超过 `MAX_INTRA_RUN_OBSERVATION_CHARS`（36,000 字符）时保持历史轮次原字节不变；超阈值后仅在 wire 序列化层折叠较早步骤的输出（保留最近 `RECENT_FULL_OBSERVATION_STEPS` = 3 步），原始审计与 UI 记录不变。
+- **分层压缩管线（`compaction/`）与压缩前刷写**：
+  - 压缩触发前自动执行幂等 pre-compaction memory flush，避免关键结论随上下文裁剪丢失；
+  - `tool_clear.py` 清理陈旧工具输出，`cutpoint.py` 按预算选择安全切点（Level-2 超限时保底切出 `raw_history[:-2]` 触发语义压缩，异常时退化为 `build_degraded_archive`），`fileops.py` 保留文件操作台账，`gap_check.py` 校验摘要缺口。
 - **前缀漂移监控**：`prefix_divergence.py` 记录每步前缀哈希差异，辅助排查缓存命中率下降。
+- **14 类故障分类与 `Retry-After` 退避**：`error_classifier.py` 识别 14 类 `FailoverReason`（含 `Retry-After` 响应头解析与传输层异常 MRO），已接入 `model_streaming.py` 的 `_ModelRetryer` 与 failover 判定主路径。
 
 ## 2. 统一模型注册表与多协议层
 
-核心模块：`core/agent/model_registry.py`、`core/agent/protocols/`
+核心模块：`core/agent/model_registry.py`、`core/agent/model_factory.py`、`core/agent/protocols/`
 
 - **渠道 + 模型项分离**：管理员在「系统配置 → 模型配置」维护供应商/聚合网关渠道与可用模型列表；密钥脱敏保存，支持批量去重登记与引用保护。
 - **默认角色路由**：独立配置默认对话（Chat）、知识库向量（Embedding）、重排（Rerank）及视觉旁路（VLM 读图桥接）模型；会话内与智能体配置均支持动态切换已注册模型。
 - **多协议适配**：原生支持 `openai-completions`、`openai-responses`（`openai_responses.py`）、`anthropic-messages`（`anthropic_messages.py`）与 `google-genai`（`google_genai.py`）。
 
-## 3. 长任务断点续跑、限流自动恢复与幂等账本
+## 3. 长任务断点续跑、双队列与自动恢复闭环
 
 核心模块：`core/agent/checkpoint_store.py`、`core/agent/auto_resume_scheduler.py`、`core/agent/mutation_receipts.py`
 
-- **安全边界检查点（`StepCheckpointStore`）**：每步完成后持久化 `step_completed` 安全检查点；进入有副作用工具调用前标记 `UNSAFE_BOUNDARY_KIND`，拒绝盲目重放。
-- **两条恢复路径**：
-  - **`HANDOFF`（人工接管）**：非限流中断或非安全边界时，前端展示「从第 N 步继续」按钮，通过 `POST /api/agent/bots/{bot_id}/runs/{run_id}/resume` 以 `reset=False` 续跑；
-  - **`AUTO_AT`（限流自动恢复）**：命中 429 / 限流类错误且处于安全边界时，写入 `retry_after` 与 `resume_at`，由后台 `auto_resume_worker` 到期自动认领续跑（可通过 `NOVA_STUDIO_AUTO_RESUME_ENABLED=false` 关闭）。
-- **外部写操作幂等账本（`MutationReceiptStore`）**：审批执行的云写操作与携带 `Idempotency-Key` / `X-Idempotency-Key` 的 Webhook 触发均写入 `agent_mutation_receipts`，防止重试或并发重放造成重复副作用。
+- **安全边界检查点（`StepCheckpointStore`）**：每步完成后持久化 `step_completed` 安全检查点，并将 `update_plan` 进度随检查点一并持久化恢复；进入有副作用工具调用前标记 `UNSAFE_BOUNDARY_KIND`，拒绝盲目重放。
+- **双队列会话控制**：运行中同时支持即时纠偏（`steering`）与任务后排队（`follow_up`）双队列，前端输入框可直接向运行中任务排队追加指令。
+- **恢复策略**：
+  - **`HANDOFF`（人工接管）**：非限流中断或非安全边界时，前端展示「从第 N 步继续」按钮；
+  - **`AUTO_AT` / `AUTO_ON_BOOT` / `REPAIR_THEN_CONTINUE`**：命中限流或可安全恢复的中断时由后台 `auto_resume_worker` 自动认领续跑（带防崩溃循环保护；手动停止后自动降级；可通过 `NOVA_STUDIO_AUTO_RESUME_ENABLED=false` 关闭）。
+- **外部写操作幂等账本（`MutationReceiptStore`）**：审批执行的云写操作与携带 `Idempotency-Key` / `X-Idempotency-Key` 的 Webhook 触发均写入 `agent_mutation_receipts`，并对结果未知的写操作记录 `uncertain` 回执防止盲目重试。
 
-## 4. 隔离态多 Agent 协同
+## 4. 统一多 Agent 协同、异步后台与临时角色
 
-核心模块：`core/agent/delegation_runner.py`、`core/agent/collab/`
+核心模块：`core/agent/delegation_runner.py`、`core/agent/collab/`、`core/agent/tools.py`
 
-- **默认隔离委派会话**：`call_agent` 默认启用 `isolated_session=True`，子智能体对话写入独立 `agent_delegation_sessions` 表并支持追问续聊，不污染目标智能体的主聊天历史。
-- **并发扇出与批量审批**：独立子任务通过 `run_delegation_batch` 有界并发执行；单轮 ≥3 个委派任务时弹出 `batch_delegation` 审批卡片由用户确认。
-- **前缀缓存门禁与结构化输出**：`PrefixCacheGate` 协调并发冷启动，`output_schema.py` 支持带重试的 JSON Schema 输出校验。
-- **父任务停止屏障**：无论主历史写入还是隔离会话 `append_turn`，均在 `commit_guard()` + `check_model_cancellation()` 保护下执行，确保父任务确认停止后不会有迟到写入落库。
+- **协同工具 6 合 2 收敛**：对外统一暴露 `call_agent`（支持同步、同轮并行、后台异步 `mode="background"`、免注册临时只读子角色 `role_name` + `instructions`、基于 `delegation_id` 追问续聊）与 `manage_subagents`（`list_agents`、`list_jobs`、`status`、`wait`、`cancel`）。
+- **默认隔离委派会话**：`call_agent` 默认启用 `isolated_session=True`，子智能体对话写入独立 `agent_delegation_sessions` 表，不污染主聊天历史；后台子代理完成后自动通过 `follow_up` 通知主会话。
+- **启动孤儿作业回收**：`BackgroundSubagentStore.reconcile_orphaned_on_startup()` 在应用启动时将遗留的 `queued`/`running` 任务收敛为 `interrupted`。
+- **并发扇出、批量审批与停止屏障**：独立子任务通过 `run_delegation_batch` 有界并发执行；单轮 ≥3 个委派任务弹出 `batch_delegation` 审批卡片；主历史与隔离会话写入均受 `commit_guard()` + `check_model_cancellation()` 保护。
 
-## 5. 记忆整合、技能反思与只读主动巡逻
+## 5. 记忆检索/整合、技能蒸馏与只读主动巡逻
 
-核心模块：`core/agent/evolution/`、`core/agent/proactive_patrol.py`
+核心模块：`core/agent/memory.py`、`core/agent/evolution/`、`core/agent/skill_distill.py`、`core/agent/evolution/eval_gate.py`、`core/agent/proactive_patrol.py`
 
-- **记忆整合可逆化与 14 天防复写（`memory_sleep.py`）**：每次睡眠整合记录完整快照到 `agent_memory_consolidation_history`，支持在 UI 与 API 一键撤销（`POST .../consolidate/{history_id}/undo`）；被清理的条目在 14 天窗口内受 `ReaddGuard` 拦截（数值发生变化时自动放行）。
-- **零 LLM 门禁评测（`eval_gate.py`）**：`after_turn` 自动反思生成的脚本草稿先通过 `build_structural_eval_replay_fn` 做零 LLM 结构化门禁检查并接入 `EvalStore`。
-- **只读主动巡逻（`proactive_patrol.py`）**：支持按周期执行后台巡检（`patrol_scheduler_worker`，可通过 `NOVA_STUDIO_PATROL_SCHEDULER_ENABLED=false` 关闭）。巡检强制 `read_only_mode=True`、`skip_history_persist=True`、`skip_user_append=True`，仅将去重后的建议写入 `agent_proactive_suggestions` 并以待办横幅呈现，用户点击「采纳」或「忽略」后再触发正式动作。
+- **SQLite FTS5 / BM25 记忆召回**：长期记忆支持关键词与 BM25 排序检索。
+- **可逆定时 `memory_sleep` 与 14 天防复写**：每次睡眠整合记录完整快照到 `agent_memory_consolidation_history`，支持一键撤销（`POST .../consolidate/{history_id}/undo`）；被清理条目在 14 天窗口内受 `ReaddGuard` 拦截（数值变化时自动放行）。
+- **LLM 技能蒸馏 + 隔离沙箱门禁（`evolution/eval_gate.py`）**：`after_turn` 反思链路（`engine_post_run.py`）支持安全回退的 LLM 技能蒸馏；新草稿通过独立 `python -I` 隔离沙箱子进程回放门禁验证（可通过 `NOVA_STUDIO_SKILL_SANDBOX_EVAL_ENABLED=false` 关闭）并接入 `EvalStore`。
+- **只读主动巡逻（`proactive_patrol.py`）**：强制 `read_only_mode=True`、`skip_history_persist=True`、`skip_user_append=True`，去重后的建议写入 `agent_proactive_suggestions` 并支持静默信封防噪（可通过 `NOVA_STUDIO_PATROL_SCHEDULER_ENABLED=false` 关闭）。
 
 ## 6. 隔离代码沙箱、可视化浏览器与网页能力
 
 - **代码与脚本沙箱（`core/agent/sandbox/` + `Dockerfile.sandbox`）**：`run_python`、脚本技能与 `sandbox_shell` 统一运行在 `--network=none`、`--read-only`、`--cap-drop=ALL` 容器内，支持 `docker` 与 `remote`（`nova_sandbox_gateway.py`）双后端及预热池。
-- **可视化浏览器沙箱（`core/agent/browser/` + `Dockerfile.browser`）**：独立受控容器支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面模式（悬浮小窗观察 / 大窗接管交互），经 `egress_proxy.py` 强制 SSRF、域名规则与流量配额校验，并配合浏览器技能与下载隔离扫描（`quarantine.py`）。
-- **联网搜索与网页抽取（`core/agent/web_search.py`、`core/agent/web_extract.py`）**：`web_search` 支持 Tavily / 博查 / Brave / SearXNG 检索线索；`web_fetch` 集成 WebXtract 正文抽取（含 GBDT/DOM 规则裁剪），输出干净 Markdown 并标记 `untrusted=True`。
+- **可视化浏览器沙箱（`core/agent/browser/` + `Dockerfile.browser`）**：独立受控容器支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面模式（悬浮小窗观察 / 大窗接管交互），经 `egress_proxy.py` 强制 SSRF、DNS 固定、域名规则与流量配额校验，并配合浏览器技能与下载隔离扫描（`quarantine.py`）。
+- **联网搜索与网页抽取（`core/agent/web_search.py`、`core/agent/web_extract.py`、`core/agent/web_access.py`）**：`web_search` 支持 Tavily / 博查 / Brave / SearXNG；`web_fetch` 集成 WebXtract 正文抽取，输出干净 Markdown 并自动触发 `untrusted_web_taint` 污点标记。
 
 ## 7. 评测回放、可观测与每日自动清理
 
-- **评测与链路导出（`core/agent/eval_store.py`、`core/agent/tracing.py`）**：支持用例回放、多模型对比评测，以及 **OTLP** 与 **Langfuse** 两条独立链路导出与单独测试连接。
-- **每日数据保留清理（`app.py:_run_retention_sweep`）**：后台每日定时分别隔离执行清理，覆盖 `agent_run_state_store`、`MutationReceiptStore`、`StepCheckpointStore`（仅清超期终态，保留 `active` / 待恢复）、`ProactivePatrolStore`（仅清超期已处理，保留 `open`）与 `MemoryConsolidationHistoryStore`（默认 30 天 > 14 天 ReaddGuard 窗口）。
+- **黄金评测 `evals-v3`（60 条）与多轮评测 CLI**：`evals/runner.py` 支持单轮回放、多轮场景套件与 fail-closed LLM-as-Judge 评分器，可通过 `scripts/run_evals.py --multiturn --judge` 调用。
+- **链路导出（`core/agent/tracing.py`）**：支持 **OTLP** 与 **Langfuse** 两条独立链路导出与单独测试连接。
+- **每日数据保留清理（`app.py:_run_retention_sweep`）**：后台每日定时分别隔离执行清理，覆盖 `agent_run_state_store`、`MutationReceiptStore`、`StepCheckpointStore`（仅清超期终态）、`ProactivePatrolStore`（仅清超期已处理）与 `MemoryConsolidationHistoryStore`（默认 30 天 > 14 天 ReaddGuard 窗口）。
+
+## 8. 声明式权限规则格、Guard Hooks 与死循环护栏
+
+核心模块：`core/agent/permission_policy.py`、`core/agent/loop_hooks.py`、`core/runtime_context.py`
+
+- **声明式权限规则格（`deny > ask > allow`）**：跨工具统一规则匹配，支持前端编辑；持久化 `PermissionAlwaysAllowStore` 记录用户勾选的「始终允许」授权并支持列表查看与撤销。
+- **可拦截 Guard Hooks**：支持在工具调用前后拦截、拒绝或改写参数，结合动态 `mutates_state` 判定与全链路 `untrusted_web_taint` 污点传播（例如不可信网页上下文中阻止写 `scripts/` 或直接发布沙箱文件）。
+- **3 层死循环守卫**：按连续重复调用、周期振荡与全局步数预算分级熔断与提示纠偏。
+
+## 9. 双层并发车道与核心模块分层
+
+核心模块：`core/agent/command_lanes.py`、`core/agent/engine.py`、`core/agent/native_agent.py`、`core/agent/run_manager.py`
+
+- **双层并发车道（`CommandLaneScheduler`）**：区分 `interactive`（交互主路径 `run_workers.py` 已接入）、`subagent` 与 `background` 车道，提供按会话键互斥与 `/runtime/lanes` 状态观测。
+- **三大核心模块拆分分层**（兼容原有 facade re-export）：
+  - `run_manager.py` → `run_entity.py` + `run_workers.py`
+  - `native_agent.py` → `native_events.py` + `native_tools.py` + `native_tool_batch.py`
+  - `engine.py` → `model_factory.py` + `prompt_assembler.py` + `engine_post_run.py`
+
+## 10. 一体化云端智能体工作区、影子 Git 快照与无损会话分支
+
+核心模块：`core/agent/agent_workspace.py`、`core/agent/workspace_storage.py`、`core/agent/workspace_snapshot.py`、`core/agent/session_branches.py`、`core/agent/tool_workspace.py`、`core/agent/generated_files.py`
+
+- **标准 5 分区布局**（按 `(issuer, tenant_id, owner_subject, bot_id)` 隔离）：
+  - `inputs/`：只读用户原始输入（上传接口 `POST /api/agent/bots/{bot_id}/upload` 自动镜像入库，删除时按 SHA-256 同步清理）；
+  - `notes/`：调研笔记与排查结论沉淀；
+  - `drafts/`：多轮协作草稿；
+  - `scripts/`：可复用分析脚本（受 `untrusted_web_taint` 写保护）；
+  - `outputs/`：正式交付产出（`save_file(publish=True)` / `publish_file` / `create_pdf_report` / `sandbox_shell(publish_files=...)` 自动镜像并走云同步）。
+- **三模可插拔云存储（`NOVA_STUDIO_WORKSPACE_STORAGE=local|db|s3`）**：
+  - `local`：仅本地磁盘；
+  - `db`：依托 `SharedBlobStore` 写穿数据库并按需懒加载水合（带 SHA-256 校验）；
+  - `s3`：纯标准库 + `httpx2` SigV4 签名，兼容 AWS S3、阿里云 OSS、腾讯云 COS、MinIO、Cloudflare R2（相关环境变量：`NOVA_STUDIO_WORKSPACE_S3_ENDPOINT`、`BUCKET`、`REGION`、`PREFIX`、`ACCESS_KEY`、`SECRET_KEY`、`PATH_STYLE`）。
+- **全文件工具统一识别 `workspace://`**：`read_file`（含 CSV/XLSX/PDF/DOCX 结构化解析）、`grep_files`（自动对镜像文件按 `(size, sha256)` 去重）、`read_file_lines`、`query_table`、`sandbox_shell(sync_files=...)`、`run_python` 内的 `open()` 以及 `write/edit/delete_workspace_file` 全部统一打通；聊天顶栏提供独立直达「工作区」按钮与「上传资料」入口。
+- **精准影子 Git 快照与无损会话分支**：`.shadow-git` 独立目录跟踪 `workspace/`（排除 `inputs/` 与 >5 MiB 大文件，仅在工作区变更类工具时触发），支持 Diff 查看、一键可撤销回退与非破坏性对话分叉。
+
+## 11. 企业级双向 IM 网关与 OpenAPI 精准回复
+
+核心模块：`core/agent/im_gateway.py`、`core/agent/im_openapi.py`、`apis/agent_im_routes.py`、`web/src/components/panels/agent/AgentImBindingsPanel.tsx`
+
+- **支持渠道**：企业微信（WeCom）、飞书（Feishu/Lark）、钉钉（DingTalk）。
+- **入站安全与可靠性**：
+  - 常量时间签名校验、重放时间窗保护、按 `binding_id` 滑动窗口限流（HTTP 429）；
+  - 企微 `WXBizMsgCrypt` 安全 XML 解析（防 XXE）与 AES-256-CBC 加解密（校验 `receive_id`）；飞书事件 AES-256-CBC 解密；
+  - `agent_im_events` 原子去重；支持普通对话与审批回调（`/approve`、`/reject`、交互卡片按钮）；
+  - 所有回调令牌、加密 Key 与 OpenAPI 密钥均经 `VaultKeyring` 加密存储，API 仅返回脱敏摘要。
+- **OpenAPI 精准回复与降级**：
+  - `ImAccessTokenCache` 线程安全缓存企微 `access_token` / 飞书 `tenant_access_token`（提前 120 秒过期刷新，遇过期错误码自动单次失效重试）；
+  - 企微支持 `message/send` 私聊（UTF-8 字节安全截断 ≤2000 字节）与 `appchat/send` 群聊（群失败自动回退私聊）；
+  - 飞书支持 `im/v1/messages/{id}/reply` 交互式 Markdown 卡片精准回帖，无 `message_id` 时按 `open_id`/`user_id`/`chat_id` 发送私聊或群聊；
+  - 若 OpenAPI 调用失败且已配置 `reply_webhook_url`，自动优雅降级至群机器人 Webhook；自定义 `api_base_url` 经 SSRF 校验并走 DNS 固定传输。

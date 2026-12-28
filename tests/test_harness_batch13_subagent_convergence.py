@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import time
-from types import SimpleNamespace
 
 from core.agent.bot_manager import BotManager
 from core.agent.collab.background import BackgroundSubagentStore, background_subagent_manager

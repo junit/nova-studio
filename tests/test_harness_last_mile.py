@@ -6,13 +6,11 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -373,6 +371,8 @@ def test_batch_delegation_approval_payload_and_delegation_runner_monkeypatch(tmp
     bot_target = BotConfig(id="target", name="Target", base_prompt="t", service_scope="none", owner_id="local", visibility="public")
     fake_mgr = MagicMock()
     fake_mgr.metadata_store = None
+    fake_mgr._runtime_dir.return_value = str(tmp_path / "rt")
+    fake_mgr._uploads_dir.return_value = str(tmp_path / "uploads")
     fake_mgr.settings_store = SimpleNamespace(get=lambda *a, **kw: None)
     fake_mgr.get_bot.side_effect = lambda bid: {"caller": bot_caller, "target": bot_target}.get(bid)
     fake_mgr.bot_scope_matches.return_value = True

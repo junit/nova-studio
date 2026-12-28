@@ -17,6 +17,7 @@ import threading
 import time
 import zlib
 from contextvars import ContextVar
+from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from core.persistence import SqliteWebRequestLimiter, WebRequestLimitError

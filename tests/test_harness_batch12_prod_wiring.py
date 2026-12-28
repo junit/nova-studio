@@ -21,7 +21,6 @@ import pytest
 from core.agent import engine_post_run, model_streaming, run_workers
 from core.agent.command_lanes import command_lane_scheduler
 from core.agent.error_classifier import FailoverReason, classify_error
-from core.agent.evolution import eval_gate as eval_gate_mod
 from core.agent.model_streaming import _ModelRetryer, is_failover_eligible_error
 from core.agent.run_entity import AgentRun
 from evals.runner import build_llm_judge_fn, run_multiturn_suite

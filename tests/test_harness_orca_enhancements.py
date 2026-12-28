@@ -45,7 +45,6 @@ from core.agent.proactive_patrol import (
     ProactivePatrolStore,
     parse_patrol_suggestions,
     reset_patrol_schema_cache,
-    run_bot_read_only_patrol,
 )
 from core.agent.tool_memory import SaveMemoryTool
 from core.auth import CurrentUser, current_user
