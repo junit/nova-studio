@@ -1960,6 +1960,19 @@ class SearchKnowledgeTool(Tool):
             include_private=include_private_kb,
         )
         if not results:
+            from .rag_query_rewrite import expand_query_locally
+
+            expanded = expand_query_locally(query)
+            if expanded:
+                results = rag_mgr.search(
+                    bot_id,
+                    expanded,
+                    top_k=top_k,
+                    min_score=min_score,
+                    shared_kb_ids=selected_shared_kb_ids,
+                    include_private=include_private_kb,
+                )
+        if not results:
             return f"未在企业知识库中检索到与「{query}」相关的文档段落。请尝试更通用的关键词或查阅官方接口文档。"
 
         from ..runtime_context import record_citations

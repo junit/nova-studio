@@ -274,6 +274,7 @@ def finalize_checkpoint_and_trace(
     read_only_mode: bool,
     citations_collector: list[Any],
     accumulated_browser_events: list[dict[str, Any]],
+    rag_traces_collector: list[dict[str, Any]] | None = None,
 ) -> None:
     """Finalize checkpoint status and emit the run trace."""
     if run_status == "success" and ckpt_db_path and run_id:
@@ -315,6 +316,7 @@ def finalize_checkpoint_and_trace(
                 output_preview=str(final_answer or ""),
                 metrics=metrics,
                 tool_spans=accumulated_tool_spans,
+                rag_traces=list(rag_traces_collector or []),
                 read_only_mode=bool(read_only_mode),
                 citation_count=len(citations_collector),
                 browser_event_count=len(accumulated_browser_events),
@@ -343,6 +345,7 @@ def handle_run_exception(
     skip_history_persist: bool,
     stop_checker: Any,
     commit_guard: Any,
+    rag_traces_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Handle an uncaught run exception; returns an error SSE event or ``None`` if stopped."""
     err_text = f"智能体执行遇到异常: {exc!s}"
@@ -364,6 +367,7 @@ def handle_run_exception(
                 input_preview=str(user_message or ""),
                 output_preview="",
                 tool_spans=accumulated_tool_spans,
+                rag_traces=list(rag_traces_collector or []),
                 read_only_mode=bool(read_only_mode),
                 citation_count=len(citations_collector),
                 browser_event_count=len(accumulated_browser_events),

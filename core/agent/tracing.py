@@ -355,6 +355,7 @@ class RunTracePayload:
     output_preview: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
     tool_spans: list[dict[str, Any]] = field(default_factory=list)
+    rag_traces: list[dict[str, Any]] = field(default_factory=list)
     read_only_mode: bool = False
     citation_count: int = 0
     browser_event_count: int = 0
@@ -484,6 +485,32 @@ def build_otlp_payload(trace: RunTracePayload, *, service_name: str = "nova-stud
             }
         )
 
+    for idx, rtrace in enumerate(trace.rag_traces or []):
+        if not isinstance(rtrace, dict):
+            continue
+        r_start = int(rtrace.get("started_at_ns") or trace.started_at_ns)
+        r_end = max(int(rtrace.get("ended_at_ns") or r_start), r_start)
+        r_attrs = [
+            _otlp_attr("nova.rag.backend", str(rtrace.get("backend") or "unknown")),
+            _otlp_attr("nova.rag.mode", str(rtrace.get("mode") or "bm25")),
+            _otlp_attr("nova.rag.result_count", int(rtrace.get("result_count") or 0)),
+            _otlp_attr("nova.rag.elapsed_ms", float(rtrace.get("elapsed_ms") or 0.0)),
+            _otlp_attr("nova.rag.query_preview", str(rtrace.get("query_preview") or "")),
+        ]
+        spans.append(
+            {
+                "traceId": trace_id,
+                "spanId": _hex_id(f"rag:{trace.run_id}:{idx}", 16),
+                "parentSpanId": root_span_id,
+                "name": "rag.search",
+                "kind": 3,
+                "startTimeUnixNano": str(r_start),
+                "endTimeUnixNano": str(r_end),
+                "attributes": r_attrs,
+                "status": {"code": 1},
+            }
+        )
+
     return {
         "resourceSpans": [
             {
@@ -608,6 +635,33 @@ def build_langfuse_batch_payload(trace: RunTracePayload) -> dict[str, Any]:
                     "metadata": {
                         "step": int(tspan.get("step") or 0),
                         "call_id": call_id,
+                    },
+                },
+            }
+        )
+
+    for idx, rtrace in enumerate(trace.rag_traces or []):
+        if not isinstance(rtrace, dict):
+            continue
+        r_start = int(rtrace.get("started_at_ns") or trace.started_at_ns)
+        r_end = max(int(rtrace.get("ended_at_ns") or r_start), r_start)
+        batch.append(
+            {
+                "id": f"evt-rag-{uuid.uuid4().hex[:16]}",
+                "type": "span-create",
+                "timestamp": now_iso,
+                "body": {
+                    "id": f"{trace_id}:rag:{idx}",
+                    "traceId": trace_id,
+                    "name": "rag.search",
+                    "startTime": _ns_to_iso(r_start),
+                    "endTime": _ns_to_iso(r_end),
+                    "metadata": {
+                        "backend": str(rtrace.get("backend") or "unknown"),
+                        "mode": str(rtrace.get("mode") or "bm25"),
+                        "result_count": int(rtrace.get("result_count") or 0),
+                        "elapsed_ms": float(rtrace.get("elapsed_ms") or 0.0),
+                        "query_preview": redact_preview(rtrace.get("query_preview") or ""),
                     },
                 },
             }

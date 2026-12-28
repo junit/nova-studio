@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -144,6 +144,8 @@ def recall_unified_experience(
     knowledge_top_k: int = 3,
     knowledge_min_score: float = 0.15,
     respect_intent_gate: bool = True,
+    recent_turns: Sequence[Mapping[str, Any]] | None = None,
+    llm_cfg: Any | None = None,
     sources_filter: Sequence[str] | None = None,
     skip_static_dedup: bool = False,
     max_total_chars: int = 3600,
@@ -267,15 +269,34 @@ def recall_unified_experience(
         and str(query or "").strip()
     ):
         try:
+            from .rag_query_rewrite import expand_query_locally, rewrite_query_with_history
+
+            rag_query = (
+                rewrite_query_with_history(query, recent_turns, llm_cfg=llm_cfg)
+                if (recent_turns and llm_cfg is not None)
+                else query
+            )
             chunks = (
                 rag_manager_obj.search(
                     bot_id,
-                    query,
+                    rag_query,
                     top_k=max(1, int(knowledge_top_k)),
                     min_score=max(0.0, float(knowledge_min_score)),
                 )
                 or []
             )
+            if not chunks:
+                expanded = expand_query_locally(rag_query)
+                if expanded:
+                    chunks = (
+                        rag_manager_obj.search(
+                            bot_id,
+                            expanded,
+                            top_k=max(1, int(knowledge_top_k)),
+                            min_score=max(0.0, float(knowledge_min_score)),
+                        )
+                        or []
+                    )
         except Exception:
             chunks = []
         if chunks:

@@ -774,6 +774,12 @@ class HierarchicalMemoryManager:
         auto_recall_enabled = bool(kr.auto_recall_enabled) if kr is not None else True
         auto_recall_top_k = int(kr.auto_recall_top_k) if kr is not None else 3
         auto_recall_min_score = float(kr.auto_recall_min_score) if kr is not None else 0.15
+        rag_llm_cfg = getattr(manager, "llm_config", None)
+        if rag_llm_cfg is None and hasattr(manager, "get_llm_config"):
+            try:
+                rag_llm_cfg = manager.get_llm_config()
+            except Exception:
+                rag_llm_cfg = None
         from .experience_hub import recall_unified_experience
         exp_res = recall_unified_experience(
             query=user_message,
@@ -788,6 +794,8 @@ class HierarchicalMemoryManager:
             knowledge_enabled=knowledge_ok and auto_recall_enabled,
             knowledge_top_k=auto_recall_top_k,
             knowledge_min_score=auto_recall_min_score,
+            recent_turns=working_messages[-4:],
+            llm_cfg=rag_llm_cfg,
         )
         if exp_res.get("prompt_section"):
             dynamic_sections.append(str(exp_res["prompt_section"]))

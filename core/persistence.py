@@ -2896,6 +2896,50 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
+    def update_rag_document_metadata(
+        self,
+        *,
+        bot_id: str,
+        doc_id: str,
+        status: str,
+        document: Mapping[str, Any],
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> bool:
+        """Update rag_documents status/metadata/version without deleting existing chunks."""
+        now = str(document.get("updated_at") or datetime.now(timezone.utc).isoformat())
+        document_key = self._rag_document_key(
+            str(doc_id),
+            bot_id=str(bot_id),
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            cur = connection.execute(
+                """
+                UPDATE rag_documents
+                SET status = ?, version = COALESCE(version, 1) + 1, metadata_json = ?, updated_at = ?
+                WHERE document_key = ?
+                """,
+                (
+                    str(status),
+                    json.dumps(dict(document), ensure_ascii=False),
+                    now,
+                    document_key,
+                ),
+            )
+            connection.commit()
+            return (cur.rowcount or 0) > 0
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def replace_rag_document(
         self,
         *,

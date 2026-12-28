@@ -692,6 +692,9 @@ class SharedKnowledgeService:
         doc_id: str,
         issuer: str,
         tenant_id: str,
+        *,
+        job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Future[Any]:
         ctx = contextvars.copy_context()
         fut = self._rag._index_executor.submit(
@@ -701,6 +704,8 @@ class SharedKnowledgeService:
             doc_id,
             issuer,
             tenant_id,
+            job_id,
+            cancel_event,
         )
         with self._rag._futures_lock:
             self._rag._pending_futures[doc_id] = fut
@@ -832,11 +837,44 @@ class SharedKnowledgeService:
         doc_id: str,
         issuer: str,
         tenant_id: str,
+        job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
+        from .rag_jobs import rag_reparse_jobs
         from .rag_manager import MAX_RAG_TEXT_CHARS
+
+        if cancel_event is not None and cancel_event.is_set():
+            with self._kb_lock(kb_id):
+                now = _now_iso()
+                conn = open_database(self._db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT document_key, metadata_json FROM shared_kb_documents WHERE kb_id=? AND document_id=? AND issuer=? AND tenant_id=?",
+                        (kb_id, doc_id, issuer, tenant_id),
+                    ).fetchone()
+                    if row is not None:
+                        meta = json.loads(row["metadata_json"] or "{}")
+                        restore_enabled = bool(meta.pop("_restore_enabled", True))
+                        next_status = "ENABLED" if restore_enabled else "DISABLED"
+                        meta["enabled"] = restore_enabled
+                        meta["status"] = next_status
+                        meta["index_status"] = "ready"
+                        meta["error_message"] = ""
+                        conn.execute(
+                            "UPDATE shared_kb_documents SET status=?, metadata_json=?, updated_at=? WHERE document_key=?",
+                            (next_status, json.dumps(meta, ensure_ascii=False), now, row["document_key"]),
+                        )
+                        conn.commit()
+                finally:
+                    conn.close()
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
+            return
 
         kb = self.get_kb(kb_id, issuer=issuer, tenant_id=tenant_id)
         if kb is None:
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
             return
         conn = open_database(self._db_path)
         try:
@@ -916,6 +954,8 @@ class SharedKnowledgeService:
                     conn.commit()
                 finally:
                     conn.close()
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "completed", doc_id=doc_id, name=safe_filename)
         except Exception as exc:
             with self._kb_lock(kb_id):
                 now = _now_iso()
@@ -926,6 +966,8 @@ class SharedKnowledgeService:
                         (doc_key,),
                     ).fetchone()
                     if latest_row is None:
+                        if job_id:
+                            rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
                         return
                     latest_meta = json.loads(latest_row["metadata_json"] or "{}")
                     latest_meta.update(
@@ -945,6 +987,10 @@ class SharedKnowledgeService:
                     conn.commit()
                 finally:
                     conn.close()
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(
+                    job_id, "failed", doc_id=doc_id, name=safe_filename, error=str(exc)
+                )
 
     def retry_document(
         self,
@@ -1510,7 +1556,7 @@ class SharedKnowledgeService:
         else:
             targets = list(all_docs)
 
-        queued_docs = 0
+        queued_doc_ids: list[str] = []
         skipped_docs = 0
         failed_docs: list[dict[str, str]] = []
 
@@ -1563,13 +1609,29 @@ class SharedKnowledgeService:
                     conn.commit()
                 finally:
                     conn.close()
-            self._submit_index_worker(kb_id, doc_id, iss, ten)
-            queued_docs += 1
+            queued_doc_ids.append(doc_id)
+
+        from .rag_jobs import rag_reparse_jobs
+
+        job_id, cancel_event, job_snap = rag_reparse_jobs.create_job(
+            "shared",
+            str(kb_id),
+            total_docs=len(targets),
+            queued_docs=len(queued_doc_ids),
+            skipped_docs=skipped_docs,
+            failed_docs=failed_docs,
+            issuer=iss,
+            tenant_id=ten,
+        )
+        for doc_id in queued_doc_ids:
+            self._submit_index_worker(kb_id, doc_id, iss, ten, job_id=job_id, cancel_event=cancel_event)
 
         return {
             "async_reparsing": True,
+            "job_id": job_id,
+            "job": job_snap,
             "total_docs": len(targets),
-            "queued_docs": queued_docs,
+            "queued_docs": len(queued_doc_ids),
             "skipped_docs": skipped_docs,
             "failed_docs": failed_docs,
         }

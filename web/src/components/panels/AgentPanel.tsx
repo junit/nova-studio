@@ -1581,6 +1581,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setIsUploadingKnowledge,
     isReindexingKnowledge,
     isReparsingKnowledge,
+    activeReparseJob,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -1602,6 +1603,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
     handleBatchReparseKnowledge,
+    handleCancelReparseJob,
     handleSaveRetrievalSettings,
     handleTestSearchKnowledge,
   } = useAgentKnowledge({
@@ -3925,6 +3927,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           isUploadingKnowledge,
           isReindexingKnowledge,
           isReparsingKnowledge,
+          activeReparseJob,
           isSearchingKnowledge,
           knowledgeSearchQuery,
           setKnowledgeSearchQuery,
@@ -3942,6 +3945,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           onBatchDeleteKnowledgeDocs: handleBatchDeleteKnowledgeDocs,
           onReindexKnowledge: handleReindexKnowledge,
           onBatchReparseKnowledge: handleBatchReparseKnowledge,
+          onCancelReparseJob: handleCancelReparseJob,
           onSaveRetrievalSettings:
             activeBot?.permissions?.can_edit_definition !== false
               ? handleSaveRetrievalSettings

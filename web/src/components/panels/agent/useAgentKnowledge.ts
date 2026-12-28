@@ -18,6 +18,15 @@ const DEFAULT_RETRIEVAL_SETTINGS: KnowledgeRetrievalSettings = {
   auto_recall_min_score: 0.15,
 }
 
+export interface ReparseJobState {
+  job_id: string
+  status: string
+  queued_docs: number
+  completed_docs: number
+  failed_count: number
+  cancelled_docs: number
+}
+
 interface UseAgentKnowledgeOptions {
   activeBotId: string
   requestEpochRef: { current: number }
@@ -43,6 +52,7 @@ export function useAgentKnowledge({
   const [isUploadingKnowledge, setIsUploadingKnowledge] = useState(false)
   const [isReindexingKnowledge, setIsReindexingKnowledge] = useState(false)
   const [isReparsingKnowledge, setIsReparsingKnowledge] = useState(false)
+  const [activeReparseJob, setActiveReparseJob] = useState<ReparseJobState | null>(null)
   const [knowledgeSearchQuery, setKnowledgeSearchQuery] = useState('')
   const [knowledgeSearchResults, setKnowledgeSearchResults] = useState<any[]>([])
   const [knowledgeSearchWarnings, setKnowledgeSearchWarnings] = useState<string[]>([])
@@ -69,6 +79,7 @@ export function useAgentKnowledge({
     setIsSearchingKnowledge(false)
     setIsReindexingKnowledge(false)
     setIsReparsingKnowledge(false)
+    setActiveReparseJob(null)
     setIsUploadingKnowledge(false)
     setIsSavingRetrievalSettings(false)
     setKnowledgeRetrievalSettings(DEFAULT_RETRIEVAL_SETTINGS)
@@ -394,6 +405,16 @@ export function useAgentKnowledge({
           const failedCount = Array.isArray(data.failed_docs) ? data.failed_docs.length : 0
           if (data?.async_reparsing) {
             const queuedDocs = Number(data.queued_docs || 0)
+            if (data?.job_id && queuedDocs > 0) {
+              setActiveReparseJob({
+                job_id: String(data.job_id),
+                status: String(data?.job?.status || 'running'),
+                queued_docs: queuedDocs,
+                completed_docs: Number(data?.job?.completed_docs || 0),
+                failed_count: Number(data?.job?.failed_count || failedCount),
+                cancelled_docs: Number(data?.job?.cancelled_docs || 0),
+              })
+            }
             const parts = [`已提交 ${queuedDocs} 份文档后台重解析，状态将自动刷新`]
             if (failedCount > 0) parts.push(`失败 ${failedCount} 份`)
             if (skippedDocs > 0) parts.push(`跳过 ${skippedDocs} 份`)
@@ -425,6 +446,69 @@ export function useAgentKnowledge({
       }
     }
     return false
+  }
+
+  useEffect(() => {
+    if (!activeBotId || !activeReparseJob || activeReparseJob.status !== 'running') return
+    const botId = activeBotId
+    const jobId = activeReparseJob.job_id
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/agent/bots/${botId}/knowledge/reparse-jobs/${encodeURIComponent(jobId)}`,
+          { cache: 'no-store' },
+        )
+        if (!res.ok) {
+          setActiveReparseJob(null)
+          return
+        }
+        const data = await res.json().catch(() => ({}))
+        const job = data?.job
+        if (!job) {
+          setActiveReparseJob(null)
+          return
+        }
+        const nextStatus = String(job.status || 'running')
+        if (nextStatus !== 'running') {
+          setActiveReparseJob(null)
+          showToast?.({
+            type: nextStatus === 'cancelled' ? 'info' : Number(job.failed_count || 0) > 0 ? 'error' : 'success',
+            message:
+              nextStatus === 'cancelled'
+                ? `已取消重解析任务（已完成 ${Number(job.completed_docs || 0)} 份，取消 ${Number(job.cancelled_docs || 0)} 份）`
+                : `重解析完成：成功 ${Number(job.completed_docs || 0)} 份${Number(job.failed_count || 0) > 0 ? `，失败 ${Number(job.failed_count)} 份` : ''}`,
+          })
+          await fetchKnowledgeDocs(botId, requestEpochRef.current)
+        } else {
+          setActiveReparseJob({
+            job_id: jobId,
+            status: nextStatus,
+            queued_docs: Number(job.queued_docs || 0),
+            completed_docs: Number(job.completed_docs || 0),
+            failed_count: Number(job.failed_count || 0),
+            cancelled_docs: Number(job.cancelled_docs || 0),
+          })
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1200)
+    return () => window.clearInterval(timer)
+  }, [activeBotId, activeReparseJob, fetchKnowledgeDocs, requestEpochRef, showToast])
+
+  const handleCancelReparseJob = async () => {
+    if (!activeBotId || !activeReparseJob) return
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${activeBotId}/knowledge/reparse-jobs/${encodeURIComponent(activeReparseJob.job_id)}/cancel`,
+        { method: 'POST' },
+      )
+      if (res.ok) {
+        showToast?.({ type: 'info', message: '已请求取消剩余重解析任务' })
+      }
+    } catch {
+      showToast?.({ type: 'error', message: '取消重解析任务失败' })
+    }
   }
 
   const handleSaveRetrievalSettings = async (patch: Partial<KnowledgeRetrievalSettings>): Promise<boolean> => {
@@ -521,6 +605,7 @@ export function useAgentKnowledge({
     setIsUploadingKnowledge,
     isReindexingKnowledge,
     isReparsingKnowledge,
+    activeReparseJob,
     knowledgeSearchQuery,
     setKnowledgeSearchQuery,
     knowledgeSearchResults,
@@ -542,6 +627,7 @@ export function useAgentKnowledge({
     handleBatchDeleteKnowledgeDocs,
     handleReindexKnowledge,
     handleBatchReparseKnowledge,
+    handleCancelReparseJob,
     handleSaveRetrievalSettings,
     handleTestSearchKnowledge,
   }

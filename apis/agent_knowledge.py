@@ -324,6 +324,48 @@ async def reparse_bot_knowledge_docs_batch(
     return {"success": True, **summary}
 
 
+@router.get(
+    "/bots/{bot_id}/knowledge/reparse-jobs/{job_id}",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_reparse_job(bot_id: str, job_id: str):
+    """查询当前智能体异步重解析任务进度"""
+    from core.agent.rag_jobs import rag_reparse_jobs
+
+    scope = agent_dependencies.rag_manager._metadata_scope(bot_id)
+    job = rag_reparse_jobs.get_job(
+        job_id,
+        scope_type="private",
+        scope_id=bot_id,
+        issuer=str(scope.get("issuer") or ""),
+        tenant_id=str(scope.get("tenant_id") or ""),
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="重解析任务不存在")
+    return {"success": True, "job": job}
+
+
+@router.post(
+    "/bots/{bot_id}/knowledge/reparse-jobs/{job_id}/cancel",
+    dependencies=[Depends(require_bot_access)],
+)
+def cancel_bot_reparse_job(bot_id: str, job_id: str):
+    """取消当前智能体正在排队的异步重解析任务"""
+    from core.agent.rag_jobs import rag_reparse_jobs
+
+    scope = agent_dependencies.rag_manager._metadata_scope(bot_id)
+    job = rag_reparse_jobs.cancel_job(
+        job_id,
+        scope_type="private",
+        scope_id=bot_id,
+        issuer=str(scope.get("issuer") or ""),
+        tenant_id=str(scope.get("tenant_id") or ""),
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="重解析任务不存在")
+    return {"success": True, "job": job}
+
+
 @router.post(
     "/bots/{bot_id}/knowledge/docs/batch-delete",
     dependencies=[Depends(require_bot_access)],
@@ -1031,6 +1073,40 @@ async def reparse_shared_kb_docs_batch(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"success": True, **summary}
+
+
+@router.get("/knowledge-bases/{kb_id}/reparse-jobs/{job_id}")
+def get_shared_kb_reparse_job(kb_id: str, job_id: str, user: CurrentUser = Depends(current_user)):
+    """查询共享知识库异步重解析任务进度"""
+    from core.agent.rag_jobs import rag_reparse_jobs
+
+    job = rag_reparse_jobs.get_job(
+        job_id,
+        scope_type="shared",
+        scope_id=kb_id,
+        issuer=str(user.issuer or ""),
+        tenant_id=str(user.tenant_id or ""),
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="重解析任务不存在")
+    return {"success": True, "job": job}
+
+
+@router.post("/knowledge-bases/{kb_id}/reparse-jobs/{job_id}/cancel")
+def cancel_shared_kb_reparse_job(kb_id: str, job_id: str, user: CurrentUser = Depends(current_user)):
+    """取消共享知识库正在排队的异步重解析任务"""
+    from core.agent.rag_jobs import rag_reparse_jobs
+
+    job = rag_reparse_jobs.cancel_job(
+        job_id,
+        scope_type="shared",
+        scope_id=kb_id,
+        issuer=str(user.issuer or ""),
+        tenant_id=str(user.tenant_id or ""),
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="重解析任务不存在")
+    return {"success": True, "job": job}
 
 
 @router.get("/bots/{bot_id}/knowledge/shared", dependencies=[Depends(require_bot_access)])

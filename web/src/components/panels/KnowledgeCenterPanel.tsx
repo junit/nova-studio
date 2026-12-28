@@ -60,6 +60,15 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [reindexing, setReindexing] = useState(false)
   const [reparsingAll, setReparsingAll] = useState(false)
   const [confirmReparse, setConfirmReparse] = useState<{ docIds?: string[]; count: number } | null>(null)
+  const [activeReparseJob, setActiveReparseJob] = useState<{
+    job_id: string
+    kb_id: string
+    status: string
+    queued_docs: number
+    completed_docs: number
+    failed_count: number
+    cancelled_docs: number
+  } | null>(null)
   const [searchQ, setSearchQ] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
   const [searchWarnings, setSearchWarnings] = useState<string[]>([])
@@ -421,11 +430,22 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const failedCount = Array.isArray(data?.failed_docs) ? data.failed_docs.length : 0
       if (data?.async_reparsing) {
         const queued = Number(data?.queued_docs || 0)
+        if (data?.job_id && queued > 0) {
+          setActiveReparseJob({
+            job_id: String(data.job_id),
+            kb_id: selectedKb.kb_id,
+            status: String(data?.job?.status || 'running'),
+            queued_docs: queued,
+            completed_docs: Number(data?.job?.completed_docs || 0),
+            failed_count: Number(data?.job?.failed_count || failedCount),
+            cancelled_docs: Number(data?.job?.cancelled_docs || 0),
+          })
+        }
         const parts = [`已提交 ${queued} 篇文档后台重解析，状态将自动刷新`]
         if (failedCount > 0) parts.push(`失败 ${failedCount} 篇`)
         if (skipped > 0) parts.push(`跳过 ${skipped} 篇`)
         showToast({
-          type: failedCount > 0 ? 'error' : queued > 0 ? 'info' : 'info',
+          type: failedCount > 0 ? 'error' : 'info',
           message: parts.join('，'),
         })
       } else {
@@ -444,6 +464,69 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
       setReparsingAll(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!activeReparseJob || activeReparseJob.status !== 'running') return
+    const { job_id, kb_id } = activeReparseJob
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/agent/knowledge-bases/${encodeURIComponent(kb_id)}/reparse-jobs/${encodeURIComponent(job_id)}`,
+          { cache: 'no-store' },
+        )
+        if (!res.ok) {
+          setActiveReparseJob(null)
+          return
+        }
+        const data = await res.json().catch(() => ({}))
+        const job = data?.job
+        if (!job) {
+          setActiveReparseJob(null)
+          return
+        }
+        const nextStatus = String(job.status || 'running')
+        if (nextStatus !== 'running') {
+          setActiveReparseJob(null)
+          showToast({
+            type: nextStatus === 'cancelled' ? 'info' : Number(job.failed_count || 0) > 0 ? 'error' : 'success',
+            message:
+              nextStatus === 'cancelled'
+                ? `已取消重解析任务（已完成 ${Number(job.completed_docs || 0)} 篇，取消 ${Number(job.cancelled_docs || 0)} 篇）`
+                : `重解析完成：成功 ${Number(job.completed_docs || 0)} 篇${Number(job.failed_count || 0) > 0 ? `，失败 ${Number(job.failed_count)} 篇` : ''}`,
+          })
+          await Promise.all([loadDocs(kb_id), loadKbs()])
+        } else {
+          setActiveReparseJob({
+            job_id,
+            kb_id,
+            status: nextStatus,
+            queued_docs: Number(job.queued_docs || 0),
+            completed_docs: Number(job.completed_docs || 0),
+            failed_count: Number(job.failed_count || 0),
+            cancelled_docs: Number(job.cancelled_docs || 0),
+          })
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1200)
+    return () => window.clearInterval(timer)
+  }, [activeReparseJob, loadDocs, loadKbs, showToast])
+
+  const handleCancelReparseJob = async () => {
+    if (!activeReparseJob) return
+    try {
+      const res = await fetch(
+        `/api/agent/knowledge-bases/${encodeURIComponent(activeReparseJob.kb_id)}/reparse-jobs/${encodeURIComponent(activeReparseJob.job_id)}/cancel`,
+        { method: 'POST' },
+      )
+      if (res.ok) {
+        showToast({ type: 'info', message: '已请求取消剩余重解析任务' })
+      }
+    } catch {
+      showToast({ type: 'error', message: '取消重解析任务失败' })
     }
   }
 
@@ -514,28 +597,7 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
               检索模型
             </Button>
           )}
-          {selectedKb && retrievalStatus?.embedding_configured && (selectedKb.stale_vector_docs_count || 0) > 0 && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>
-                有 <span className="font-mono font-semibold tabular-nums">{selectedKb.stale_vector_docs_count}</span> 篇文档向量缺失或与当前模型（<code className="font-mono text-[11px]">{retrievalStatus.embedding_model}</code>）不一致，建议重建向量以恢复完整语义召回。
-              </span>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={reindexing}
-              onClick={() => void handleReindex()}
-              className="h-7 text-[11px] border-amber-300 bg-white/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer shrink-0"
-            >
-              <RefreshCw className={`mr-1 h-3 w-3 ${reindexing ? 'animate-spin' : ''}`} />
-              立即重建向量
-            </Button>
-          </div>
-        )}
-        {!selectedKb ? (
+          {!selectedKb ? (
             <Button
               type="button"
               size="sm"
@@ -626,6 +688,26 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
+          </div>
+        )}
+        {selectedKb && activeReparseJob && activeReparseJob.kb_id === selectedKb.kb_id && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 px-3.5 py-2.5 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
+              <span className="tabular-nums">
+                正在后台重解析 {activeReparseJob.completed_docs + activeReparseJob.cancelled_docs} / {activeReparseJob.queued_docs} 篇
+                {activeReparseJob.failed_count > 0 ? `（失败 ${activeReparseJob.failed_count} 篇）` : ''}
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void handleCancelReparseJob()}
+              className="h-7 text-[11px] border-sky-300 bg-white/80 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-slate-900/60 dark:text-sky-200 cursor-pointer shrink-0"
+            >
+              取消
+            </Button>
           </div>
         )}
         {selectedKb && retrievalStatus?.embedding_configured && (selectedKb.stale_vector_docs_count || 0) > 0 && (

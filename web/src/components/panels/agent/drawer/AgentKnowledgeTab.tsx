@@ -26,7 +26,7 @@ import { KbAddSourceModal } from '../../knowledge/KbAddSourceModal'
 import { KbDocDetailDrawer } from '../../knowledge/KbDocDetailDrawer'
 import { KbFolderTree } from '../../knowledge/KbFolderTree'
 import type { KbFolderNode, KbFolderTree as KbFolderTreeData, SharedKbItem } from '../../knowledge/types'
-import type { KnowledgeRetrievalSettings } from '../useAgentKnowledge'
+import type { KnowledgeRetrievalSettings, ReparseJobState } from '../useAgentKnowledge'
 import { KnowledgeDoc } from './types'
 
 interface AgentKnowledgeTabProps {
@@ -60,7 +60,9 @@ interface AgentKnowledgeTabProps {
   isReindexingKnowledge?: boolean
   onReindexKnowledge?: () => void
   isReparsingKnowledge?: boolean
+  activeReparseJob?: ReparseJobState | null
   onBatchReparseKnowledge?: (docIds?: string[]) => Promise<boolean> | void
+  onCancelReparseJob?: () => void
   onRefreshKnowledge?: () => Promise<void> | void
   onSharedKbsChanged?: () => void
 }
@@ -104,7 +106,9 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
   isReindexingKnowledge = false,
   onReindexKnowledge,
   isReparsingKnowledge = false,
+  activeReparseJob = null,
   onBatchReparseKnowledge,
+  onCancelReparseJob,
   onRefreshKnowledge,
   onSharedKbsChanged,
 }) => {
@@ -535,6 +539,29 @@ export const AgentKnowledgeTab: React.FC<AgentKnowledgeTabProps> = ({
           </Button>
         </div>
       </div>
+
+      {/* 后台重解析任务进度与取消条 */}
+      {activeReparseJob && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2 text-[11px] text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
+            <span className="tabular-nums">
+              正在后台重解析 {activeReparseJob.completed_docs + activeReparseJob.cancelled_docs} / {activeReparseJob.queued_docs} 份
+              {activeReparseJob.failed_count > 0 ? `（失败 ${activeReparseJob.failed_count} 份）` : ''}
+            </span>
+          </div>
+          {onCancelReparseJob && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onCancelReparseJob}
+              className="h-6 px-2 text-[10px] border-sky-300 bg-white/80 text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-slate-900/60 dark:text-sky-200 cursor-pointer shrink-0"
+            >
+              取消
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* 向量模型失配提示 */}
       {knowledgeRetrievalStatus?.embedding_configured && (knowledgeRetrievalStatus.stale_vector_docs_count || 0) > 0 && (

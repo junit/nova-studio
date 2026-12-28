@@ -29,6 +29,7 @@ from .rag_embeddings import (
     encode_vector_b64,
     rerank_documents,
     resolve_rag_runtime_configs,
+    resolve_rag_tuning_params,
     rrf_fuse,
     select_mmr,
 )
@@ -954,9 +955,23 @@ class RagManager:
 
             return doc_meta
 
-    def _submit_index_worker(self, bot_id: str, doc_id: str) -> Future[Any]:
+    def _submit_index_worker(
+        self,
+        bot_id: str,
+        doc_id: str,
+        *,
+        job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Future[Any]:
         ctx = contextvars.copy_context()
-        fut = self._index_executor.submit(ctx.run, self._index_document_worker, bot_id, doc_id)
+        fut = self._index_executor.submit(
+            ctx.run,
+            self._index_document_worker,
+            bot_id,
+            doc_id,
+            job_id,
+            cancel_event,
+        )
         with self._futures_lock:
             self._pending_futures[doc_id] = fut
 
@@ -1063,9 +1078,48 @@ class RagManager:
         self._submit_index_worker(bot_id, doc_id)
         return doc_meta
 
-    def _index_document_worker(self, bot_id: str, doc_id: str) -> None:
+    def _index_document_worker(
+        self,
+        bot_id: str,
+        doc_id: str,
+        job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        from .rag_jobs import rag_reparse_jobs
+
+        if cancel_event is not None and cancel_event.is_set():
+            with self._storage_lock(bot_id):
+                if self._bot_scope_matches_runtime(bot_id):
+                    scope = self._metadata_scope(bot_id)
+                    latest = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
+                    if latest is not None:
+                        restore_enabled = bool(latest.get("_restore_enabled", True))
+                        cleaned = {k: v for k, v in latest.items() if k != "_restore_enabled"}
+                        restored_status = "ENABLED" if restore_enabled else "DISABLED"
+                        cleaned.update(
+                            {
+                                "enabled": restore_enabled,
+                                "status": restored_status,
+                                "index_status": "ready",
+                                "error_message": "",
+                                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                            }
+                        )
+                        self.metadata_store.update_rag_document_metadata(
+                            bot_id=bot_id,
+                            doc_id=doc_id,
+                            status=restored_status,
+                            document=cleaned,
+                            **scope,
+                        )
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
+            return
+
         doc = self.get_document(bot_id, doc_id)
         if doc is None:
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
             return
         safe_filename = str(doc.get("name") or doc_id)
         stored_name = str(doc.get("stored_name") or "")
@@ -1141,13 +1195,21 @@ class RagManager:
                     blob_uri=self._document_blob_uri(bot_id, stored_name),
                     **scope,
                 )
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(job_id, "completed", doc_id=doc_id, name=safe_filename)
         except Exception as exc:
             with self._storage_lock(bot_id):
                 if not self._bot_scope_matches_runtime(bot_id):
+                    if job_id:
+                        rag_reparse_jobs.mark_doc_done(
+                            job_id, "failed", doc_id=doc_id, name=safe_filename, error=str(exc)
+                        )
                     return
                 scope = self._metadata_scope(bot_id)
                 latest = self.metadata_store.get_rag_document(bot_id, doc_id, **scope)
                 if latest is None:
+                    if job_id:
+                        rag_reparse_jobs.mark_doc_done(job_id, "cancelled", doc_id=doc_id)
                     return
                 failed_meta = {
                     **latest,
@@ -1163,6 +1225,10 @@ class RagManager:
                     chunks=[],
                     blob_uri=self._document_blob_uri(bot_id, stored_name) if stored_name else None,
                     **scope,
+                )
+            if job_id:
+                rag_reparse_jobs.mark_doc_done(
+                    job_id, "failed", doc_id=doc_id, name=safe_filename, error=str(exc)
                 )
 
     def retry_document(self, bot_id: str, doc_id: str) -> Optional[Dict[str, Any]]:
@@ -1826,7 +1892,7 @@ class RagManager:
         else:
             targets = list(all_docs)
 
-        queued_docs = 0
+        queued_doc_ids: list[str] = []
         skipped_docs = 0
         failed_docs: list[dict[str, str]] = []
         blob_store = self._shared_blob_store()
@@ -1866,7 +1932,6 @@ class RagManager:
                 queued_meta = {
                     **latest,
                     "_restore_enabled": restore_enabled,
-                    "chunks_count": 0,
                     "enabled": False,
                     "status": "INDEXING",
                     "index_status": "indexing",
@@ -1874,20 +1939,36 @@ class RagManager:
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                     "version": int(latest.get("version") or 1) + 1,
                 }
-                self.metadata_store.replace_rag_document(
+                self.metadata_store.update_rag_document_metadata(
                     bot_id=bot_id,
+                    doc_id=doc_id,
+                    status="INDEXING",
                     document=queued_meta,
-                    chunks=[],
-                    blob_uri=latest.get("blob_uri") or self._document_blob_uri(bot_id, stored_name),
                     **scope,
                 )
-            self._submit_index_worker(bot_id, doc_id)
-            queued_docs += 1
+            queued_doc_ids.append(doc_id)
+
+        from .rag_jobs import rag_reparse_jobs
+
+        job_id, cancel_event, job_snap = rag_reparse_jobs.create_job(
+            "private",
+            str(bot_id),
+            total_docs=len(targets),
+            queued_docs=len(queued_doc_ids),
+            skipped_docs=skipped_docs,
+            failed_docs=failed_docs,
+            issuer=str(scope.get("issuer") or ""),
+            tenant_id=str(scope.get("tenant_id") or ""),
+        )
+        for doc_id in queued_doc_ids:
+            self._submit_index_worker(bot_id, doc_id, job_id=job_id, cancel_event=cancel_event)
 
         return {
             "async_reparsing": True,
+            "job_id": job_id,
+            "job": job_snap,
             "total_docs": len(targets),
-            "queued_docs": queued_docs,
+            "queued_docs": len(queued_doc_ids),
             "skipped_docs": skipped_docs,
             "failed_docs": failed_docs,
         }
@@ -2222,7 +2303,7 @@ class RagManager:
                                 q_vec,
                                 _load_vec_matrix,
                                 top_n=candidate_limit,
-                                min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                                min_sim=resolve_rag_tuning_params()["vector_min_sim"],
                             )
                             for ck, sim in hits:
                                 matched_chunk_keys.add(ck)
@@ -2526,7 +2607,7 @@ class RagManager:
                             target_model,
                             q_vec,
                             limit=candidate_limit,
-                            min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                            min_sim=resolve_rag_tuning_params()["vector_min_sim"],
                         )
                         if pgvec_hits is not None:
                             for ck, sim in pgvec_hits:
@@ -2591,7 +2672,7 @@ class RagManager:
                                     q_vec,
                                     _load_vec_matrix,
                                     top_n=candidate_limit,
-                                    min_sim=DEFAULT_VECTOR_MIN_SIMILARITY,
+                                    min_sim=resolve_rag_tuning_params()["vector_min_sim"],
                                 )
                                 for ck, sim in hits:
                                     matched_chunk_keys.add(ck)
@@ -2775,6 +2856,10 @@ class RagManager:
             except Exception as exc:
                 logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
 
+        from ..runtime_context import record_rag_trace
+
+        started_ns = time.time_ns()
+
         # Fast path: SQLite FTS5 + cached vector matrix
         fast_results = self._search_scoped_sqlite(
             clean_query,
@@ -2788,6 +2873,18 @@ class RagManager:
             shared_kb_limits=shared_kb_limits or None,
         )
         if fast_results is not None:
+            ended_ns = time.time_ns()
+            record_rag_trace(
+                {
+                    "backend": "sqlite_fts5",
+                    "mode": str(fast_results[0].get("retrieval_mode") or "bm25") if fast_results else "bm25",
+                    "result_count": len(fast_results),
+                    "elapsed_ms": round((ended_ns - started_ns) / 1_000_000.0, 2),
+                    "started_at_ns": started_ns,
+                    "ended_at_ns": ended_ns,
+                    "query_preview": clean_query[:120],
+                }
+            )
             return fast_results
 
         # Fast path: PostgreSQL sidecar tsvector/GIN (+ optional pgvector)
@@ -2803,6 +2900,18 @@ class RagManager:
             shared_kb_limits=shared_kb_limits or None,
         )
         if pg_results is not None:
+            ended_ns = time.time_ns()
+            record_rag_trace(
+                {
+                    "backend": "pg_tsvector",
+                    "mode": str(pg_results[0].get("retrieval_mode") or "bm25") if pg_results else "bm25",
+                    "result_count": len(pg_results),
+                    "elapsed_ms": round((ended_ns - started_ns) / 1_000_000.0, 2),
+                    "started_at_ns": started_ns,
+                    "ended_at_ns": ended_ns,
+                    "query_preview": clean_query[:120],
+                }
+            )
             return pg_results
 
         # Fallback path: non-FTS5 / degraded backend
@@ -2835,13 +2944,26 @@ class RagManager:
             except Exception as exc:
                 logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
 
-        return self._score_chunks(
+        fallback_results = self._score_chunks(
             combined,
             clean_query,
             top_k=top_k,
             min_score=min_score,
             shared_kb_limits=shared_kb_limits or None,
         )
+        ended_ns = time.time_ns()
+        record_rag_trace(
+            {
+                "backend": "memory_fallback",
+                "mode": str(fallback_results[0].get("retrieval_mode") or "bm25") if fallback_results else "bm25",
+                "result_count": len(fallback_results),
+                "elapsed_ms": round((ended_ns - started_ns) / 1_000_000.0, 2),
+                "started_at_ns": started_ns,
+                "ended_at_ns": ended_ns,
+                "query_preview": clean_query[:120],
+            }
+        )
+        return fallback_results
 
     def inspect_embedding_health(
         self,
@@ -3195,11 +3317,12 @@ class RagManager:
         bm25_ranked = sorted(bm25_scores.items(), key=lambda x: x[1], reverse=True)
 
         # 2. Embedding 向量语义打分（优先复用缓存矩阵结果；未启用或调用异常时自动降级）
+        tuning = resolve_rag_tuning_params()
         emb_cfg, rerank_cfg = self._resolve_rag_configs()
         vector_scores: dict[str, float] = {}
         if precomputed_vector_scores is not None:
             for cid, sim_val in precomputed_vector_scores.items():
-                if cid in chunk_by_id and sim_val >= DEFAULT_VECTOR_MIN_SIMILARITY:
+                if cid in chunk_by_id and sim_val >= tuning["vector_min_sim"]:
                     vector_scores[cid] = float(sim_val)
         elif not skip_vector_search and emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"):
             target_model = str(emb_cfg["model_name"])
@@ -3230,7 +3353,7 @@ class RagManager:
                         matrix = np.vstack(vec_rows)
                         sims = cosine_similarity_batch(q_vecs[0], matrix)
                         for cid, sim_val in zip(vec_ids, sims.tolist()):
-                            if sim_val >= DEFAULT_VECTOR_MIN_SIMILARITY:
+                            if sim_val >= tuning["vector_min_sim"]:
                                 vector_scores[cid] = float(sim_val)
                 except Exception as exc:
                     logger.warning("RAG vector search failed (falling back to BM25): %s", exc)
@@ -3244,6 +3367,7 @@ class RagManager:
             fused = rrf_fuse(
                 bm25_ranked[:pool_size],
                 vector_ranked[:pool_size],
+                k=tuning["rrf_k"],
                 normalize=True,
             )
             candidate_pairs = fused[:pool_size]
@@ -3295,18 +3419,18 @@ class RagManager:
                             0.0,
                             min(
                                 1.0,
-                                _RERANK_COMPOSITE_MODEL_WEIGHT * r_score
-                                + _RERANK_COMPOSITE_BASE_WEIGHT * base_s,
+                                tuning["rerank_model_weight"] * r_score
+                                + tuning["rerank_base_weight"] * base_s,
                             ),
                         )
                         scored_raw.append((cid, r_score, composite))
-                    # 阈值过滤：主阈值 0.25 -> 降级 0.15 -> top1 兜底 (>= 0.10)
-                    filtered = [t for t in scored_raw if t[1] >= _RERANK_PRIMARY_THRESHOLD]
+                    # 阈值过滤：主阈值 -> 降级 -> top1 兜底
+                    filtered = [t for t in scored_raw if t[1] >= tuning["rerank_primary"]]
                     if not filtered:
-                        filtered = [t for t in scored_raw if t[1] >= _RERANK_DEGRADED_THRESHOLD]
+                        filtered = [t for t in scored_raw if t[1] >= tuning["rerank_degraded"]]
                     if not filtered and scored_raw:
                         top_one = max(scored_raw, key=lambda t: t[1])
-                        if top_one[1] >= _RERANK_FALLBACK_TOP1_MIN:
+                        if top_one[1] >= tuning["rerank_fallback_top1"]:
                             filtered = [top_one]
                     if filtered:
                         filtered.sort(key=lambda t: t[2], reverse=True)
@@ -3352,7 +3476,7 @@ class RagManager:
         selected_pairs = select_mmr(
             boosted_pairs,
             top_k=top_k,
-            lambda_mult=_MMR_LAMBDA,
+            lambda_mult=tuning["mmr_lambda"],
             token_sets=token_sets,
         )
 

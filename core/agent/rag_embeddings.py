@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -17,6 +18,43 @@ logger = logging.getLogger("tim.agent.rag_embeddings")
 
 DEFAULT_RRF_K = 60
 DEFAULT_VECTOR_MIN_SIMILARITY = 0.15
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def resolve_rag_tuning_params() -> dict[str, Any]:
+    """Read optional RAG tuning parameters from environment variables with safe clamps."""
+    model_w = _env_float("NOVA_RAG_RERANK_MODEL_WEIGHT", 0.65, 0.0, 1.0)
+    return {
+        "rrf_k": _env_int("NOVA_RAG_RRF_K", DEFAULT_RRF_K, 10, 200),
+        "vector_min_sim": _env_float("NOVA_RAG_VECTOR_MIN_SIM", DEFAULT_VECTOR_MIN_SIMILARITY, 0.0, 0.95),
+        "rerank_model_weight": model_w,
+        "rerank_base_weight": round(1.0 - model_w, 4),
+        "rerank_primary": _env_float("NOVA_RAG_RERANK_PRIMARY", 0.25, 0.0, 1.0),
+        "rerank_degraded": _env_float("NOVA_RAG_RERANK_DEGRADED", 0.15, 0.0, 1.0),
+        "rerank_fallback_top1": _env_float("NOVA_RAG_RERANK_FALLBACK_TOP1", 0.10, 0.0, 1.0),
+        "mmr_lambda": _env_float("NOVA_RAG_MMR_LAMBDA", 0.70, 0.1, 1.0),
+    }
 
 
 def encode_vector_b64(vec: Sequence[float] | np.ndarray) -> tuple[str, int]:
@@ -454,6 +492,7 @@ def rerank_documents(
 __all__ = [
     "DEFAULT_RRF_K",
     "DEFAULT_VECTOR_MIN_SIMILARITY",
+    "resolve_rag_tuning_params",
     "clean_passage_for_rerank",
     "cosine_similarity_batch",
     "decode_vector_b64",

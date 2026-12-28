@@ -77,6 +77,31 @@ runtime_citation_collector: ContextVar[list[dict] | None] = ContextVar(
     "runtime_citation_collector", default=None,
 )
 
+runtime_rag_trace_collector: ContextVar[list[dict] | None] = ContextVar(
+    "runtime_rag_trace_collector", default=None,
+)
+
+
+@contextmanager
+def rag_trace_collector_scope():
+    """Collect bounded RAG retrieval trace spans during a single agent run."""
+    collector: list[dict] = []
+    token = runtime_rag_trace_collector.set(collector)
+    try:
+        yield collector
+    finally:
+        runtime_rag_trace_collector.reset(token)
+
+
+def record_rag_trace(event: dict) -> None:
+    """Append one RAG retrieval event to the active run's trace collector (no-op if inactive)."""
+    collector = runtime_rag_trace_collector.get()
+    if not isinstance(collector, list) or not isinstance(event, dict):
+        return
+    if len(collector) >= 32:
+        return
+    collector.append(dict(event))
+
 
 @contextmanager
 def citation_collector_scope():

@@ -30,6 +30,7 @@ from ..runtime_context import (
     capability_cancellation,
     citation_collector_scope,
     openapi_env_pins,
+    rag_trace_collector_scope,
     read_only_mode_scope,
     runtime_agent_invocation,
     runtime_auth_scope,
@@ -494,6 +495,7 @@ class AgentEngine:
                 untrusted_web_taint_scope(inherit=False),
                 read_only_mode_scope(bool(read_only_mode)),
                 citation_collector_scope() as accumulated_citations,
+                rag_trace_collector_scope() as accumulated_rag_traces,
                 ExitStack() as resources,
             ):
                 yield from self._run_agent_stream(
@@ -509,6 +511,7 @@ class AgentEngine:
                     llm_override=llm_override,
                     read_only_mode=bool(read_only_mode),
                     citations_collector=accumulated_citations,
+                    rag_traces_collector=accumulated_rag_traces,
                     pinned_mcp_ids=list(pinned_mcp_ids or []),
                     pinned_skill_ids=list(pinned_skill_ids or []),
                     selected_shared_kb_ids=(
@@ -557,6 +560,7 @@ class AgentEngine:
         llm_override: dict[str, Any] | None = None,
         read_only_mode: bool = False,
         citations_collector: list[dict[str, Any]] | None = None,
+        rag_traces_collector: list[dict[str, Any]] | None = None,
         pinned_mcp_ids: list[str] | None = None,
         pinned_skill_ids: list[str] | None = None,
         selected_shared_kb_ids: list[str] | None = None,
@@ -1924,6 +1928,7 @@ class AgentEngine:
                 accumulated_tool_spans=accumulated_tool_spans,
                 read_only_mode=read_only_mode,
                 citations_collector=citations_collector,
+                rag_traces_collector=rag_traces_collector,
                 accumulated_browser_events=accumulated_browser_events,
             )
 
@@ -1960,6 +1965,7 @@ class AgentEngine:
                 accumulated_tool_spans=accumulated_tool_spans,
                 read_only_mode=read_only_mode,
                 citations_collector=citations_collector,
+                rag_traces_collector=rag_traces_collector,
                 accumulated_browser_events=accumulated_browser_events,
                 skip_history_persist=skip_history_persist,
                 stop_checker=stop_checker,
