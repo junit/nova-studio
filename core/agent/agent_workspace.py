@@ -339,9 +339,16 @@ class AgentWorkspaceService:
         digest = hashlib.sha256(payload).hexdigest()
         ctype = _guess_content_type(rel_path)
         now = time.time()
+        prev_manifest = self._get_manifest_row(rel_path)
+        prev_ts = float(prev_manifest.get("updated_at") or 0.0) if prev_manifest else 0.0
+        eff_now = max(now, prev_ts + 0.001) if prev_manifest else now
 
         self.ensure_layout()
-        self._write_local_atomic(rel_path, payload)
+        written_path = self._write_local_atomic(rel_path, payload)
+        try:
+            os.utime(written_path, (eff_now, eff_now))
+        except OSError:
+            pass
 
         cloud_key = ""
         if self.storage.is_cloud:
@@ -355,7 +362,7 @@ class AgentWorkspaceService:
             sha256=digest,
             content_type=ctype,
             cloud_key=cloud_key,
-            updated_at=now,
+            updated_at=eff_now,
         )
         return {
             "path": rel_path,
@@ -366,16 +373,39 @@ class AgentWorkspaceService:
             "content_type": ctype,
             "storage_backend": self.storage.backend_name,
             "cloud_synced": bool(cloud_key),
-            "updated_at": now,
+            "updated_at": eff_now,
         }
 
     def _hydrate_if_needed(self, rel_path: str) -> dict[str, Any] | None:
         target = self._abs_path(rel_path)
-        if os.path.isfile(target):
-            return self._get_manifest_row(rel_path)
         manifest = self._get_manifest_row(rel_path)
         if not self.storage.is_cloud:
-            return None
+            return manifest
+        row_ts = float((manifest or {}).get("updated_at") or 0.0)
+        if os.path.isfile(target):
+            if manifest is None:
+                return None
+            cloud_key = str(manifest.get("cloud_key") or "").strip()
+            expected_sha = str(manifest.get("sha256") or "").strip().lower()
+            if not cloud_key or not expected_sha:
+                return manifest
+            with open(target, "rb") as fh:
+                local_sha = hashlib.sha256(fh.read()).hexdigest().lower()
+            if local_sha == expected_sha:
+                return manifest
+            blob = self.storage.get_bytes(cloud_key)
+            if blob is None:
+                return manifest
+            actual_sha = hashlib.sha256(blob).hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise ValueError(f"云端工作区文件校验失败 (sha256 mismatch): {rel_path}")
+            self._write_local_atomic(rel_path, blob)
+            if row_ts > 0:
+                try:
+                    os.utime(target, (row_ts, row_ts))
+                except OSError:
+                    pass
+            return manifest
         cloud_key = str((manifest or {}).get("cloud_key") or self.storage.object_key(self.scope_key, rel_path))
         blob = self.storage.get_bytes(cloud_key)
         if blob is None:
@@ -385,6 +415,11 @@ class AgentWorkspaceService:
         if expected_sha and actual_sha != expected_sha:
             raise ValueError(f"云端工作区文件校验失败 (sha256 mismatch): {rel_path}")
         self._write_local_atomic(rel_path, blob)
+        if row_ts > 0:
+            try:
+                os.utime(target, (row_ts, row_ts))
+            except OSError:
+                pass
         return manifest
 
     def read_file(
@@ -396,15 +431,7 @@ class AgentWorkspaceService:
     ) -> dict[str, Any]:
         area, rel_path = normalize_workspace_rel_path(raw_path, default_area=None)
         target = self._abs_path(rel_path)
-        manifest = None
-        if not os.path.isfile(target):
-            # Also try exact unprefixed path for direct legacy compatibility.
-            clean_direct = str(raw_path or "").strip()
-            if clean_direct.lower().startswith("workspace://"):
-                clean_direct = clean_direct[len("workspace://"):]
-            manifest = self._hydrate_if_needed(rel_path)
-        else:
-            manifest = self._get_manifest_row(rel_path)
+        manifest = self._hydrate_if_needed(rel_path)
         if not os.path.isfile(target):
             raise FileNotFoundError(f"工作区文件不存在: {rel_path}")
 
@@ -639,14 +666,6 @@ class AgentWorkspaceService:
             if not expected_sha or not cloud_key:
                 skipped += 1
                 continue
-            try:
-                local_mtime = float(os.stat(target).st_mtime)
-            except OSError:
-                skipped += 1
-                continue
-            if row_ts <= local_mtime:
-                skipped += 1
-                continue
             with open(target, "rb") as fh:
                 local_sha = hashlib.sha256(fh.read()).hexdigest().lower()
             if local_sha == expected_sha:
@@ -748,7 +767,7 @@ class AgentWorkspaceService:
         """Resolve a workspace path to a verified non-symlink local file path."""
         _area, rel_path = normalize_workspace_rel_path(raw_path, default_area=default_area)
         target = self._abs_path(rel_path)
-        if not os.path.isfile(target) and hydrate:
+        if hydrate:
             self._hydrate_if_needed(rel_path)
         if os.path.islink(target) or not os.path.isfile(target):
             raise FileNotFoundError(f"工作区文件不存在: {rel_path}")

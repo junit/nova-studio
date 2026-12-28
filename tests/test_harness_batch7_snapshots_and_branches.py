@@ -427,7 +427,8 @@ def test_cross_node_shadow_git_cloud_bundle_sync_diff_revert_and_prune(tmp_path:
     assert backup is not None
     assert backup["summary"]["cloud_synced"] is True
 
-    # Pod A sees reverted state after hydrating from cloud (and extra.md removed from manifest)
+    # Pod A sees reverted state directly on read_file() (auto-refreshes stale cached copy)
+    assert ws_a.read_file("notes/plan.md")["content"] == "v1\nline2\n"
     ws_a.hydrate_from_cloud()
     assert (pod_a_wt / "notes" / "plan.md").read_text(encoding="utf-8") == "v1\nline2\n"
     assert "drafts/extra.md" not in ws_a._list_manifest_rows()
