@@ -293,10 +293,29 @@ export function useAgentRun({
               return { ...prev, [botId]: { ...run, stream_status: 'executing', current_step: payload.step || run.current_step || 1 } }
             }
             if (currentEvent === 'approval_required') {
-              return { ...prev, [botId]: { ...run, stream_status: 'waiting_approval', pending_approval: payload } }
+              const waitStatus =
+                payload?.kind === 'mcp_oauth' || payload?.boundary_kind === 'waiting_oauth'
+                  ? 'waiting_oauth'
+                  : 'waiting_approval'
+              return { ...prev, [botId]: { ...run, stream_status: waitStatus, pending_approval: payload } }
+            }
+            if (currentEvent === 'suspended') {
+              const waitStatus =
+                payload?.boundary_kind === 'waiting_oauth' ? 'waiting_oauth' : 'waiting_approval'
+              return {
+                ...prev,
+                [botId]: {
+                  ...run,
+                  stream_status: waitStatus,
+                  pending_approval: run.pending_approval && !run.pending_approval.decision
+                    ? { ...run.pending_approval, decision: 'suspended' }
+                    : run.pending_approval,
+                },
+              }
             }
             if (currentEvent === 'approval_resolved') {
-              return { ...prev, [botId]: { ...run, stream_status: payload.decision === 'approve' ? 'executing' : run.stream_status, pending_approval: undefined } }
+              const isAllowed = payload.decision === 'approve' || payload.decision === 'always'
+              return { ...prev, [botId]: { ...run, stream_status: isAllowed ? 'executing' : run.stream_status, pending_approval: undefined } }
             }
             if (currentEvent === 'question_required') {
               return { ...prev, [botId]: { ...run, stream_status: 'waiting_input', pending_question: receiveQuestion(payload) ?? undefined } }
@@ -490,7 +509,16 @@ export function useAgentRun({
                 }
               } else if (currentEvent === 'approval_required') {
                 updated.pendingApproval = payload
-                updated.streamStatus = 'waiting_approval'
+                updated.streamStatus =
+                  payload?.kind === 'mcp_oauth' || payload?.boundary_kind === 'waiting_oauth'
+                    ? 'waiting_oauth'
+                    : 'waiting_approval'
+              } else if (currentEvent === 'suspended') {
+                updated.streamStatus =
+                  payload?.boundary_kind === 'waiting_oauth' ? 'waiting_oauth' : 'waiting_approval'
+                if (updated.pendingApproval && !updated.pendingApproval.decision) {
+                  updated.pendingApproval = { ...updated.pendingApproval, decision: 'suspended' }
+                }
               } else if (currentEvent === 'approval_resolved') {
                 if (updated.pendingApproval && updated.pendingApproval.approval_id === payload.approval_id) {
                   updated.pendingApproval = {
@@ -500,7 +528,7 @@ export function useAgentRun({
                     expires_at: payload.expires_at ?? updated.pendingApproval.expires_at,
                   }
                 }
-                if (payload.decision === 'approve') {
+                if (payload.decision === 'approve' || payload.decision === 'always') {
                   updated.streamStatus = 'executing'
                 }
               } else if (currentEvent === 'question_required') {
@@ -566,7 +594,17 @@ export function useAgentRun({
                 if (typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)) {
                   updated.timestamp = new Date(payload.timestamp * 1000).toISOString()
                 }
-                updated.streamStatus = payload.status === 'error' ? 'error' : 'done'
+                const isSuspendedDone =
+                  payload.status === 'waiting_approval' || payload.status === 'waiting_oauth'
+                updated.streamStatus =
+                  payload.status === 'error'
+                    ? 'error'
+                    : isSuspendedDone
+                      ? payload.status
+                      : 'done'
+                if (isSuspendedDone && updated.pendingApproval && !updated.pendingApproval.decision) {
+                  updated.pendingApproval = { ...updated.pendingApproval, decision: 'suspended' }
+                }
                 updated.questionCards = closePendingQuestions(
                   updated.questionCards,
                   currentEvent === 'stopped' || payload.status === 'stopped' ? 'cancelled' : 'closed',
@@ -660,11 +698,19 @@ export function useAgentRun({
         prev.map((message) => {
           if (message.id === assistantMsgId) {
             const elapsed = message.startTime ? Number(((Date.now() - message.startTime) / 1000).toFixed(1)) : undefined
+            const isSuspendedStatus =
+              message.streamStatus === 'waiting_approval' || message.streamStatus === 'waiting_oauth'
             return {
               ...message,
               isStreaming: false,
-              streamStatus: message.streamStatus === 'error' ? 'error' : 'done',
-              pendingApproval: terminalEventReceived && !message.pendingApproval?.decision ? undefined : message.pendingApproval,
+              streamStatus:
+                message.streamStatus === 'error' || isSuspendedStatus
+                  ? message.streamStatus
+                  : 'done',
+              pendingApproval:
+                terminalEventReceived && !isSuspendedStatus && !message.pendingApproval?.decision
+                  ? undefined
+                  : message.pendingApproval,
               elapsedSeconds: message.elapsedSeconds || elapsed,
               codeBlocks: message.codeBlocks?.map((code) =>
                 (!terminalEventReceived || terminalFailed) && code.status === 'running'

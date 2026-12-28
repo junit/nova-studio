@@ -442,7 +442,7 @@ export const PlatformSecuritySettings = forwardRef<
             <div>
               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">高危操作审批规则</h4>
               <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
-                异步持久化门禁策略：短等窗口内点击批准可原地继续；超时后自动转为持久化挂起并释放线程，有效期内可随时批准唤醒执行。
+                统一持久化门禁策略：主对话命中高危审批或 OAuth 时立即保存检查点挂起并释放线程，有效期内可随时审批（支持改参或附带反馈）唤醒续跑。
               </p>
             </div>
           </div>
@@ -456,7 +456,7 @@ export const PlatformSecuritySettings = forwardRef<
         <fieldset disabled={controlsDisabled} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label htmlFor="approval-inline-wait" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              短等原地继续窗口（秒，5–300）
+              兼容短等窗口（秒，5–300，仅遗留内存通道生效）
             </label>
             <input
               id="approval-inline-wait"
@@ -471,6 +471,9 @@ export const PlatformSecuritySettings = forwardRef<
               }}
               className={`${inputClass} font-mono`}
             />
+            <p className="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+              主对话已统一采用立即持久化挂起，此项仅用于兼容非持久化内存通道。
+            </p>
           </div>
           <div>
             <label htmlFor="approval-ttl-hours" className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">

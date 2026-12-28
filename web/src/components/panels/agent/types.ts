@@ -158,6 +158,7 @@ export interface ChatMessage {
     | 'done'
     | 'error'
     | 'waiting_approval'
+    | 'waiting_oauth'
     | 'waiting_input'
   currentStep?: number
   startTime?: number

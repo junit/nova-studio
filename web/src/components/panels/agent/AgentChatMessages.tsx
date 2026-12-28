@@ -17,7 +17,7 @@ import { AgentQuestionCard } from './AgentQuestionCard'
 import { BrowserActivityCard } from './BrowserActivityCard'
 import { CitationPopoverBar } from './CitationPopoverBar'
 import { isPreviewableArtifact, type PreviewableArtifactFile } from './ArtifactPreviewDrawer'
-import { ConsentGateCard } from './ConsentGateCard'
+import { ConsentGateCard, type ApprovalDecisionOptions } from './ConsentGateCard'
 import { McpActivityInbox } from './McpActivityInbox'
 import type { BotSummary } from './drawer/types'
 import type { ActiveRunSummary, ChatMessage, CitationItem, ResumableCheckpoint } from './types'
@@ -59,7 +59,11 @@ interface AgentChatMessagesProps {
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
-  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'always' | 'reject') => void
+  handleApprovalDecision: (
+    approvalId: string,
+    decision: 'approve' | 'always' | 'reject',
+    options?: ApprovalDecisionOptions,
+  ) => void
   handleQuestionResponse: (
     question: AgentQuestionData,
     action: 'answer' | 'skip',
@@ -151,7 +155,11 @@ interface AgentMessageRowProps {
   handleExportAllFiles: () => void
   onOpenExtensions: (connectionId: string) => void
   onSelectBot?: (botId: string) => void
-  handleApprovalDecision: (approvalId: string, decision: 'approve' | 'always' | 'reject') => void
+  handleApprovalDecision: (
+    approvalId: string,
+    decision: 'approve' | 'always' | 'reject',
+    options?: ApprovalDecisionOptions,
+  ) => void
   handleQuestionResponse: (
     question: AgentQuestionData,
     action: 'answer' | 'skip',
@@ -411,7 +419,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
           activeBotId={activeBotId}
           onOpenExtensions={onOpenExtensions}
           onOpenLiveDesktop={onOpenLiveDesktop}
-          onDecide={(decision) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision)}
+          onDecide={(decision, options) => handleApprovalDecision(msg.pendingApproval!.approval_id, decision, options)}
           isResolving={isStopping || isClearingHistory || isResolvingApproval === msg.pendingApproval.approval_id}
         />
       )}

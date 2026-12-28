@@ -656,7 +656,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       (msg) =>
         msg.pendingApproval
         && msg.pendingApproval.kind === 'browser_help'
-        && !msg.pendingApproval.decision,
+        && (!msg.pendingApproval.decision || msg.pendingApproval.decision === 'suspended'),
     )
     const helpApproval = helpMsg?.pendingApproval
     const liveSid = String(helpApproval?.payload?.live_session_id || '').trim()
@@ -3036,6 +3036,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                   const currentStep = activeRun?.current_step || 1
                   const runningLabel = streamStatus === 'waiting_approval'
                     ? '待确认'
+                    : streamStatus === 'waiting_oauth'
+                    ? '待授权'
                     : streamStatus === 'waiting_input'
                     ? '待选择'
                     : streamStatus === 'executing'
@@ -3047,6 +3049,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                     : '思考中'
                   const runningDescription = streamStatus === 'waiting_approval'
                     ? '等待确认操作……'
+                    : streamStatus === 'waiting_oauth'
+                    ? '等待完成第三方授权……'
                     : streamStatus === 'waiting_input'
                     ? '等待你的选择……'
                     : streamStatus === 'executing'
@@ -3139,6 +3143,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                           <span className="inline-flex items-center gap-1 shrink-0 text-blue-600 dark:text-blue-400" role="status">
                             {streamStatus === 'waiting_approval'
                               ? <Shield className="w-2.5 h-2.5" />
+                              : streamStatus === 'waiting_oauth'
+                              ? <Lock className="w-2.5 h-2.5" />
                               : streamStatus === 'waiting_input'
                               ? <MessageCircleQuestion className="w-2.5 h-2.5" />
                               : <Loader2 className="w-2.5 h-2.5 animate-spin" />}
@@ -3568,7 +3574,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                     setLiveBrowserSessionId(sid)
                     setBrowserViewMode('expanded')
                   }}
-                  onDecide={(decision) => handleApprovalDecision(item.approval_id, decision)}
+                  onDecide={(decision, options) => handleApprovalDecision(item.approval_id, decision, options)}
                   isResolving={isStopping || isClearingHistory || isResolvingApproval === item.approval_id}
                 />
               </div>

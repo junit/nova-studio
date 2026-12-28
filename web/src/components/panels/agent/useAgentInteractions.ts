@@ -6,6 +6,7 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionData,
 } from '@/lib/agent-questions'
+import type { ApprovalDecisionOptions } from './ConsentGateCard'
 import type {
   ActiveRunSummary,
   ChatMessage,
@@ -64,6 +65,7 @@ export function useAgentInteractions({
   const handleApprovalDecision = async (
     approvalId: string,
     decision: 'approve' | 'always' | 'reject',
+    options?: ApprovalDecisionOptions,
   ) => {
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
@@ -76,12 +78,16 @@ export function useAgentInteractions({
       && approvalSubmissionRef.current === controller
     try {
       setIsResolvingApproval(approvalId)
+      const requestBody: Record<string, unknown> = { decision }
+      if (options?.modifiedArgs) requestBody.modified_args = options.modifiedArgs
+      if (options?.feedback) requestBody.feedback = options.feedback
+      if (typeof options?.cancelRun === 'boolean') requestBody.cancel_run = options.cancelRun
       const response = await fetch(
         `/api/agent/bots/${botId}/approvals/${encodeURIComponent(approvalId)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ decision }),
+          body: JSON.stringify(requestBody),
           signal: controller.signal,
         },
       )
@@ -104,29 +110,40 @@ export function useAgentInteractions({
       const resultData = await response.json().catch(() => ({}))
       if (!isCurrentSubmission()) return
       const isAllowed = decision === 'approve' || decision === 'always'
+      const resumedRunId =
+        typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id
+          ? resultData.resumed_run_id
+          : ''
       showToast({
         type: isAllowed ? 'success' : 'info',
-        message: resultData?.resumed_run_id
-          ? '已批准，正在自动执行并唤醒智能体继续收尾'
-          : decision === 'always'
-            ? '已授权并记住「始终允许」规则'
-            : decision === 'approve'
-              ? '已授权高危操作执行'
-              : '已拒绝此高危操作',
+        message: resumedRunId && !isAllowed
+          ? '已拒绝并反馈给智能体，正在重新调整执行方案'
+          : resumedRunId && isAllowed
+            ? '已批准，正在自动执行并唤醒智能体继续收尾'
+            : decision === 'always'
+              ? '已授权并记住「始终允许」规则'
+              : decision === 'approve'
+                ? '已授权高危操作执行'
+                : options?.cancelRun
+                  ? '已拒绝此操作并终止任务'
+                  : '已拒绝此高危操作',
       })
       setMessages((previous) =>
         previous.map((message) => {
           if (message.pendingApproval?.approval_id !== approvalId) return message
           return {
             ...message,
-            pendingApproval: { ...message.pendingApproval, decision },
-            streamStatus: isAllowed ? 'executing' : message.streamStatus,
+            pendingApproval: {
+              ...message.pendingApproval,
+              decision: decision === 'reject' && options?.cancelRun ? 'cancelled' : decision,
+            },
+            streamStatus: resumedRunId ? 'executing' : isAllowed ? 'executing' : 'done',
           }
         })
       )
       onDurableDecisionSettled?.(botId, approvalId, decision === 'always' ? 'approve' : decision)
-      if (isAllowed && typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id) {
-        attachResumedRun?.(botId, resultData.resumed_run_id)
+      if (resumedRunId) {
+        attachResumedRun?.(botId, resumedRunId)
       }
     } catch (error: any) {
       if (isCurrentSubmission() && error.name !== 'AbortError') {

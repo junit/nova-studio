@@ -21,14 +21,25 @@ import { Badge } from '@/components/ui/badge'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { copyText } from '@/lib/clipboard'
 
+export interface ApprovalDecisionOptions {
+  modifiedArgs?: Record<string, unknown>
+  feedback?: string
+  cancelRun?: boolean
+}
+
 export interface ApprovalData {
   approval_id: string
+  checkpoint_id?: string
+  boundary_kind?: string
+  tool_name?: string
+  arguments?: Record<string, unknown>
+  editable_args?: boolean
   api_path: string
   payload?: any
   warning?: string
   target_summary?: string
   timeout_seconds?: number
-  decision?: 'approve' | 'always' | 'reject' | 'timeout' | 'suspended' | 'expired' | 'failed'
+  decision?: 'approve' | 'always' | 'reject' | 'cancelled' | 'timeout' | 'suspended' | 'expired' | 'failed'
   durable?: boolean
   expires_at?: number | null
   execution_result?: { ok?: boolean; error?: string } | null
@@ -43,7 +54,10 @@ export interface ApprovalData {
 interface ConsentGateCardProps {
   approval: ApprovalData
   activeBotId?: string
-  onDecide: (decision: 'approve' | 'always' | 'reject') => void
+  onDecide: (
+    decision: 'approve' | 'always' | 'reject',
+    options?: ApprovalDecisionOptions,
+  ) => void
   isResolving?: boolean
   onOpenExtensions?: (connectionId: string) => void
   onOpenLiveDesktop?: (sessionId: string) => void
@@ -60,6 +74,12 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   const [showPayload, setShowPayload] = useState<boolean>(false)
   const [copiedPayload, setCopiedPayload] = useState<boolean>(false)
   const [copyError, setCopyError] = useState('')
+  const [isEditingArgs, setIsEditingArgs] = useState<boolean>(false)
+  const [editedArgsText, setEditedArgsText] = useState<string>(() =>
+    JSON.stringify(approval.arguments ?? approval.payload ?? {}, null, 2),
+  )
+  const [argsError, setArgsError] = useState<string>('')
+  const [feedbackText, setFeedbackText] = useState<string>('')
   const copyEpoch = useRef(0)
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [oauthAuthorizing, setOauthAuthorizing] = useState(false)
@@ -71,6 +91,8 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   const oauthRequestedAtRef = useRef<number>(
     typeof approval.payload?.requested_at === 'number' ? approval.payload.requested_at * 1000 : Date.now(),
   )
+  const isPendingDecision = !approval.decision || approval.decision === 'suspended'
+  const isApprovedDecision = approval.decision === 'approve' || approval.decision === 'always'
 
   const stopOAuthPoll = () => {
     if (oauthPollRef.current !== null) {
@@ -80,7 +102,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   }
 
   useEffect(() => {
-    if (approval.kind !== 'mcp_oauth' || approval.decision) {
+    if (approval.kind !== 'mcp_oauth' || !isPendingDecision) {
       stopOAuthPoll()
       return
     }
@@ -89,7 +111,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       window.clearInterval(tick)
       stopOAuthPoll()
     }
-  }, [approval.kind, approval.decision, approval.approval_id])
+  }, [approval.kind, isPendingDecision, approval.approval_id])
 
   useEffect(() => {
     copyEpoch.current++
@@ -97,11 +119,18 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     return () => { copyEpoch.current++; clearTimeout(copyTimer.current) }
   }, [approval.approval_id, approval.payload])
 
+  useEffect(() => {
+    setIsEditingArgs(false)
+    setEditedArgsText(JSON.stringify(approval.arguments ?? approval.payload ?? {}, null, 2))
+    setArgsError('')
+    setFeedbackText('')
+  }, [approval.approval_id])
+
   if (approval.kind === 'extension_script') {
     return <div className="my-3 space-y-3 rounded-lg border border-slate-300 p-4 text-sm dark:border-slate-700">
-      <p className="font-medium">{approval.decision ? approval.decision === 'approve' ? '已确认脚本执行' : '脚本执行已取消' : '确认运行技能脚本'}</p>
+      <p className="font-medium">{!isPendingDecision ? isApprovedDecision ? '已确认脚本执行' : '脚本执行已取消' : '确认运行技能脚本'}</p>
       <p className="break-all">{approval.target_summary}</p>
-      {!approval.decision && <><p className="text-slate-500">{approval.warning}</p>
+      {isPendingDecision && <><p className="text-slate-500">{approval.warning}</p>
         <details><summary className="cursor-pointer">脚本版本、入参与运行限制</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify(approval.payload, null, 2)}</pre></details>
         <div className="flex flex-wrap gap-2"><Button size="sm" disabled={isResolving} onClick={() => onDecide('approve')}>确认本次执行</Button><Button size="sm" variant="outline" disabled={isResolving} onClick={() => onDecide('reject')}>取消</Button></div>
       </>}
@@ -115,8 +144,8 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       : Array.isArray(p.tasks)
         ? p.tasks
         : []
-    const isApproved = approval.decision === 'approve'
-    const isCancelled = Boolean(approval.decision && !isApproved)
+    const isApproved = isApprovedDecision
+    const isCancelled = Boolean(!isPendingDecision && !isApproved)
     return (
       <div className="my-3 space-y-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 p-4 text-xs shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -151,7 +180,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           ))}
         </div>
 
-        {!approval.decision && (
+        {isPendingDecision && (
           <>
             {approval.warning && (
               <p className="text-[11px] text-indigo-800/90 dark:text-indigo-300/90">{approval.warning}</p>
@@ -189,9 +218,9 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
         ? `/api/agent/bots/${encodeURIComponent(activeBotId)}/files/${encodeURIComponent(shotFile)}`
         : ''
     const liveSessionId = String(p.live_session_id || '').trim()
-    const isCompleted = approval.decision === 'approve'
+    const isCompleted = isApprovedDecision
     const isTimeout = approval.decision === 'timeout' || approval.decision === 'expired'
-    const isCancelled = Boolean(approval.decision && !isCompleted && !isTimeout)
+    const isCancelled = Boolean(!isPendingDecision && !isCompleted && !isTimeout)
     return (
       <div className="my-3 space-y-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/25 p-4 text-xs shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -214,7 +243,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
 
         <div className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
           <div className="font-medium break-all">{String(p.reason || approval.target_summary || '请在浏览器中完成所需操作')}</div>
-          {(p.instructions || (!approval.decision && approval.warning)) && (
+          {(p.instructions || (isPendingDecision && approval.warning)) && (
             <p className="text-slate-600 dark:text-slate-400 break-all">
               {String(p.instructions || approval.warning)}
             </p>
@@ -232,7 +261,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           </div>
         )}
 
-        {!approval.decision && (
+        {isPendingDecision && (
           <div className="flex flex-wrap gap-2">
             {liveSessionId && onOpenLiveDesktop && (
               <Button
@@ -274,8 +303,8 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       activeBotId && shotFile
         ? `/api/agent/bots/${encodeURIComponent(activeBotId)}/files/${encodeURIComponent(shotFile)}`
         : ''
-    const isApproved = approval.decision === 'approve'
-    const isRejected = approval.decision === 'reject' || approval.decision === 'timeout' || approval.decision === 'expired'
+    const isApproved = isApprovedDecision
+    const isRejected = approval.decision === 'reject' || approval.decision === 'cancelled' || approval.decision === 'timeout' || approval.decision === 'expired'
     return (
       <div className="my-3 space-y-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/25 p-4 text-xs shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -318,7 +347,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
             />
           </div>
         )}
-        {!approval.decision && (
+        {isPendingDecision && (
           <>
             {approval.warning && <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">{approval.warning}</p>}
             <div className="flex flex-wrap gap-2">
@@ -347,7 +376,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     const formatTimer = (s: number) => (s < 60 ? `${s} 秒` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`)
 
     const startPopupOAuth = async () => {
-      if (!connId || oauthAuthorizing || approval.decision) return
+      if (!connId || oauthAuthorizing || !isPendingDecision) return
       setOauthAuthorizing(true)
       setOauthError('')
       setOauthFallbackUrl('')
@@ -428,7 +457,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
       }
     }
 
-    const decidedOk = approval.decision === 'approve'
+    const decidedOk = isApprovedDecision
     return (
       <div className="my-3 space-y-3 rounded-xl border border-blue-200 bg-blue-50/40 p-4 text-xs shadow-xs dark:border-blue-800/80 dark:bg-blue-950/25">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -437,20 +466,20 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               {decidedOk ? <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> : <Lock className="h-4 w-4" />}
             </span>
             <span>
-              {approval.decision
+              {!isPendingDecision
                 ? decidedOk
                   ? `${approval.target_summary || 'MCP 连接'}已授权，继续执行`
                   : `${approval.target_summary || 'MCP 连接'}授权已取消`
                 : `${approval.target_summary || 'MCP 连接'}需要个人授权`}
             </span>
           </div>
-          {!approval.decision && (
+          {isPendingDecision && (
             <span className={`font-mono text-[11px] tabular-nums ${timerTone}`}>
               剩余 {formatTimer(secondsLeft)}
             </span>
           )}
         </div>
-        {!approval.decision && (
+        {isPendingDecision && (
           <>
             <p className="leading-5 text-slate-600 dark:text-slate-300">
               {approval.warning || '请在授权窗口完成第三方登录授权，成功后将自动关闭弹窗并继续当前对话。'}
@@ -540,21 +569,22 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     )
   }
 
-  // 2. 已拒绝决议状态
-  if (approval.decision === 'reject') {
+  // 2. 已拒绝 / 已取消决议状态
+  if (approval.decision === 'reject' || approval.decision === 'cancelled') {
+    const isCancelled = approval.decision === 'cancelled'
     return (
       <div className="w-full my-2.5 p-3.5 rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50/60 dark:bg-rose-950/30 text-xs shadow-xs space-y-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-rose-800 dark:text-rose-300 font-semibold">
             <XCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
-            <span>高危操作已被人工安全拦截</span>
+            <span>{isCancelled ? '高危操作已拒绝并终止任务' : '高危操作已被人工安全拦截'}</span>
           </div>
           <Badge className="bg-rose-100 text-rose-800 dark:bg-rose-900/80 dark:text-rose-200 border-rose-300 text-[10px]">
-            已拒绝 (Rejected)
+            {isCancelled ? '已取消 (Cancelled)' : '已拒绝 (Rejected)'}
           </Badge>
         </div>
         <div className="text-[11px] text-rose-700 dark:text-rose-300/80 font-mono">
-          API: {approval.api_path} · 操作已安全取消，未对目标业务发起破坏性变更
+          API: {approval.api_path} · {isCancelled ? '操作与当前任务已安全终止' : '操作已安全取消，未对目标业务发起破坏性变更'}
         </div>
       </div>
     )
@@ -607,6 +637,25 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
     : approval.durable
       ? '短等内原地继续 · 超时后自动转为持久审批单'
       : '挂起等待人工授权'
+
+  const handleApproveWithOptionalArgs = (decision: 'approve' | 'always') => {
+    if (approval.editable_args && isEditingArgs) {
+      try {
+        const parsed = JSON.parse(editedArgsText || '{}')
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setArgsError('修改后的参数必须是合法的 JSON 对象（例如 {"key": "value"}）')
+          return
+        }
+        setArgsError('')
+        onDecide(decision, { modifiedArgs: parsed as Record<string, unknown> })
+        return
+      } catch (err: any) {
+        setArgsError(`JSON 解析失败：${String(err?.message || err)}`)
+        return
+      }
+    }
+    onDecide(decision)
+  }
 
   return (
     <div className="w-full my-3 p-4 rounded-2xl border-2 border-amber-400/90 dark:border-amber-500/80 bg-gradient-to-b from-amber-50/80 to-amber-100/40 dark:from-amber-950/40 dark:to-slate-900/90 shadow-xl space-y-3.5 relative overflow-hidden animate-in fade-in zoom-in-95 duration-200">
@@ -665,34 +714,89 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           )}
         </div>
 
-        {/* 可折叠请求 Payload JSON 检视区 */}
+        {/* 可折叠请求 Payload JSON 检视与改参区 */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-950/50 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowPayload(!showPayload)}
-            className="w-full px-3 py-2 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-100/60 dark:hover:bg-slate-900/60 transition-colors cursor-pointer select-none"
-          >
-            <span className="font-medium">查看待发送的 API 请求参数 (JSON Payload)</span>
-            {showPayload ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-          </button>
+          <div className="flex items-center justify-between px-3 py-2 text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-100/60 dark:hover:bg-slate-900/60 transition-colors">
+            <button
+              type="button"
+              onClick={() => setShowPayload(!showPayload)}
+              className="flex flex-1 items-center gap-1.5 text-left font-medium cursor-pointer select-none"
+            >
+              <span>查看待发送的 API 请求参数 (JSON Payload)</span>
+              {showPayload ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+            {approval.editable_args && (
+              <button
+                type="button"
+                disabled={isResolving}
+                onClick={() => {
+                  const next = !isEditingArgs
+                  setIsEditingArgs(next)
+                  setArgsError('')
+                  if (next) {
+                    setShowPayload(true)
+                  } else {
+                    setEditedArgsText(JSON.stringify(approval.arguments ?? approval.payload ?? {}, null, 2))
+                  }
+                }}
+                className="ml-2 shrink-0 rounded px-2 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50 cursor-pointer"
+              >
+                {isEditingArgs ? '取消编辑' : '编辑参数'}
+              </button>
+            )}
+          </div>
 
           {showPayload && (
             <div className="p-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-[11px] font-mono relative">
-              <button
-                type="button"
-                onClick={handleCopyPayload}
-                className="absolute top-2 right-2 p-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer shadow-2xs"
-                title="复制参数 JSON"
-              >
-                {copiedPayload ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-              <pre className="max-h-48 overflow-auto text-slate-800 dark:text-slate-200 leading-relaxed">
-                {payloadString}
-              </pre>
-              {copyError && <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{copyError}</p>}
+              {isEditingArgs && approval.editable_args ? (
+                <div className="space-y-1.5">
+                  <textarea
+                    value={editedArgsText}
+                    onChange={(e) => {
+                      setEditedArgsText(e.target.value)
+                      if (argsError) setArgsError('')
+                    }}
+                    rows={6}
+                    disabled={isResolving}
+                    aria-label="编辑待执行工具参数 JSON"
+                    className="w-full rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 p-2 font-mono text-[11px] text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                  {argsError && (
+                    <p role="alert" className="text-[11px] font-sans text-rose-600 dark:text-rose-400">
+                      {argsError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCopyPayload}
+                    className="absolute top-2 right-2 p-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer shadow-2xs"
+                    title="复制参数 JSON"
+                  >
+                    {copiedPayload ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                  <pre className="max-h-48 overflow-auto text-slate-800 dark:text-slate-200 leading-relaxed">
+                    {payloadString}
+                  </pre>
+                  {copyError && <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{copyError}</p>}
+                </>
+              )}
             </div>
           )}
         </div>
+
+        {/* 可选拒绝反馈输入框 */}
+        <input
+          type="text"
+          value={feedbackText}
+          onChange={(e) => setFeedbackText(e.target.value)}
+          disabled={isResolving}
+          placeholder="拒绝原因或纠偏提示（可选，提交后将反馈给智能体调整方案）"
+          aria-label="拒绝原因或纠偏提示"
+          className="w-full rounded-lg border border-amber-200/80 dark:border-slate-700 bg-white/90 dark:bg-slate-950/70 px-3 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400/50"
+        />
       </div>
 
       {/* 底部授权确认操作栏 */}
@@ -704,9 +808,19 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
         <div className="flex items-center gap-2 justify-end shrink-0 flex-wrap">
           <Button
             size="sm"
+            variant="ghost"
+            disabled={isResolving}
+            onClick={() => onDecide('reject', { feedback: feedbackText.trim() || undefined, cancelRun: true })}
+            className="h-8 px-2.5 text-[11px] text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 cursor-pointer"
+          >
+            拒绝并终止任务
+          </Button>
+
+          <Button
+            size="sm"
             variant="outline"
             disabled={isResolving}
-            onClick={() => onDecide('reject')}
+            onClick={() => onDecide('reject', { feedback: feedbackText.trim() || undefined, cancelRun: false })}
             className="h-8 px-3.5 text-xs text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-300 font-semibold cursor-pointer"
           >
             {isResolving ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
@@ -718,7 +832,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               size="sm"
               variant="outline"
               disabled={isResolving}
-              onClick={() => onDecide('always')}
+              onClick={() => handleApproveWithOptionalArgs('always')}
               className="h-8 px-3.5 text-xs text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-semibold cursor-pointer"
             >
               {isResolving ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <CheckCircle2 className="h-3.5 w-3.5 mr-1" />}
@@ -729,11 +843,11 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
           <Button
             size="sm"
             disabled={isResolving}
-            onClick={() => onDecide('approve')}
+            onClick={() => handleApproveWithOptionalArgs('approve')}
             className="h-8 px-4 text-xs bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow-md hover:shadow-lg transition-all cursor-pointer"
           >
             {isResolving ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <CheckCircle2 className="h-3.5 w-3.5 mr-1" />}
-            <span>允许执行 (Approve)</span>
+            <span>{isEditingArgs && approval.editable_args ? '按新参数允许执行' : '允许执行 (Approve)'}</span>
           </Button>
         </div>
       </div>
