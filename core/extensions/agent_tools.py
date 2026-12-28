@@ -19,9 +19,11 @@ from core.runtime_context import (
     runtime_agent_invocation,
     runtime_auth_scope,
     runtime_capability_cancelled,
+    runtime_handle_registry,
     runtime_is_operator,
     runtime_root_bot_id,
 )
+from core.agent.handle_registry import HandleResolutionError
 from core.agent.permission_policy import is_approval_granted
 from core.agent.tools import _get_tool_dep, _register_tool_deps
 from .mcp_runtime import definition_digest
@@ -906,8 +908,29 @@ class McpConnectionRun(BoundAssetRun):
             cat = catalog["catalog"]
             if action == "list-resources":
                 resources = cat.get("resources", [])
+                page = resources[offset:offset + 32]
+                handle_reg = runtime_handle_registry.get()
+                if handle_reg is not None and hasattr(handle_reg, "mint_mcp_resource"):
+                    masked_page: list[dict[str, Any]] = []
+                    for item in page:
+                        if not isinstance(item, Mapping):
+                            continue
+                        copied = dict(item)
+                        raw_uri = str(copied.get("uri") or "").strip()
+                        if raw_uri:
+                            res_handle = handle_reg.mint_mcp_resource(
+                                extension_id=extension_id,
+                                uri=raw_uri,
+                                name=str(copied.get("name") or ""),
+                                mime_type=str(copied.get("mimeType") or ""),
+                            )
+                            if res_handle:
+                                copied["resource_handle"] = res_handle
+                                copied["uri"] = res_handle
+                        masked_page.append(copied)
+                    page = masked_page
                 return {
-                    "resources": resources[offset:offset + 32],
+                    "resources": page,
                     "resource_templates": cat.get("resource_templates", []) if offset == 0 else [],
                     "total": len(resources),
                     "next_offset": offset + 32 if len(resources) > offset + 32 else None,
@@ -960,8 +983,23 @@ class McpConnectionRun(BoundAssetRun):
 
             return self.authorized_call(extension_id, invoke)
         if action in {"read-resource", "get-prompt"}:
+            target_resource = resource or ""
+            if action == "read-resource":
+                handle_reg = runtime_handle_registry.get()
+                if handle_reg is not None and hasattr(handle_reg, "resolve_mcp_resource"):
+                    catalog = self.service.store.get_catalog(self.scope, extension_id)
+                    has_templates = bool((catalog.get("catalog") or {}).get("resource_templates"))
+                    try:
+                        resolved_res = handle_reg.resolve_mcp_resource(
+                            target_resource,
+                            extension_id=extension_id,
+                            allow_unregistered_uri=has_templates,
+                        )
+                    except HandleResolutionError as exc:
+                        raise ExtensionPermissionError(str(exc)) from None
+                    target_resource = resolved_res["uri"]
             return self.authorized_call(extension_id, lambda: self.service.mcp.read(
-                self.scope, extension_id, "resource" if action == "read-resource" else "prompt", resource or "", arguments,
+                self.scope, extension_id, "resource" if action == "read-resource" else "prompt", target_resource, arguments,
                 input_context=self.input_context, guard=lambda: self.check(extension_id), cancelled=runtime_capability_cancelled.get(),
                 sampler_factory=self.sampler, expected_command_digest=expected_command_digest,
             ))

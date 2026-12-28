@@ -1893,6 +1893,21 @@ class AgentEngine:
                     )
                     live_streamed_answer = False
 
+            handle_reg = getattr(agent, "_handle_registry", None)
+            if handle_reg is not None and hasattr(handle_reg, "sanitize_final_answer"):
+                sanitized_answer, redactions = handle_reg.sanitize_final_answer(final_answer)
+                if redactions:
+                    final_answer = sanitized_answer
+                    live_streamed_answer = False
+                    summary = ", ".join(
+                        f"{r.get('kind', 'unknown')}x{r.get('count', '1')}" for r in redactions
+                    )
+                    logger.info(
+                        "Sanitized leaked internal identifiers in final answer for bot=%s: %s",
+                        bot_id,
+                        summary,
+                    )
+
             base_answer = final_answer
 
             # 步数上限友情提示

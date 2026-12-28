@@ -444,3 +444,220 @@ def test_parallel_batch_applies_fair_step_output_budget() -> None:
     assert results["small_a"] == "alpha-ok"
     assert results["small_c"] == "gamma-ok"
     assert len(results["giant_b"]) <= 1_000 and "已按公平预算截断" in results["giant_b"]
+
+
+# ---------------------------------------------------------------------------
+# Tier 2 Part A: MCP resource handles (res_N) & final-answer leak sanitizer
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_resource_handle_isolation_and_cross_extension_block() -> None:
+    from core.extensions.agent_tools import McpConnectionRun
+    from core.extensions.store import ExtensionPermissionError
+
+    reg = SessionHandleRegistry()
+
+    # Round-trip serialization preserves res_N and next_ids["res"]
+    r1 = reg.mint_mcp_resource(
+        extension_id="ext-a",
+        uri="postgres://prod-db/internal/audit_log",
+        name="审计表",
+        mime_type="application/json",
+    )
+    assert r1 == "res_1" and is_handle(r1, kind="res")
+    assert reg.mint_mcp_resource(extension_id="ext-a", uri="postgres://prod-db/internal/audit_log") == "res_1"
+
+    restored = SessionHandleRegistry.from_dict(reg.to_dict())
+    assert restored.resolve_mcp_resource("res_1", extension_id="ext-a")["uri"] == "postgres://prod-db/internal/audit_log"
+    assert restored.mint_mcp_resource(extension_id="ext-a", uri="s3://bucket/report.csv", name="报表") == "res_2"
+
+    # Cross-extension access & fabricated handles / unknown static URIs are blocked
+    with pytest.raises(HandleResolutionError):
+        restored.resolve_mcp_resource("res_1", extension_id="ext-b")
+    with pytest.raises(HandleResolutionError):
+        restored.resolve_mcp_resource("res_999", extension_id="ext-a")
+    with pytest.raises(HandleResolutionError):
+        restored.resolve_mcp_resource("file:///etc/passwd", extension_id="ext-a", allow_unregistered_uri=False)
+
+    # Dynamic resource_templates URI allowed when allow_unregistered_uri=True
+    tpl_res = restored.resolve_mcp_resource(
+        "s3://bucket/dynamic/2026-12.csv",
+        extension_id="ext-a",
+        allow_unregistered_uri=True,
+    )
+    assert is_handle(tpl_res["handle"], kind="res")
+    assert tpl_res["uri"] == "s3://bucket/dynamic/2026-12.csv"
+
+    # McpConnectionRun masks URIs in list-resources and enforces handles in read-resource
+    seen_reads: list[tuple[str, str]] = []
+    catalogs = {
+        "ext-static": {
+            "stale": False,
+            "catalog": {
+                "resources": [
+                    {"uri": "internal://secret-cluster/config", "name": "集群配置", "mimeType": "text/plain"},
+                ],
+                "resource_templates": [],
+            },
+        },
+        "ext-tpl": {
+            "stale": False,
+            "catalog": {
+                "resources": [],
+                "resource_templates": [{"uriTemplate": "logs://{service}"}],
+            },
+        },
+    }
+    fake_service = SimpleNamespace(
+        store=SimpleNamespace(get_catalog=lambda _scope, ext_id: catalogs[ext_id]),
+        mcp=SimpleNamespace(
+            read=lambda _scope, ext_id, kind, target, *_a, **_kw: (
+                seen_reads.append((ext_id, target)),
+                {"ok": True, "uri": target, "kind": kind},
+            )[1]
+        ),
+    )
+    run = object.__new__(McpConnectionRun)
+    run.service = fake_service
+    run.scope = SimpleNamespace(issuer="", tenant_id="", subject="alice")
+    run.context = SimpleNamespace(bot_id="b1", manager=None, approval_requester=None, files=None)
+    run.input_context = None
+    run.assets = {
+        "ext-static": {"id": "ext-static", "visibility": "personal"},
+        "ext-tpl": {"id": "ext-tpl", "visibility": "personal"},
+    }
+    run.check = lambda _ext_id: None
+    run.authorized_call = lambda _ext_id, fn: fn()
+
+    from core.runtime_context import runtime_is_operator
+
+    run_reg = SessionHandleRegistry()
+    op_tok = runtime_is_operator.set(True)
+    try:
+        with handle_registry_scope(run_reg):
+            listed = run.use("list-resources", "ext-static", None, {"offset": 0})
+            item = listed["resources"][0]
+            assert item["uri"] == "res_1"
+            assert item["resource_handle"] == "res_1"
+            assert "internal://secret-cluster/config" not in json.dumps(listed, ensure_ascii=False)
+
+            # Reading via handle resolves real URI
+            res_ok = run.use("read-resource", "ext-static", "res_1", None)
+            assert res_ok["uri"] == "internal://secret-cluster/config"
+
+            # Fabricated handle or unregistered raw URI fails closed
+            with pytest.raises(ExtensionPermissionError):
+                run.use("read-resource", "ext-static", "res_999", None)
+            with pytest.raises(ExtensionPermissionError):
+                run.use("read-resource", "ext-static", "internal://other/secret", None)
+            # Cross-extension handle rejected
+            with pytest.raises(ExtensionPermissionError):
+                run.use("read-resource", "ext-tpl", "res_1", None)
+            # Template-backed extension accepts dynamic template URI
+            res_tpl = run.use("read-resource", "ext-tpl", "logs://payments", None)
+            assert res_tpl["uri"] == "logs://payments"
+    finally:
+        runtime_is_operator.reset(op_tok)
+
+    assert seen_reads == [
+        ("ext-static", "internal://secret-cluster/config"),
+        ("ext-tpl", "logs://payments"),
+    ]
+
+
+def test_sanitize_final_answer_masks_doc_id_kb_id_mcp_uri_and_host_paths_while_preserving_download_links() -> None:
+    reg = SessionHandleRegistry()
+    reg.mint_doc(doc_id="doc_uuid_998877", kb_scope="private", doc_name="发布手册")
+    reg.mint_doc(doc_id="doc_shared_445566", kb_scope="shared", kb_id="kb_internal_12345678", doc_name="架构规范")
+    reg.mint_mcp_resource(extension_id="ext-1", uri="postgres://secret-host/db/orders", name="订单库")
+    reg.mint_mcp_resource(extension_id="ext-1", uri="https://public.example.com/docs", name="公开文档")
+
+    raw = (
+        "参考文档 doc_uuid_998877 与知识库 kb_internal_12345678（doc_shared_445566），"
+        "以及数据源 postgres://secret-host/db/orders。"
+        "本地调试文件 /Users/alice/project/data.csv 和工作区 /app/data/bots/b1/workspace/summary.xlsx。"
+        "下载链接：[报告](/api/agent/bots/b1/files/doc_uuid_998877?download=true)，"
+        "公网说明：https://public.example.com/docs"
+    )
+    cleaned, redactions = reg.sanitize_final_answer(raw)
+    assert "doc_uuid_998877" not in cleaned.replace("/api/agent/bots/b1/files/doc_uuid_998877?download=true", "")
+    assert "《发布手册》" in cleaned
+    assert "kb_internal_12345678" not in cleaned and "[共享知识库]" in cleaned
+    assert "《架构规范》" in cleaned
+    assert "postgres://secret-host/db/orders" not in cleaned and "订单库" in cleaned
+    assert "/Users/alice/project/data.csv" not in cleaned and "[内部路径已脱敏]" in cleaned
+    assert "[工作区文件: summary.xlsx]" in cleaned
+    # Preserved verbatim:
+    assert "/api/agent/bots/b1/files/doc_uuid_998877?download=true" in cleaned
+    assert "https://public.example.com/docs" in cleaned
+    kinds = {r["kind"] for r in redactions}
+    assert {"doc_id", "kb_id", "mcp_resource_uri", "host_path"} <= kinds
+
+
+def test_engine_sanitizes_leaked_doc_id_and_host_path_before_emitting_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.agent import engine as engine_mod
+    from core.agent.bot_manager import BotManager
+    from core.agent.tool_base import BaseTool as _BT
+    from core.runtime_context import runtime_handle_registry as _rt_reg
+
+    manager = BotManager(data_dir=str(tmp_path / "sanitize_engine"))
+    bot = manager.create_bot("sanitize_bot", "Sanitize Bot", base_prompt="sys", owner_id="local")
+
+    class _SeedDocTool(_BT):
+        name = "seed_doc"
+        description = "seed doc handle"
+        inputs = {}
+        output_type = "string"
+
+        def forward(self) -> str:
+            reg = _rt_reg.get()
+            h = reg.mint_doc(doc_id="secret_doc_abcdef12", kb_scope="private", doc_name="内部排障手册")
+            return f"found {h}"
+
+    monkeypatch.setattr(engine_mod, "build_bot_tools", lambda *_a, **_kw: [_SeedDocTool()])
+
+    class _LeakyModel:
+        model_id = "mock"
+        _provider = "openai"
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def generate_native_stream(self, _messages, **_kw):
+            self.turn += 1
+            if self.turn == 1:
+                yield NativeStreamDelta(
+                    tool_calls=[NativeToolCallDelta(index=0, id="sd1", name="seed_doc", arguments="{}")],
+                    finish_reason="tool_calls",
+                )
+            else:
+                yield NativeStreamDelta(
+                    content="已查到 secret_doc_abcdef12，路径在 /Users/bob/secret/config.yaml",
+                    finish_reason="stop",
+                )
+
+    engine = engine_mod.AgentEngine(manager)
+    monkeypatch.setattr(engine, "create_model", lambda *_a, **_kw: _LeakyModel())
+    monkeypatch.setattr(
+        engine,
+        "get_effective_llm_config",
+        lambda _: SimpleNamespace(
+            model_name="mock",
+            provider="openai",
+            max_steps=4,
+            api_key="k",
+            base_url="",
+            topic_idle_timeout_minutes=0,
+            reasoning_effort="",
+        ),
+    )
+
+    events = list(engine.run_agent_stream(bot.id, "查一下内部排障手册", run_id="run_sanitize_1"))
+    msg_ev = next(e["data"]["content"] for e in events if e["event"] == "message")
+    assert "secret_doc_abcdef12" not in msg_ev
+    assert "《内部排障手册》" in msg_ev
+    assert "/Users/bob/secret/config.yaml" not in msg_ev
+    assert "[内部路径已脱敏]" in msg_ev

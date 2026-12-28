@@ -14,9 +14,14 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-HANDLE_PATTERN = re.compile(r"^(doc|url|file)_([1-9]\d*)$")
+HANDLE_PATTERN = re.compile(r"^(doc|url|file|res)_([1-9]\d*)$")
 _URL_EXTRACT_RE = re.compile(
     r"https?://[^\s<>\"'\]\)\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+"
+)
+_PROTECTED_API_URL_RE = re.compile(r"/api/agent/[^\s\)\"'<>]+")
+_HOST_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[`'\"：:，,；;。]))"
+    r"(/(?:Users|home|private/var|app/data/bots)/[^\s\)\]`'\"，,；;。：:<>?\u3000-\u303f\uff00-\uffef]+)"
 )
 _TRAILING_URL_PUNCT = ".,;:!?）」。，；：、）】》\"'"
 MAX_HANDLES_PER_KIND = 500
@@ -73,13 +78,15 @@ class SessionHandleRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._next_ids: dict[str, int] = {"doc": 1, "url": 1, "file": 1}
+        self._next_ids: dict[str, int] = {"doc": 1, "url": 1, "file": 1, "res": 1}
         self._docs: dict[str, dict[str, str]] = {}
         self._doc_rev: dict[tuple[str, str, str], str] = {}
         self._urls: dict[str, dict[str, str]] = {}
         self._url_rev: dict[str, str] = {}
         self._files: dict[str, dict[str, str]] = {}
         self._file_rev: dict[str, str] = {}
+        self._mcp_resources: dict[str, dict[str, str]] = {}
+        self._mcp_res_rev: dict[tuple[str, str], str] = {}
 
     def _evict_oldest_if_full(
         self,
@@ -235,6 +242,174 @@ class SessionHandleRegistry:
                 return str(entry.get("saved_name") or entry.get("filename") or "")
             return clean
 
+    def mint_mcp_resource(
+        self,
+        *,
+        extension_id: str,
+        uri: str,
+        name: str = "",
+        mime_type: str = "",
+    ) -> str:
+        clean_ext = str(extension_id or "").strip()
+        clean_uri = str(uri or "").strip()
+        if not clean_ext or not clean_uri:
+            return ""
+        clean_name = str(name or "").strip()[:200]
+        clean_mime = str(mime_type or "").strip()[:120]
+        rev_key = (clean_ext, clean_uri)
+        with self._lock:
+            existing = self._mcp_res_rev.get(rev_key)
+            if existing and existing in self._mcp_resources:
+                entry = self._mcp_resources[existing]
+                if clean_name and not entry.get("name"):
+                    entry["name"] = clean_name
+                if clean_mime and not entry.get("mime_type"):
+                    entry["mime_type"] = clean_mime
+                return existing
+            self._evict_oldest_if_full(
+                self._mcp_resources,
+                self._mcp_res_rev,
+                lambda e: (e.get("extension_id", ""), e.get("uri", "")),
+            )
+            handle = self._mint_next_id("res")
+            self._mcp_resources[handle] = {
+                "extension_id": clean_ext,
+                "uri": clean_uri,
+                "name": clean_name,
+                "mime_type": clean_mime,
+            }
+            self._mcp_res_rev[rev_key] = handle
+            return handle
+
+    def resolve_mcp_resource(
+        self,
+        handle_or_uri: str,
+        *,
+        extension_id: str = "",
+        allow_unregistered_uri: bool = False,
+    ) -> dict[str, str]:
+        clean = str(handle_or_uri or "").strip()
+        clean_ext = str(extension_id or "").strip()
+        if not clean:
+            raise HandleResolutionError("MCP 资源句柄不能为空。")
+        with self._lock:
+            if is_handle(clean, kind="res"):
+                entry = self._mcp_resources.get(clean)
+                if entry is None:
+                    raise HandleResolutionError(f"无效或未授权的 MCP 资源句柄 `{clean}`。")
+                if clean_ext and entry.get("extension_id") != clean_ext:
+                    raise HandleResolutionError(
+                        f"MCP 资源句柄 `{clean}` 不属于当前扩展连接，已阻止跨连接越权读取。"
+                    )
+                return {"handle": clean, **entry}
+            if clean_ext:
+                existing = self._mcp_res_rev.get((clean_ext, clean))
+                if existing and existing in self._mcp_resources:
+                    return {"handle": existing, **self._mcp_resources[existing]}
+            if allow_unregistered_uri and clean_ext:
+                handle = self.mint_mcp_resource(extension_id=clean_ext, uri=clean)
+                entry = self._mcp_resources[handle]
+                return {"handle": handle, **entry}
+            raise HandleResolutionError(
+                f"MCP 资源 `{clean}` 未在当前会话目录中登记，请先调用 list-resources 并使用返回的 res_N 句柄。"
+            )
+
+    def sanitize_final_answer(self, text: str) -> tuple[str, list[dict[str, str]]]:
+        """Redact leaked internal doc/kb IDs, non-public MCP URIs, and host paths.
+
+        Legitimate ``/api/agent/...`` download links and public ``http(s)://`` URLs
+        are preserved untouched.
+        """
+        raw = str(text or "")
+        if not raw:
+            return raw, []
+
+        with self._lock:
+            docs_snapshot = [(h, dict(e)) for h, e in self._docs.items()]
+            res_snapshot = [(h, dict(e)) for h, e in self._mcp_resources.items()]
+
+        placeholders: list[str] = []
+
+        def _stash_api_url(match: re.Match[str]) -> str:
+            idx = len(placeholders)
+            placeholders.append(match.group(0))
+            return f"\x00NOVA_API_URL_{idx}\x00"
+
+        redactions: list[dict[str, str]] = []
+        working = _PROTECTED_API_URL_RE.sub(_stash_api_url, raw)
+
+        # 1. Replace registered internal doc_id values (length >= 6)
+        doc_targets: list[tuple[str, str, str]] = []
+        kb_targets: set[str] = set()
+        for handle, entry in docs_snapshot:
+            doc_id = str(entry.get("doc_id") or "").strip()
+            doc_name = str(entry.get("doc_name") or "").strip()
+            if len(doc_id) >= 6:
+                replacement = f"《{doc_name}》" if doc_name else handle
+                doc_targets.append((doc_id, replacement, handle))
+            if entry.get("kb_scope") == "shared":
+                kb_id = str(entry.get("kb_id") or "").strip()
+                if len(kb_id) >= 8:
+                    kb_targets.add(kb_id)
+
+        def _replace_literal(value: str, replacement: str, kind: str, handle: str = "") -> None:
+            nonlocal working
+            if value not in working:
+                return
+            prefix = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", value) else ""
+            suffix = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", value) else ""
+            pattern = re.compile(f"{prefix}{re.escape(value)}{suffix}")
+            working, count = pattern.subn(replacement, working)
+            if count > 0:
+                entry = {"kind": kind, "count": str(count)}
+                if handle:
+                    entry["handle"] = handle
+                redactions.append(entry)
+
+        # 2. Replace registered non-public MCP resource URIs (scheme not http/https, length >= 8)
+        mcp_targets: list[tuple[str, str, str]] = []
+        for handle, entry in res_snapshot:
+            uri = str(entry.get("uri") or "").strip()
+            if len(uri) < 8:
+                continue
+            scheme = urlsplit(uri).scheme.lower()
+            if scheme in {"http", "https"} or not scheme:
+                continue
+            res_name = str(entry.get("name") or "").strip()
+            mcp_targets.append((uri, res_name or handle, handle))
+
+        for uri, repl, handle in sorted(mcp_targets, key=lambda t: len(t[0]), reverse=True):
+            _replace_literal(uri, repl, "mcp_resource_uri", handle)
+
+        for doc_id, repl, handle in sorted(doc_targets, key=lambda t: len(t[0]), reverse=True):
+            _replace_literal(doc_id, repl, "doc_id", handle)
+
+        for kb_id in sorted(kb_targets, key=len, reverse=True):
+            _replace_literal(kb_id, "[共享知识库]", "kb_id")
+
+        # 3. Mask leaked host absolute paths
+        path_count = 0
+
+        def _redact_host_path(match: re.Match[str]) -> str:
+            nonlocal path_count
+            p = match.group(1)
+            path_count += 1
+            if "/uploads/" in p or "/workspace/" in p:
+                basename = p.rsplit("/", 1)[-1].strip()
+                if basename:
+                    return f"[工作区文件: {basename}]"
+            return "[内部路径已脱敏]"
+
+        working = _HOST_PATH_RE.sub(_redact_host_path, working)
+        if path_count > 0:
+            redactions.append({"kind": "host_path", "count": str(path_count)})
+
+        # Restore protected /api/agent/... download links verbatim
+        for idx, original in enumerate(placeholders):
+            working = working.replace(f"\x00NOVA_API_URL_{idx}\x00", original)
+
+        return working, redactions
+
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -242,6 +417,7 @@ class SessionHandleRegistry:
                 "docs": {k: dict(v) for k, v in self._docs.items()},
                 "urls": {k: dict(v) for k, v in self._urls.items()},
                 "files": {k: dict(v) for k, v in self._files.items()},
+                "mcp_resources": {k: dict(v) for k, v in self._mcp_resources.items()},
             }
 
     @classmethod
@@ -251,7 +427,7 @@ class SessionHandleRegistry:
             return reg
         raw_next = data.get("next_ids")
         if isinstance(raw_next, Mapping):
-            for kind in ("doc", "url", "file"):
+            for kind in ("doc", "url", "file", "res"):
                 try:
                     val = int(raw_next.get(kind, 1) or 1)
                 except (TypeError, ValueError):
@@ -310,6 +486,28 @@ class SessionHandleRegistry:
                 reg._file_rev[sname or fname] = h
                 num = int(h.split("_", 1)[1])
                 reg._next_ids["file"] = max(reg._next_ids["file"], num + 1)
+
+        raw_mcp_resources = data.get("mcp_resources")
+        if isinstance(raw_mcp_resources, Mapping):
+            for handle, entry in raw_mcp_resources.items():
+                h = str(handle or "").strip()
+                if not is_handle(h, kind="res") or not isinstance(entry, Mapping):
+                    continue
+                ext_id = str(entry.get("extension_id") or "").strip()
+                uri = str(entry.get("uri") or "").strip()
+                if not ext_id or not uri:
+                    continue
+                name = str(entry.get("name") or "").strip()
+                mime_type = str(entry.get("mime_type") or "").strip()
+                reg._mcp_resources[h] = {
+                    "extension_id": ext_id,
+                    "uri": uri,
+                    "name": name,
+                    "mime_type": mime_type,
+                }
+                reg._mcp_res_rev[(ext_id, uri)] = h
+                num = int(h.split("_", 1)[1])
+                reg._next_ids["res"] = max(reg._next_ids["res"], num + 1)
 
         return reg
 
