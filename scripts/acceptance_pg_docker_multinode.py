@@ -181,6 +181,7 @@ def _start_gateway(
     pg_url: str,
     shared_token: str,
     sandbox_image: str,
+    browser_image: str,
 ) -> subprocess.Popen[str]:
     env = _python_env()
     env.update(
@@ -194,6 +195,8 @@ def _start_gateway(
             "NOVA_STUDIO_SANDBOX_WARM_POOL_SIZE": "0",
             "NOVA_STUDIO_SANDBOX_GATEWAY_HEARTBEAT_INTERVAL": "2",
             "NOVA_STUDIO_SANDBOX_IMAGE": sandbox_image,
+            "NOVA_STUDIO_BROWSER_IMAGE": browser_image,
+            "NOVA_STUDIO_BROWSER_LIVE_DESKTOP": "true",
         }
     )
     return subprocess.Popen(
@@ -211,6 +214,7 @@ def _start_app_node(
     port: int,
     pg_url: str,
     shared_token: str,
+    browser_image: str,
 ) -> subprocess.Popen[str]:
     storage_dir = node_dir / "storage"
     results_dir = storage_dir / "batch_results"
@@ -231,6 +235,8 @@ def _start_app_node(
             "NOVA_STUDIO_SANDBOX_BACKEND": "remote",
             "NOVA_STUDIO_SANDBOX_REMOTE_URL": "auto",
             "NOVA_STUDIO_SANDBOX_REMOTE_TOKEN": shared_token,
+            "NOVA_STUDIO_BROWSER_IMAGE": browser_image,
+            "NOVA_STUDIO_BROWSER_LIVE_DESKTOP": "true",
             "NOVA_STUDIO_AUTO_RESUME_ENABLED": "false",
             "NOVA_STUDIO_PATROL_SCHEDULER_ENABLED": "false",
         }
@@ -256,16 +262,17 @@ def _start_app_node(
     )
 
 
-def _terminate_process(proc: subprocess.Popen[str] | None, *, timeout: float = 8.0) -> None:
+def _terminate_process(proc: subprocess.Popen[str] | None, *, timeout: float = 8.0) -> tuple[str, str]:
     if proc is None:
-        return
+        return "", ""
     if proc.poll() is None:
         proc.terminate()
     try:
-        proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.communicate(timeout=5.0)
+        out, err = proc.communicate(timeout=5.0)
+    return out or "", err or ""
 
 
 def _poll_until(desc: str, timeout: float, fn: Any, interval: float = 0.25) -> Any:
@@ -290,6 +297,8 @@ def _run_acceptance(
     pg_image: str,
     database_url: str | None,
     sandbox_image: str,
+    browser_image: str,
+    skip_browser: bool,
     timeout: float,
     keep_on_error: bool,
 ) -> dict[str, Any]:
@@ -329,8 +338,8 @@ def _run_acceptance(
             pg_container, pg_url = _start_postgres_container(pg_image, pg_port)
         _wait_for_postgres(pg_url, min(timeout, 45.0))
 
-        gw1_proc = _start_gateway("gw-1", gw1_port, pg_url, shared_token, sandbox_image)
-        gw2_proc = _start_gateway("gw-2", gw2_port, pg_url, shared_token, sandbox_image)
+        gw1_proc = _start_gateway("gw-1", gw1_port, pg_url, shared_token, sandbox_image, browser_image)
+        gw2_proc = _start_gateway("gw-2", gw2_port, pg_url, shared_token, sandbox_image, browser_image)
 
         with httpx2.Client(timeout=10.0, trust_env=False, follow_redirects=False) as client:
             _wait_for_http_ready(
@@ -352,8 +361,8 @@ def _run_acceptance(
                 lambda body: body.get("status") == "ok" and body.get("gateway_id") == "gw-2",
             )
 
-            node_a_proc = _start_app_node(work_dir / "node_a", node_a_port, pg_url, shared_token)
-            node_b_proc = _start_app_node(work_dir / "node_b", node_b_port, pg_url, shared_token)
+            node_a_proc = _start_app_node(work_dir / "node_a", node_a_port, pg_url, shared_token, browser_image)
+            node_b_proc = _start_app_node(work_dir / "node_b", node_b_port, pg_url, shared_token, browser_image)
             _wait_for_http_ready(
                 client,
                 node_a_url,
@@ -710,6 +719,158 @@ def _run_acceptance(
                 "post_cancel_statuses": {"steer": status_steer2, "cancel": status_cancel2},
             }
 
+            # Check 8 (before gw-2 shutdown): Live remote browser container & cross-node noVNC/RFB tunnel.
+            if not skip_browser:
+                from websockets.sync.client import connect as ws_connect
+
+                status, cap = _request_json(client, node_a_url, "/api/agent/capabilities", timeout=10.0)
+                assert status == 200, f"get capabilities failed: {status} {cap}"
+                disabled_ids = [
+                    str(item) for item in (cap.get("disabled_ids") or []) if str(item) != "browser"
+                ]
+                enabled_ids = [str(item) for item in (cap.get("enabled_ids") or [])]
+                if "browser" not in enabled_ids:
+                    enabled_ids.append("browser")
+                existing_browser = dict(cap.get("browser") or {})
+                existing_browser.update(
+                    {
+                        "mode": "allowlist",
+                        "allowed_domains": ["example.com"],
+                        "allow_http": True,
+                    }
+                )
+                status, cap_updated = _request_json(
+                    client,
+                    node_a_url,
+                    "/api/agent/capabilities",
+                    method="PUT",
+                    payload={
+                        "expected_version": int(cap["version"]),
+                        "catalog_version": str(cap["catalog_version"]),
+                        "disabled_ids": disabled_ids,
+                        "enabled_ids": enabled_ids,
+                        "browser": existing_browser,
+                    },
+                    timeout=10.0,
+                )
+                assert status == 200, f"enable browser capability failed: {status} {cap_updated}"
+
+                browser_session_id = ""
+                try:
+                    status, started = _request_json(
+                        client,
+                        node_a_url,
+                        f"/api/agent/bots/{bot_id}/browser/live/start",
+                        method="POST",
+                        payload={"url": "", "takeover": True},
+                        timeout=60.0,
+                    )
+                    assert status == 200, f"node-a live browser start failed: {status} {started}"
+                    assert started.get("active") is True, f"browser not active: {started}"
+                    assert started.get("takeover_active") is True, f"takeover not active: {started}"
+                    browser_session_id = str(started.get("session_id") or "")
+                    assert browser_session_id, f"missing browser session_id: {started}"
+
+                    status, state_b = _request_json(
+                        client,
+                        node_b_url,
+                        f"/api/agent/bots/{bot_id}/browser/live",
+                        timeout=15.0,
+                    )
+                    assert status == 200 and state_b.get("active") is True, f"node-b live state failed: {status} {state_b}"
+                    assert state_b.get("session_id") == browser_session_id, f"session mismatch on node-b: {state_b}"
+                    assert state_b.get("takeover_active") is True, f"takeover mismatch on node-b: {state_b}"
+
+                    status, ticket_body = _request_json(
+                        client,
+                        node_b_url,
+                        f"/api/agent/bots/{bot_id}/browser/live/{browser_session_id}/ticket",
+                        method="POST",
+                        timeout=15.0,
+                    )
+                    assert status == 200, f"node-b ticket failed: {status} {ticket_body}"
+                    ticket = str(ticket_body.get("ticket") or "")
+                    viewer_url = str(ticket_body.get("viewer_url") or "")
+                    assert ticket and "/novnc/vnc_lite.html" in viewer_url, f"bad ticket response: {ticket_body}"
+
+                    html_resp = client.get(f"{node_b_url}{viewer_url}", timeout=15.0)
+                    assert html_resp.status_code == 200 and "<html" in html_resp.text.lower(), (
+                        f"node-b noVNC HTML failed: {html_resp.status_code}"
+                    )
+
+                    ws_url = (
+                        f"ws://127.0.0.1:{node_b_port}/api/agent/bots/{bot_id}"
+                        f"/browser/live/{browser_session_id}/websockify?ticket={ticket}"
+                    )
+                    with ws_connect(ws_url, open_timeout=15.0, close_timeout=5.0) as ws:
+                        banner_raw = ws.recv(timeout=10.0)
+                    banner_bytes = (
+                        banner_raw.encode("ascii", errors="replace")
+                        if isinstance(banner_raw, str)
+                        else bytes(banner_raw)
+                    )
+                    assert banner_bytes.startswith(b"RFB "), f"unexpected RFB banner: {banner_bytes!r}"
+
+                    status, takeover_off = _request_json(
+                        client,
+                        node_b_url,
+                        f"/api/agent/bots/{bot_id}/browser/live/{browser_session_id}/takeover",
+                        method="POST",
+                        payload={"active": False},
+                        timeout=15.0,
+                    )
+                    assert status == 200 and takeover_off.get("takeover_active") is False, (
+                        f"node-b takeover off failed: {status} {takeover_off}"
+                    )
+
+                    status, state_a = _request_json(
+                        client,
+                        node_a_url,
+                        f"/api/agent/bots/{bot_id}/browser/live",
+                        timeout=15.0,
+                    )
+                    assert status == 200 and state_a.get("takeover_active") is False, (
+                        f"node-a did not observe takeover off: {status} {state_a}"
+                    )
+
+                    status, closed_body = _request_json(
+                        client,
+                        node_b_url,
+                        f"/api/agent/bots/{bot_id}/browser/live/{browser_session_id}",
+                        method="DELETE",
+                        timeout=20.0,
+                    )
+                    assert status == 200 and closed_body.get("closed") is True, (
+                        f"node-b browser close failed: {status} {closed_body}"
+                    )
+                    closed_session_id = browser_session_id
+                    browser_session_id = ""
+
+                    status, state_after = _request_json(
+                        client,
+                        node_a_url,
+                        f"/api/agent/bots/{bot_id}/browser/live",
+                        timeout=15.0,
+                    )
+                    assert status == 200 and state_after.get("active") is False, (
+                        f"node-a still sees closed browser active: {status} {state_after}"
+                    )
+                    checks["cross_node_remote_browser_novnc"] = True
+                    details["cross_node_remote_browser_novnc"] = {
+                        "session_id": closed_session_id,
+                        "rfb_banner": banner_bytes.decode("ascii", errors="replace").strip(),
+                    }
+                finally:
+                    if browser_session_id:
+                        with suppress(Exception):
+                            _request_json(
+                                client,
+                                node_a_url,
+                                f"/api/agent/bots/{bot_id}/browser/live/{browser_session_id}",
+                                method="DELETE",
+                                timeout=15.0,
+                            )
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -729,8 +890,9 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
+        expected_checks = 7 if skip_browser else 8
         return {
-            "ok": all(checks.values()) and len(checks) == 7,
+            "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),
             "pg_container": pg_container or None,
             "ports": {
@@ -748,10 +910,12 @@ def _run_acceptance(
         raise
     finally:
         if not (failed and keep_on_error):
-            _terminate_process(node_a_proc)
-            _terminate_process(node_b_proc)
-            _terminate_process(gw1_proc)
-            _terminate_process(gw2_proc)
+            for label, proc in (("node-a", node_a_proc), ("node-b", node_b_proc), ("gw-1", gw1_proc), ("gw-2", gw2_proc)):
+                if proc is None:
+                    continue
+                out, err = _terminate_process(proc)
+                if failed and (err or out):
+                    print(f"=== {label} stderr ===\n{err[-3000:]}\n=== {label} stdout ===\n{out[-1000:]}", file=sys.stderr, flush=True)
             with suppress(Exception):
                 close_postgres_pools()
             if pg_container:
@@ -763,6 +927,8 @@ def main() -> int:
     parser.add_argument("--pg-image", default="postgres:16-alpine")
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--sandbox-image", default="nova-studio-sandbox:latest")
+    parser.add_argument("--browser-image", default="nova-studio-browser:latest")
+    parser.add_argument("--skip-browser", action="store_true")
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--keep-on-error", action="store_true")
     args = parser.parse_args()
@@ -775,6 +941,8 @@ def main() -> int:
             pg_image=args.pg_image,
             database_url=args.database_url,
             sandbox_image=args.sandbox_image,
+            browser_image=args.browser_image,
+            skip_browser=args.skip_browser,
             timeout=args.timeout,
             keep_on_error=True,
         )
@@ -787,6 +955,8 @@ def main() -> int:
             pg_image=args.pg_image,
             database_url=args.database_url,
             sandbox_image=args.sandbox_image,
+            browser_image=args.browser_image,
+            skip_browser=args.skip_browser,
             timeout=args.timeout,
             keep_on_error=False,
         )
