@@ -1638,21 +1638,58 @@ class ReadFileTool(Tool):
                 ):
                     return candidate
 
+        # 2. Check persistent workspace paths (workspace://... or <area>/...).
+        raw_norm_sep = raw.replace("\\", "/")
+        top_seg = raw_norm_sep.split("/", 1)[0] if "/" in raw_norm_sep else ""
+        from .agent_workspace import WORKSPACE_AREAS
+
+        if (raw.lower().startswith("workspace://") or top_seg in WORKSPACE_AREAS) and hasattr(bot_manager, "get_workspace_dir"):
+            from .tool_workspace import _build_workspace_service_for_tool
+
+            try:
+                svc = _build_workspace_service_for_tool(bot_id, bot_manager)
+                _rel, abs_path = svc.resolve_local_path(raw)
+                return abs_path
+            except (FileNotFoundError, ValueError, PermissionError):
+                return None
+
         uploads_dir = os.path.realpath(bot_manager._uploads_dir(bot_id))
         registered_names = {
             str(item["name"])
             for item in bot_manager.list_bot_files(bot_id)
             if item.get("name")
         }
-        if basename not in registered_names:
-            return None
-        if os.path.isabs(raw):
-            candidate = os.path.realpath(raw)
-            if self._is_inside_root(uploads_dir, candidate) and os.path.isfile(candidate):
-                return candidate
-        direct = os.path.realpath(os.path.join(uploads_dir, basename))
-        if self._is_inside_root(uploads_dir, direct) and os.path.isfile(direct):
-            return direct
+        if basename in registered_names:
+            if os.path.isabs(raw):
+                candidate = os.path.realpath(raw)
+                if self._is_inside_root(uploads_dir, candidate) and os.path.isfile(candidate):
+                    return candidate
+            direct = os.path.realpath(os.path.join(uploads_dir, basename))
+            if self._is_inside_root(uploads_dir, direct) and os.path.isfile(direct):
+                return direct
+
+        # 3. Fallback: basename lookup inside persistent workspace/.
+        if hasattr(bot_manager, "get_workspace_dir") and "/" not in raw_norm_sep and ".." not in raw_norm_sep:
+            from .tool_workspace import _WORKSPACE_BASENAME_AREA_ORDER, _build_workspace_service_for_tool
+
+            try:
+                svc = _build_workspace_service_for_tool(bot_id, bot_manager)
+                matches = [
+                    item
+                    for item in svc.list_files()
+                    if os.path.basename(str(item.get("path") or "")) == raw
+                ]
+                if matches:
+                    matches.sort(
+                        key=lambda it: (
+                            _WORKSPACE_BASENAME_AREA_ORDER.get(str(it.get("area") or ""), 99),
+                            -float(it.get("updated_at") or 0.0),
+                        )
+                    )
+                    _rel, abs_path = svc.resolve_local_path(str(matches[0]["path"]))
+                    return abs_path
+            except Exception:
+                return None
         return None
 
     def forward(
@@ -1677,6 +1714,13 @@ class ReadFileTool(Tool):
         else:
             start_offset = offset
 
+        from .file_parser import (
+            get_file_category_and_type,
+            parse_file_summary,
+            read_text_slice,
+        )
+
+        resolved_ws_path: str | None = None
         if isinstance(file_path, str) and file_path.strip().lower().startswith("workspace://"):
             from .tool_workspace import _build_workspace_service_for_tool
 
@@ -1685,20 +1729,25 @@ class ReadFileTool(Tool):
                     _get_tool_dep(self, "bot_id"),
                     _get_tool_dep(self, "bot_manager"),
                 )
-                res = svc.read_file(file_path.strip(), max_chars=limit, offset=start_offset)
-                content = str(res.get("content") or "")
-                if res.get("truncated"):
-                    end_pos = int(res.get("offset") or 0) + len(content)
-                    total = int(res.get("total_chars") or 0)
-                    return (
-                        f"{content}\n\n[... 工作区文件已读取第 {res.get('offset')}~{end_pos} 字符（共 {total} 字符），"
-                        f"可传 offset={end_pos} 继续分页读取]"
-                    )
-                return content
+                _rel, abs_path = svc.resolve_local_path(file_path.strip())
+                _ws_cat, ws_ftype = get_file_category_and_type(os.path.basename(abs_path))
+                if ws_ftype in ("docx", "pdf", "xlsx", "xls", "csv"):
+                    resolved_ws_path = abs_path
+                else:
+                    res = svc.read_file(file_path.strip(), max_chars=limit, offset=start_offset)
+                    content = str(res.get("content") or "")
+                    if res.get("truncated"):
+                        end_pos = int(res.get("offset") or 0) + len(content)
+                        total = int(res.get("total_chars") or 0)
+                        return (
+                            f"{content}\n\n[... 工作区文件已读取第 {res.get('offset')}~{end_pos} 字符（共 {total} 字符），"
+                            f"可传 offset={end_pos} 继续分页读取]"
+                        )
+                    return content
             except (FileNotFoundError, ValueError, PermissionError) as exc:
                 return f"❌ 读取工作区文件失败: {exc}"
 
-        if isinstance(file_path, str) and file_path.strip().startswith("skill://"):
+        if resolved_ws_path is None and isinstance(file_path, str) and file_path.strip().startswith("skill://"):
             skill_run = _get_tool_dep(self, "skill_package_run", None)
             if skill_run is None:
                 return "❌ 当前会话未启用技能包能力，无法读取 skill:// 资源"
@@ -1718,15 +1767,10 @@ class ReadFileTool(Tool):
             except (ValueError, PermissionError) as exc:
                 return f"❌ 读取技能包资源失败: {exc}"
 
-        path = self._resolve_readable_path(file_path)
+        path = resolved_ws_path if resolved_ws_path is not None else self._resolve_readable_path(file_path)
         if not path:
             return f"❌ 文件不存在: '{file_path}'"
 
-        from .file_parser import (
-            get_file_category_and_type,
-            parse_file_summary,
-            read_text_slice,
-        )
         cat, ftype = get_file_category_and_type(os.path.basename(path))
         if ftype == "docx":
             try:

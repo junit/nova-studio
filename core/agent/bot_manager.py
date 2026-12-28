@@ -2590,7 +2590,25 @@ class BotManager:
                 if blob_store.enabled and stored_record.get("blob_uri"):
                     with suppress(Exception):
                         blob_store.delete_blob(str(stored_record["blob_uri"]))
-                return self.metadata_store.delete_file(bot_id, target_name, **scope)
+                deleted = self.metadata_store.delete_file(bot_id, target_name, **scope)
+                if deleted and stored_record.get("sha256"):
+                    with suppress(Exception):
+                        from .agent_workspace import AgentWorkspaceService
+
+                        db_path = getattr(self.metadata_store, "path", None)
+                        ws_svc = AgentWorkspaceService(
+                            self.get_workspace_dir(bot_id, user_id=user_id),
+                            db_path=db_path if isinstance(db_path, str) else None,
+                            bot_id=bot_id,
+                            issuer=str(scope.get("issuer") or ""),
+                            tenant_id=str(scope.get("tenant_id") or ""),
+                            owner_subject=str(scope.get("owner_subject") or user_id or "local"),
+                        )
+                        ws_svc.remove_mirrored_input_by_sha256(
+                            str(stored_record.get("original_name") or target_name),
+                            str(stored_record.get("sha256") or ""),
+                        )
+                return deleted
             return False
 
     # -------------------------------------------------------------

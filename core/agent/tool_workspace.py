@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 from contextlib import suppress
@@ -107,18 +108,65 @@ def _read_text_lines(path: str, *, max_bytes: int) -> list[str]:
     return text.splitlines()
 
 
-def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tuple[str, str]:
-    """Resolve a workspace file by exact disk name OR display/original name via list_bot_files."""
-    uploads_dir = bot_manager.get_uploads_dir(bot_id)
-    raw = str(filename or "").strip()
+def _try_build_workspace_service(bot_id: str, bot_manager: Any):
+    if not hasattr(bot_manager, "get_workspace_dir"):
+        return None
     try:
-        resolved = _safe_workspace_file(uploads_dir, raw)
-        return os.path.basename(resolved), resolved
-    except FileNotFoundError:
-        pass
+        return _build_workspace_service_for_tool(bot_id, bot_manager)
+    except Exception:
+        return None
+
+
+def _is_workspace_path_spec(raw: str) -> bool:
+    from .agent_workspace import WORKSPACE_AREAS
+
+    text = str(raw or "").strip()
+    if text.lower().startswith("workspace://"):
+        return True
+    normalized = text.replace("\\", "/")
+    if "/" in normalized:
+        top = normalized.split("/", 1)[0]
+        if top in WORKSPACE_AREAS:
+            return True
+    return False
+
+
+_WORKSPACE_BASENAME_AREA_ORDER = {
+    "notes": 0,
+    "drafts": 1,
+    "outputs": 2,
+    "scripts": 3,
+    "inputs": 4,
+}
+
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tuple[str, str]:
+    """Resolve a file across uploads_dir and persistent workspace/ (supports workspace:// and <area>/...)."""
+    raw = str(filename or "").strip()
+    if _is_workspace_path_spec(raw):
+        svc = _try_build_workspace_service(bot_id, bot_manager)
+        if svc is not None:
+            rel_path, abs_path = svc.resolve_local_path(raw)
+            return f"workspace://{rel_path}", abs_path
+
+    uploads_dir = bot_manager.get_uploads_dir(bot_id) if hasattr(bot_manager, "get_uploads_dir") else ""
+    if uploads_dir:
+        try:
+            resolved = _safe_workspace_file(uploads_dir, raw)
+            return os.path.basename(resolved), resolved
+        except FileNotFoundError:
+            pass
     target_base = os.path.basename(raw)
     list_fn = getattr(bot_manager, "list_bot_files", None)
-    if callable(list_fn):
+    if uploads_dir and callable(list_fn):
         try:
             listing = list(list_fn(bot_id) or [])
         except Exception:
@@ -138,18 +186,77 @@ def _resolve_workspace_file(bot_manager: Any, bot_id: str, filename: str) -> tup
                     resolved = _safe_workspace_file(uploads_dir, os.path.basename(saved))
                     display = str(item.get("original_name") or item.get("name") or raw)
                     return display, resolved
+
+    svc = _try_build_workspace_service(bot_id, bot_manager)
+    if svc is not None and raw:
+        try:
+            ws_items = svc.list_files()
+        except Exception:
+            ws_items = []
+        matches = [
+            item
+            for item in ws_items
+            if os.path.basename(str(item.get("path") or "")) == raw
+        ]
+        if matches:
+            matches.sort(
+                key=lambda it: (
+                    _WORKSPACE_BASENAME_AREA_ORDER.get(str(it.get("area") or ""), 99),
+                    -float(it.get("updated_at") or 0.0),
+                )
+            )
+            rel_path, abs_path = svc.resolve_local_path(str(matches[0]["path"]))
+            return f"workspace://{rel_path}", abs_path
+
     raise FileNotFoundError(f"工作区文件不存在: {raw}")
 
 
 def _resolve_target_files(bot_manager: Any, bot_id: str, filename: str | None) -> tuple[str, list[tuple[str, str]]]:
-    uploads_dir = bot_manager.get_uploads_dir(bot_id)
+    uploads_dir = bot_manager.get_uploads_dir(bot_id) if hasattr(bot_manager, "get_uploads_dir") else ""
     if filename and str(filename).strip():
         display, resolved = _resolve_workspace_file(bot_manager, bot_id, str(filename).strip())
         return uploads_dir, [(display, resolved)]
 
-    listing = bot_manager.list_bot_files(bot_id) or []
     targets: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    seen_paths: set[str] = set()
+    seen_names: set[str] = set()
+    seen_ws_shas_by_size: dict[int, set[str]] = {}
+
+    svc = _try_build_workspace_service(bot_id, bot_manager)
+    if svc is not None:
+        try:
+            ws_items = svc.list_files()
+        except Exception:
+            ws_items = []
+        for item in ws_items:
+            rel_path = str(item.get("path") or "").strip()
+            size_bytes = int(item.get("size_bytes") or 0)
+            if not rel_path or size_bytes > MAX_GREP_FILE_BYTES:
+                continue
+            if os.path.splitext(rel_path.lower())[1] in _SKIP_BINARY_EXTS:
+                continue
+            try:
+                norm_rel, abs_path = svc.resolve_local_path(rel_path, hydrate=True)
+            except Exception:
+                continue
+            real_abs = os.path.realpath(abs_path)
+            if real_abs in seen_paths or _is_probably_binary(real_abs):
+                continue
+            seen_paths.add(real_abs)
+            sha = str(item.get("sha256") or "").strip().lower()
+            if not sha:
+                with suppress(OSError):
+                    sha = _file_sha256(real_abs)
+            if sha:
+                try:
+                    actual_size = os.path.getsize(real_abs)
+                except OSError:
+                    actual_size = size_bytes
+                seen_ws_shas_by_size.setdefault(actual_size, set()).add(sha)
+            targets.append((f"workspace://{norm_rel}", real_abs))
+
+    list_fn = getattr(bot_manager, "list_bot_files", None)
+    listing = list(list_fn(bot_id) or []) if callable(list_fn) else []
     real_uploads = os.path.realpath(uploads_dir) if uploads_dir else ""
     if not real_uploads or not os.path.isdir(real_uploads):
         return uploads_dir, targets
@@ -157,7 +264,7 @@ def _resolve_target_files(bot_manager: Any, bot_id: str, filename: str | None) -
         if not isinstance(item, dict):
             continue
         candidate_name = str(item.get("saved_name") or item.get("name") or "").strip()
-        if not candidate_name or candidate_name in seen:
+        if not candidate_name or candidate_name in seen_names:
             continue
         base = os.path.basename(candidate_name)
         if not base or base in {".", ".."}:
@@ -165,7 +272,16 @@ def _resolve_target_files(bot_manager: Any, bot_id: str, filename: str | None) -
         full = os.path.realpath(os.path.join(real_uploads, base))
         if os.path.commonpath([real_uploads, full]) != real_uploads or not os.path.isfile(full):
             continue
-        seen.add(base)
+        if full in seen_paths:
+            continue
+        if seen_ws_shas_by_size:
+            with suppress(OSError):
+                fsize = os.path.getsize(full)
+                candidates_sha = seen_ws_shas_by_size.get(fsize)
+                if candidates_sha and _file_sha256(full) in candidates_sha:
+                    continue
+        seen_names.add(candidate_name)
+        seen_paths.add(full)
         targets.append((str(item.get("original_name") or base), full))
     return uploads_dir, targets
 
@@ -418,6 +534,7 @@ class SandboxShellTool(Tool):
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         payloads: list[dict[str, str]] = []
+        used_names: set[str] = set()
         total_bytes = 0
         for raw_name in sync_files:
             display_name, resolved = _resolve_workspace_file(bot_manager, bot_id, str(raw_name))
@@ -429,7 +546,17 @@ class SandboxShellTool(Tool):
                 raise ValueError("单次同步文件总大小超过 25 MiB 限制")
             with open(resolved, "rb") as fh:
                 data = fh.read()
-            safe_input_name = os.path.basename(display_name) or os.path.basename(resolved)
+            clean_display = str(display_name or "")
+            if clean_display.lower().startswith("workspace://"):
+                clean_display = clean_display[len("workspace://"):]
+            safe_input_name = os.path.basename(clean_display.replace("\\", "/")) or os.path.basename(resolved)
+            if safe_input_name in used_names:
+                stem, ext = os.path.splitext(safe_input_name)
+                idx = 2
+                while f"{stem}_{idx}{ext}" in used_names:
+                    idx += 1
+                safe_input_name = f"{stem}_{idx}{ext}"
+            used_names.add(safe_input_name)
             payloads.append(
                 {
                     "name": safe_input_name,

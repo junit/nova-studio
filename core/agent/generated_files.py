@@ -195,6 +195,24 @@ class GeneratedFileSession:
         self.work_dir = self._workspace.name
         self.files: list[dict[str, Any]] = []
 
+    def _workspace_service(self):
+        if not hasattr(self.manager, "get_workspace_dir"):
+            return None
+        from ..runtime_context import runtime_auth_scope, runtime_user_id
+        from .agent_workspace import AgentWorkspaceService
+
+        scope = runtime_auth_scope.get()
+        user_id = runtime_user_id.get() or scope.subject or "local"
+        db_path = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+        return AgentWorkspaceService(
+            self.manager.get_workspace_dir(self.bot_id, user_id=user_id),
+            db_path=db_path if isinstance(db_path, str) else None,
+            bot_id=self.bot_id,
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=user_id,
+        )
+
     def save_file(self, filename: str, data: Any, publish: bool = False) -> dict[str, Any]:
         name = safe_generated_name(filename)
         if not isinstance(publish, bool):
@@ -234,6 +252,19 @@ class GeneratedFileSession:
             "category": category, "type": file_type, "url": url, "download_url": url + "?download=true",
             "created_at": datetime.now(UTC).isoformat(), "published": True,
             "message": f"文件「{name}」已发布到当前用户的文件中心；请使用返回的 download_url"}
+        ws_svc = None
+        with suppress(Exception):
+            ws_svc = self._workspace_service()
+        if ws_svc is not None:
+            from .agent_workspace import MAX_WORKSPACE_FILE_BYTES
+
+            if size <= MAX_WORKSPACE_FILE_BYTES:
+                with suppress(Exception):
+                    with open(path, "rb") as stream:
+                        ws_meta = ws_svc.mirror_output_file(name, stream.read())
+                    if ws_meta:
+                        result["workspace_path"] = ws_meta["path"]
+                        result["workspace_uri"] = ws_meta["uri"]
         self.files.append(result)
         return dict(result)
 
@@ -246,13 +277,36 @@ class GeneratedFileSession:
             return self.save_file(name, stream.read(), publish=True)
 
     def open(self, file, mode="r", *args, **kwargs):
-        name = safe_generated_name(os.fsdecode(os.fspath(file)), max_bytes=255)
-        if any(flag in mode for flag in "wax+"):
+        is_write_mode = any(flag in mode for flag in "wax+")
+        raw_str = os.fsdecode(os.fspath(file)).strip()
+        if is_write_mode:
+            name = safe_generated_name(raw_str, max_bytes=255)
             if any(name == item["saved_name"] for item in self.files):
                 raise PermissionError("已发布文件只读；请用新文件名生成并发布新版本")
             return self.confined_open(self.work_dir, name, mode, *args, **kwargs)
-        root = self.work_dir if os.path.isfile(os.path.join(self.work_dir, name)) else self.uploads_dir
-        return self.confined_open(root, name, mode, *args, **kwargs)
+
+        normalized_raw = raw_str.replace("\\", "/")
+        top_seg = normalized_raw.split("/", 1)[0] if "/" in normalized_raw else ""
+        from .agent_workspace import WORKSPACE_AREAS
+
+        if raw_str.lower().startswith("workspace://") or top_seg in WORKSPACE_AREAS:
+            ws_svc = self._workspace_service()
+            if ws_svc is not None:
+                _rel, abs_path = ws_svc.resolve_local_path(raw_str)
+                return self.confined_open(os.path.dirname(abs_path), os.path.basename(abs_path), mode, *args, **kwargs)
+
+        name = safe_generated_name(raw_str, max_bytes=255)
+        if os.path.isfile(os.path.join(self.work_dir, name)):
+            return self.confined_open(self.work_dir, name, mode, *args, **kwargs)
+        if os.path.isfile(os.path.join(self.uploads_dir, name)):
+            return self.confined_open(self.uploads_dir, name, mode, *args, **kwargs)
+        ws_svc = self._workspace_service()
+        if ws_svc is not None:
+            for area in ("inputs", "outputs", "notes", "drafts", "scripts"):
+                with suppress(FileNotFoundError, ValueError):
+                    _rel, abs_path = ws_svc.resolve_local_path(f"{area}/{name}")
+                    return self.confined_open(os.path.dirname(abs_path), os.path.basename(abs_path), mode, *args, **kwargs)
+        return self.confined_open(self.uploads_dir, name, mode, *args, **kwargs)
 
     def close(self):
         self._workspace.cleanup()

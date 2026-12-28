@@ -608,6 +608,102 @@ class AgentWorkspaceService:
             "skipped": skipped,
         }
 
+    def resolve_local_path(
+        self,
+        raw_path: str,
+        *,
+        default_area: str | None = None,
+        hydrate: bool = True,
+    ) -> tuple[str, str]:
+        """Resolve a workspace path to a verified non-symlink local file path."""
+        _area, rel_path = normalize_workspace_rel_path(raw_path, default_area=default_area)
+        target = self._abs_path(rel_path)
+        if not os.path.isfile(target) and hydrate:
+            self._hydrate_if_needed(rel_path)
+        if os.path.islink(target) or not os.path.isfile(target):
+            raise FileNotFoundError(f"工作区文件不存在: {rel_path}")
+        return rel_path, target
+
+    def mirror_input_file(
+        self,
+        original_name: str,
+        data: bytes,
+        *,
+        file_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Best-effort mirror of a user upload into read-only ``inputs/``."""
+        if len(data) > MAX_WORKSPACE_FILE_BYTES:
+            return None
+        safe_name = os.path.basename(str(original_name or "").replace("\\", "/").strip())
+        if not safe_name or safe_name in {".", ".."} or safe_name.startswith("."):
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        rel = f"inputs/{safe_name}"
+        manifest = self._get_manifest_row(rel)
+        target = self._abs_path(rel)
+        existing_sha = ""
+        if manifest and manifest.get("sha256"):
+            existing_sha = str(manifest["sha256"]).strip().lower()
+        elif os.path.isfile(target) and not os.path.islink(target):
+            with open(target, "rb") as fh:
+                existing_sha = hashlib.sha256(fh.read()).hexdigest().lower()
+        if existing_sha:
+            if existing_sha == digest.lower():
+                st_mtime = float(os.stat(target).st_mtime) if os.path.isfile(target) else float((manifest or {}).get("updated_at") or time.time())
+                cloud_key = str((manifest or {}).get("cloud_key") or "")
+                return {
+                    "path": rel,
+                    "uri": f"workspace://{rel}",
+                    "area": "inputs",
+                    "size_bytes": len(data),
+                    "sha256": digest,
+                    "content_type": str((manifest or {}).get("content_type") or _guess_content_type(rel)),
+                    "storage_backend": str((manifest or {}).get("storage_backend") or self.storage.backend_name),
+                    "cloud_synced": bool(cloud_key),
+                    "updated_at": st_mtime,
+                }
+            stem, ext = os.path.splitext(safe_name)
+            suffix = file_id[-6:] if len(file_id) >= 6 else digest[:6]
+            rel = f"inputs/{stem}_{suffix}{ext}"
+        return self.write_file(rel, data, default_area="inputs", allow_inputs=True)
+
+    def mirror_output_file(
+        self,
+        filename: str,
+        data: bytes,
+    ) -> dict[str, Any] | None:
+        """Best-effort mirror of a published deliverable into ``outputs/``."""
+        if len(data) > MAX_WORKSPACE_FILE_BYTES:
+            return None
+        safe_name = os.path.basename(str(filename or "").replace("\\", "/").strip())
+        if not safe_name or safe_name in {".", ".."} or safe_name.startswith("."):
+            return None
+        return self.write_file(f"outputs/{safe_name}", data, default_area="outputs")
+
+    def remove_mirrored_input_by_sha256(
+        self,
+        original_name: str,
+        sha256: str,
+    ) -> bool:
+        """Remove a mirrored ``inputs/`` file matching the deleted upload's sha256."""
+        sha_target = str(sha256 or "").strip().lower()
+        if not sha_target:
+            return False
+        target_base = os.path.basename(str(original_name or "").replace("\\", "/").strip())
+        for entry in self.list_files(area="inputs"):
+            entry_sha = str(entry.get("sha256") or "").strip().lower()
+            rel_path = str(entry.get("path") or "")
+            if entry_sha and entry_sha == sha_target:
+                return self.delete_file(rel_path, allow_inputs=True)
+            if not entry_sha and target_base and os.path.basename(rel_path) == target_base:
+                abs_path = self._abs_path(rel_path)
+                if os.path.isfile(abs_path) and not os.path.islink(abs_path):
+                    with open(abs_path, "rb") as fh:
+                        actual_sha = hashlib.sha256(fh.read()).hexdigest().lower()
+                    if actual_sha == sha_target:
+                        return self.delete_file(rel_path, allow_inputs=True)
+        return False
+
     def storage_status(self) -> dict[str, Any]:
         files = self.list_files()
         area_counts = {area: 0 for area in WORKSPACE_AREAS}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import mimetypes
 import os
 import re
@@ -289,29 +290,59 @@ async def upload_bot_file(
     )
     file_url = f"/api/agent/bots/{bot_id}/files/{saved_name}"
 
+    ws_meta: dict[str, object] | None = None
+    mgr = agent_dependencies.bot_manager
+    if hasattr(mgr, "get_workspace_dir"):
+        try:
+            from core.agent.agent_workspace import AgentWorkspaceService
+
+            ws_svc = AgentWorkspaceService(
+                mgr.get_workspace_dir(bot_id, user_id=user.subject),
+                db_path=getattr(getattr(mgr, "metadata_store", None), "path", None)
+                if isinstance(getattr(getattr(mgr, "metadata_store", None), "path", None), str)
+                else None,
+                bot_id=bot_id,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                owner_subject=user.subject,
+            )
+            ws_meta = ws_svc.mirror_input_file(safe_name, content, file_id=file_id)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "mirror upload to workspace/inputs failed for bot=%s file=%s: %s",
+                bot_id,
+                file_id,
+                exc,
+            )
+
     data_url = None
     if parsed["category"] == "image" and len(content) <= 3 * 1024 * 1024:
         mime = file_content_type or f"image/{parsed['type']}"
         b64 = base64.b64encode(content).decode("utf-8")
         data_url = f"data:{mime};base64,{b64}"
 
+    file_payload = {
+        "id": file_id,
+        "name": safe_name,
+        "saved_name": saved_name,
+        "size": len(content),
+        "size_formatted": parsed["size_formatted"],
+        "type": parsed["type"],
+        "category": parsed["category"],
+        "path": saved_path,
+        "url": file_url,
+        "data_url": data_url,
+        "summary": parsed["summary"],
+        "preview": parsed["preview"],
+        "meta": parsed.get("meta", {}),
+    }
+    if ws_meta:
+        file_payload["workspace_path"] = ws_meta["path"]
+        file_payload["workspace_uri"] = ws_meta["uri"]
+
     return {
         "success": True,
-        "file": {
-            "id": file_id,
-            "name": safe_name,
-            "saved_name": saved_name,
-            "size": len(content),
-            "size_formatted": parsed["size_formatted"],
-            "type": parsed["type"],
-            "category": parsed["category"],
-            "path": saved_path,
-            "url": file_url,
-            "data_url": data_url,
-            "summary": parsed["summary"],
-            "preview": parsed["preview"],
-            "meta": parsed.get("meta", {}),
-        },
+        "file": file_payload,
     }
 
 
