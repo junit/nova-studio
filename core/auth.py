@@ -32,6 +32,13 @@ class CurrentUser:
     subject: str
     roles: frozenset[str] = field(default_factory=frozenset)
     claims: dict[str, Any] = field(default_factory=dict)
+    scopes: frozenset[str] | None = None
+    auth_method: str = "session"
+    api_key_id: str = ""
+    api_key_rate_limit_rpm: int = 0
+
+    def has_scope(self, scope: str) -> bool:
+        return self.scopes is None or "*" in self.scopes or scope in self.scopes
 
     @staticmethod
     def _claim_text(value: Any) -> str:
@@ -78,7 +85,12 @@ class CurrentUser:
 
     @property
     def is_network_admin(self) -> bool:
-        local = self.claims.get("mode") == "disabled" and not self.issuer and not self.tenant_id
+        local = (
+            self.auth_method != "api_key"
+            and self.claims.get("mode") == "disabled"
+            and not self.issuer
+            and not self.tenant_id
+        )
         return self.is_admin and (local or "network_admin" in self.roles)
 
     @property
@@ -297,20 +309,71 @@ def _decode_oidc_token(token: str, settings: AuthSettings) -> CurrentUser:
     roles = _extract_roles(claims, settings.client_id)
     if settings.required_role and settings.required_role not in roles:
         raise PermissionError("required role missing")
-    return CurrentUser(subject=str(claims["sub"]), roles=roles, claims=claims)
+    return CurrentUser(subject=str(claims["sub"]), roles=roles, claims=claims, auth_method="oidc")
+
+
+def _check_rate_limit_for_request(method: str, user: CurrentUser):
+    from core.rate_limit import ApiRateLimiter, load_effective_rate_limit_policy
+
+    policy = load_effective_rate_limit_policy(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+    )
+    if not policy.enabled and user.api_key_rate_limit_rpm <= 0:
+        return None
+    return ApiRateLimiter().check_request(
+        method=method,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        subject=user.subject,
+        api_key_id=user.api_key_id,
+        api_key_rate_limit_rpm=user.api_key_rate_limit_rpm,
+        policy=policy,
+    )
 
 
 def authenticate_request(request: Request) -> CurrentUser:
+    from core.api_keys import ApiKeyStore, extract_api_key_from_headers
+
     settings = _settings
     if not settings.app_env_configured or not settings.auth_enabled_configured:
         raise HTTPException(
             status_code=503,
             detail="必须显式配置 NOVA_STUDIO_APP_ENV 与 NOVA_STUDIO_AUTH_ENABLED；本地开发请设置 NOVA_STUDIO_APP_ENV=development、NOVA_STUDIO_AUTH_ENABLED=false",
         )
+    raw_api_key = extract_api_key_from_headers(request.headers)
+    if raw_api_key is not None:
+        record = ApiKeyStore().authenticate(raw_api_key)
+        if record is None:
+            raise HTTPException(
+                status_code=401,
+                detail="无效、已过期或已吊销的 API Key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        claims = {
+            "iss": record["issuer"],
+            "tenant_id": record["tenant_id"],
+            "mode": "api_key",
+            "key_id": record["key_id"],
+        }
+        return CurrentUser(
+            subject=record["owner_subject"],
+            roles=record["roles"],
+            claims=claims,
+            scopes=record["scopes"],
+            auth_method="api_key",
+            api_key_id=record["key_id"],
+            api_key_rate_limit_rpm=record["rate_limit_rpm"],
+        )
     if not settings.enabled:
         if settings.environment not in LOCAL_DEVELOPMENT_ENVIRONMENTS and not settings.allow_insecure_local:
             raise HTTPException(status_code=503, detail="非本地开发环境必须启用认证（NOVA_STUDIO_AUTH_ENABLED=true），或明确设置 NOVA_STUDIO_ALLOW_INSECURE_LOCAL_AUTH=true")
-        return CurrentUser(subject="local", roles=frozenset({"admin", "operator"}), claims={"mode": "disabled"})
+        return CurrentUser(
+            subject="local",
+            roles=frozenset({"admin", "operator"}),
+            claims={"mode": "disabled"},
+            auth_method="disabled",
+        )
     if settings.provider != "oidc":
         raise HTTPException(status_code=503, detail="未支持的认证提供商")
     authorization = request.headers.get("Authorization", "")
@@ -399,6 +462,8 @@ class AuthenticationMiddleware:
             await self.app(scope, receive, send)
             return
 
+        rate_limit_decision = None
+
         async def send_private(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 # The same public BOT URL returns different private state for
@@ -407,10 +472,18 @@ class AuthenticationMiddleware:
                            if key.lower() != b"cache-control"]
                 headers.append((b"cache-control", b"no-store"))
                 headers.append((b"vary", b"Authorization"))
+                if rate_limit_decision is not None and rate_limit_decision.allowed:
+                    headers.append((b"x-ratelimit-limit", str(rate_limit_decision.limit).encode()))
+                    headers.append((b"x-ratelimit-remaining", str(rate_limit_decision.remaining).encode()))
+                    headers.append((b"x-ratelimit-reset", str(rate_limit_decision.reset_at).encode()))
                 message = {**message, "headers": headers}
             await send(message)
+
+        from core.api_keys import extract_api_key_from_headers, required_scope_for_request
+
+        needs_offload = _settings.enabled or extract_api_key_from_headers(request.headers) is not None
         try:
-            if _settings.enabled:
+            if needs_offload:
                 user = await run_in_threadpool(authenticate_request, request)
             else:
                 user = authenticate_request(request)
@@ -419,6 +492,42 @@ class AuthenticationMiddleware:
                 {"detail": exc.detail},
                 status_code=exc.status_code,
                 headers=exc.headers,
+            )
+            await response(scope, receive, send_private)
+            return
+
+        if user.scopes is not None:
+            req_scope = required_scope_for_request(request.method, path)
+            if req_scope and not user.has_scope(req_scope):
+                response = JSONResponse(
+                    {
+                        "detail": f"API Key 缺少所需权限作用域：{req_scope}",
+                        "required_scope": req_scope,
+                    },
+                    status_code=403,
+                )
+                await response(scope, receive, send_private)
+                return
+
+        rate_limit_decision = await run_in_threadpool(
+            _check_rate_limit_for_request,
+            request.method,
+            user,
+        )
+        if rate_limit_decision is not None and not rate_limit_decision.allowed:
+            response = JSONResponse(
+                {
+                    "detail": "API 请求过于频繁，请稍后重试",
+                    "retry_after": rate_limit_decision.retry_after,
+                    "bucket": rate_limit_decision.exceeded_bucket,
+                },
+                status_code=429,
+                headers={
+                    "Retry-After": str(rate_limit_decision.retry_after),
+                    "X-RateLimit-Limit": str(rate_limit_decision.limit),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(rate_limit_decision.reset_at),
+                },
             )
             await response(scope, receive, send_private)
             return

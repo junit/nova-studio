@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from apis.agent import router as agent_router
+from apis.auth_governance_routes import router as auth_governance_router
 from apis.extensions import router as extensions_router
 from apis.mcp_server_routes import router as mcp_server_router, set_mcp_policy_refresh_hook
 from apis.openapi_routes import router as openapi_router
@@ -518,6 +519,7 @@ app.add_middleware(
 )
 
 app.include_router(agent_router)
+app.include_router(auth_governance_router)
 app.include_router(extensions_router)
 app.include_router(mcp_server_router)
 app.include_router(openapi_router)

@@ -681,6 +681,38 @@ CREATE INDEX IF NOT EXISTS idx_batch_task_tombstones_deleted_at
 
 CREATE INDEX IF NOT EXISTS idx_durable_approvals_status_updated
     ON durable_approvals(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id TEXT PRIMARY KEY,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT '',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    owner_subject TEXT NOT NULL,
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    rate_limit_rpm INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL,
+    last_used_at REAL,
+    revoked_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_scope_owner
+    ON api_keys(issuer, tenant_id, owner_subject, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_rate_limits (
+    bucket_key TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_key, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_rate_limits_window
+    ON api_rate_limits(window_start);
 """
 
 
@@ -3613,6 +3645,11 @@ def cleanup_retention_records(
                 (now - eff_tombstone_days * 86400.0,),
             )
             deleted["batch_task_tombstones"] = int(cur.rowcount or 0)
+        cur = connection.execute(
+            "DELETE FROM api_rate_limits WHERE window_start < ?",
+            (int(now) - 3600,),
+        )
+        deleted["api_rate_limits"] = int(cur.rowcount or 0)
         connection.commit()
         return deleted
     except Exception:
