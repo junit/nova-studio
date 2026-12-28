@@ -106,6 +106,16 @@ function StorageUsage({ value }: { value: Usage }) {
   </section>
 }
 
+const isNetworkPolicyError = (message: string) =>
+  /内部\s*HTTP|未经批准的内部地址|扩展网络|Fake-IP|批准准确来源|网站规则/.test(message)
+
+function openNetworkAccessSettings(closeDialog?: () => void) {
+  closeDialog?.()
+  if (typeof window !== 'undefined') {
+    window.location.hash = '#network-settings'
+  }
+}
+
 export function ExtensionManagerDialog({ botId, initialConnection, initialPackage, initialTab, initialDraft, embedded = false, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useRef<HTMLHeadingElement>(null)
@@ -973,7 +983,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div aria-live="polite" className="min-w-0 flex-1 basis-48 text-sm">
           {busy ? <span role="status" className="inline-flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400"><Loader2 className="h-4 w-4 animate-spin" />{busy}…<button type="button" className="extension-action text-xs underline" onClick={() => interrupt()}>中断等待</button></span>
-            : error ? <div className="space-y-2"><p role="alert" className="max-h-24 overflow-y-auto break-words text-rose-600 dark:text-rose-400">{error}</p>{!loaded && <Button type="button" variant="outline" size="sm" onClick={() => void perform('加载中', () => reload())}>重试加载</Button>}</div>
+            : error ? <div className="space-y-2"><p role="alert" className="max-h-24 overflow-y-auto break-words text-rose-600 dark:text-rose-400">{error}</p><div className="flex flex-wrap items-center gap-2">{!loaded && <Button type="button" variant="outline" size="sm" onClick={() => void perform('加载中', () => reload())}>重试加载</Button>}{isNetworkPolicyError(error) && canAdmin && <Button type="button" variant="outline" size="sm" onClick={() => openNetworkAccessSettings(embedded ? undefined : close)}>前往网络访问配置内网例外 →</Button>}</div></div>
               : notice ? <p role="status" className="max-h-24 overflow-y-auto break-words text-emerald-700 dark:text-emerald-400">{notice}</p>
                 : policyDirty() ? <span className="text-slate-500 dark:text-slate-400">请先保存工具选择，再修改连接设置</span>
                   : (tab === 'mcp' ? connectionDirty : dirty()) ? <span className="text-slate-500 dark:text-slate-400">有未保存的更改</span>

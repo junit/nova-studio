@@ -259,6 +259,11 @@ export function App() {
         setActiveTab('settings')
         return
       }
+      if (hash === 'network-settings') {
+        useApiStore.getState().setSettingsTarget({ section: 'network' })
+        setActiveTab('settings')
+        return
+      }
       if (VALID_TABS.includes(hash as MainNavTab)) {
         setActiveTab(hash as MainNavTab)
       }

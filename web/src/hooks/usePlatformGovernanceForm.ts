@@ -386,6 +386,7 @@ export function usePlatformGovernanceForm(options: UsePlatformGovernanceFormOpti
                   webOriginText: current.webOriginText,
                   allowProxyFakeIp: current.allowProxyFakeIp,
                   localModelAllowedPorts: current.localModelAllowedPorts,
+                  privateModelHostsText: current.privateModelHostsText,
                 }
               : {}),
           }))
@@ -401,6 +402,7 @@ export function usePlatformGovernanceForm(options: UsePlatformGovernanceFormOpti
                   webOriginText: next.values.web_private_origins.join('\n'),
                   allowProxyFakeIp: Boolean(next.values.allow_proxy_fake_ip),
                   localModelAllowedPorts: next.values.local_model_allowed_ports || '',
+                  privateModelHostsText: (next.values.private_model_hosts || []).join('\n'),
                 }
               : current,
           )

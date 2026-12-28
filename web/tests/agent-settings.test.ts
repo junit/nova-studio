@@ -458,3 +458,32 @@ test('saveSettings supports standby provider profile saves with activate=false w
   await saveSettings(options)
   assert.equal(Object.hasOwn(writes[0].body, 'activate'), false)
 })
+
+test('privateModelHostsText normalizes, validates before writes, and respects environment locks', async () => {
+  const { options, writes } = fixture()
+  const saved = deploymentFixture(options)
+  options.draft.privateModelHostsText = '10.0.1.5, 192.168.10.0/24\nVLLM.corp.local.'
+  assert.equal(deploymentChanged(options.catalog, options.draft), true)
+  await saveSettings(options)
+  assert.deepEqual(writes.map((entry) => entry.path), ['/api/agent/network/deployment'])
+  assert.deepEqual(writes[0].body.private_model_hosts, ['10.0.1.5', '192.168.10.0/24', 'vllm.corp.local'])
+
+  writes.length = 0
+  for (const invalid of ['127.0.0.1', 'localhost', '169.254.169.254', 'http://10.0.1.5', '10.0.1.5:8000', '*.corp.local']) {
+    options.draft.privateModelHostsText = invalid
+    await assert.rejects(
+      saveSettings(options),
+      (error) => error instanceof SettingsValidationError && error.field === 'private-model-hosts',
+    )
+    assert.equal(writes.length, 0, invalid)
+  }
+
+  saved.sources.private_model_hosts = 'environment'
+  saved.values.private_model_hosts = ['10.9.9.9']
+  options.draft = capabilityDraft(options.catalog)
+  options.draft.privateModelHostsText = '10.0.1.5'
+  await assert.rejects(
+    saveSettings(options),
+    (error) => error instanceof SettingsValidationError && error.field === 'private-model-hosts',
+  )
+})

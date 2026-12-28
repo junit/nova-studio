@@ -10,12 +10,14 @@ export type DeploymentNetwork = {
     web_private_origins: string[]
     allow_proxy_fake_ip?: boolean
     local_model_allowed_ports?: string
+    private_model_hosts?: string[]
   }
   sources: {
     extension_private_origins: 'environment' | 'file' | 'database' | 'default'
     web_private_origins: 'environment' | 'file' | 'database' | 'default'
     allow_proxy_fake_ip?: 'environment' | 'file' | 'database' | 'default'
     local_model_allowed_ports?: 'environment' | 'file' | 'database' | 'default'
+    private_model_hosts?: 'environment' | 'file' | 'database' | 'default'
   }
   proxy: string
 }
@@ -86,6 +88,7 @@ export type CapabilityDraft = {
   webOriginText: string
   allowProxyFakeIp: boolean
   localModelAllowedPorts: string
+  privateModelHostsText: string
 }
 
 export const defaultBrowserPolicy: BrowserPolicy = {
@@ -152,6 +155,7 @@ export function capabilityDraft(catalog: CapabilityCatalog): CapabilityDraft {
     webOriginText: catalog.deployment_network?.values.web_private_origins.join('\n') || '',
     allowProxyFakeIp: Boolean(catalog.deployment_network?.values.allow_proxy_fake_ip),
     localModelAllowedPorts: catalog.deployment_network?.values.local_model_allowed_ports || '',
+    privateModelHostsText: (catalog.deployment_network?.values.private_model_hosts || []).join('\n'),
   }
 }
 
@@ -222,6 +226,57 @@ function parseLocalModelAllowedPorts(text: string): string {
   return [...ports].sort((a, b) => a - b).join(',')
 }
 
+export function parsePrivateModelHosts(text: string): string[] {
+  const errMsg = '内网私有主机请填写准确 IP、CIDR 或域名（不含协议、端口、路径或通配符）'
+  const rawItems = text.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean)
+  if (rawItems.length > 64) {
+    throw new SettingsValidationError('内网私有主机最多配置 64 项', 'web', 'private-model-hosts')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of rawItems) {
+    let host = item.toLowerCase().replace(/\.+$/, '')
+    if (
+      !host ||
+      host.length > 253 ||
+      host.includes('//') ||
+      /[*%@?#\\\s]/.test(host)
+    ) {
+      throw new SettingsValidationError(errMsg, 'web', 'private-model-hosts')
+    }
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.slice(1, -1)
+    }
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1') {
+      throw new SettingsValidationError('环回地址请使用「本地模型端口白名单」', 'web', 'private-model-hosts')
+    }
+    if (host.startsWith('169.254.') || host === '100.100.100.200' || host === '168.63.129.16' || host === 'fd00:ec2::254') {
+      throw new SettingsValidationError('禁止将云元数据或链路本地地址加入内网私有主机列表', 'web', 'private-model-hosts')
+    }
+    if (host.includes('/')) {
+      if (!/^[0-9a-f.:]+\/\d{1,3}$/i.test(host)) {
+        throw new SettingsValidationError(`无效的内网 CIDR 网段：${item}`, 'web', 'private-model-hosts')
+      }
+      if (host.startsWith('127.') || host.startsWith('169.254.')) {
+        throw new SettingsValidationError('禁止将环回或链路本地/云元数据网段加入内网私有主机列表', 'web', 'private-model-hosts')
+      }
+    } else if (host.includes(':') && !/^[0-9a-f:]+$/i.test(host)) {
+      throw new SettingsValidationError('内网私有主机不含端口，请仅填写 IP、CIDR 或域名', 'web', 'private-model-hosts')
+    } else if (!host.includes(':')) {
+      const labels = host.split('.')
+      if (labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+        throw new SettingsValidationError(`无效的内网私有域名或 IP：${item}`, 'web', 'private-model-hosts')
+      }
+    }
+    if (seen.has(host)) {
+      throw new SettingsValidationError('内网私有主机不能重复', 'web', 'private-model-hosts')
+    }
+    seen.add(host)
+    out.push(host)
+  }
+  return out
+}
+
 export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityDraft): boolean {
   const saved = catalog.deployment_network
   if (!saved) return false
@@ -232,11 +287,19 @@ export function deploymentChanged(catalog: CapabilityCatalog, draft: CapabilityD
   } catch {
     portsChanged = draft.localModelAllowedPorts.trim() !== savedPorts
   }
+  const savedHosts = saved.values.private_model_hosts || []
+  let hostsChanged = false
+  try {
+    hostsChanged = JSON.stringify(parsePrivateModelHosts(draft.privateModelHostsText)) !== JSON.stringify(savedHosts)
+  } catch {
+    hostsChanged = draft.privateModelHostsText.trim() !== savedHosts.join('\n')
+  }
   return (
     JSON.stringify(lines(draft.extensionOriginText)) !== JSON.stringify(saved.values.extension_private_origins) ||
     JSON.stringify(lines(draft.webOriginText)) !== JSON.stringify(saved.values.web_private_origins) ||
     draft.allowProxyFakeIp !== Boolean(saved.values.allow_proxy_fake_ip) ||
-    portsChanged
+    portsChanged ||
+    hostsChanged
   )
 }
 
@@ -573,6 +636,24 @@ function validateSettings(
     } else {
       parseLocalModelAllowedPorts(draft.localModelAllowedPorts)
     }
+    const savedHosts = draft.deploymentPolicy.values.private_model_hosts || []
+    if (['environment', 'file'].includes(draft.deploymentPolicy.sources.private_model_hosts || '')) {
+      let matchesHosts = false
+      try {
+        matchesHosts = JSON.stringify(parsePrivateModelHosts(draft.privateModelHostsText)) === JSON.stringify(savedHosts)
+      } catch {
+        matchesHosts = draft.privateModelHostsText.trim() === savedHosts.join('\n')
+      }
+      if (!matchesHosts) {
+        throw new SettingsValidationError(
+          '内网私有主机列表已由部署环境或配置文件锁定，不能在页面覆盖',
+          'web',
+          'private-model-hosts',
+        )
+      }
+    } else {
+      parsePrivateModelHosts(draft.privateModelHostsText)
+    }
     for (const [text, key, field] of [[draft.extensionOriginText, 'extension_private_origins', 'extension-origins'],
       [draft.webOriginText, 'web_private_origins', 'web-origins']] as const) {
       const values = lines(text)
@@ -704,7 +785,8 @@ export async function saveSettings(options: SaveSettingsOptions) {
           extension_private_origins: lines(draft.extensionOriginText),
           web_private_origins: lines(draft.webOriginText),
           allow_proxy_fake_ip: draft.allowProxyFakeIp,
-          local_model_allowed_ports: parseLocalModelAllowedPorts(draft.localModelAllowedPorts) }),
+          local_model_allowed_ports: parseLocalModelAllowedPorts(draft.localModelAllowedPorts),
+          private_model_hosts: parsePrivateModelHosts(draft.privateModelHostsText) }),
       }, fetcher)
       if (signal.aborted) return
       onDeploymentSaved?.(next)

@@ -1,5 +1,5 @@
 import type React from 'react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ChevronDown, Globe, Plug, Shield, ShieldCheck } from 'lucide-react'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Switch } from '@/components/ui/switch'
@@ -150,6 +150,21 @@ export function CapabilitySettings({
 }: Props) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [deploymentOpen, setDeploymentOpen] = useState(Boolean(defaultOpenDeployment))
+  useEffect(() => {
+    if (
+      defaultOpenDeployment ||
+      (errorField &&
+        [
+          'deployment-fake-ip',
+          'local-model-ports',
+          'private-model-hosts',
+          'extension-origins',
+          'web-origins',
+        ].includes(errorField))
+    ) {
+      setDeploymentOpen(true)
+    }
+  }, [defaultOpenDeployment, errorField])
   const selected = (id: string) => selectedCapability(catalog, draft, id)
   const webAvailable = catalog.capabilities.some((item) => item.id === 'web_fetch')
   const known = groups.flatMap((group) => group.ids)
@@ -579,11 +594,48 @@ export function CapabilitySettings({
                     )
                   })()}
 
+                  {(() => {
+                    const hostsSource = draft.deploymentPolicy!.sources.private_model_hosts || 'default'
+                    const hostsLocked = hostsSource === 'environment' || hostsSource === 'file'
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label htmlFor="private-model-hosts" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            内网模型、联网搜索与链路追踪私有主机
+                          </label>
+                          {hostsLocked && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                              {hostsSource === 'environment' ? '环境变量锁定' : '配置文件锁定'}
+                            </span>
+                          )}
+                        </div>
+                        <textarea
+                          id="private-model-hosts"
+                          value={draft.privateModelHostsText}
+                          readOnly={hostsLocked}
+                          disabled={hostsLocked || disabled}
+                          aria-invalid={errorField === 'private-model-hosts'}
+                          rows={2}
+                          maxLength={8192}
+                          spellCheck={false}
+                          onChange={(event) => onChange({ ...draft, privateModelHostsText: event.target.value })}
+                          placeholder={'10.0.1.5\n192.168.1.0/24\nvllm.corp.local'}
+                          className={`${textareaClass} font-mono ${hostsLocked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
+                        />
+                        <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                          {hostsLocked
+                            ? `由${hostsSource === 'environment' ? '环境变量 NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS / ALLOW_PRIVATE_MODEL_HOSTS ' : '部署配置文件'}锁定，在对应来源修改。`
+                            : '用于放行内网自建 vLLM、Ollama、SearXNG、OTLP 或 Langfuse；每行一个 IP、CIDR 或准确域名（不含协议与端口），仍严格禁止云元数据与环回地址。'}
+                        </p>
+                      </div>
+                    )
+                  })()}
+
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     {([
-                      ['extension_private_origins', 'extension-origins', 'OpenAPI、技能与 MCP 的准确来源', draft.extensionOriginText, 'extensionOriginText'],
-                      ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText'],
-                    ] as const).map(([key, id, label, value, draftKey]) => {
+                      ['extension_private_origins', 'extension-origins', 'OpenAPI、技能、MCP 与私有化 IM 的准确来源', draft.extensionOriginText, 'extensionOriginText', 'http://127.0.0.1:8080\nhttps://internal.example.com'],
+                      ['web_private_origins', 'web-origins', '网页读取的准确来源', draft.webOriginText, 'webOriginText', 'https://service.example.com'],
+                    ] as const).map(([key, id, label, value, draftKey, placeholder]) => {
                       const source = draft.deploymentPolicy!.sources[key]
                       const locked = source === 'environment' || source === 'file'
                       return (
@@ -600,7 +652,7 @@ export function CapabilitySettings({
                             maxLength={16384}
                             spellCheck={false}
                             onChange={(event) => onChange({ ...draft, [draftKey]: event.target.value })}
-                            placeholder="https://service.example.com"
+                            placeholder={placeholder}
                             className={`${textareaClass} font-mono ${locked ? 'bg-slate-50 dark:bg-slate-900' : ''}`}
                           />
                           <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
