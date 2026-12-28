@@ -24,6 +24,8 @@ from .remote_backend import (
     RemoteSandboxExecutor,
     close_remote_sandbox_prefix,
     close_remote_sandbox_session,
+    parse_remote_sandbox_urls,
+    select_remote_gateway_urls,
 )
 from .session_pool import (
     PersistentSandboxPool,
@@ -103,9 +105,11 @@ __all__ = [
     "is_persistent_sandbox_enabled",
     "load_sandbox_config",
     "load_sandbox_runtime_settings",
+    "parse_remote_sandbox_urls",
     "persistent_sandbox_pool",
     "probe_sandbox_status",
     "sandbox_config_fingerprint",
     "save_sandbox_runtime_settings",
+    "select_remote_gateway_urls",
     "validate_docker_runtime_policy",
 ]

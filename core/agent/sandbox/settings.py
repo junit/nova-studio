@@ -31,7 +31,11 @@ from .protocol import (
     _TIMEZONE_RE,
     load_sandbox_config,
 )
-from .remote_backend import RemoteSandboxExecutor
+from .remote_backend import (
+    RemoteSandboxExecutor,
+    _derive_remote_http_base,
+    parse_remote_sandbox_urls,
+)
 
 SANDBOX_SETTINGS_KEY = "agent.sandbox.runtime_settings"
 MIN_TIMEOUT_SECONDS = 5.0
@@ -231,14 +235,8 @@ def effective_sandbox_config(
 
 
 def _derive_gateway_health_url(remote_url: str) -> str | None:
-    raw = (remote_url or "").strip()
-    if not raw:
-        return None
-    parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme not in {"ws", "wss"} or not parsed.netloc:
-        return None
-    http_scheme = "https" if parsed.scheme == "wss" else "http"
-    return f"{http_scheme}://{parsed.netloc}/healthz"
+    base = _derive_remote_http_base(remote_url)
+    return f"{base}/healthz" if base else None
 
 
 def _make_executor(cfg: SandboxConfig, timeout_seconds: float):
@@ -300,6 +298,7 @@ def probe_sandbox_status(
         "timezone": cfg.timezone,
         "env_timezone": env_cfg.timezone,
         "remote_url": cfg.remote_url if cfg.backend == "remote" else "",
+        "remote_urls": list(parse_remote_sandbox_urls(cfg.remote_url)) if cfg.backend == "remote" else [],
         "remote_token_configured": bool(cfg.remote_token),
         "warm_pool_size": cfg.warm_pool_size,
         "warm_pool_ttl_seconds": cfg.warm_pool_ttl_seconds,
@@ -372,37 +371,123 @@ def probe_sandbox_status(
             "fix_hint": fix_hint,
         }
     else:
-        health_url = _derive_gateway_health_url(cfg.remote_url)
-        gateway_reachable = False
+        remote_urls = list(parse_remote_sandbox_urls(cfg.remote_url))
+        gateways: list[dict[str, Any]] = []
         gateway_health: dict[str, Any] | None = None
-        error_msg = None
-        fix_hint = None
-        if not health_url:
-            error_msg = "未配置有效的远程沙箱网关地址（需为 ws:// 或 wss://）。"
+        first_error: str | None = None
+        fix_hint: str | None = None
+        if not remote_urls:
+            first_error = "未配置有效的远程沙箱网关地址（需为 ws:// 或 wss://）。"
             fix_hint = "请检查环境变量 NOVA_STUDIO_SANDBOX_REMOTE_URL。"
         else:
-            try:
-                with httpx2.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
-                    resp = client.get(health_url)
-                    payload = resp.json()
-                if isinstance(payload, dict) and payload.get("status") == "ok":
-                    gateway_reachable = True
-                    gateway_health = {
-                        "image": payload.get("image", ""),
-                        "runtime": payload.get("runtime", "") or "default",
-                        "warm_pool_size": int(payload.get("warm_pool_size", 0) or 0),
-                        "warm_pool_ready": int(payload.get("warm_pool_ready", 0) or 0),
-                        "preimport": list(payload.get("preimport") or []),
-                    }
-                else:
-                    error_msg = "远程沙箱网关 /healthz 返回异常状态。"
-            except (httpx2.HTTPError, TimeoutError, OSError, ValueError) as exc:
-                error_msg = f"无法连接远程沙箱网关 ({health_url}): {exc}"
-                fix_hint = "请确认 nova_sandbox_gateway.py 进程已启动且网络可达。"
+            with httpx2.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
+                for raw_url in remote_urls:
+                    health_url = _derive_gateway_health_url(raw_url)
+                    if not health_url:
+                        err = f"无效的远程沙箱网关地址 ({raw_url})，需为 ws:// 或 wss://。"
+                        if first_error is None:
+                            first_error = err
+                            fix_hint = "请检查环境变量 NOVA_STUDIO_SANDBOX_REMOTE_URL。"
+                        gateways.append(
+                            {
+                                "url": raw_url,
+                                "health_url": None,
+                                "reachable": False,
+                                "status": "unavailable",
+                                "image": "",
+                                "runtime": "",
+                                "warm_pool_size": 0,
+                                "warm_pool_ready": 0,
+                                "persistent_sessions": {},
+                                "error": err,
+                            }
+                        )
+                        continue
+                    try:
+                        resp = client.get(health_url)
+                        payload = resp.json()
+                        if isinstance(payload, dict) and payload.get("status") == "ok":
+                            pstats = payload.get("persistent_sessions")
+                            gw_entry = {
+                                "url": raw_url,
+                                "health_url": health_url,
+                                "reachable": True,
+                                "status": "healthy",
+                                "image": str(payload.get("image", "") or ""),
+                                "runtime": str(payload.get("runtime", "") or "default"),
+                                "warm_pool_size": int(payload.get("warm_pool_size", 0) or 0),
+                                "warm_pool_ready": int(payload.get("warm_pool_ready", 0) or 0),
+                                "persistent_sessions": dict(pstats) if isinstance(pstats, dict) else {},
+                                "error": None,
+                            }
+                            gateways.append(gw_entry)
+                            if gateway_health is None:
+                                gateway_health = {
+                                    "image": gw_entry["image"],
+                                    "runtime": gw_entry["runtime"],
+                                    "warm_pool_size": gw_entry["warm_pool_size"],
+                                    "warm_pool_ready": gw_entry["warm_pool_ready"],
+                                    "preimport": list(payload.get("preimport") or []),
+                                }
+                            else:
+                                gateway_health["warm_pool_size"] += gw_entry["warm_pool_size"]
+                                gateway_health["warm_pool_ready"] += gw_entry["warm_pool_ready"]
+                        else:
+                            err = "远程沙箱网关 /healthz 返回异常状态。"
+                            if first_error is None:
+                                first_error = err
+                            gateways.append(
+                                {
+                                    "url": raw_url,
+                                    "health_url": health_url,
+                                    "reachable": False,
+                                    "status": "unavailable",
+                                    "image": "",
+                                    "runtime": "",
+                                    "warm_pool_size": 0,
+                                    "warm_pool_ready": 0,
+                                    "persistent_sessions": {},
+                                    "error": err,
+                                }
+                            )
+                    except (httpx2.HTTPError, TimeoutError, OSError, ValueError) as exc:
+                        err = f"无法连接远程沙箱网关 ({health_url}): {exc}"
+                        if first_error is None:
+                            first_error = err
+                            fix_hint = "请确认 nova_sandbox_gateway.py 进程已启动且网络可达。"
+                        gateways.append(
+                            {
+                                "url": raw_url,
+                                "health_url": health_url,
+                                "reachable": False,
+                                "status": "unavailable",
+                                "image": "",
+                                "runtime": "",
+                                "warm_pool_size": 0,
+                                "warm_pool_ready": 0,
+                                "persistent_sessions": {},
+                                "error": err,
+                            }
+                        )
+
+        healthy_count = sum(1 for g in gateways if g["reachable"])
+        if gateways and healthy_count == len(gateways):
+            agg_status = "healthy"
+            error_msg = None
+            fix_hint = None
+        elif healthy_count > 0:
+            agg_status = "degraded"
+            error_msg = first_error
+        else:
+            agg_status = "unavailable"
+            error_msg = first_error
 
         health = {
-            "status": "healthy" if gateway_reachable else "unavailable",
-            "gateway_reachable": gateway_reachable,
+            "status": agg_status,
+            "gateway_reachable": healthy_count > 0,
+            "gateway_count": len(gateways),
+            "healthy_gateway_count": healthy_count,
+            "gateways": gateways,
             "gateway_health": gateway_health,
             "error": error_msg,
             "fix_hint": fix_hint,

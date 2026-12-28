@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, suppress
+import hashlib
 import json
 import logging
+import random
 from typing import Any
 import urllib.parse
 import urllib.request
@@ -43,6 +45,38 @@ def _build_remote_ws_url(
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
 
+def parse_remote_sandbox_urls(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated remote sandbox gateway URLs, deduplicating while preserving order."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw or "").split(","):
+        url = part.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(url)
+    return tuple(result)
+
+
+def select_remote_gateway_urls(
+    raw: str | None,
+    *,
+    session_key: str | None = None,
+) -> list[str]:
+    """Order gateway URLs deterministically by HRW hashing on session_key, or randomly for ephemeral runs."""
+    urls = list(parse_remote_sandbox_urls(raw))
+    if len(urls) <= 1:
+        return urls
+    clean_key = str(session_key or "").strip()
+    if clean_key:
+        return sorted(
+            urls,
+            key=lambda url: hashlib.sha256(f"{clean_key}\0{url}".encode("utf-8")).digest(),
+            reverse=True,
+        )
+    return random.sample(urls, len(urls))
+
+
 def _derive_remote_http_base(remote_url: str) -> str | None:
     raw = str(remote_url or "").strip()
     if not raw:
@@ -64,26 +98,32 @@ def close_remote_sandbox_session(
     *,
     timeout: float = 5.0,
 ) -> bool:
-    """Best-effort delete a persistent session on the remote sandbox gateway."""
+    """Best-effort delete a persistent session across all configured remote sandbox gateways."""
     clean_key = str(session_key or "").strip()
     if not clean_key or config.backend != "remote":
         return False
-    base = _derive_remote_http_base(config.remote_url)
-    if not base:
+    candidates = select_remote_gateway_urls(config.remote_url, session_key=clean_key)
+    if not candidates:
         return False
-    url = f"{base}/v1/sandbox/sessions/{urllib.parse.quote(clean_key, safe='')}"
     headers: dict[str, str] = {}
     token = (config.remote_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, method="DELETE", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8") or "{}")
-            return bool(payload.get("deleted"))
-    except Exception as exc:
-        logger.debug("Failed to close remote sandbox session %s: %s", clean_key, exc)
-        return False
+    deleted_any = False
+    for remote_url in candidates:
+        base = _derive_remote_http_base(remote_url)
+        if not base:
+            continue
+        url = f"{base}/v1/sandbox/sessions/{urllib.parse.quote(clean_key, safe='')}"
+        req = urllib.request.Request(url, method="DELETE", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+                if payload.get("deleted"):
+                    deleted_any = True
+        except Exception as exc:
+            logger.debug("Failed to close remote sandbox session %s on %s: %s", clean_key, remote_url, exc)
+    return deleted_any
 
 
 def close_remote_sandbox_prefix(
@@ -92,26 +132,32 @@ def close_remote_sandbox_prefix(
     *,
     timeout: float = 5.0,
 ) -> int:
-    """Best-effort delete all persistent sessions matching ``prefix`` on the gateway."""
+    """Best-effort delete all persistent sessions matching ``prefix`` across all configured gateways."""
     clean_prefix = str(prefix or "").strip()
     if not clean_prefix or config.backend != "remote":
         return 0
-    base = _derive_remote_http_base(config.remote_url)
-    if not base:
+    urls = parse_remote_sandbox_urls(config.remote_url)
+    if not urls:
         return 0
-    url = f"{base}/v1/sandbox/sessions?{urllib.parse.urlencode({'prefix': clean_prefix})}"
     headers: dict[str, str] = {}
     token = (config.remote_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, method="DELETE", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8") or "{}")
-            return int(payload.get("deleted_count") or 0)
-    except Exception as exc:
-        logger.debug("Failed to close remote sandbox prefix %s: %s", clean_prefix, exc)
-        return 0
+    total_deleted = 0
+    query = urllib.parse.urlencode({"prefix": clean_prefix})
+    for remote_url in urls:
+        base = _derive_remote_http_base(remote_url)
+        if not base:
+            continue
+        url = f"{base}/v1/sandbox/sessions?{query}"
+        req = urllib.request.Request(url, method="DELETE", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+                total_deleted += int(payload.get("deleted_count") or 0)
+        except Exception as exc:
+            logger.debug("Failed to close remote sandbox prefix %s on %s: %s", clean_prefix, remote_url, exc)
+    return total_deleted
 
 
 class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
@@ -135,39 +181,53 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
         self._persistent_session = bool(persistent_session and self._session_key)
         self._ws: Any | None = None
         self._ws_stack: ExitStack | None = None
+        self._connected_remote_url: str = ""
 
     def _start_backend(self) -> None:
-        base_url = (self.config.remote_url or "").strip()
-        if not base_url:
+        candidates = select_remote_gateway_urls(
+            self.config.remote_url,
+            session_key=self._session_key,
+        )
+        if not candidates:
             raise SandboxUnavailableError(
                 "已选择 remote 沙箱后端，但未配置 NOVA_STUDIO_SANDBOX_REMOTE_URL。"
             )
-        url = _build_remote_ws_url(
-            base_url,
-            session_key=self._session_key,
-            persistent_session=self._persistent_session,
-        )
         headers: dict[str, str] = {}
         token = (self.config.remote_token or "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        try:
-            stack = ExitStack()
-            self._ws = stack.enter_context(
-                ws_connect(
-                    url,
-                    additional_headers=headers or None,
-                    open_timeout=10.0,
-                    max_size=MAX_IPC_BYTES + 1024,
-                )
+        errors: list[tuple[str, Exception]] = []
+        for base_url in candidates:
+            url = _build_remote_ws_url(
+                base_url,
+                session_key=self._session_key,
+                persistent_session=self._persistent_session,
             )
-            self._ws_stack = stack
-        except Exception as exc:
-            self._ws = None
-            self._ws_stack = None
-            raise SandboxUnavailableError(
-                f"无法连接远程沙箱网关 ({base_url}): {exc}"
-            ) from exc
+            try:
+                stack = ExitStack()
+                self._ws = stack.enter_context(
+                    ws_connect(
+                        url,
+                        additional_headers=headers or None,
+                        open_timeout=10.0,
+                        max_size=MAX_IPC_BYTES + 1024,
+                    )
+                )
+                self._ws_stack = stack
+                self._connected_remote_url = base_url
+                return
+            except Exception as exc:
+                self._ws = None
+                self._ws_stack = None
+                self._connected_remote_url = ""
+                errors.append((base_url, exc))
+                if len(candidates) > 1:
+                    logger.warning("Remote sandbox gateway %s failed, trying next candidate: %s", base_url, exc)
+        tried = ", ".join(url for url, _ in errors)
+        last_exc = errors[-1][1]
+        raise SandboxUnavailableError(
+            f"无法连接远程沙箱网关 ({tried}): {last_exc}"
+        ) from last_exc
 
     def _is_backend_alive(self) -> bool:
         return self._ws is not None
@@ -222,6 +282,7 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
         ws = self._ws
         self._ws_stack = None
         self._ws = None
+        self._connected_remote_url = ""
         if stack is not None:
             with suppress(Exception):
                 stack.close()
@@ -236,4 +297,6 @@ __all__ = [
     "_derive_remote_http_base",
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
+    "parse_remote_sandbox_urls",
+    "select_remote_gateway_urls",
 ]

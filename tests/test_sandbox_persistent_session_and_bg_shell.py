@@ -589,3 +589,168 @@ def test_remote_backend_url_detach_and_engine_remote_clear_sandbox(
     engine.clear_bot_sandboxes(bot.id)
     assert ("session", engine._sandbox_key(bot.id)) in calls
     assert ("prefix", f"{bot.id}:") in calls
+
+
+def test_multi_gateway_hrw_sharding_failover_fanout_and_health_aggregation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+    from contextlib import nullcontext
+
+    from core.agent.sandbox.remote_backend import (
+        RemoteSandboxExecutor,
+        close_remote_sandbox_prefix,
+        close_remote_sandbox_session,
+        parse_remote_sandbox_urls,
+        select_remote_gateway_urls,
+    )
+    from core.agent.sandbox.settings import _derive_gateway_health_url, probe_sandbox_status
+
+    raw = " ws://gw1:8765/v1/sandbox/sessions , ws://gw2:8765/v1/sandbox/sessions, , ws://gw1:8765/v1/sandbox/sessions "
+    urls = parse_remote_sandbox_urls(raw)
+    assert urls == (
+        "ws://gw1:8765/v1/sandbox/sessions",
+        "ws://gw2:8765/v1/sandbox/sessions",
+    )
+    assert (
+        _derive_gateway_health_url("wss://gw.example.com/subpath/v1/sandbox/sessions")
+        == "https://gw.example.com/subpath/healthz"
+    )
+
+    # Deterministic HRW sharding stability when adding a 3rd gateway
+    raw_two = "ws://gw1:8765/v1/sandbox/sessions,ws://gw2:8765/v1/sandbox/sessions"
+    raw_three = f"{raw_two},ws://gw3:8765/v1/sandbox/sessions"
+    keys = [f"bot_{i}:user_{i % 5}" for i in range(120)]
+    for k in keys:
+        assert select_remote_gateway_urls(raw_two, session_key=k) == select_remote_gateway_urls(raw_two, session_key=k)
+    kept = sum(
+        1
+        for k in keys
+        if select_remote_gateway_urls(raw_two, session_key=k)[0]
+        == select_remote_gateway_urls(raw_three, session_key=k)[0]
+    )
+    assert 55 <= kept <= 105
+
+    # Ephemeral sessions preserve all candidates for failover
+    eph_order = select_remote_gateway_urls(raw_three, session_key=None)
+    assert set(eph_order) == set(parse_remote_sandbox_urls(raw_three))
+
+    # RemoteSandboxExecutor routes persistent session to HRW primary and fails over to secondary
+    expected_order = select_remote_gateway_urls(raw_two, session_key="botA:alice")
+    attempted_ws: list[str] = []
+    fake_ws = SimpleNamespace(close=lambda: None)
+
+    def _fake_ws_connect(url: str, **_kwargs: Any):
+        attempted_ws.append(url)
+        if len(attempted_ws) == 1:
+            raise ConnectionRefusedError("primary down")
+        return nullcontext(fake_ws)
+
+    monkeypatch.setattr("core.agent.sandbox.remote_backend.ws_connect", _fake_ws_connect)
+    ex = RemoteSandboxExecutor(
+        config=SandboxConfig(backend="remote", remote_url=raw_two, remote_token="secret"),
+        session_key="botA:alice",
+        persistent_session=True,
+    )
+    ex._start_backend()
+    assert len(attempted_ws) == 2
+    assert attempted_ws[0].startswith(expected_order[0])
+    assert attempted_ws[1].startswith(expected_order[1])
+    assert ex._connected_remote_url == expected_order[1]
+    ex.close()
+    assert ex._connected_remote_url == ""
+
+    # DELETE fan-out across all gateways (tolerating one gateway error)
+    seen_deletes: list[tuple[str, str]] = []
+
+    class _FakeHttpResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+    def _fake_urlopen(req: Any, timeout: float = 5.0):
+        del timeout
+        seen_deletes.append((req.method, req.full_url))
+        if "gw1:8765" in req.full_url and "prefix=" not in req.full_url:
+            raise OSError("gw1 unreachable")
+        if "prefix=" in req.full_url:
+            return _FakeHttpResp({"deleted_count": 2 if "gw1" in req.full_url else 3})
+        return _FakeHttpResp({"deleted": True})
+
+    monkeypatch.setattr("core.agent.sandbox.remote_backend.urllib.request.urlopen", _fake_urlopen)
+    cfg_multi = SandboxConfig(backend="remote", remote_url=raw_two, remote_token="tok")
+    assert close_remote_sandbox_session(cfg_multi, "botA:alice") is True
+    assert close_remote_sandbox_prefix(cfg_multi, "botA:") == 5
+    assert len(seen_deletes) == 4
+
+    # probe_sandbox_status aggregation: healthy / degraded / unavailable
+    monkeypatch.setattr("core.agent.sandbox.settings.load_sandbox_config", lambda: cfg_multi)
+    monkeypatch.setattr("core.agent.sandbox.settings.validate_docker_runtime_policy", lambda _cfg: None)
+    health_state = {"gw1": True, "gw2": True}
+
+    class _FakeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+        def get(self, url: str):
+            if "gw1" in url and health_state["gw1"]:
+                return SimpleNamespace(
+                    json=lambda: {
+                        "status": "ok",
+                        "image": "img:1",
+                        "runtime": "runsc",
+                        "warm_pool_size": 2,
+                        "warm_pool_ready": 1,
+                        "persistent_sessions": {"total": 3, "attached": 1, "idle": 2},
+                        "preimport": ["pandas"],
+                    }
+                )
+            if "gw2" in url and health_state["gw2"]:
+                return SimpleNamespace(
+                    json=lambda: {
+                        "status": "ok",
+                        "image": "img:1",
+                        "runtime": "runsc",
+                        "warm_pool_size": 3,
+                        "warm_pool_ready": 2,
+                        "persistent_sessions": {"total": 1, "attached": 0, "idle": 1},
+                        "preimport": ["pandas"],
+                    }
+                )
+            raise OSError("gateway down")
+
+    monkeypatch.setattr("core.agent.sandbox.settings.httpx2.Client", _FakeClient)
+    st_ok = probe_sandbox_status(None, run_smoke_test=False)
+    assert st_ok["health"]["status"] == "healthy"
+    assert st_ok["health"]["gateway_count"] == 2
+    assert st_ok["health"]["healthy_gateway_count"] == 2
+    assert st_ok["health"]["gateway_health"]["warm_pool_size"] == 5
+    assert st_ok["health"]["gateway_health"]["warm_pool_ready"] == 3
+    assert st_ok["deployment"]["remote_urls"] == list(parse_remote_sandbox_urls(raw_two))
+
+    health_state["gw2"] = False
+    st_deg = probe_sandbox_status(None, run_smoke_test=False)
+    assert st_deg["health"]["status"] == "degraded"
+    assert st_deg["health"]["gateway_reachable"] is True
+    assert st_deg["health"]["healthy_gateway_count"] == 1
+
+    health_state["gw1"] = False
+    st_down = probe_sandbox_status(None, run_smoke_test=False)
+    assert st_down["health"]["status"] == "unavailable"
+    assert st_down["health"]["gateway_reachable"] is False
+    assert st_down["health"]["healthy_gateway_count"] == 0
