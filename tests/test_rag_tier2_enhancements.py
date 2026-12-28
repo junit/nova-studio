@@ -12,8 +12,10 @@ from apis import agent_dependencies
 from core.agent.bot_manager import BotManager
 from core.agent.citation_guard import audit_answer_citations, extract_inline_citations
 from core.agent.rag_manager import RagManager, tokenize
-from core.agent.rag_pg_index import RagPgIndex, build_pg_tsquery, format_pgvector_literal
+from core.agent.rag_pg_index import RagPgIndex, build_pg_tsquery, clean_pg_lexemes, format_pgvector_literal
+from core.agent.shared_kb import SharedKnowledgeService
 from core.agent.tools import SearchKnowledgeTool
+from core.auth import AuthScope, runtime_auth_scope, runtime_user_id
 
 
 def _setup_app(monkeypatch, tmp_path: Path):
@@ -100,6 +102,7 @@ def test_pg_index_tsquery_incremental_sync_and_pgvector_fallback():
     assert "'abc'" in tsq
     assert tsq.count("'http-502'") == 1
     assert build_pg_tsquery([]) == ""
+    assert clean_pg_lexemes("HTTP-502 云直播 ''  http-502") == ["http-502", "云直播"]
 
     vec = np.array([0.1, 0.25, -0.5], dtype=np.float32)
     assert format_pgvector_literal(vec) == "[0.1,0.25,-0.5]"
@@ -123,6 +126,7 @@ def test_pg_index_tsquery_incremental_sync_and_pgvector_fallback():
     r0 = idx.sync_scope_incremental(conn, dsn, "sk1", "fp0", lambda: {"d1": "v1", "d2": "v1"}, _loader)
     assert r0 == {"rebuilt_docs": 2, "removed_docs": 0}
     assert len(loaded[-1]) == 2
+    assert any("array_to_tsvector(?::text[])" in s for s, _ in conn.executed)
     assert any("INSERT INTO rag_pg_vectors" in s for s, _ in conn.executed)
 
     # Cache hit skips loader & doc fps callable
@@ -143,6 +147,7 @@ def test_pg_index_tsquery_incremental_sync_and_pgvector_fallback():
 
     lex_hits = idx.search_scopes(conn, dsn, ["sk1"], ["推流", "卡顿"], limit=10)
     assert lex_hits == [("p|dk1|0", 0.42)]
+    assert any("ts_rank(" in s and "ts_rank_cd(" not in s for s, _ in conn.executed)
 
     vec_hits = idx.search_vectors_pgvector(conn, dsn, ["sk1"], "bge-m3", vec, limit=10, min_sim=0.15)
     assert vec_hits == [("p|dk1|0", 0.91)]
@@ -309,3 +314,44 @@ def test_faq_direct_hit_and_same_section_parent_completion(tmp_path: Path):
     assert "回滚前置检查" in sec_hits[0]["content"]
     assert "不同章节：监控告警阈值调整流程" not in sec_hits[0]["content"]
     assert sec_hits[0].get("expanded_range") == [0, 1]
+
+
+def test_shared_kb_limits_enforced_in_agent_federated_search(monkeypatch, tmp_path: Path):
+    _app_module, manager, rag = _setup_app(monkeypatch, tmp_path)
+    shared = SharedKnowledgeService(rag)
+
+    scope = AuthScope("", "", "local")
+    t1 = runtime_auth_scope.set(scope)
+    t2 = runtime_user_id.set("local")
+    try:
+        bot = manager.create_bot("fed_bot", "Fed Bot", avatar="🤖", description="d", base_prompt="p")
+        p_doc = rag.add_document(
+            bot.id,
+            "priv_guide.md",
+            "# 私有排障\n遇到 FEDKEY_999 先查网关日志。\n".encode("utf-8"),
+        )
+        # Add unrelated docs so FEDKEY_999 has realistic BM25 IDF > 0.05
+        for i in range(4):
+            rag.add_document(bot.id, f"other_{i}.md", f"# 无关文档{i}\n常规监控指标与巡检记录 {i}。\n".encode("utf-8"))
+        # KB A: caps contribution at 1 hit even though 2 docs match
+        kb_a = shared.create_kb("共享库A", retrieval_top_k=1, retrieval_min_score=0.05, owner_subject="local")
+        shared.add_document(kb_a["kb_id"], "a1.md", "# A1\nFEDKEY_999 第一条规则。\n".encode("utf-8"), owner_subject="local")
+        shared.add_document(kb_a["kb_id"], "a2.md", "# A2\nFEDKEY_999 第二条规则。\n".encode("utf-8"), owner_subject="local")
+        shared.link_kb_to_bot(bot.id, kb_a["kb_id"], issuer="", tenant_id="", owner_subject="")
+
+        # KB B: high min_score (0.95) filters out moderate match
+        kb_b = shared.create_kb("共享库B", retrieval_top_k=4, retrieval_min_score=0.95, owner_subject="local")
+        shared.add_document(kb_b["kb_id"], "b1.md", "# B1\nFEDKEY_999 低权重备选。\n".encode("utf-8"), owner_subject="local")
+        shared.link_kb_to_bot(bot.id, kb_b["kb_id"], issuer="", tenant_id="", owner_subject="")
+
+        results = rag.search(bot.id, "FEDKEY_999", top_k=4)
+        kb_a_hits = [r for r in results if r.get("kb_id") == kb_a["kb_id"]]
+        kb_b_hits = [r for r in results if r.get("kb_id") == kb_b["kb_id"]]
+        priv_hits = [r for r in results if r.get("doc_id") == p_doc["id"]]
+
+        assert len(kb_a_hits) == 1
+        assert len(kb_b_hits) == 0
+        assert len(priv_hits) == 1
+    finally:
+        runtime_user_id.reset(t2)
+        runtime_auth_scope.reset(t1)

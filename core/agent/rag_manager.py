@@ -2012,6 +2012,7 @@ class RagManager:
         shared_kb_ids: list[str] | None = None,
         shared_issuer: str = "",
         shared_tenant_id: str = "",
+        shared_kb_limits: dict[str, tuple[int, float]] | None = None,
     ) -> List[Dict[str, Any]] | None:
         """Fast SQLite path using lazy-synced FTS5 + cached float32 vector matrices.
 
@@ -2352,6 +2353,7 @@ class RagManager:
             min_score=min_score,
             precomputed_vector_scores=precomputed_vec_by_cid if vector_search_executed else None,
             skip_vector_search=vector_search_executed,
+            shared_kb_limits=shared_kb_limits,
         )
 
     def _search_scoped_postgres(
@@ -2365,6 +2367,7 @@ class RagManager:
         shared_kb_ids: list[str] | None = None,
         shared_issuer: str = "",
         shared_tenant_id: str = "",
+        shared_kb_limits: dict[str, tuple[int, float]] | None = None,
     ) -> List[Dict[str, Any]] | None:
         """Fast PostgreSQL path using sidecar tsvector/GIN and optional pgvector."""
         from core.persistence import open_database
@@ -2714,6 +2717,7 @@ class RagManager:
             min_score=min_score,
             precomputed_vector_scores=precomputed_vec_by_cid if vector_search_executed else None,
             skip_vector_search=vector_search_executed,
+            shared_kb_limits=shared_kb_limits,
         )
 
     def _search_unlocked(
@@ -2741,11 +2745,17 @@ class RagManager:
 
         scope = self._metadata_scope(bot_id)
         linked_ids: list[str] = []
+        shared_kb_limits: dict[str, tuple[int, float]] = {}
         if include_shared:
             try:
                 from .shared_kb import SharedKnowledgeService
 
                 shared_svc = SharedKnowledgeService(self)
+                all_tenant_kbs = shared_svc.list_kbs(
+                    issuer=scope.get("issuer"),
+                    tenant_id=scope.get("tenant_id"),
+                )
+                kb_by_id = {str(kb["kb_id"]): kb for kb in all_tenant_kbs}
                 if shared_kb_ids is None:
                     linked_ids = shared_svc.list_bot_linked_kb_ids(
                         bot_id,
@@ -2754,14 +2764,14 @@ class RagManager:
                         owner_subject=scope.get("owner_subject", ""),
                     )
                 else:
-                    valid_ids = {
-                        str(kb["kb_id"])
-                        for kb in shared_svc.list_kbs(
-                            issuer=scope.get("issuer"),
-                            tenant_id=scope.get("tenant_id"),
+                    linked_ids = [kid for kid in shared_kb_ids if kid in kb_by_id]
+                for kid in linked_ids:
+                    kb_meta = kb_by_id.get(kid)
+                    if kb_meta is not None:
+                        shared_kb_limits[kid] = (
+                            max(1, int(kb_meta.get("retrieval_top_k", 4) or 4)),
+                            max(0.0, float(0.05 if kb_meta.get("retrieval_min_score") is None else kb_meta.get("retrieval_min_score"))),
                         )
-                    }
-                    linked_ids = [kid for kid in shared_kb_ids if kid in valid_ids]
             except Exception as exc:
                 logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
 
@@ -2775,6 +2785,7 @@ class RagManager:
             shared_kb_ids=linked_ids if include_shared else [],
             shared_issuer=str(scope.get("issuer") or ""),
             shared_tenant_id=str(scope.get("tenant_id") or ""),
+            shared_kb_limits=shared_kb_limits or None,
         )
         if fast_results is not None:
             return fast_results
@@ -2789,6 +2800,7 @@ class RagManager:
             shared_kb_ids=linked_ids if include_shared else [],
             shared_issuer=str(scope.get("issuer") or ""),
             shared_tenant_id=str(scope.get("tenant_id") or ""),
+            shared_kb_limits=shared_kb_limits or None,
         )
         if pg_results is not None:
             return pg_results
@@ -2823,7 +2835,13 @@ class RagManager:
             except Exception as exc:
                 logger.warning("Shared KB lookup failed for bot %s: %s", bot_id, exc)
 
-        return self._score_chunks(combined, clean_query, top_k=top_k, min_score=min_score)
+        return self._score_chunks(
+            combined,
+            clean_query,
+            top_k=top_k,
+            min_score=min_score,
+            shared_kb_limits=shared_kb_limits or None,
+        )
 
     def inspect_embedding_health(
         self,
@@ -3101,6 +3119,7 @@ class RagManager:
         min_score: float = 0.05,
         precomputed_vector_scores: dict[str, float] | None = None,
         skip_vector_search: bool = False,
+        shared_kb_limits: dict[str, tuple[int, float]] | None = None,
     ) -> List[Dict[str, Any]]:
         if not active_chunks or not (clean_query or "").strip():
             return []
@@ -3306,6 +3325,28 @@ class RagManager:
             else:
                 boosted_pairs.append((cid, float(sc)))
         boosted_pairs.sort(key=lambda item: item[1], reverse=True)
+
+        # 5b. 可选：应用共享知识库级 retrieval_top_k / retrieval_min_score 约束
+        if shared_kb_limits:
+            kept_per_kb: dict[str, int] = {}
+            limited_pairs: list[tuple[str, float]] = []
+            for cid, sc in boosted_pairs:
+                chk_meta = chunk_by_id[cid]
+                if str(chk_meta.get("kb_scope") or "private") == "shared":
+                    kb_id = str(chk_meta.get("kb_id") or "")
+                    limit_pair = shared_kb_limits.get(kb_id)
+                    if limit_pair is not None:
+                        kb_top_k, kb_min_score = limit_pair
+                        if float(sc) < max(0.0, float(kb_min_score)):
+                            continue
+                        used = kept_per_kb.get(kb_id, 0)
+                        if used >= max(1, int(kb_top_k)):
+                            continue
+                        kept_per_kb[kb_id] = used + 1
+                limited_pairs.append((cid, sc))
+            boosted_pairs = limited_pairs
+            if not boosted_pairs:
+                return []
 
         # 6. MMR 多样性去重（避免同一文档的相邻碎片霸榜）
         selected_pairs = select_mmr(

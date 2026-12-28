@@ -29,18 +29,29 @@ _MAX_PG_QUERY_TOKENS = 32
 _TSQUERY_UNSAFE_RE = re.compile(r"['&|!():*<>\\\s]+")
 
 
-def build_pg_tsquery(query_tokens: list[str], *, max_tokens: int = _MAX_PG_QUERY_TOKENS) -> str:
-    """Clean and join tokens into a safe PostgreSQL ``to_tsquery('simple', ...)`` OR expression."""
+def clean_pg_lexemes(
+    tokens: list[str] | str,
+    *,
+    max_tokens: int | None = None,
+) -> list[str]:
+    """Normalize, strip unsafe tsquery chars, and deduplicate tokens for PG lexeme arrays."""
+    raw_items = str(tokens).split() if isinstance(tokens, str) else list(tokens or [])
     unique: list[str] = []
     seen: set[str] = set()
-    for raw in query_tokens:
+    for raw in raw_items:
         cleaned = _TSQUERY_UNSAFE_RE.sub("", str(raw or "").strip().lower())
         if not cleaned or cleaned in seen:
             continue
         seen.add(cleaned)
         unique.append(cleaned)
-        if len(unique) >= max_tokens:
+        if max_tokens is not None and len(unique) >= max_tokens:
             break
+    return unique
+
+
+def build_pg_tsquery(query_tokens: list[str], *, max_tokens: int = _MAX_PG_QUERY_TOKENS) -> str:
+    """Clean and join tokens into a safe PostgreSQL ``to_tsquery('simple', ...)`` OR expression."""
+    unique = clean_pg_lexemes(query_tokens, max_tokens=max_tokens)
     if not unique:
         return ""
     return " | ".join(f"'{tok}'" for tok in unique)
@@ -222,20 +233,22 @@ class RagPgIndex:
                     else:
                         ck, dk, t_toks, b_toks = item[:4]
                         emb_model, vec = "", None
+                    title_lexemes = clean_pg_lexemes(t_toks)
+                    body_lexemes = clean_pg_lexemes(b_toks)
                     conn.execute(
                         """
                         INSERT INTO rag_pg_chunks_idx (chunk_key, scope_key, doc_key, search_tsv)
                         VALUES (
                             ?, ?, ?,
-                            setweight(to_tsvector('simple', ?), 'A')
-                            || setweight(to_tsvector('simple', ?), 'B')
+                            setweight(array_to_tsvector(?::text[]), 'A')
+                            || setweight(array_to_tsvector(?::text[]), 'B')
                         )
                         ON CONFLICT (chunk_key) DO UPDATE SET
                             scope_key = EXCLUDED.scope_key,
                             doc_key = EXCLUDED.doc_key,
                             search_tsv = EXCLUDED.search_tsv
                         """,
-                        (str(ck), scope_key, str(dk), str(t_toks), str(b_toks)),
+                        (str(ck), scope_key, str(dk), title_lexemes, body_lexemes),
                     )
                     if pgvec_ok and emb_model and vec is not None:
                         vec_lit = format_pgvector_literal(vec)
@@ -298,7 +311,7 @@ class RagPgIndex:
         try:
             rows = conn.execute(
                 f"""
-                SELECT chunk_key, ts_rank_cd(search_tsv, to_tsquery('simple', ?)) AS score
+                SELECT chunk_key, ts_rank(search_tsv, to_tsquery('simple', ?)) AS score
                 FROM rag_pg_chunks_idx
                 WHERE scope_key IN ({placeholders})
                   AND search_tsv @@ to_tsquery('simple', ?)
@@ -361,6 +374,7 @@ rag_pg_index = RagPgIndex()
 __all__ = [
     "RagPgIndex",
     "build_pg_tsquery",
+    "clean_pg_lexemes",
     "format_pgvector_literal",
     "rag_pg_index",
 ]

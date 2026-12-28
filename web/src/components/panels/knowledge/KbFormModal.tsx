@@ -324,6 +324,9 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
                     />
                   </label>
                 </div>
+                <p className="text-[11px] text-slate-400">
+                  用于单库检索调试，并作为挂载到智能体联合检索时的单库条数上限与最低相关分阈值。
+                </p>
                 {kbType !== 'faq' && (
                   <>
                     <div className="grid grid-cols-2 gap-3">
