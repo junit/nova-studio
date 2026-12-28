@@ -166,6 +166,15 @@ def _escape_like(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _normalize_route_key(session_key: str) -> str:
+    clean = str(session_key or "").strip()
+    if not clean:
+        return ""
+    if "\x00" in clean:
+        return f"sha256:{hashlib.sha256(clean.encode('utf-8')).hexdigest()}"
+    return clean
+
+
 def _decode_node(row: Any, *, kind: str | None = None) -> dict[str, Any]:
     raw_caps = str(row["capabilities_json"] or '["code","browser"]')
     try:
@@ -413,7 +422,7 @@ class SandboxGatewayRegistryStore:
         now: float | None = None,
     ) -> dict[str, Any] | None:
         clean_kind = str(kind or "").strip().lower()
-        clean_key = str(session_key or "").strip()
+        clean_key = _normalize_route_key(session_key)
         if not clean_kind or not clean_key:
             return None
         eff_now = float(time.time() if now is None else now)
@@ -474,7 +483,7 @@ class SandboxGatewayRegistryStore:
         now: float | None = None,
     ) -> dict[str, Any]:
         clean_kind = str(kind or "").strip().lower()
-        clean_key = str(session_key or "").strip()
+        clean_key = _normalize_route_key(session_key)
         if not clean_kind or not clean_key:
             raise ValueError("kind 与 session_key 不能为空")
         raw_url = str(base_url or ws_url or "").strip()
@@ -540,7 +549,7 @@ class SandboxGatewayRegistryStore:
 
     def delete_route(self, kind: str, session_key: str) -> bool:
         clean_kind = str(kind or "").strip().lower()
-        clean_key = str(session_key or "").strip()
+        clean_key = _normalize_route_key(session_key)
         if not clean_kind or not clean_key:
             return False
         conn = _ensure_registry_schema(self.db_path)

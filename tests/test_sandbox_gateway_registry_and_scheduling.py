@@ -443,3 +443,28 @@ def test_browser_dynamic_discovery_opt_out_and_probe_registry_mode(
     finally:
         pool1.close_all()
         pool2.close_all()
+
+
+def test_registry_hashes_nul_containing_route_keys_for_postgres(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    store.heartbeat_node(
+        gateway_id="gw-nul",
+        advertise_url="http://gw-nul:8765",
+        capabilities=("code", "browser"),
+    )
+    raw_scope = "\0\0alice\0bot_1"
+    bound = store.bind_route(
+        "browser",
+        raw_scope,
+        gateway_id="gw-nul",
+        base_url="http://gw-nul:8765",
+        session_id="bsess_1",
+    )
+    assert "\x00" not in bound["session_key"]
+    assert bound["session_key"].startswith("sha256:")
+    fetched = store.get_route("browser", raw_scope)
+    assert fetched is not None
+    assert fetched["gateway_id"] == "gw-nul"
+    assert fetched["session_key"] == bound["session_key"]
+    assert store.delete_route("browser", raw_scope) is True
+    assert store.get_route("browser", raw_scope) is None
