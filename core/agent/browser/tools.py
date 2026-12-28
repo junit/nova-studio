@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from core.agent.permission_policy import is_approval_granted
 from core.agent.tool_base import BaseTool as Tool
 from core.agent.tool_runtime import _get_tool_dep, _register_tool_deps
 from core.runtime_context import is_read_only_mode, is_untrusted_web_tainted
@@ -70,7 +71,6 @@ def _check_browser_approval(
                 if taint_escalated
                 else f"检测到敏感浏览器操作（{reason}），请核对高亮截图后决定是否继续"
             ),
-            "timeout_seconds": 180,
             "action": f"browser_{action}",
             "risk_level": risk_level,
             "reason": reason,
@@ -86,12 +86,7 @@ def _check_browser_approval(
             },
         }
     )
-    approved = (
-        decision in {"approve", "approved"}
-        if isinstance(decision, str)
-        else bool(isinstance(decision, dict) and decision.get("approved"))
-    )
-    if approved:
+    if is_approval_granted(decision):
         return None
     return {
         "ok": False,
@@ -386,12 +381,7 @@ class BrowserRequestHelpTool(Tool):
         finally:
             session.set_waiting_for_help(False)
 
-        approved = (
-            decision in {"approve", "approved"}
-            if isinstance(decision, str)
-            else bool(isinstance(decision, dict) and decision.get("approved"))
-        )
-        if approved:
+        if is_approval_granted(decision):
             session.release_takeover_if_active()
             session.touch()
             snap: dict[str, Any] = {}

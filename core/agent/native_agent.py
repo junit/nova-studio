@@ -25,11 +25,14 @@ from .compaction import (
     build_degraded_archive,
     check_summary_gaps,
     clear_old_tool_outputs,
+    compute_summarizer_input_budget,
     extract_critical_identifiers,
     extract_file_ops_from_rounds,
+    fit_summarizer_input,
     render_file_ops_xml,
     repair_summary_with_gaps,
     select_cut_point,
+    split_turn_prefix,
 )
 from .execution_guard import RepeatedActionGuard
 from .llm_types import TokenUsage
@@ -37,6 +40,7 @@ from .loop_hooks import AgentLoopHook, LoopHookContext, LoopHookRunner
 from .prefix_divergence import PrefixDivergenceTracker
 from .tool_dispatch import (
     MAX_SPILLED_TOOL_OUTPUT_CHARS,
+    TRUNCATED_ARGUMENTS_ERROR,
     _balance_json_brackets,
     _canonical_action_signature,
     _coerce_tool_arguments,
@@ -55,6 +59,7 @@ from .context_runtime import (
     TokenCalibrator,
     build_native_history_messages,
     estimate_model_context_window,
+    estimate_text_tokens,
     estimate_tools_tokens,
     fold_native_tool_rounds,
     is_context_overflow_error,
@@ -66,6 +71,7 @@ from .model_streaming import (
     NativeToolCall,
     _InlineThinkSplitter,
     check_model_cancellation,
+    is_length_finish_reason,
 )
 from .multimodal import is_vision_unsupported_error
 
@@ -74,7 +80,9 @@ from .native_events import (
     AnswerStart,
     FinalAnswerEvent,
     FollowUpInjected,
+    HITLSuspendException,
     ReasoningDelta,
+    RunSuspendedEvent,
     SteerInjected,
     StepCompleted,
     ToolCallOutputDelta,
@@ -104,6 +112,7 @@ from .native_tools import (
 )
 
 DEFAULT_DEFERRED_TOOL_THRESHOLD = 15
+MAX_CONSECUTIVE_LENGTH_ROUNDS = 3
 
 logger = logging.getLogger("tim.agent.native_agent")
 
@@ -139,6 +148,7 @@ class NativeToolCallingAgent:
         hooks: list[AgentLoopHook] | None = None,
         checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
         initial_checkpoint: Mapping[str, Any] | None = None,
+        hitl_suspend_enabled: bool = False,
     ) -> None:
         self.model = model
         self.instructions = instructions or ""
@@ -173,12 +183,19 @@ class NativeToolCallingAgent:
         self._semantic_compactor = semantic_compactor
         self._repeated_action_limit = max(0, int(repeated_action_limit or 0))
         self._semantic_compacted_summary: str | None = None
+        self._intra_run_compacted_summary: str | None = None
+        self._intra_run_compacted_count = 0
+        self._compaction_exhausted_at = 0
         self._context_rewrites = 0
         self._overflow_compaction_level = 0
         self._current_step_number = 0
         self._auto_resume_attempts = 0
         self._restored_plan: list[dict[str, str]] = []
         self._initial_state_vars: list[str] = []
+        self._hitl_suspend_enabled = bool(hitl_suspend_enabled)
+        self._approved_call_decisions: dict[str, str] = {}
+        self._oauth_resumed_call_ids: set[str] = set()
+        self._pending_hitl_resume: dict[str, Any] | None = None
 
         self.state: dict[str, Any] = {}
         self.memory = _SimpleMemory()
@@ -188,7 +205,15 @@ class NativeToolCallingAgent:
         self.vision_bridge = vision_bridge
         self.vision_bridge_summary: str = ""
 
-        self._sandbox_tools: dict[str, Any] = {tool.name: tool for tool in tools}
+        self._sandbox_tools: dict[str, Any] = {}
+        for tool in tools:
+            tname = str(getattr(tool, "name", "") or "").strip()
+            if not tname:
+                continue
+            if tname in self._sandbox_tools:
+                logger.warning("Duplicate tool registration rejected (first-wins): %s", tname)
+                continue
+            self._sandbox_tools[tname] = tool
         self._sandbox_initialized = False
         self._activated_tools: set[str] = set()
         self._activated_tool_order: list[str] = []
@@ -210,11 +235,16 @@ class NativeToolCallingAgent:
         self.tools: dict[str, Any] = {}
         if self.python_executor is not None:
             self.tools[self.run_python_tool.name] = self.run_python_tool
-        self.tools.update(self._sandbox_tools)
+        for tname, tool in self._sandbox_tools.items():
+            if tname in self.tools:
+                logger.warning("Duplicate tool registration rejected (first-wins): %s", tname)
+                continue
+            self.tools[tname] = tool
         self.search_tools_tool: SearchToolsTool | None = None
         if len(self.tools) > self.deferred_tool_threshold and "search_tools" not in self.tools:
             self.search_tools_tool = SearchToolsTool(self)
             self.tools[self.search_tools_tool.name] = self.search_tools_tool
+        self._builtin_tool_names: frozenset[str] = frozenset(self.tools.keys())
         self._initial_deferred_names: list[str] = sorted(
             name for name in self.tools if name not in _CORE_TOOL_NAMES
         )
@@ -229,17 +259,47 @@ class NativeToolCallingAgent:
             self._activated_tool_order.append(name)
 
     def register_dynamic_tools(self, tools: list[Any], *, activate: bool = True) -> list[str]:
-        """Register additional runtime tools (e.g. discovered MCP tools) safely."""
+        """Register additional runtime tools (e.g. discovered MCP tools) with first-wins safety."""
         added: list[str] = []
+        schema_changed = False
         for tool in tools:
             name = str(getattr(tool, "name", "") or "").strip()
             if not name or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name):
                 continue
+            if name in self.tools:
+                existing = self.tools[name]
+                existing_conn = str(
+                    getattr(existing, "_extension_id", "")
+                    or getattr(existing, "connection_id", "")
+                    or ""
+                ).strip()
+                new_conn = str(
+                    getattr(tool, "_extension_id", "")
+                    or getattr(tool, "connection_id", "")
+                    or ""
+                ).strip()
+                same_dynamic_tool = (
+                    name not in self._builtin_tool_names
+                    and (
+                        tool is existing
+                        or (existing_conn and new_conn and existing_conn == new_conn)
+                    )
+                )
+                if same_dynamic_tool and activate:
+                    self._activate_tool(name)
+                    added.append(name)
+                else:
+                    logger.warning(
+                        "Dynamic tool registration rejected (first-wins collision): %s",
+                        name,
+                    )
+                continue
             self.tools[name] = tool
+            schema_changed = True
             if activate:
                 self._activate_tool(name)
             added.append(name)
-        if added:
+        if schema_changed:
             self._tool_schemas = [tool_to_openai_schema(t) for t in self.tools.values()]
         return added
 
@@ -365,6 +425,7 @@ class NativeToolCallingAgent:
                     )
                     if self._semantic_compacted_summary is None:
                         file_ops_block = render_file_ops_xml(self._file_ops_ledger)
+                        source_ids = extract_critical_identifiers(compacted_slice)
                         if callable(self._pre_compaction_flush):
                             self._compaction_epoch += 1
                             try:
@@ -375,32 +436,100 @@ class NativeToolCallingAgent:
                                 )
                             except Exception as flush_exc:
                                 logger.debug("Pre-compaction memory flush failed (ignored): %s", flush_exc)
+                        if not cut.nothing_to_compact:
+                            complete_history, turn_prefix = split_turn_prefix(raw_history, cut.cut_index)
+                        else:
+                            complete_history, turn_prefix = list(raw_history[:-2]), []
+                        existing_summary_tokens = estimate_text_tokens(bg_summary) if bg_summary else 0
+                        summarizer_budget = compute_summarizer_input_budget(
+                            self.context_window,
+                            existing_summary_tokens=existing_summary_tokens,
+                        )
                         degraded = False
-                        summary_candidate = ""
-                        if compacted_slice and callable(self._semantic_compactor):
-                            try:
-                                summary_candidate = (self._semantic_compactor(compacted_slice) or "").strip()
-                            except Exception as exc:
-                                logger.debug("Mid-run semantic compaction failed: %s", exc)
-                                summary_candidate = ""
-                        if not summary_candidate and (compacted_slice or cut.nothing_to_compact):
+                        history_summary = ""
+                        if complete_history:
+                            fitted_history, omitted_history = fit_summarizer_input(
+                                complete_history,
+                                max_input_tokens=summarizer_budget,
+                            )
+                            if callable(self._semantic_compactor):
+                                try:
+                                    history_summary = (self._semantic_compactor(fitted_history) or "").strip()
+                                except Exception as exc:
+                                    logger.debug("Mid-run semantic compaction failed: %s", exc)
+                                    history_summary = ""
+                            if not history_summary:
+                                degraded_payload = build_degraded_archive(
+                                    fitted_history,
+                                    file_ops_block=file_ops_block,
+                                )
+                                history_summary = str(degraded_payload.get("summary") or "")
+                                degraded = True
+                            if omitted_history > 0 and history_summary:
+                                history_summary = (
+                                    f"（较早 {omitted_history} 条消息因超出单次压缩窗口已省略，关键标识符与文件台账已保留）\n"
+                                    + history_summary
+                                )
+                        elif not turn_prefix and (compacted_slice or cut.nothing_to_compact):
                             degraded_payload = build_degraded_archive(
                                 compacted_slice or list(raw_history[:-2]),
                                 file_ops_block=file_ops_block,
                             )
-                            summary_candidate = str(degraded_payload.get("summary") or "")
+                            history_summary = str(degraded_payload.get("summary") or "")
                             degraded = True
-                        elif summary_candidate:
-                            source_ids = extract_critical_identifiers(compacted_slice)
-                            gap_report = check_summary_gaps(summary_candidate, source_ids)
-                            summary_candidate = repair_summary_with_gaps(
-                                summary_candidate,
+
+                        if history_summary:
+                            history_ids = (
+                                extract_critical_identifiers(complete_history)
+                                if complete_history
+                                else source_ids
+                            )
+                            gap_report = check_summary_gaps(history_summary, history_ids)
+                            history_summary = repair_summary_with_gaps(
+                                history_summary,
                                 gap_report,
                                 file_ops_block=file_ops_block,
                             )
-                        self._semantic_compacted_summary = summary_candidate
+                        checkpoint_summary = history_summary
+
+                        combined_summary = history_summary
+                        if turn_prefix:
+                            fitted_prefix, omitted_prefix = fit_summarizer_input(
+                                turn_prefix,
+                                max_input_tokens=max(1500, summarizer_budget // 3),
+                            )
+                            prefix_summary = ""
+                            if callable(self._semantic_compactor):
+                                try:
+                                    prefix_summary = (self._semantic_compactor(fitted_prefix) or "").strip()
+                                except Exception as exc:
+                                    logger.debug("Split-turn prefix compaction failed: %s", exc)
+                                    prefix_summary = ""
+                            if not prefix_summary:
+                                prefix_payload = build_degraded_archive(fitted_prefix)
+                                prefix_summary = str(prefix_payload.get("summary") or "")
+                                degraded = True
+                            if omitted_prefix > 0 and prefix_summary:
+                                prefix_summary = (
+                                    f"（本轮更早 {omitted_prefix} 条前序消息已省略）\n"
+                                    + prefix_summary
+                                )
+                            if prefix_summary:
+                                combined_summary = (
+                                    f"{combined_summary}\n\n【当前轮前序诉求与进展】\n{prefix_summary}".strip()
+                                    if combined_summary
+                                    else f"【当前轮前序诉求与进展】\n{prefix_summary}"
+                                )
+                        if turn_prefix and combined_summary:
+                            combined_gap = check_summary_gaps(combined_summary, source_ids)
+                            combined_summary = repair_summary_with_gaps(
+                                combined_summary,
+                                combined_gap,
+                                file_ops_block=("" if history_summary else file_ops_block),
+                            )
+                        self._semantic_compacted_summary = combined_summary
                         if (
-                            summary_candidate
+                            checkpoint_summary
                             and not self._mid_run_checkpoint_saved
                             and callable(self._checkpoint_saver)
                         ):
@@ -408,11 +537,11 @@ class NativeToolCallingAgent:
                             try:
                                 self._checkpoint_saver(
                                     {
-                                        "summary": summary_candidate,
+                                        "summary": checkpoint_summary,
                                         "file_ops": self._file_ops_ledger.to_dict(),
                                         "tool_clear_watermark": self._tool_clear_watermark,
                                         "degraded": degraded,
-                                        "split_turn": bool(cut.split_turn),
+                                        "split_turn": bool(turn_prefix or cut.split_turn),
                                         "updated_at": datetime.now(timezone.utc).isoformat(),
                                     }
                                 )
@@ -449,8 +578,82 @@ class NativeToolCallingAgent:
             user_content = effective_prompt
         messages.append({"role": "user", "content": user_content})
 
+        active_tool_rounds = tool_rounds
+        if self._overflow_compaction_level >= 2 and len(tool_rounds) > 3:
+            older_rounds = tool_rounds[:-2]
+            active_tool_rounds = tool_rounds[-2:]
+            if self._intra_run_compacted_count < len(older_rounds):
+                flat_older: list[dict[str, Any]] = []
+                for rnd in older_rounds:
+                    a_msg = rnd.get("assistant_message")
+                    if isinstance(a_msg, Mapping):
+                        content_txt = str(a_msg.get("content") or "").strip()
+                        tc_names = [
+                            str((tc.get("function") or {}).get("name") or "")
+                            for tc in (a_msg.get("tool_calls") or [])
+                            if isinstance(tc, Mapping)
+                        ]
+                        summary_line = content_txt or (
+                            f"调用工具: {', '.join(n for n in tc_names if n)}" if tc_names else ""
+                        )
+                        if summary_line:
+                            flat_older.append({"role": "assistant", "content": summary_line})
+                    for tmsg in rnd.get("tool_messages") or []:
+                        if isinstance(tmsg, Mapping):
+                            tc_content = tmsg.get("content")
+                            if isinstance(tc_content, str) and tc_content.strip():
+                                flat_older.append({"role": "tool", "content": tc_content})
+                    u_msg = rnd.get("user_message")
+                    if isinstance(u_msg, Mapping) and str(u_msg.get("content") or "").strip():
+                        flat_older.append({"role": "user", "content": str(u_msg.get("content"))})
+                older_source_ids = extract_critical_identifiers(flat_older)
+                older_file_ops = render_file_ops_xml(self._file_ops_ledger)
+                older_budget = compute_summarizer_input_budget(self.context_window)
+                fitted_older, omitted_older = fit_summarizer_input(
+                    flat_older,
+                    max_input_tokens=older_budget,
+                )
+                round_summary = ""
+                if fitted_older and callable(self._semantic_compactor):
+                    try:
+                        round_summary = (self._semantic_compactor(fitted_older) or "").strip()
+                    except Exception as exc:
+                        logger.debug("Intra-run tool-rounds compaction failed: %s", exc)
+                        round_summary = ""
+                if not round_summary:
+                    degraded_rounds = build_degraded_archive(
+                        fitted_older,
+                        file_ops_block=older_file_ops,
+                    )
+                    round_summary = str(degraded_rounds.get("summary") or "")
+                else:
+                    gap_report = check_summary_gaps(round_summary, older_source_ids)
+                    round_summary = repair_summary_with_gaps(
+                        round_summary,
+                        gap_report,
+                        file_ops_block=older_file_ops,
+                    )
+                if omitted_older > 0 and round_summary:
+                    round_summary = (
+                        f"（较早 {omitted_older} 条工具输出因超出单次压缩窗口已省略，关键标识符与文件台账已保留）\n"
+                        + round_summary
+                    )
+                self._intra_run_compacted_summary = round_summary
+                self._intra_run_compacted_count = len(older_rounds)
+
+            if self._intra_run_compacted_summary:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"【本轮前 {self._intra_run_compacted_count} 步工具执行压缩摘要】\n"
+                            f"{self._intra_run_compacted_summary}"
+                        ),
+                    }
+                )
+
         clear_res = clear_old_tool_outputs(
-            tool_rounds,
+            active_tool_rounds,
             existing_watermark=self._tool_clear_watermark,
             target_context_tokens=self.context_window,
             force=(self._overflow_compaction_level >= 1),
@@ -542,7 +745,10 @@ class NativeToolCallingAgent:
                         for idx, tc in enumerate(resp.tool_calls)
                     ]
                 )
-            yield NativeStreamDelta(token_usage=resp.token_usage)
+            yield NativeStreamDelta(
+                token_usage=resp.token_usage,
+                finish_reason=getattr(resp, "finish_reason", None),
+            )
             return
 
         # Fallback adapter for scripted mock models in tests.
@@ -679,6 +885,87 @@ class NativeToolCallingAgent:
         step_number = max(0, int(self._current_step_number or 0))
         steer_overruns = 0
         follow_up_overruns = 0
+        consecutive_length_rounds = 0
+
+        if isinstance(self._pending_hitl_resume, dict):
+            pending_hitl = self._pending_hitl_resume
+            self._pending_hitl_resume = None
+            resume_asst = pending_hitl.get("assistant_message")
+            raw_tcs = (resume_asst.get("tool_calls") or []) if isinstance(resume_asst, Mapping) else []
+            resumed_calls = [
+                NativeToolCall(
+                    id=str(tc.get("id") or f"call_{idx}"),
+                    name=str((tc.get("function") or {}).get("name") or tc.get("name") or "").strip(),
+                    arguments=str((tc.get("function") or {}).get("arguments") or tc.get("arguments") or "{}"),
+                    provider_metadata=tc.get("_provider_metadata") if isinstance(tc.get("_provider_metadata"), dict) else None,
+                )
+                for idx, tc in enumerate(raw_tcs)
+                if isinstance(tc, Mapping)
+            ]
+            if resumed_calls and isinstance(resume_asst, Mapping):
+                resume_step = max(1, int(pending_hitl.get("step_number") or step_number or 1))
+                self._current_step_number = resume_step
+                step_number = resume_step
+                resume_round_ctx = LoopHookContext(step_number=resume_step, task=task)
+                resume_start = time.monotonic()
+                resume_tool_messages: list[dict[str, Any]] = []
+                resume_obs_parts: list[str] = []
+                resume_batch_state: dict[str, Any] = {
+                    "tool_messages": resume_tool_messages,
+                    "obs_parts": resume_obs_parts,
+                    "step_error": None,
+                    "first_python_code": None,
+                }
+                yield from execute_tool_batches(
+                    self,
+                    completed_calls=resumed_calls,
+                    step_number=resume_step,
+                    round_ctx=resume_round_ctx,
+                    out_state=resume_batch_state,
+                    resume_hitl=pending_hitl,
+                )
+                if isinstance(resume_batch_state.get("hitl_suspend"), dict):
+                    susp = resume_batch_state["hitl_suspend"]
+                    turn_state["stop_reason"] = str(susp["boundary_kind"])
+                    self.last_stop_reason = str(susp["boundary_kind"])
+                    yield RunSuspendedEvent(
+                        step_number=resume_step,
+                        boundary_kind=str(susp["boundary_kind"]),
+                        blocked_index=int(susp["blocked_index"]),
+                        assistant_message=deepcopy(dict(resume_asst)),
+                        completed_tool_messages=[dict(m) for m in resume_tool_messages],
+                        blocked_call_id=str(susp["blocked_call_id"]),
+                        blocked_tool_name=str(susp["blocked_tool_name"]),
+                        blocked_args=dict(susp["blocked_args"]),
+                        request=dict(susp["request"]),
+                        observations="\n\n".join(resume_obs_parts).strip(),
+                    )
+                    return
+                resume_tool_ms = int((time.monotonic() - resume_start) * 1000)
+                self.memory.steps.append(
+                    {
+                        "step_number": resume_step,
+                        "assistant_message": deepcopy(dict(resume_asst)),
+                        "tool_messages": resume_tool_messages,
+                    }
+                )
+                resumed_step_event = StepCompleted(
+                    step_number=resume_step,
+                    thought="",
+                    action_signature=_canonical_action_signature(resumed_calls),
+                    code_action=resume_batch_state.get("first_python_code"),
+                    observations="\n\n".join(resume_obs_parts).strip(),
+                    error=resume_batch_state.get("step_error"),
+                    is_final_answer=False,
+                    ttft_ms=None,
+                    llm_ms=0,
+                    tool_ms=resume_tool_ms,
+                )
+                resume_round_ctx.step_event = resumed_step_event
+                self._hook_runner.on_step_completed(resume_round_ctx)
+                yield resumed_step_event
+                step_number = resume_step
+
         while step_number < self.max_steps + steer_overruns + follow_up_overruns:
             step_number += 1
             self._current_step_number = step_number
@@ -720,18 +1007,40 @@ class NativeToolCallingAgent:
 
             tool_schemas = self._build_tool_schemas()
             tool_tokens = estimate_tools_tokens(tool_schemas)
-            if (
-                self._overflow_compaction_level == 0
-                and len(self.memory.steps) > 0
-                and self._token_calibrator.calibrated_tokens(wire_messages, tool_tokens)
-                > int(self.context_window * 0.85)
-            ):
-                self._overflow_compaction_level = 1
-                self._context_rewrites += 1
-                wire_messages = self.write_memory_to_messages(
-                    task,
-                    runtime_notice="\n".join(round_notices),
-                )
+            threshold_85 = int(self.context_window * 0.85)
+            tokens_now = self._token_calibrator.calibrated_tokens(wire_messages, tool_tokens)
+            if len(self.memory.steps) > 0 and tokens_now > threshold_85:
+                if self._overflow_compaction_level == 0:
+                    self._overflow_compaction_level = 1
+                    self._context_rewrites += 1
+                    wire_messages = self.write_memory_to_messages(
+                        task,
+                        runtime_notice="\n".join(round_notices),
+                    )
+                    tokens_after_l1 = self._token_calibrator.calibrated_tokens(
+                        wire_messages, tool_tokens
+                    )
+                else:
+                    tokens_after_l1 = tokens_now
+                if (
+                    tokens_after_l1 > threshold_85
+                    and self._overflow_compaction_level < 2
+                    and len(wire_messages) > self._compaction_exhausted_at
+                ):
+                    prev_msg_count = len(wire_messages)
+                    self._overflow_compaction_level = 2
+                    self._context_rewrites += 1
+                    wire_messages = self.write_memory_to_messages(
+                        task,
+                        runtime_notice="\n".join(round_notices),
+                    )
+                    tokens_after_l2 = self._token_calibrator.calibrated_tokens(
+                        wire_messages, tool_tokens
+                    )
+                    if tokens_after_l2 >= tokens_after_l1:
+                        self._compaction_exhausted_at = max(
+                            prev_msg_count, len(wire_messages)
+                        )
 
             prefix_div = self._prefix_tracker.observe(
                 str(getattr(self.model, "model_id", "") or ""),
@@ -746,13 +1055,14 @@ class NativeToolCallingAgent:
             step_prompt_tokens = 0
             step_cached_tokens = 0
             step_output_tokens = 0
+            step_finish_reason = ""
             step_llm_start = time.monotonic()
             first_token_at: float | None = None
 
             def _consume_step_stream(step_messages: list[dict[str, Any]]):
                 nonlocal emitted_any_answer, streamed_this_step, saw_tool_calls
                 nonlocal pending_answer_chars, step_prompt_tokens, step_cached_tokens
-                nonlocal step_output_tokens, first_token_at
+                nonlocal step_output_tokens, step_finish_reason, first_token_at
                 last_prepare_emit = 0.0
                 last_prepare_chars = 0
                 for delta in self._call_model_stream(
@@ -761,6 +1071,9 @@ class NativeToolCallingAgent:
                     tool_choice="auto",
                 ):
                     check_model_cancellation()
+                    delta_finish = str(getattr(delta, "finish_reason", None) or "").strip()
+                    if delta_finish:
+                        step_finish_reason = delta_finish
                     if delta.token_usage:
                         self.monitor.record(delta.token_usage)
                         if delta.token_usage.input_tokens > 0:
@@ -892,6 +1205,7 @@ class NativeToolCallingAgent:
                         saw_tool_calls = False
                         streamed_this_step = False
                         step_prompt_tokens = 0
+                        step_finish_reason = ""
                         continue
                     if (
                         not step_content_parts
@@ -913,6 +1227,7 @@ class NativeToolCallingAgent:
                         saw_tool_calls = False
                         streamed_this_step = False
                         step_prompt_tokens = 0
+                        step_finish_reason = ""
                         continue
                     raise
 
@@ -926,6 +1241,10 @@ class NativeToolCallingAgent:
 
             step_reasoning = "".join(step_reasoning_parts).strip()
             step_content = strip_think_content("".join(step_content_parts)).strip()
+            is_length_truncated = is_length_finish_reason(step_finish_reason)
+            consecutive_length_rounds = (
+                consecutive_length_rounds + 1 if is_length_truncated else 0
+            )
             completed_calls = [
                 NativeToolCall(
                     id=entry["id"] or f"call_{step_number}_{idx}_{uuid.uuid4().hex[:6]}",
@@ -991,15 +1310,68 @@ class NativeToolCallingAgent:
                     "step_error": step_error,
                     "first_python_code": first_python_code,
                 }
-                yield from execute_tool_batches(
-                    self,
-                    completed_calls=completed_calls,
-                    step_number=step_number,
-                    round_ctx=round_ctx,
-                    out_state=batch_state,
-                )
-                step_error = batch_state["step_error"]
-                first_python_code = batch_state["first_python_code"]
+                if is_length_truncated:
+                    trunc_err = ValueError(TRUNCATED_ARGUMENTS_ERROR)
+                    step_error = trunc_err
+                    for tc in completed_calls:
+                        yield ToolCallStart(
+                            step=step_number,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            arguments={},
+                            display_code=_format_tool_display_code(tc.name, {}),
+                        )
+                        yield ToolCallResult(
+                            step=step_number,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            output=TRUNCATED_ARGUMENTS_ERROR,
+                            is_error=True,
+                        )
+                        self._hook_runner.on_after_tool(
+                            round_ctx,
+                            tool_name=tc.name,
+                            call_id=tc.id,
+                            output=TRUNCATED_ARGUMENTS_ERROR,
+                            is_error=True,
+                        )
+                        tool_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": TRUNCATED_ARGUMENTS_ERROR,
+                                "is_error": True,
+                            }
+                        )
+                        obs_parts.append(TRUNCATED_ARGUMENTS_ERROR)
+                else:
+                    yield from execute_tool_batches(
+                        self,
+                        completed_calls=completed_calls,
+                        step_number=step_number,
+                        round_ctx=round_ctx,
+                        out_state=batch_state,
+                    )
+                    if isinstance(batch_state.get("hitl_suspend"), dict):
+                        susp = batch_state["hitl_suspend"]
+                        turn_state["stop_reason"] = str(susp["boundary_kind"])
+                        self.last_stop_reason = str(susp["boundary_kind"])
+                        yield RunSuspendedEvent(
+                            step_number=step_number,
+                            boundary_kind=str(susp["boundary_kind"]),
+                            blocked_index=int(susp["blocked_index"]),
+                            assistant_message=deepcopy(assistant_message),
+                            completed_tool_messages=[dict(m) for m in tool_messages],
+                            blocked_call_id=str(susp["blocked_call_id"]),
+                            blocked_tool_name=str(susp["blocked_tool_name"]),
+                            blocked_args=dict(susp["blocked_args"]),
+                            request=dict(susp["request"]),
+                            thought=step_reasoning,
+                            observations="\n\n".join(obs_parts).strip(),
+                        )
+                        return
+                    step_error = batch_state["step_error"]
+                    first_python_code = batch_state["first_python_code"]
 
                 step_tool_ms = int((time.monotonic() - step_tool_start) * 1000)
                 step_entry: dict[str, Any] = {
@@ -1040,6 +1412,21 @@ class NativeToolCallingAgent:
                 round_ctx.step_event = step_event
                 self._hook_runner.on_step_completed(round_ctx)
                 yield step_event
+                if is_length_truncated and consecutive_length_rounds >= MAX_CONSECUTIVE_LENGTH_ROUNDS:
+                    trunc_msg = (
+                        f"本次执行已停止：模型连续 {consecutive_length_rounds} 轮在输出上限处被截断，"
+                        "工具参数无法完整生成。为避免执行残缺操作已提前终止，请缩小单次任务范围或拆分指令后重试。"
+                    )
+                    turn_state["final_content"] = trunc_msg
+                    turn_state["stop_reason"] = "length_truncated"
+                    self.last_stop_reason = "length_truncated"
+                    yield FinalAnswerEvent(
+                        content=trunc_msg,
+                        streamed=False,
+                        is_max_steps_reached=False,
+                        stop_reason="length_truncated",
+                    )
+                    return
                 if repeated_guard is not None and repeated_guard.observe(step_event):
                     turn_state["final_content"] = (
                         "本次执行已停止：连续三步重复同一动作且结果没有变化，或持续遇到同一错误。"
@@ -1060,6 +1447,21 @@ class NativeToolCallingAgent:
 
             # No tool calls: treat model content as a final natural-language answer.
             candidate = step_content
+            if is_length_truncated and not candidate and consecutive_length_rounds >= MAX_CONSECUTIVE_LENGTH_ROUNDS:
+                trunc_msg = (
+                    f"本次执行已停止：模型连续 {consecutive_length_rounds} 轮在输出上限处被截断且未返回有效内容。"
+                    "请缩小单次任务范围或拆分问题后重试。"
+                )
+                turn_state["final_content"] = trunc_msg
+                turn_state["stop_reason"] = "length_truncated"
+                self.last_stop_reason = "length_truncated"
+                yield FinalAnswerEvent(
+                    content=trunc_msg,
+                    streamed=False,
+                    is_max_steps_reached=False,
+                    stop_reason="length_truncated",
+                )
+                return
             check_error: Exception | None = None
             for check in self.final_answer_checks:
                 try:
@@ -1325,6 +1727,9 @@ class NativeToolCallingAgent:
             self._prefix_tracker.reset()
             self._mid_run_checkpoint_saved = False
             self._semantic_compacted_summary = None
+            self._intra_run_compacted_summary = None
+            self._intra_run_compacted_count = 0
+            self._compaction_exhausted_at = 0
             self._current_step_number = 0
             self._auto_resume_attempts = 0
             self._restored_plan = []
@@ -1373,6 +1778,9 @@ class NativeToolCallingAgent:
             from .tool_plan import normalize_plan_todos
 
             self._restored_plan = normalize_plan_todos(plan_items)
+        pending_hitl = state.get("pending_hitl")
+        if isinstance(pending_hitl, Mapping) and isinstance(pending_hitl.get("assistant_message"), Mapping):
+            self._pending_hitl_resume = deepcopy(dict(pending_hitl))
 
 
 __all__ = [
@@ -1381,6 +1789,9 @@ __all__ = [
     "DEFAULT_DEFERRED_TOOL_THRESHOLD",
     "FinalAnswerEvent",
     "FollowUpInjected",
+    "HITLSuspendException",
+    "MAX_CONSECUTIVE_LENGTH_ROUNDS",
+    "RunSuspendedEvent",
     "NativeToolCallingAgent",
     "ReasoningDelta",
     "RunPythonTool",

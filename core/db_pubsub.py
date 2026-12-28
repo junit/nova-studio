@@ -18,10 +18,14 @@ logger = logging.getLogger(__name__)
 CHANNEL_RUN_EVENTS = "nova_studio_run_events"
 CHANNEL_RUN_COMMANDS = "nova_studio_run_commands"
 CHANNEL_BATCH_EVENTS = "nova_studio_batch_events"
+CHANNEL_SUBAGENT_EVENTS = "nova_studio_subagent_events"
+CHANNEL_SUBAGENT_COMMANDS = "nova_studio_subagent_commands"
 _ALLOWED_CHANNELS = frozenset({
     CHANNEL_RUN_EVENTS,
     CHANNEL_RUN_COMMANDS,
     CHANNEL_BATCH_EVENTS,
+    CHANNEL_SUBAGENT_EVENTS,
+    CHANNEL_SUBAGENT_COMMANDS,
 })
 _MAX_NOTIFY_BYTES = 7500
 
@@ -36,7 +40,7 @@ def _compact_notify_payload(payload: dict[str, Any]) -> str:
         return encoded
     slim = {
         key: payload[key]
-        for key in ("run_id", "task_id", "seq", "cmd", "terminal", "status")
+        for key in ("run_id", "task_id", "job_id", "seq", "cmd", "terminal", "status")
         if key in payload
     }
     return json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
@@ -141,7 +145,10 @@ class DbNotificationHub:
     def dispatch_local(self, channel: str, payload: dict[str, Any]) -> None:
         if channel not in _ALLOWED_CHANNELS:
             return
-        route_key = str(payload.get("run_id") or payload.get("task_id") or "")
+        if channel in {CHANNEL_SUBAGENT_EVENTS, CHANNEL_SUBAGENT_COMMANDS}:
+            route_key = str(payload.get("job_id") or "")
+        else:
+            route_key = str(payload.get("run_id") or payload.get("task_id") or "")
         with self._lock:
             ch_map = self._subscribers.get(channel)
             if not ch_map:

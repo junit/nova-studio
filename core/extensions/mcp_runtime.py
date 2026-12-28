@@ -20,6 +20,7 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.uri_template import UriTemplate
 
+from core.agent.permission_policy import is_approval_granted
 from core.runtime_context import AuthScope
 from .config import McpConfig, OAUTH_TYPES
 from .admission import McpAdmission
@@ -638,10 +639,10 @@ class McpRuntime:
                 "approval_id": "appr_" + uuid.uuid4().hex, "api_path": f"mcp:{asset_id}:{name}",
                 "api_id": f"mcp:{asset_id}:{name}", "canonical_action": name,
                 "payload": arguments, "warning": f"确认调用外部工具 {asset['name']} / {name}",
-                "target_summary": asset["name"], "timeout_seconds": 300,
+                "target_summary": asset["name"],
             }
             decision = await anyio.to_thread.run_sync(approval_requester, approval)
-            if decision != "approve":
+            if not is_approval_granted(decision):
                 raise ExtensionPermissionError("用户已取消此工具调用")
         if cancelled and cancelled():
             raise ExtensionPermissionError("任务已取消")

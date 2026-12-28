@@ -97,6 +97,38 @@ class FinalAnswerEvent:
     stop_reason: str = ""
 
 
+class HITLSuspendException(Exception):
+    """Raised by non-blocking approval/OAuth hooks to freeze execution at BlockedIndex."""
+
+    def __init__(self, request: dict[str, Any], *, boundary_kind: str | None = None) -> None:
+        self.request = dict(request or {})
+        kind = str(self.request.get("kind") or "").strip().lower()
+        self.boundary_kind = boundary_kind or (
+            "waiting_oauth" if kind == "mcp_oauth" else "waiting_approval"
+        )
+        super().__init__(
+            str(
+                self.request.get("warning")
+                or f"Execution suspended ({self.boundary_kind})"
+            )
+        )
+
+
+@dataclass
+class RunSuspendedEvent:
+    step_number: int
+    boundary_kind: str
+    blocked_index: int
+    assistant_message: dict[str, Any]
+    completed_tool_messages: list[dict[str, Any]]
+    blocked_call_id: str
+    blocked_tool_name: str
+    blocked_args: dict[str, Any]
+    request: dict[str, Any]
+    thought: str = ""
+    observations: str = ""
+
+
 class _SimpleMonitor:
     """Minimal token usage tracker compatible with AgentEngine metrics."""
 

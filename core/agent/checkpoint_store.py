@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
+from core.db_pubsub import CHANNEL_RUN_COMMANDS, publish_notification
 from core.persistence import database_path, open_database
 
 from .loop_hooks import AgentLoopHook, LoopHookContext
@@ -32,6 +33,7 @@ SAFE_BOUNDARY_KINDS = frozenset(
     {
         "step_completed",
         "waiting_approval",
+        "waiting_oauth",
         "waiting_human_help",
         "waiting_delegation",
     }
@@ -53,17 +55,27 @@ CREATE TABLE IF NOT EXISTS agent_step_checkpoints (
     status TEXT NOT NULL DEFAULT 'active',
     resume_action TEXT NOT NULL DEFAULT 'HANDOFF',
     retry_after DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    hitl_key TEXT NOT NULL DEFAULT '',
     state_json TEXT NOT NULL DEFAULT '{}',
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
 );
+"""
 
+CHECKPOINT_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_agent_step_checkpoints_run
     ON agent_step_checkpoints(run_id, version DESC);
 
 CREATE INDEX IF NOT EXISTS idx_agent_step_checkpoints_scope
     ON agent_step_checkpoints(issuer, tenant_id, owner_subject, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_agent_step_checkpoints_hitl
+    ON agent_step_checkpoints(hitl_key, status);
 """
+
+_CKPT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("hitl_key", "TEXT NOT NULL DEFAULT ''"),
+)
 
 _schema_lock = threading.RLock()
 _INITIALIZED_SCHEMAS: set[tuple[str, int, int]] = set()
@@ -97,6 +109,8 @@ class ResumeAction:
     ON_FIX = "ON_FIX"
     REPAIR_THEN_CONTINUE = "REPAIR_THEN_CONTINUE"
     HANDOFF = "HANDOFF"
+    WAIT_APPROVAL = "WAIT_APPROVAL"
+    WAIT_OAUTH = "WAIT_OAUTH"
 
 
 @dataclass(frozen=True)
@@ -187,6 +201,22 @@ def reset_checkpoint_schema_cache() -> None:
         _INITIALIZED_SCHEMAS.clear()
 
 
+def _migrate_checkpoint_columns(conn: Any, db_path: str) -> None:
+    if is_postgres_url(db_path):
+        for col, ddl in _CKPT_MIGRATION_COLUMNS:
+            conn.execute(
+                f"ALTER TABLE agent_step_checkpoints ADD COLUMN IF NOT EXISTS {col} {ddl}"
+            )
+        return
+    existing_cols = {
+        str(row["name"]).lower()
+        for row in conn.execute("PRAGMA table_info(agent_step_checkpoints)").fetchall()
+    }
+    for col, ddl in _CKPT_MIGRATION_COLUMNS:
+        if col.lower() not in existing_cols:
+            conn.execute(f"ALTER TABLE agent_step_checkpoints ADD COLUMN {col} {ddl}")
+
+
 def _ensure_checkpoint_schema(db_path: str) -> Any:
     connection = open_database(db_path)
     try:
@@ -199,6 +229,8 @@ def _ensure_checkpoint_schema(db_path: str) -> Any:
         with _schema_lock:
             if stamp not in _INITIALIZED_SCHEMAS:
                 connection.executescript(CHECKPOINT_SCHEMA_SQL)
+                _migrate_checkpoint_columns(connection, db_path)
+                connection.executescript(CHECKPOINT_INDEX_SQL)
                 commit_if_needed(connection)
                 _INITIALIZED_SCHEMAS.add(stamp)
         return connection
@@ -229,6 +261,7 @@ def _decode_row(row: Any) -> dict[str, Any]:
         "status": str(row["status"] or "active"),
         "resume_action": str(row["resume_action"] or ResumeAction.HANDOFF),
         "retry_after": float(row["retry_after"] or 0.0),
+        "hitl_key": str(row["hitl_key"] or "") if "hitl_key" in (row.keys() if hasattr(row, "keys") else ()) else "",
         "state": state,
         "created_at": float(row["created_at"] or 0.0),
         "updated_at": float(row["updated_at"] or 0.0),
@@ -254,6 +287,7 @@ class StepCheckpointStore:
         owner_subject: str = "local",
         resume_action: str | None = None,
         retry_after: float = 0.0,
+        hitl_key: str = "",
     ) -> dict[str, Any]:
         now = time.time()
         norm_boundary = str(boundary_kind or "").strip() or UNSAFE_BOUNDARY_KIND
@@ -265,6 +299,11 @@ class StepCheckpointStore:
         )
         checkpoint_id = f"ckpt_{uuid.uuid4().hex[:16]}"
         sanitized_state = redact_structured(dict(state or {}))
+        eff_hitl_key = str(hitl_key or "").strip()
+        if not eff_hitl_key:
+            pending_hitl = sanitized_state.get("pending_hitl")
+            if isinstance(pending_hitl, Mapping):
+                eff_hitl_key = str(pending_hitl.get("approval_id") or "").strip()
         state_json = json.dumps(sanitized_state, ensure_ascii=False, default=str)
 
         conn = _ensure_checkpoint_schema(self.db_path)
@@ -284,8 +323,8 @@ class StepCheckpointStore:
                 INSERT INTO agent_step_checkpoints (
                     checkpoint_id, run_id, bot_id, issuer, tenant_id, owner_subject,
                     step_number, boundary_kind, side_effect_safe, version, status,
-                    resume_action, retry_after, state_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                    resume_action, retry_after, hitl_key, state_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     checkpoint_id,
@@ -300,6 +339,7 @@ class StepCheckpointStore:
                     next_version,
                     effective_action,
                     max(0.0, float(retry_after or 0.0)),
+                    eff_hitl_key,
                     state_json,
                     now,
                     now,
@@ -596,9 +636,13 @@ class StepCheckpointStore:
             if row is None:
                 return None
             decoded = _decode_row(row)
-            if not decoded["side_effect_safe"] or decoded["resume_action"] == ResumeAction.HANDOFF:
+            if not decoded["side_effect_safe"] or decoded["resume_action"] in {
+                ResumeAction.HANDOFF,
+                ResumeAction.WAIT_APPROVAL,
+                ResumeAction.WAIT_OAUTH,
+            }:
                 raise UncertainExecutionError(
-                    f"检查点 {checkpoint_id} 处于非安全边界 ({decoded['boundary_kind']})，拒绝自动重放。"
+                    f"检查点 {checkpoint_id} 处于非可自动恢复边界 ({decoded['boundary_kind']} / {decoded['resume_action']})，拒绝自动重放。"
                 )
             cursor = conn.execute(
                 """
@@ -618,6 +662,318 @@ class StepCheckpointStore:
                 (checkpoint_id,),
             ).fetchone()
             return _decode_row(updated) if updated is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def get_active_by_hitl_key(
+        self,
+        hitl_key: str,
+        *,
+        bot_id: str | None = None,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> dict[str, Any] | None:
+        key = str(hitl_key or "").strip()
+        if not key:
+            return None
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = ["hitl_key = ?", "status = 'active'", "issuer = ?", "tenant_id = ?"]
+            params: list[Any] = [key, str(issuer or ""), str(tenant_id or "")]
+            if bot_id:
+                clauses.append("bot_id = ?")
+                params.append(str(bot_id))
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            row = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY version DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            return _decode_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_active_hitl_for_bot(
+        self,
+        bot_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+        include_resolved: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = [
+                "bot_id = ?",
+                "issuer = ?",
+                "tenant_id = ?",
+                "boundary_kind IN ('waiting_approval', 'waiting_oauth')",
+            ]
+            params: list[Any] = [str(bot_id), str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            if not include_resolved:
+                clauses.append("status = 'active'")
+            params.append(max(1, min(int(limit or 50), 200)))
+            rows = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [_decode_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def resolve_hitl_atomic(
+        self,
+        hitl_key: str,
+        *,
+        bot_id: str | None = None,
+        decision: str,
+        modified_args: Mapping[str, Any] | None = None,
+        feedback: str = "",
+        cancel_run: bool = False,
+        decided_by: str = "",
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        key = str(hitl_key or "").strip()
+        norm_decision = str(decision or "").strip().lower()
+        if norm_decision not in {"approve", "always", "reject"}:
+            raise ValueError(f"Unsupported HITL decision: {decision!r}")
+        if not key:
+            return "not_found", None
+
+        now = time.time()
+        conn = _ensure_checkpoint_schema(self.db_path)
+        updated_record: dict[str, Any] | None = None
+        outcome = "not_found"
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE hitl_key = ? ORDER BY version DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            if row is None:
+                rollback_if_needed(conn)
+                return "not_found", None
+            decoded = _decode_row(row)
+            if bot_id and decoded["bot_id"] != str(bot_id):
+                rollback_if_needed(conn)
+                return "not_found", None
+            if (
+                decoded["issuer"] != str(issuer or "")
+                or decoded["tenant_id"] != str(tenant_id or "")
+                or (owner_subject is not None and decoded["owner_subject"] != str(owner_subject or "local"))
+            ):
+                rollback_if_needed(conn)
+                return "forbidden", None
+            if decoded["status"] != "active":
+                rollback_if_needed(conn)
+                return "already_decided", decoded
+
+            state = copy.deepcopy(decoded["state"])
+            pending = dict(state.get("pending_hitl") or {}) if isinstance(state.get("pending_hitl"), Mapping) else {}
+            req = dict(pending.get("request") or {}) if isinstance(pending.get("request"), Mapping) else {}
+            raw_exp = pending.get("expires_at") or req.get("expires_at") or 0.0
+            try:
+                expires_at = float(raw_exp or 0.0)
+            except (TypeError, ValueError):
+                expires_at = 0.0
+            if expires_at > 0 and now > expires_at:
+                conn.execute(
+                    "UPDATE agent_step_checkpoints SET status = 'expired', version = version + 1, updated_at = ? "
+                    "WHERE checkpoint_id = ? AND version = ? AND status = 'active'",
+                    (now, decoded["checkpoint_id"], int(decoded["version"])),
+                )
+                commit_if_needed(conn)
+                return "expired", decoded
+
+            pending["resolution"] = {
+                "decision": norm_decision,
+                "modified_args": (
+                    dict(modified_args)
+                    if isinstance(modified_args, Mapping)
+                    else None
+                ),
+                "feedback": str(feedback or "")[:2000],
+                "decided_by": str(decided_by or owner_subject or ""),
+                "decided_at": now,
+            }
+            state["pending_hitl"] = pending
+            next_status = "cancelled" if (norm_decision == "reject" and cancel_run) else "resumed"
+            outcome = "cancelled" if next_status == "cancelled" else "decided"
+            cur = conn.execute(
+                """
+                UPDATE agent_step_checkpoints
+                SET status = ?, state_json = ?, version = version + 1, updated_at = ?
+                WHERE checkpoint_id = ? AND version = ? AND status = 'active'
+                """,
+                (
+                    next_status,
+                    json.dumps(redact_structured(state), ensure_ascii=False, default=str),
+                    now,
+                    decoded["checkpoint_id"],
+                    int(decoded["version"]),
+                ),
+            )
+            if int(getattr(cur, "rowcount", 0) or 0) == 0:
+                rollback_if_needed(conn)
+                return "already_decided", decoded
+            commit_if_needed(conn)
+            refreshed = conn.execute(
+                "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                (decoded["checkpoint_id"],),
+            ).fetchone()
+            updated_record = _decode_row(refreshed) if refreshed is not None else None
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+        if updated_record is not None:
+            publish_notification(
+                self.db_path,
+                CHANNEL_RUN_COMMANDS,
+                {
+                    "run_id": updated_record["run_id"],
+                    "cmd": "hitl_resolved",
+                    "hitl_key": key,
+                    "decision": norm_decision,
+                },
+            )
+        return outcome, updated_record
+
+    def claim_waiting_oauth_checkpoints(
+        self,
+        connection_id: str,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+        owner_subject: str | None = None,
+    ) -> list[dict[str, Any]]:
+        conn_id = str(connection_id or "").strip()
+        if not conn_id:
+            return []
+        now = time.time()
+        conn = _ensure_checkpoint_schema(self.db_path)
+        woken: list[dict[str, Any]] = []
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            clauses = ["status = 'active'", "boundary_kind = 'waiting_oauth'"]
+            params: list[Any] = []
+            if issuer is not None:
+                clauses.append("issuer = ?")
+                params.append(str(issuer))
+            if tenant_id is not None:
+                clauses.append("tenant_id = ?")
+                params.append(str(tenant_id))
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject))
+            rows = conn.execute(
+                f"SELECT * FROM agent_step_checkpoints WHERE {' AND '.join(clauses)} "
+                "ORDER BY updated_at ASC",
+                tuple(params),
+            ).fetchall()
+            for row in rows:
+                decoded = _decode_row(row)
+                state = copy.deepcopy(decoded["state"])
+                pending = dict(state.get("pending_hitl") or {}) if isinstance(state.get("pending_hitl"), Mapping) else {}
+                req = dict(pending.get("request") or {}) if isinstance(pending.get("request"), Mapping) else {}
+                row_conn_id = str(pending.get("connection_id") or req.get("connection_id") or "").strip()
+                if row_conn_id != conn_id:
+                    continue
+                pending["resolution"] = {
+                    "decision": "approve",
+                    "modified_args": None,
+                    "feedback": "",
+                    "decided_by": "oauth_callback",
+                    "decided_at": now,
+                }
+                state["pending_hitl"] = pending
+                cur = conn.execute(
+                    """
+                    UPDATE agent_step_checkpoints
+                    SET resume_action = ?, retry_after = 0.0, state_json = ?,
+                        version = version + 1, updated_at = ?
+                    WHERE checkpoint_id = ? AND version = ? AND status = 'active'
+                    """,
+                    (
+                        ResumeAction.AUTO_AT,
+                        json.dumps(redact_structured(state), ensure_ascii=False, default=str),
+                        now,
+                        decoded["checkpoint_id"],
+                        int(decoded["version"]),
+                    ),
+                )
+                if int(getattr(cur, "rowcount", 0) or 0) > 0:
+                    refreshed = conn.execute(
+                        "SELECT * FROM agent_step_checkpoints WHERE checkpoint_id = ?",
+                        (decoded["checkpoint_id"],),
+                    ).fetchone()
+                    if refreshed is not None:
+                        woken.append(_decode_row(refreshed))
+            commit_if_needed(conn)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+        for item in woken:
+            publish_notification(
+                self.db_path,
+                CHANNEL_RUN_COMMANDS,
+                {
+                    "run_id": item["run_id"],
+                    "cmd": "oauth_completed",
+                    "connection_id": conn_id,
+                    "checkpoint_id": item["checkpoint_id"],
+                },
+            )
+        return woken
+
+    def cancel_active_hitl_for_bot(
+        self,
+        bot_id: str,
+        *,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str | None = None,
+    ) -> int:
+        now = time.time()
+        conn = _ensure_checkpoint_schema(self.db_path)
+        try:
+            clauses = [
+                "bot_id = ?",
+                "issuer = ?",
+                "tenant_id = ?",
+                "status = 'active'",
+                "boundary_kind IN ('waiting_approval', 'waiting_oauth')",
+            ]
+            params: list[Any] = [now, str(bot_id), str(issuer or ""), str(tenant_id or "")]
+            if owner_subject is not None:
+                clauses.append("owner_subject = ?")
+                params.append(str(owner_subject or "local"))
+            cur = conn.execute(
+                f"UPDATE agent_step_checkpoints SET status = 'cancelled', version = version + 1, updated_at = ? "
+                f"WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cur, "rowcount", 0) or 0)
         except BaseException:
             rollback_if_needed(conn)
             raise
@@ -835,7 +1191,66 @@ def checkpoint_public_summary(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def checkpoint_to_approval_card(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Map a waiting_approval / waiting_oauth checkpoint row to a UI approval card view."""
+    state = row.get("state") if isinstance(row.get("state"), Mapping) else {}
+    pending = state.get("pending_hitl") if isinstance(state.get("pending_hitl"), Mapping) else {}
+    req = pending.get("request") if isinstance(pending.get("request"), Mapping) else {}
+    resolution = pending.get("resolution") if isinstance(pending.get("resolution"), Mapping) else {}
+    raw_status = str(row.get("status") or "active").lower()
+    res_decision = str(resolution.get("decision") or "").lower()
+    if raw_status == "active":
+        card_status = "SUSPENDED"
+        card_decision = "suspended"
+    elif raw_status == "expired":
+        card_status = "EXPIRED"
+        card_decision = "expired"
+    elif raw_status == "cancelled":
+        card_status = "CANCELLED"
+        card_decision = "cancelled"
+    elif res_decision in {"approve", "always"}:
+        card_status = "APPROVED"
+        card_decision = res_decision
+    elif res_decision == "reject":
+        card_status = "REJECTED"
+        card_decision = "reject"
+    else:
+        card_status = raw_status.upper()
+        card_decision = res_decision or raw_status
+    expires_at = pending.get("expires_at") or req.get("expires_at")
+    blocked_args = pending.get("blocked_args") if isinstance(pending.get("blocked_args"), Mapping) else {}
+    raw_payload = req.get("payload")
+    card_payload = raw_payload if raw_payload is not None else (blocked_args or req.get("arguments") or {})
+    return {
+        "approval_id": str(row.get("hitl_key") or pending.get("approval_id") or req.get("approval_id") or ""),
+        "checkpoint_id": str(row.get("checkpoint_id") or ""),
+        "run_id": str(row.get("run_id") or ""),
+        "bot_id": str(row.get("bot_id") or ""),
+        "kind": str(req.get("kind") or ("mcp_oauth" if row.get("boundary_kind") == "waiting_oauth" else "permission_rule")),
+        "boundary_kind": str(row.get("boundary_kind") or ""),
+        "tool_name": str(pending.get("blocked_tool_name") or req.get("tool_name") or ""),
+        "arguments": blocked_args or (req.get("arguments") or {}),
+        "payload": card_payload,
+        "editable_args": bool(req.get("editable_args", row.get("boundary_kind") != "waiting_oauth")),
+        "api_path": str(req.get("api_path") or ""),
+        "warning": str(req.get("warning") or ""),
+        "target_summary": req.get("target_summary") or "",
+        "allow_always": bool(req.get("allow_always", False)),
+        "connection_id": str(pending.get("connection_id") or req.get("connection_id") or ""),
+        **({"screenshot_file": str(req.get("screenshot_file"))} if req.get("screenshot_file") else {}),
+        **({"risk_level": str(req.get("risk_level"))} if req.get("risk_level") else {}),
+        **({"tasks": list(req.get("tasks"))} if isinstance(req.get("tasks"), list) else {}),
+        "status": card_status,
+        "decision": card_decision,
+        "durable": True,
+        "expires_at": float(expires_at) if expires_at else None,
+        "created_at": float(row.get("created_at") or 0.0),
+        "updated_at": float(row.get("updated_at") or 0.0),
+    }
+
+
 __all__ = [
+    "CHECKPOINT_INDEX_SQL",
     "CHECKPOINT_SCHEMA_SQL",
     "MAX_AUTO_RESUME_ATTEMPTS",
     "ResumeAction",
@@ -846,6 +1261,7 @@ __all__ = [
     "UNSAFE_BOUNDARY_KIND",
     "UncertainExecutionError",
     "checkpoint_public_summary",
+    "checkpoint_to_approval_card",
     "classify_resume_action",
     "repair_checkpoint_state_for_resume",
     "reset_checkpoint_schema_cache",

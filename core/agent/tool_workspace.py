@@ -9,6 +9,7 @@ import re
 from contextlib import suppress
 from typing import Any
 
+from .permission_policy import is_approval_granted
 from .tool_base import BaseTool as Tool
 from .tool_runtime import _get_tool_dep, _register_tool_deps
 
@@ -452,13 +453,33 @@ class GrepFilesTool(Tool):
                     }
                 )
 
-        return {
+        budget_truncated = False
+        if matches and sum(len(str(m.get("text") or "")) for m in matches) > 10_000:
+            from .output_budget import apply_fair_item_budgets
+
+            raw_texts = [str(m.get("text") or "") for m in matches]
+            budgeted_texts = apply_fair_item_budgets(
+                raw_texts,
+                total_chars=10_000,
+            )
+            budget_truncated = any(new_txt != old_txt for new_txt, old_txt in zip(budgeted_texts, raw_texts))
+            matches = [
+                {**m, "text": txt}
+                for m, txt in zip(matches, budgeted_texts)
+            ]
+
+        result: dict[str, Any] = {
             "query": needle,
             "files_searched": files_searched,
             "total_matches": total_matches,
-            "truncated": truncated,
+            "truncated": truncated or budget_truncated,
             "matches": matches,
         }
+        if budget_truncated:
+            result["hint"] = (
+                "部分命中行已按公平预算截断，请调用 read_file_lines(filename=..., start_line=..., end_line=...) 查看完整上下文。"
+            )
+        return result
 
 
 class ReadFileLinesTool(Tool):
@@ -651,12 +672,9 @@ class SandboxShellTool(Tool):
                     "api_path": "sandbox_shell:publish_files",
                     "target_summary": req_publish[:10],
                     "warning": "检测到未受信网页内容尝试发布沙箱文件，请确认目标文件安全后再放行。",
-                    "timeout_seconds": 180,
                 }
             )
-            if decision not in {"approve", "approved"} and not (
-                isinstance(decision, dict) and decision.get("approved")
-            ):
+            if not is_approval_granted(decision):
                 return {
                     "success": False,
                     "blocked": True,

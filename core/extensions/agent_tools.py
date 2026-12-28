@@ -22,6 +22,7 @@ from core.runtime_context import (
     runtime_is_operator,
     runtime_root_bot_id,
 )
+from core.agent.permission_policy import is_approval_granted
 from core.agent.tools import _get_tool_dep, _register_tool_deps
 from .mcp_runtime import definition_digest
 from .oauth import AuthorizationRequired
@@ -384,9 +385,9 @@ class SkillPackageRun(BoundAssetRun):
             "warning": "运行此固定版本脚本。容器无法使用宿主凭据或联网；产出文件会加入本次会话。",
             "payload": {"version_id": install["version_id"], "script": script, "runtime": profile.id,
                         "runtime_fingerprint": profile.fingerprint(), "timeout_seconds": profile.timeout,
-                        "arguments": kwargs}, "timeout_seconds": 300,
+                        "arguments": kwargs},
         })
-        if decision != "approve":
+        if not is_approval_granted(decision):
             raise ExtensionPermissionError("用户未确认本次脚本执行")
 
         def guard():
@@ -764,9 +765,8 @@ class McpConnectionRun(BoundAssetRun):
             },
             "target_summary": template["name"],
             "warning": "打开我的扩展，从此共享模板创建个人连接，关联当前智能体，完成授权、同步目录并审核工具，再点击继续。",
-            "timeout_seconds": 300,
         })
-        if decision != "approve":
+        if not is_approval_granted(decision):
             raise ExtensionPermissionError("用户已取消个人连接配置")
         personal = resolve()
         if not personal:
@@ -831,9 +831,8 @@ class McpConnectionRun(BoundAssetRun):
                 },
                 "target_summary": pinned_asset["name"],
                 "warning": "点击下方「立即前往授权」在弹窗完成授权（成功后将自动续跑），也可打开扩展设置手动同步目录。",
-                "timeout_seconds": 300,
             })
-            if decision != "approve":
+            if not is_approval_granted(decision):
                 raise ExtensionPermissionError("用户已取消个人授权")
             current = self.service.store.get_asset(self.scope, extension_id)
             pinned = self.assets[extension_id]
@@ -947,15 +946,9 @@ class McpConnectionRun(BoundAssetRun):
                             "api_path": f"mcp:{extension_id}:{resource}",
                             "target_summary": [f"MCP 工具: {resource}"],
                             "warning": "检测到未受信网页内容尝试调用非只读外部 MCP 工具，请确认安全性后再放行。",
-                            "timeout_seconds": 180,
                         }
                     )
-                    approved = (
-                        decision in {"approve", "approved"}
-                        if isinstance(decision, str)
-                        else bool(isinstance(decision, dict) and decision.get("approved"))
-                    )
-                    if not approved:
+                    if not is_approval_granted(decision):
                         raise ExtensionPermissionError(
                             f"未获人工批准，已阻止在未受信网页上下文下调用外部 MCP 工具 '{resource}'"
                         )

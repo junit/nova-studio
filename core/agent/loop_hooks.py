@@ -33,6 +33,7 @@ class ToolHookDecision:
     reason: str = ""
     updated_args: dict[str, Any] | None = None
     hook_name: str = ""
+    approval_request: dict[str, Any] | None = None
 
 
 class AgentLoopHook:
@@ -144,6 +145,11 @@ class AgentLoopHook:
                         reason=decision.reason,
                         updated_args=None,
                         hook_name=decision.hook_name or hook_name,
+                        approval_request=(
+                            deepcopy(dict(decision.approval_request))
+                            if isinstance(decision.approval_request, Mapping)
+                            else None
+                        ),
                     ),
                     current_args,
                 )
@@ -296,6 +302,11 @@ class LoopHookRunner:
                         reason=decision.reason,
                         updated_args=None,
                         hook_name=decision.hook_name or hook_name,
+                        approval_request=(
+                            deepcopy(dict(decision.approval_request))
+                            if isinstance(decision.approval_request, Mapping)
+                            else None
+                        ),
                     ),
                     current_args,
                 )

@@ -17,6 +17,7 @@ from typing import Any
 
 from ..executor_transport import decode_message, encode_message
 from ..file_capabilities import FILE_OPERATION, FileCapabilityBroker
+from ..native_events import HITLSuspendException
 from ...namespace import get_env
 from ...runtime_context import capability_cancellation
 
@@ -537,6 +538,9 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                         "ok": True,
                         "value": value,
                     }
+                except HITLSuspendException:
+                    self._terminate_backend()
+                    raise
                 except Exception as exc:
                     response = {
                         "kind": "response",

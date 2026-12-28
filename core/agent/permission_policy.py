@@ -24,6 +24,22 @@ from .loop_hooks import AgentLoopHook, LoopHookContext, ToolHookDecision
 
 PermissionEffect = Literal["allow", "ask", "deny"]
 
+_APPROVED_DECISIONS: frozenset[str] = frozenset({"approve", "approved", "always", "allow", "yes"})
+
+
+def is_approval_granted(decision: Any) -> bool:
+    """Return True when an approval decision authorizes execution (including ``always``)."""
+    if decision is True:
+        return True
+    if isinstance(decision, str):
+        return decision.strip().lower() in _APPROVED_DECISIONS
+    if isinstance(decision, Mapping):
+        if bool(decision.get("approved")):
+            return True
+        return str(decision.get("decision") or "").strip().lower() in _APPROVED_DECISIONS
+    return False
+
+
 _EFFECT_RANK: dict[str, int] = {
     "allow": 0,
     "ask": 1,
@@ -209,6 +225,7 @@ class PermissionRulesetHook(AgentLoopHook):
     session_allow_rules: list[PermissionRule] = field(default_factory=list)
     on_always_allow: Callable[[PermissionRule], None] | None = None
     fail_closed: bool = True
+    suspend_on_ask: bool = False
 
     def _effective_fallback(self) -> PermissionRuleset | None:
         base = list(self.fallback_ruleset.rules) if self.fallback_ruleset is not None else []
@@ -229,6 +246,35 @@ class PermissionRulesetHook(AgentLoopHook):
                     self.on_always_allow(rule)
                 except Exception:
                     pass
+
+    def record_always_allow_for_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> None:
+        """Persist an 'always' allow grant for the evaluated action/resources."""
+        action, resources = extract_tool_action_and_resources(tool_name, arguments)
+        self._record_always_allow(action, resources)
+
+    def check_explicit_deny(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> str | None:
+        """Return denial reason if ``tool_name``/``arguments`` hits an explicit deny rule."""
+        action, resources = extract_tool_action_and_resources(tool_name, arguments)
+        decision = self.ruleset.evaluate_with_fallback(
+            action,
+            resources,
+            fallback=self._effective_fallback(),
+            default_effect=self.default_effect,
+        )
+        if decision.effect == "deny":
+            return (
+                decision.reason
+                or f"权限策略拒绝执行工具 '{action}'（目标：{', '.join(resources)}）"
+            )
+        return None
 
     def on_guard_tool(
         self,
@@ -258,6 +304,29 @@ class PermissionRulesetHook(AgentLoopHook):
             return ToolHookDecision(action="deny", reason=reason)
 
         # effect == "ask"
+        warning = (
+            decision.reason
+            or f"权限策略要求确认工具调用 '{action}'（目标：{', '.join(resources)}）"
+        )
+        req_payload = {
+            "approval_id": f"appr_{uuid.uuid4().hex}",
+            "kind": "permission_rule",
+            "api_path": f"permission:{action}",
+            "action": action,
+            "tool_name": tool_name,
+            "arguments": dict(arguments or {}),
+            "target_summary": list(resources[:10]),
+            "warning": warning,
+            "allow_always": True,
+            "editable_args": True,
+        }
+        if self.suspend_on_ask:
+            return ToolHookDecision(
+                action="ask",
+                reason=warning,
+                approval_request=req_payload,
+            )
+
         if not callable(self.approval_requester):
             return ToolHookDecision(
                 action="deny",
@@ -267,21 +336,7 @@ class PermissionRulesetHook(AgentLoopHook):
                 ),
             )
 
-        reply = self.approval_requester(
-            {
-                "approval_id": f"appr_{uuid.uuid4().hex}",
-                "kind": "permission_rule",
-                "api_path": f"permission:{action}",
-                "action": action,
-                "target_summary": list(resources[:10]),
-                "warning": (
-                    decision.reason
-                    or f"权限策略要求确认工具调用 '{action}'（目标：{', '.join(resources)}）"
-                ),
-                "allow_always": True,
-                "timeout_seconds": 180,
-            }
-        )
+        reply = self.approval_requester(req_payload)
         if isinstance(reply, str):
             norm = reply.strip().lower()
             if norm in {"approve", "approved", "once"}:
@@ -289,6 +344,14 @@ class PermissionRulesetHook(AgentLoopHook):
             if norm == "always":
                 self._record_always_allow(action, resources)
                 return ToolHookDecision(action="allow")
+            if norm == "suspended":
+                return ToolHookDecision(
+                    action="deny",
+                    reason=(
+                        f"工具 '{action}' 已转入持久化待审批单（approval_id={req_payload['approval_id']}），"
+                        "当前后台子任务已暂停该高危动作，等待用户审批。"
+                    ),
+                )
             return ToolHookDecision(
                 action="deny",
                 reason=decision.reason or f"用户拒绝执行工具 '{action}'（目标：{', '.join(resources)}）",
@@ -708,6 +771,7 @@ __all__ = [
     "PermissionRuleset",
     "PermissionRulesetHook",
     "extract_tool_action_and_resources",
+    "is_approval_granted",
     "load_permission_policy",
     "parse_permission_policy",
     "reset_permission_always_schema_cache",

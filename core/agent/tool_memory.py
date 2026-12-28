@@ -10,6 +10,7 @@ from typing import Any
 from .tool_base import BaseTool as Tool
 
 from .bot_manager import BotManager, ResourceQuotaExceeded
+from .permission_policy import is_approval_granted
 from .tool_runtime import _get_tool_dep, _register_tool_deps
 
 
@@ -32,10 +33,9 @@ def _check_taint_persistence_guard(tool: Tool, action_label: str, target_summary
             "api_path": f"memory:{tool.name}",
             "target_summary": [target_summary[:160]],
             "warning": f"检测到未受信网页内容尝试执行「{action_label}」，请核对内容安全后再放行。",
-            "timeout_seconds": 180,
         }
     )
-    if decision in {"approve", "approved"} or (isinstance(decision, dict) and decision.get("approved")):
+    if is_approval_granted(decision):
         return None
     return f"❌ 未获人工批准，已阻止在未受信网页上下文下执行「{action_label}」"
 

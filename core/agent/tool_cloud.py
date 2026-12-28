@@ -31,6 +31,7 @@ from ..runtime_context import (
 from ..tim_client import TimClient, validate_tim_path
 from .bot_manager import BotManager
 from .constants import HIGH_RISK_API_KEYWORDS
+from .permission_policy import is_approval_granted
 from .risk import api_identities, is_high_risk_api, resolve_api
 from .tool_runtime import _get_tool_dep, _register_tool_deps
 
@@ -441,7 +442,7 @@ class CloudCallTool(Tool):
                     ),
                 }
 
-            if decision != "approve":
+            if not is_approval_granted(decision):
                 breaker = getattr(approval_requester, "breaker", None)
                 extra_notice = ""
                 if breaker is not None and breaker.tripped:
