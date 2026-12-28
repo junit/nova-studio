@@ -468,11 +468,11 @@ def delete_bot(bot_id: str):
     if bot and (bot.is_default or bot.readonly_definition):
         raise HTTPException(status_code=400, detail="默认智能体受系统内置保护，无法删除")
     agent_dependencies.agent_run_manager.stop_all_runs(bot_id)
-    from core.agent.browser.session import persistent_browser_sessions
+    from core.agent.browser.remote_client import close_browser_sessions_for_bot
     from core.runtime_context import runtime_auth_scope
 
     scope = runtime_auth_scope.get()
-    persistent_browser_sessions.close_for_bot(
+    close_browser_sessions_for_bot(
         bot_id,
         issuer=scope.issuer,
         tenant_id=scope.tenant_id,
@@ -525,9 +525,9 @@ def clear_bot_history(
             user_id=user.subject,
         )
     try:
-        from core.agent.browser.session import persistent_browser_sessions
+        from core.agent.browser.remote_client import close_browser_sessions_for_bot
 
-        persistent_browser_sessions.close_for_bot(
+        close_browser_sessions_for_bot(
             bot_id,
             owner_subject=user.subject,
             issuer=user.issuer,

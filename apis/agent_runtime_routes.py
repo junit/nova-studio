@@ -1981,13 +1981,13 @@ def close_all_live_browser_sessions(
     user: CurrentUser = Depends(require_admin),
 ):
     """管理员一键回收全部常驻保活的隔离浏览器容器。"""
-    from core.agent.browser.session import persistent_browser_sessions
+    from core.agent.browser.remote_client import close_all_browser_sessions
 
     if user.is_network_admin:
-        closed = int(persistent_browser_sessions.close_all())
+        closed = int(close_all_browser_sessions())
     else:
         closed = int(
-            persistent_browser_sessions.close_all(
+            close_all_browser_sessions(
                 issuer=user.issuer,
                 tenant_id=user.tenant_id,
             )

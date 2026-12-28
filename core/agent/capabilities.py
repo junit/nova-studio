@@ -406,11 +406,12 @@ class CapabilitySession:
             for run in runs.values():
                 self._resources.callback(run.close)
             self._extension_runs = {run.asset_kind: run for run in runs.values()}
+            from .browser.remote_client import RemoteBrowserSessionProxy
             from .browser.session import BrowserSessionManager
-            browser_sessions: dict[int, BrowserSessionManager] = {}
+            browser_sessions: dict[int, Any] = {}
             for tool in context.tools:
                 bsess = _get_tool_dep(tool, "browser_session", None)
-                if isinstance(bsess, BrowserSessionManager):
+                if isinstance(bsess, (BrowserSessionManager, RemoteBrowserSessionProxy)):
                     browser_sessions[id(bsess)] = bsess
             for bsess in browser_sessions.values():
                 if bsess.persist_across_turns:
@@ -972,12 +973,31 @@ def _browser_tools(c):
                 metadata=summary,
             )
 
+    from .browser.remote_client import RemoteBrowserSessionProxy, is_remote_browser_enabled
     from .browser.session import BrowserSessionManager, persistent_browser_sessions
     from .sandbox.settings import effective_browser_container_config, resolve_effective_browser_idle_ttl
 
     bcfg, rt = effective_browser_container_config(getattr(c.manager, "settings_store", None))
     eff_idle_ttl = resolve_effective_browser_idle_ttl(rt)
     should_persist = c.kind == "agent" and eff_idle_ttl > 0
+
+    if is_remote_browser_enabled():
+        session: Any = RemoteBrowserSessionProxy(
+            snapshot.browser,
+            quarantine_dir=quarantine_dir,
+            container_config=bcfg,
+            generated_files=c.files,
+            scanner=scanner,
+            audit_sink=_audit_egress,
+            allow_proxy_fake_ip=allow_fake_ip,
+            bot_id=bot_id,
+            owner_subject=subject,
+            issuer=identity.issuer,
+            tenant_id=identity.tenant_id,
+            persist_across_turns=should_persist,
+            idle_ttl_seconds=float(eff_idle_ttl) if should_persist else None,
+        )
+        return build_browser_tools(session, approval_requester=c.approval_requester)
 
     def _create_session() -> BrowserSessionManager:
         return BrowserSessionManager(

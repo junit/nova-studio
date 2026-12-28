@@ -38,7 +38,7 @@ from core.runtime_context import (
     runtime_user_id,
 )
 from .egress_proxy import BrowserEgressProxy
-from .live_registry import LiveBrowserSession, browser_live_registry
+from .live_registry import BrowserLiveRegistry, LiveBrowserSession, browser_live_registry
 from .policy import (
     BrowserAccessError,
     BrowserPolicy,
@@ -444,6 +444,9 @@ class BrowserSessionManager:
         tenant_id: str = "",
         persist_across_turns: bool = False,
         idle_ttl_seconds: float | None = None,
+        live_registry: BrowserLiveRegistry | None = None,
+        session_pool: PersistentBrowserSessionPool | None = None,
+        session_id: str | None = None,
     ) -> None:
         self.policy = policy
         self.container_config = container_config or load_browser_container_config()
@@ -455,7 +458,9 @@ class BrowserSessionManager:
         self.owner_subject = str(owner_subject or runtime_user_id.get() or scope.subject or "local")
         self.issuer = str(issuer if issuer else scope.issuer)
         self.tenant_id = str(tenant_id if tenant_id else scope.tenant_id)
-        self.session_id = f"bsess_{uuid.uuid4().hex[:16]}"
+        self.session_id = str(session_id or "").strip() or f"bsess_{uuid.uuid4().hex[:16]}"
+        self._live_registry = live_registry if live_registry is not None else browser_live_registry
+        self._session_pool = session_pool if session_pool is not None else persistent_browser_sessions
         self._vnc_password = secrets.token_urlsafe(6)[:8]
         self.live_desktop_ready = False
         self.persist_across_turns = bool(persist_across_turns)
@@ -503,7 +508,7 @@ class BrowserSessionManager:
         if not self.live_desktop_ready:
             return
         with suppress(Exception):
-            browser_live_registry.set_takeover(
+            self._live_registry.set_takeover(
                 self.session_id,
                 False,
                 bot_id=self.bot_id,
@@ -535,6 +540,19 @@ class BrowserSessionManager:
                 delta = entries[self._audit_flushed_count :]
                 self._audit_flushed_count = len(entries)
                 sink(delta)
+
+    def consume_audit_delta(self) -> list[dict[str, Any]]:
+        """Return and mark-consumed egress audit entries since the previous drain."""
+        proxy = self._proxy
+        if proxy is None:
+            return []
+        with self._lock:
+            entries = proxy.snapshot_audit_log()
+            if len(entries) <= self._audit_flushed_count:
+                return []
+            delta = entries[self._audit_flushed_count :]
+            self._audit_flushed_count = len(entries)
+            return list(delta)
 
     def detach_turn(self) -> None:
         """Release turn-scoped file references, flush audit entries, and reset per-turn page quota."""
@@ -637,7 +655,7 @@ class BrowserSessionManager:
                 endpoint = rpc.resolve_novnc_endpoint()
                 if endpoint is not None:
                     host, port = endpoint
-                    browser_live_registry.register(
+                    self._live_registry.register(
                         LiveBrowserSession(
                             session_id=self.session_id,
                             bot_id=self.bot_id,
@@ -657,7 +675,7 @@ class BrowserSessionManager:
         self.touch()
         stop_fn = runtime_capability_cancelled.get()
         if kind in {"open", "snapshot", "click", "type", "download"} and self.live_desktop_ready:
-            browser_live_registry.wait_if_taken_over(
+            self._live_registry.wait_if_taken_over(
                 self.session_id,
                 stop_checker=stop_fn if callable(stop_fn) else None,
             )
@@ -675,7 +693,7 @@ class BrowserSessionManager:
         if not self.live_desktop_ready:
             return {}
         if url or title:
-            browser_live_registry.update_page(self.session_id, url=url, title=title)
+            self._live_registry.update_page(self.session_id, url=url, title=title)
         return {"live_session_id": self.session_id}
 
     def start_live_desktop(self, *, initial_url: str = "") -> dict[str, Any]:
@@ -858,8 +876,8 @@ class BrowserSessionManager:
         self.live_desktop_ready = False
         # Unregister immediately so waiters wake up and UI stops showing this session,
         # without ever blocking on self._lock held by a hung _ensure_started/_call.
-        browser_live_registry.unregister(self.session_id)
-        persistent_browser_sessions.remove_instance(self)
+        self._live_registry.unregister(self.session_id)
+        self._session_pool.remove_instance(self)
         acquired = self._lock.acquire(blocking=False)
         try:
             rpc = self._rpc
@@ -894,10 +912,11 @@ class BrowserSessionManager:
 class PersistentBrowserSessionPool:
     """Keep per-(issuer, tenant, user, bot) browser containers warm across turns with idle TTL reaping."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, live_registry: BrowserLiveRegistry | None = None) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[tuple[str, str, str, str], BrowserSessionManager] = {}
         self._reaper_started = False
+        self._live_registry = live_registry if live_registry is not None else browser_live_registry
 
     def _ensure_reaper(self) -> None:
         if self._reaper_started:
@@ -955,7 +974,7 @@ class PersistentBrowserSessionPool:
             if len(self._sessions) >= max_active:
                 candidates = []
                 for k, sess in self._sessions.items():
-                    live = browser_live_registry.get(sess.session_id)
+                    live = self._live_registry.get(sess.session_id)
                     if live is None or not live.takeover_active:
                         candidates.append((sess._last_used_at, k))
                 if not candidates:
@@ -1015,6 +1034,27 @@ class PersistentBrowserSessionPool:
                 if sess.session_id == session_id:
                     sess.touch()
                     return
+
+    def get_by_session_id(
+        self,
+        session_id: str,
+        *,
+        bot_id: str,
+        owner_subject: str,
+        issuer: str,
+        tenant_id: str,
+    ) -> BrowserSessionManager | None:
+        with self._lock:
+            for sess in self._sessions.values():
+                if (
+                    sess.session_id == session_id
+                    and sess.bot_id == bot_id
+                    and sess.owner_subject == owner_subject
+                    and sess.issuer == issuer
+                    and sess.tenant_id == tenant_id
+                ):
+                    return sess
+        return None
 
     def restart_by_session_id(
         self,

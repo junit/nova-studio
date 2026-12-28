@@ -6,7 +6,6 @@ import asyncio
 import logging
 import os
 import posixpath
-import struct
 import time
 from contextlib import suppress
 from urllib.parse import quote, urlsplit
@@ -20,6 +19,21 @@ from pydantic import BaseModel
 from core.agent.browser.live_registry import browser_live_registry
 from core.agent.browser.policy import BrowserAccessError
 from core.agent.browser.quarantine import build_clamav_scanner
+from core.agent.browser.remote_client import (
+    RemoteBrowserGatewayClient,
+    close_browser_sessions_for_bot,
+    is_remote_browser_enabled,
+)
+from core.agent.browser.rfb import (
+    BLOCKED_WHEN_READ_ONLY_TYPES as _BLOCKED_WHEN_READ_ONLY_TYPES,
+    HTML_EXTENSIONS as _HTML_EXTENSIONS,
+    MAX_NOVNC_ASSET_BYTES,
+    MAX_RFB_BUFFER_BYTES,
+    MAX_RFB_CUT_TEXT_BYTES,
+    NOVNC_ASSET_CONTENT_TYPES as _NOVNC_ASSET_CONTENT_TYPES,
+    RfbClientFramer as _RfbClientFramer,
+    safe_novnc_asset_path,
+)
 from core.agent.browser.session import (
     BrowserSessionManager,
     DEFAULT_BROWSER_IDLE_TTL_SECONDS,
@@ -39,31 +53,14 @@ logger = logging.getLogger("tim.agent.browser.live")
 router = APIRouter()
 
 COOKIE_NAME = "nova_browser_live_ticket"
-MAX_NOVNC_ASSET_BYTES = 2 * 1024 * 1024
-MAX_RFB_BUFFER_BYTES = 2 * 1024 * 1024
-MAX_RFB_CUT_TEXT_BYTES = 1024 * 1024
 
-_NOVNC_ASSET_CONTENT_TYPES: dict[str, str] = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".mjs": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".png": "image/png",
-    ".svg": "image/svg+xml",
-    ".ico": "image/x-icon",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".woff": "font/woff",
-    ".woff2": "font/woff2",
-    ".ttf": "font/ttf",
-    ".json": "application/json; charset=utf-8",
-    ".map": "application/json; charset=utf-8",
-}
 
-_HTML_EXTENSIONS = frozenset({".html"})
-_BLOCKED_WHEN_READ_ONLY_TYPES = frozenset({4, 5, 6, 251, 255})
+def _get_remote_browser_client() -> RemoteBrowserGatewayClient:
+    return RemoteBrowserGatewayClient()
+
+
+def _remote_ws_connect(url: str, **kwargs):
+    return websockets.connect(url, **kwargs)
 
 
 class TakeoverPayload(BaseModel):
@@ -126,157 +123,11 @@ def _is_ws_origin_allowed(websocket: WebSocket, *, has_query_ticket: bool) -> bo
     return f"{parsed.scheme}://{parsed.netloc}" in _allowed_ws_origins(websocket)
 
 
-class _RfbClientFramer:
-    """Stateful RFB 3.x client-to-server byte-stream framer enforcing read-only mode."""
-
-    def __init__(self) -> None:
-        self._buf = bytearray()
-        self._state = "version"
-
-    def feed(self, chunk: bytes, *, allow_input: bool) -> tuple[list[bytes], bool, bool]:
-        """Feed client bytes and return (frames_to_forward, protocol_violation, saw_input)."""
-        if not chunk:
-            return [], False, False
-        if len(self._buf) + len(chunk) > MAX_RFB_BUFFER_BYTES:
-            return [], True, False
-        self._buf.extend(chunk)
-        out: list[bytes] = []
-        saw_input = False
-
-        while self._buf:
-            if self._state == "version":
-                if len(self._buf) < 12:
-                    break
-                frame = bytes(self._buf[:12])
-                if not frame.startswith(b"RFB "):
-                    return [], True, False
-                del self._buf[:12]
-                out.append(frame)
-                self._state = "security_choice"
-                continue
-
-            if self._state == "security_choice":
-                sec_type = self._buf[0]
-                del self._buf[:1]
-                out.append(bytes([sec_type]))
-                if sec_type == 1:
-                    self._state = "client_init"
-                elif sec_type == 2:
-                    self._state = "vnc_auth"
-                else:
-                    if not allow_input:
-                        return [], True, False
-                    self._state = "passthrough"
-                continue
-
-            if self._state == "vnc_auth":
-                if len(self._buf) < 16:
-                    break
-                frame = bytes(self._buf[:16])
-                del self._buf[:16]
-                out.append(frame)
-                self._state = "client_init"
-                continue
-
-            if self._state == "client_init":
-                frame = bytes(self._buf[:1])
-                del self._buf[:1]
-                out.append(frame)
-                self._state = "normal"
-                continue
-
-            if self._state == "passthrough":
-                if not allow_input:
-                    return [], True, False
-                out.append(bytes(self._buf))
-                self._buf.clear()
-                saw_input = True
-                break
-
-            # Normal RFB client-to-server message loop
-            msg_type = self._buf[0]
-            msg_len: int | None
-            if msg_type == 0:
-                msg_len = 20  # SetPixelFormat
-            elif msg_type == 2:
-                if len(self._buf) < 4:
-                    break
-                num_encodings = struct.unpack_from("!H", self._buf, 2)[0]
-                if num_encodings > 512:
-                    return [], True, False
-                msg_len = 4 + 4 * num_encodings  # SetEncodings
-            elif msg_type == 3:
-                msg_len = 10  # FramebufferUpdateRequest
-            elif msg_type == 4:
-                msg_len = 8  # KeyEvent
-            elif msg_type == 5:
-                msg_len = 6  # PointerEvent
-            elif msg_type == 6:
-                if len(self._buf) < 8:
-                    break
-                raw_len = struct.unpack_from("!i", self._buf, 4)[0]
-                # Extended Clipboard (TigerVNC / noVNC) uses negative signed int32 length;
-                # payload size is abs(raw_len) bytes.
-                text_len = -raw_len if raw_len < 0 else raw_len
-                if text_len > MAX_RFB_CUT_TEXT_BYTES:
-                    return [], True, False
-                msg_len = 8 + text_len  # ClientCutText / Extended ClientCutText
-            elif msg_type == 150:
-                msg_len = 10  # EnableContinuousUpdates
-            elif msg_type == 248:
-                if len(self._buf) < 9:
-                    break
-                fence_len = self._buf[8]
-                msg_len = 9 + fence_len  # Client Fence
-            elif msg_type == 251:
-                if len(self._buf) < 8:
-                    break
-                num_screens = self._buf[7]
-                msg_len = 8 + 16 * num_screens  # SetDesktopSize
-            elif msg_type == 255:
-                if len(self._buf) < 2:
-                    break
-                sub_type = self._buf[1]
-                if sub_type == 0:
-                    msg_len = 12  # QEMU ExtendedKeyEvent
-                elif allow_input:
-                    out.append(bytes(self._buf))
-                    self._buf.clear()
-                    saw_input = True
-                    break
-                else:
-                    return [], True, False
-            else:
-                if allow_input:
-                    # During active takeover, forward unrecognized extension frames.
-                    out.append(bytes(self._buf))
-                    self._buf.clear()
-                    saw_input = True
-                    break
-                # Fail-closed on unknown/malformed RFB opcodes while read-only.
-                return [], True, False
-
-            if len(self._buf) < msg_len:
-                break
-            frame = bytes(self._buf[:msg_len])
-            del self._buf[:msg_len]
-            if not allow_input and msg_type in _BLOCKED_WHEN_READ_ONLY_TYPES:
-                continue
-            if msg_type in {4, 5, 6, 255}:
-                saw_input = True
-            out.append(frame)
-
-        return out, False, saw_input
-
-
 def _safe_asset_path(raw_path: str) -> str:
-    value = str(raw_path or "").strip()
-    if not value or "\x00" in value or value.startswith("/"):
-        return "vnc_lite.html"
-    normalized = posixpath.normpath(value)
-    if normalized.startswith("..") or "/../" in f"/{normalized}/":
-        raise HTTPException(status_code=400, detail="非法的静态资源路径")
-    return normalized
+    try:
+        return safe_novnc_asset_path(raw_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @router.get("/bots/{bot_id}/browser/live", dependencies=[Depends(require_bot_access)])
@@ -287,6 +138,13 @@ def get_live_browser_status(
 ):
     """查询当前用户在指定智能体下是否存在活跃的可视浏览器桌面会话。"""
     response.headers["Cache-Control"] = "no-store"
+    if is_remote_browser_enabled():
+        return _get_remote_browser_client().get_status(
+            bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
     session = browser_live_registry.get_for_bot(
         bot_id,
         owner_subject=user.subject,
@@ -405,6 +263,46 @@ def start_live_browser_session(
                 metadata=summary,
             )
 
+    if is_remote_browser_enabled():
+        try:
+            _gw_url, res = _get_remote_browser_client().acquire_session(
+                bot_id=bot_id,
+                owner_subject=user.subject,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                policy=scoped.browser,
+                container_config=bcfg,
+                idle_ttl_seconds=session_ttl,
+                allow_proxy_fake_ip=allow_fake_ip,
+                start_live_desktop=True,
+                initial_url=(payload.url or "").strip(),
+                takeover=bool(payload.takeover),
+            )
+        except BrowserAccessError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SandboxUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        _audit_egress(list(res.get("audit_delta") or []))
+        with suppress(Exception):
+            agent_dependencies._write_agent_audit(
+                user,
+                action="agent.browser.manual_start",
+                bot_id=bot_id,
+                metadata={
+                    "session_id": str(res.get("session_id") or ""),
+                    "initial_url": (payload.url or "").strip()[:300],
+                    "takeover": bool(payload.takeover),
+                },
+            )
+        return {
+            "active": True,
+            "session_id": str(res.get("session_id") or ""),
+            "takeover_active": bool(res.get("takeover_active", payload.takeover)),
+            "url": str(res.get("url") or ""),
+            "title": str(res.get("title") or ""),
+            "idle_remaining_seconds": res.get("idle_remaining_seconds"),
+        }
+
     def _factory() -> BrowserSessionManager:
         return BrowserSessionManager(
             scoped.browser,
@@ -490,6 +388,36 @@ def issue_live_browser_ticket(
 ):
     """为活跃浏览器桌面会话签发短时单会话访问凭证（供 iframe 与 WebSocket 鉴权）。"""
     response.headers["Cache-Control"] = "no-store"
+    if is_remote_browser_enabled():
+        res = _get_remote_browser_client().issue_ticket(
+            session_id,
+            bot_id=bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+        if res is None:
+            raise HTTPException(status_code=404, detail="当前浏览会话不存在或已销毁")
+        ticket = str(res.get("ticket") or "")
+        if not ticket:
+            raise HTTPException(status_code=404, detail="当前浏览会话不存在或已销毁")
+        ws_path = (
+            f"api/agent/bots/{quote(bot_id, safe='')}/browser/live/{quote(session_id, safe='')}/websockify"
+            f"?ticket={quote(ticket, safe='')}"
+        )
+        viewer_url = (
+            f"/api/agent/bots/{quote(bot_id, safe='')}/browser/live/{quote(session_id, safe='')}/novnc/vnc_lite.html"
+            f"?ticket={quote(ticket, safe='')}&path={quote(ws_path, safe='/')}"
+            f"&password={quote(str(res.get('vnc_password') or ''), safe='')}&scale=true&autoconnect=true"
+        )
+        return {
+            "ticket": ticket,
+            "session_id": str(res.get("session_id") or session_id),
+            "viewer_url": viewer_url,
+            "takeover_active": bool(res.get("takeover_active")),
+            "url": str(res.get("url") or ""),
+            "title": str(res.get("title") or ""),
+        }
     session = browser_live_registry.get_for_owner(
         session_id,
         bot_id=bot_id,
@@ -545,6 +473,24 @@ def toggle_live_browser_takeover(
 ):
     """开启或释放人工接管操控锁：接管期间服务端放行键鼠输入并暂停 AI 浏览器工具。"""
     response.headers["Cache-Control"] = "no-store"
+    if is_remote_browser_enabled():
+        res = _get_remote_browser_client().set_takeover(
+            session_id,
+            bool(payload.active),
+            bot_id=bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+        if res is None:
+            raise HTTPException(status_code=404, detail="当前浏览会话不存在或已销毁")
+        return {
+            "active": True,
+            "session_id": str(res.get("session_id") or session_id),
+            "takeover_active": bool(res.get("takeover_active")),
+            "url": str(res.get("url") or ""),
+            "title": str(res.get("title") or ""),
+        }
     session = browser_live_registry.set_takeover(
         session_id,
         bool(payload.active),
@@ -580,6 +526,20 @@ def restart_live_browser_window(
 ):
     """在保留容器和 VNC 连接的情况下重启内部 Chromium 窗口（解决关闭浏览器后黑屏问题）。"""
     response.headers["Cache-Control"] = "no-store"
+    if is_remote_browser_enabled():
+        try:
+            result = _get_remote_browser_client().restart_window(
+                session_id,
+                bot_id=bot_id,
+                owner_subject=user.subject,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"重启浏览器窗口失败: {exc}") from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="当前浏览会话不存在或已销毁")
+        return result
     session = browser_live_registry.get_for_owner(
         session_id,
         bot_id=bot_id,
@@ -619,6 +579,15 @@ def close_live_browser_session(
 ):
     """主动关闭并销毁当前用户持有的隔离浏览器容器会话。"""
     response.headers["Cache-Control"] = "no-store"
+    if is_remote_browser_enabled():
+        closed = _get_remote_browser_client().close_session(
+            session_id,
+            bot_id=bot_id,
+            owner_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+        return {"closed": bool(closed), "session_id": session_id}
     closed = persistent_browser_sessions.close_by_session_id(
         session_id,
         bot_id=bot_id,
@@ -702,33 +671,55 @@ def proxy_novnc_asset(
         raise HTTPException(status_code=403, detail="不允许访问的 noVNC 资源类型")
 
     raw_ticket = (ticket or request.cookies.get(COOKIE_NAME) or "").strip()
-    if ext in _HTML_EXTENSIONS:
-        session = browser_live_registry.validate_ticket(raw_ticket, session_id=session_id, bot_id=bot_id)
-    elif raw_ticket:
-        session = browser_live_registry.validate_ticket(raw_ticket, session_id=session_id, bot_id=bot_id)
+    if is_remote_browser_enabled():
+        if ext in _HTML_EXTENSIONS and not raw_ticket:
+            raise HTTPException(status_code=401, detail="浏览桌面会话凭证无效或已过期")
+        try:
+            status_code, _upstream_ct, body = _get_remote_browser_client().fetch_novnc_asset(
+                session_id,
+                safe_path,
+                bot_id=bot_id,
+                ticket=raw_ticket or None,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"无法连接浏览器桌面服务: {exc}") from exc
+        if status_code == 401:
+            raise HTTPException(status_code=401, detail="浏览桌面会话凭证无效或已过期")
+        if status_code == 404:
+            raise HTTPException(status_code=404, detail="noVNC 静态资源不存在")
+        if len(body) > MAX_NOVNC_ASSET_BYTES:
+            raise HTTPException(status_code=502, detail="noVNC 静态资源超出大小上限")
+        chunks = [body]
     else:
-        # Opaque-origin <iframe sandbox="allow-scripts"> does not send cookies on static subresources.
-        candidate = browser_live_registry.get(session_id)
-        session = candidate if (candidate is not None and candidate.bot_id == bot_id) else None
-    if session is None:
-        raise HTTPException(status_code=401, detail="浏览桌面会话凭证无效或已过期")
+        if ext in _HTML_EXTENSIONS:
+            session = browser_live_registry.validate_ticket(raw_ticket, session_id=session_id, bot_id=bot_id)
+        elif raw_ticket:
+            session = browser_live_registry.validate_ticket(raw_ticket, session_id=session_id, bot_id=bot_id)
+        else:
+            # Opaque-origin <iframe sandbox="allow-scripts"> does not send cookies on static subresources.
+            candidate = browser_live_registry.get(session_id)
+            session = candidate if (candidate is not None and candidate.bot_id == bot_id) else None
+        if session is None:
+            raise HTTPException(status_code=401, detail="浏览桌面会话凭证无效或已过期")
 
-    upstream_url = f"http://{session.upstream_host}:{session.upstream_port}/{safe_path}"
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        with httpx2.Client(timeout=5.0, trust_env=False) as client:
-            with client.stream("GET", upstream_url) as upstream_resp:
-                status_code = upstream_resp.status_code
-                for chunk in upstream_resp.iter_bytes():
-                    total += len(chunk)
-                    if total > MAX_NOVNC_ASSET_BYTES:
-                        raise HTTPException(status_code=502, detail="noVNC 静态资源超出大小上限")
-                    chunks.append(chunk)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"无法连接浏览器桌面服务: {exc}") from exc
+        upstream_url = f"http://{session.upstream_host}:{session.upstream_port}/{safe_path}"
+        chunks = []
+        total = 0
+        try:
+            with httpx2.Client(timeout=5.0, trust_env=False) as client:
+                with client.stream("GET", upstream_url) as upstream_resp:
+                    status_code = upstream_resp.status_code
+                    for chunk in upstream_resp.iter_bytes():
+                        total += len(chunk)
+                        if total > MAX_NOVNC_ASSET_BYTES:
+                            raise HTTPException(status_code=502, detail="noVNC 静态资源超出大小上限")
+                        chunks.append(chunk)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"无法连接浏览器桌面服务: {exc}") from exc
 
     origin_src, ws_src, frame_ancestors = _allowed_novnc_csp_origins(request)
     csp = (
@@ -784,6 +775,68 @@ async def proxy_novnc_websocket(
         return
 
     raw_ticket = (query_ticket or websocket.cookies.get(COOKIE_NAME) or "").strip()
+    if is_remote_browser_enabled():
+        if not raw_ticket:
+            await websocket.close(code=4401)
+            return
+        try:
+            upstream_url, upstream_headers = _get_remote_browser_client().build_websockify_ws_url(
+                session_id,
+                bot_id=bot_id,
+                ticket=raw_ticket,
+            )
+        except Exception:
+            await websocket.close(code=4401)
+            return
+        requested_protocols = websocket.headers.get("sec-websocket-protocol", "")
+        subprotocol = "binary" if "binary" in [p.strip().lower() for p in requested_protocols.split(",")] else None
+        try:
+            async with _remote_ws_connect(
+                upstream_url,
+                additional_headers=upstream_headers or None,
+                subprotocols=["binary"],
+                max_size=16 * 1024 * 1024,
+                open_timeout=5.0,
+            ) as upstream:
+                await websocket.accept(subprotocol=subprotocol)
+
+                async def _remote_up_to_client() -> None:
+                    async for msg in upstream:
+                        if isinstance(msg, (bytes, bytearray)):
+                            await websocket.send_bytes(bytes(msg))
+                        else:
+                            await websocket.send_text(str(msg))
+
+                async def _remote_client_to_up() -> None:
+                    while True:
+                        packet = await websocket.receive()
+                        if packet.get("type") == "websocket.disconnect":
+                            break
+                        raw = packet.get("bytes")
+                        if raw is not None:
+                            await upstream.send(raw)
+                        elif packet.get("text") is not None:
+                            await upstream.send(str(packet["text"]))
+
+                task_up = asyncio.create_task(_remote_up_to_client())
+                task_down = asyncio.create_task(_remote_client_to_up())
+                _done, pending = await asyncio.wait(
+                    {task_up, task_down},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            logger.debug("Remote noVNC websocket proxy closed (%s): %s", session_id, exc)
+            with suppress(Exception):
+                await websocket.close(code=4401)
+        finally:
+            with suppress(Exception):
+                await websocket.close()
+        return
+
     session = browser_live_registry.validate_ticket(raw_ticket, session_id=session_id, bot_id=bot_id)
     if session is None:
         await websocket.close(code=4401)

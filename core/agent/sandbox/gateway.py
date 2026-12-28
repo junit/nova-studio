@@ -582,6 +582,16 @@ def create_sandbox_gateway_app(
             with suppress(Exception):
                 await session_registry.prune_idle()
 
+    browser_registry: Any | None = None
+    browser_pool: Any | None = None
+    with suppress(Exception):
+        from ..browser.gateway import create_browser_gateway_router
+        from ..browser.live_registry import BrowserLiveRegistry
+        from ..browser.session import PersistentBrowserSessionPool
+
+        browser_registry = BrowserLiveRegistry()
+        browser_pool = PersistentBrowserSessionPool(live_registry=browser_registry)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if container_spawner is None:
@@ -595,10 +605,21 @@ def create_sandbox_gateway_app(
             with suppress(asyncio.CancelledError, Exception):
                 await reaper_task
             await session_registry.close_all()
+            if browser_pool is not None:
+                with suppress(Exception):
+                    browser_pool.close_all()
             if container_spawner is None:
                 await pool.close()
 
     app = FastAPI(title="Nova Studio Sandbox Gateway", version="1.2.0", lifespan=lifespan)
+    if browser_pool is not None and browser_registry is not None:
+        app.include_router(
+            create_browser_gateway_router(
+                auth_token=auth_token,
+                pool=browser_pool,
+                live_registry=browser_registry,
+            )
+        )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
@@ -613,6 +634,7 @@ def create_sandbox_gateway_app(
             "active_sessions": active_ephemeral + pstats["attached"],
             "max_sessions": effective_max_sessions,
             "persistent_sessions": pstats,
+            "browser_active_sessions": int(browser_pool.stats()["active_sessions"]) if browser_pool is not None else 0,
             "preimport": list(cfg.preimport_modules),
         }
 

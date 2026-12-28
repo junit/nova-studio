@@ -545,9 +545,16 @@ def probe_sandbox_status(
         browser_policy_ok = False
         browser_policy_error = str(exc)
 
+    from ..browser.remote_client import (
+        RemoteBrowserGatewayClient,
+        is_remote_browser_enabled,
+        parse_remote_browser_urls,
+    )
+
+    remote_browser_enabled = is_remote_browser_enabled()
     browser_image_ready = False
     internal_network_verified: bool | None = None
-    if cfg.backend == "docker" and health.get("daemon_reachable"):
+    if not remote_browser_enabled and cfg.backend == "docker" and health.get("daemon_reachable"):
         docker_bin_b = shutil.which("docker")
         if docker_bin_b:
             try:
@@ -610,7 +617,18 @@ def probe_sandbox_status(
 
     from ..browser.session import _resolve_idle_ttl_seconds, persistent_browser_sessions
 
-    browser_sandbox = {
+    remote_browser_probe: dict[str, Any] | None = None
+    remote_browser_urls: list[str] = []
+    browser_active_sessions = int(persistent_browser_sessions.stats()["active_sessions"])
+    if remote_browser_enabled:
+        remote_client = RemoteBrowserGatewayClient()
+        remote_browser_urls = list(parse_remote_browser_urls(remote_client.config.remote_url))
+        remote_browser_probe = remote_client.probe_health()
+        browser_active_sessions = int(remote_browser_probe.get("active_sessions", 0) or 0)
+        browser_image_ready = bool(remote_browser_probe.get("gateway_reachable"))
+
+    browser_sandbox: dict[str, Any] = {
+        "backend": "remote" if remote_browser_enabled else "docker",
         "image": bcfg.image,
         "image_ready": browser_image_ready,
         "capability_enabled": capability_enabled,
@@ -637,9 +655,27 @@ def probe_sandbox_status(
         "env_warm_pool_size": int(env_bcfg.warm_pool_size),
         "idle_ttl_seconds": resolve_effective_browser_idle_ttl(rt),
         "env_idle_ttl_seconds": int(_resolve_idle_ttl_seconds()),
-        "active_sessions": int(persistent_browser_sessions.stats()["active_sessions"]),
-        "fix_hint": f"docker build -f Dockerfile.browser -t {bcfg.image} ." if not browser_image_ready else None,
+        "active_sessions": browser_active_sessions,
+        "fix_hint": (
+            remote_browser_probe.get("error")
+            if remote_browser_enabled and remote_browser_probe is not None and not remote_browser_probe.get("gateway_reachable")
+            else (
+                f"docker build -f Dockerfile.browser -t {bcfg.image} ."
+                if (not remote_browser_enabled and not browser_image_ready)
+                else None
+            )
+        ),
     }
+    if remote_browser_enabled and remote_browser_probe is not None:
+        browser_sandbox.update(
+            {
+                "remote_urls": remote_browser_urls,
+                "gateway_reachable": bool(remote_browser_probe.get("gateway_reachable")),
+                "gateway_count": int(remote_browser_probe.get("gateway_count", 0) or 0),
+                "healthy_gateway_count": int(remote_browser_probe.get("healthy_gateway_count", 0) or 0),
+                "gateways": list(remote_browser_probe.get("gateways") or []),
+            }
+        )
 
     return {
         "health": health,

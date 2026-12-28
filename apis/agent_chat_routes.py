@@ -1174,9 +1174,9 @@ def start_new_bot_topic(
         if hasattr(agent_dependencies.agent_engine, "clear_sandbox"):
             agent_dependencies.agent_engine.clear_sandbox(bot_id, user.subject)
     try:
-        from core.agent.browser.session import persistent_browser_sessions
+        from core.agent.browser.remote_client import close_browser_sessions_for_bot
 
-        persistent_browser_sessions.close_for_bot(
+        close_browser_sessions_for_bot(
             bot_id,
             owner_subject=user.subject,
             issuer=user.issuer,
