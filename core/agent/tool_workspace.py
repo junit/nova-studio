@@ -443,15 +443,21 @@ class GrepFilesTool(Tool):
                     continue
                 before = lines[max(0, idx - ctx) : idx] if ctx > 0 else []
                 after = lines[idx + 1 : min(len(lines), idx + 1 + ctx)] if ctx > 0 else []
-                matches.append(
-                    {
-                        "file": display_name,
-                        "line": idx + 1,
-                        "text": line[:500],
-                        "context_before": [b[:300] for b in before],
-                        "context_after": [a[:300] for a in after],
-                    }
-                )
+                from ..runtime_context import runtime_handle_registry
+
+                file_reg = runtime_handle_registry.get()
+                match_entry: dict[str, Any] = {
+                    "file": display_name,
+                    "line": idx + 1,
+                    "text": line[:500],
+                    "context_before": [b[:300] for b in before],
+                    "context_after": [a[:300] for a in after],
+                }
+                if file_reg is not None:
+                    match_entry["file_handle"] = file_reg.mint_file(
+                        display_name, saved_name=os.path.basename(resolved)
+                    )
+                matches.append(match_entry)
 
         budget_truncated = False
         if matches and sum(len(str(m.get("text") or "")) for m in matches) > 10_000:
@@ -520,8 +526,18 @@ class ReadFileLinesTool(Tool):
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
         generated_files = _get_tool_dep(self, "generated_files", None)
+        from ..runtime_context import runtime_handle_registry
+        from .handle_registry import HandleResolutionError
+
+        file_reg = runtime_handle_registry.get()
+        effective_filename = filename
+        if file_reg is not None:
+            try:
+                effective_filename = file_reg.resolve_file(filename)
+            except HandleResolutionError as exc:
+                return {"ok": False, "blocked": True, "error": str(exc)}
         display_name, resolved = _resolve_workspace_file(
-            bot_manager, bot_id, filename, generated_files=generated_files
+            bot_manager, bot_id, effective_filename, generated_files=generated_files
         )
         lines = _read_text_lines(resolved, max_bytes=MAX_READ_LINE_FILE_BYTES)
         total_lines = len(lines)

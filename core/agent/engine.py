@@ -1649,6 +1649,7 @@ class AgentEngine:
                         if isinstance(s, dict) and "assistant_message" in s
                     ]
                     file_ops_ledger = getattr(agent, "_file_ops_ledger", None)
+                    handle_reg = getattr(agent, "_handle_registry", None)
                     pending_hitl = {
                         "approval_id": approval_id,
                         "boundary_kind": step.boundary_kind,
@@ -1684,6 +1685,7 @@ class AgentEngine:
                             "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
                             "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
                             "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
+                            "handles": handle_reg.to_dict() if handle_reg is not None and hasattr(handle_reg, "to_dict") else {},
                             "plan": _get_latest_plan(),
                             "auto_resume_attempts": int(getattr(agent, "_auto_resume_attempts", 0) or 0),
                             "pending_hitl": pending_hitl,

@@ -432,7 +432,39 @@ def execute_tool_batches(
             # Phase B: execute validated read-only calls preceding any suspend point.
             worker_results = _run_parallel_workers(prepared, runnable_indices)
 
-            # Phase C: emit results in strict order; freeze at the first HITLSuspendException.
+            # Phase C: emit results in strict order; apply fair step batch budget
+            # across non-error sibling outputs preceding any HITLSuspendException.
+            step_budget_chars = int(
+                getattr(agent, "step_output_budget_chars", 0)
+                or max(
+                    agent.max_print_outputs_length,
+                    int(agent.max_print_outputs_length * 1.75),
+                )
+            )
+            budget_targets: list[int] = []
+            for idx, (_gidx, tc, _tool, _coerced, immediate_out, _immediate_err) in enumerate(prepared):
+                if immediate_out is not None:
+                    continue
+                _out_txt, is_err, exc_obj = worker_results[idx]
+                if isinstance(exc_obj, HITLSuspendException):
+                    if not (suspend_enabled and not (exc_obj.boundary_kind == "waiting_oauth" and tc.id in oauth_resumed_ids)):
+                        continue
+                    break
+                if not is_err:
+                    budget_targets.append(idx)
+            if len(budget_targets) >= 2 and step_budget_chars > 0:
+                from .output_budget import apply_step_batch_output_budget
+
+                raw_batch_outs = [worker_results[idx][0] for idx in budget_targets]
+                if sum(len(s) for s in raw_batch_outs) > step_budget_chars:
+                    fair_batch_outs = apply_step_batch_output_budget(
+                        raw_batch_outs,
+                        step_budget_chars=step_budget_chars,
+                    )
+                    for idx, new_out in zip(budget_targets, fair_batch_outs):
+                        _old_out, is_err, exc_obj = worker_results[idx]
+                        worker_results[idx] = (new_out, is_err, exc_obj)
+
             for idx, (gidx, tc, _tool, coerced, immediate_out, immediate_err) in enumerate(prepared):
                 if immediate_out is not None:
                     yield from _emit_tool_result(tc, immediate_out, True, immediate_err)
@@ -537,6 +569,7 @@ def execute_tool_batches(
                             spill_dir=agent.spill_dir,
                             step=step_number,
                             tool_name=tc.name,
+                            tool=tool,
                         )
                 except HITLSuspendException as susp_exc:
                     if susp_exc.boundary_kind == "waiting_oauth" and tc.id in oauth_resumed_ids:
@@ -718,6 +751,7 @@ def execute_tool_batches(
                             spill_dir=agent.spill_dir,
                             step=step_number,
                             tool_name=tc.name,
+                            tool=tool,
                         )
                 except HITLSuspendException as susp_exc:
                     if susp_exc.boundary_kind == "waiting_oauth" and tc.id in oauth_resumed_ids:

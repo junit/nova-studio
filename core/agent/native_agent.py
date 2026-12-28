@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from ..runtime_context import is_read_only_mode, runtime_tool_call_id
+from ..runtime_context import (
+    handle_registry_scope,
+    is_read_only_mode,
+    runtime_tool_call_id,
+)
+from .handle_registry import SessionHandleRegistry
 from .compaction import (
     FileOpsLedger,
     build_degraded_archive,
@@ -149,6 +154,7 @@ class NativeToolCallingAgent:
         checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
         initial_checkpoint: Mapping[str, Any] | None = None,
         hitl_suspend_enabled: bool = False,
+        handle_registry: Any | None = None,
     ) -> None:
         self.model = model
         self.instructions = instructions or ""
@@ -196,6 +202,12 @@ class NativeToolCallingAgent:
         self._approved_call_decisions: dict[str, str] = {}
         self._oauth_resumed_call_ids: set[str] = set()
         self._pending_hitl_resume: dict[str, Any] | None = None
+        if isinstance(handle_registry, SessionHandleRegistry):
+            self._handle_registry = handle_registry
+        elif isinstance(initial_checkpoint, Mapping) and isinstance(initial_checkpoint.get("handles"), Mapping):
+            self._handle_registry = SessionHandleRegistry.from_dict(initial_checkpoint.get("handles"))
+        else:
+            self._handle_registry = SessionHandleRegistry()
 
         self.state: dict[str, Any] = {}
         self.memory = _SimpleMemory()
@@ -858,10 +870,32 @@ class NativeToolCallingAgent:
             return []
         return [str(item).strip() for item in raw if str(item or "").strip()]
 
+    def _seed_handles_from_context(self, task: str) -> None:
+        reg = getattr(self, "_handle_registry", None)
+        if reg is None:
+            return
+        reg.seed_urls_from_text(task)
+        for step in getattr(getattr(self, "memory", None), "steps", None) or []:
+            msgs = getattr(step, "messages", None)
+            if not isinstance(msgs, list):
+                continue
+            for m in msgs:
+                if not isinstance(m, Mapping) or m.get("role") != "user":
+                    continue
+                content = m.get("content")
+                if isinstance(content, str):
+                    reg.seed_urls_from_text(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                            reg.seed_urls_from_text(part["text"])
+
     def _run_stream(self, task: str) -> Iterator[Any]:
         turn_state = {"final_content": "", "stop_reason": ""}
+        self._seed_handles_from_context(task)
         try:
-            yield from self._run_stream_body(task, turn_state)
+            with handle_registry_scope(self._handle_registry):
+                yield from self._run_stream_body(task, turn_state)
         finally:
             self._hook_runner.on_turn_end(
                 LoopHookContext(
@@ -1781,6 +1815,9 @@ class NativeToolCallingAgent:
         pending_hitl = state.get("pending_hitl")
         if isinstance(pending_hitl, Mapping) and isinstance(pending_hitl.get("assistant_message"), Mapping):
             self._pending_hitl_resume = deepcopy(dict(pending_hitl))
+        handles = state.get("handles")
+        if isinstance(handles, Mapping):
+            self._handle_registry = SessionHandleRegistry.from_dict(handles)
 
 
 __all__ = [

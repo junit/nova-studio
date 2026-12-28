@@ -6,6 +6,7 @@ import logging
 import time
 from contextlib import suppress
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +22,7 @@ from core.runtime_context import (
     mark_untrusted_web_tainted,
     runtime_auth_scope,
     runtime_capability_cancelled,
+    runtime_handle_registry,
     runtime_user_id,
 )
 
@@ -439,6 +441,24 @@ class WebSearchTool(BaseTool):
                     ],
                 }
             result_count = int(result.get("count") or 0)
+            handle_reg = runtime_handle_registry.get()
+            if handle_reg is not None and isinstance(result.get("results"), list):
+                masked_items: list[Any] = []
+                for item in result["results"]:
+                    if isinstance(item, dict) and str(item.get("url") or "").strip():
+                        raw_url = str(item.get("url") or "").strip()
+                        handle = handle_reg.mint_url(raw_url, title=str(item.get("title") or ""))
+                        domain = urlsplit(raw_url).netloc
+                        masked_items.append(
+                            {**item, "url": handle, "url_handle": handle, "domain": domain}
+                        )
+                    else:
+                        masked_items.append(item)
+                result = {
+                    **result,
+                    "results": masked_items,
+                    "handle_hint": "调用 web_fetch 时请直接传入返回结果中的 url 句柄（如 url_1）。",
+                }
             return result
         finally:
             audit_store = getattr(self.manager, "audit_store", None)

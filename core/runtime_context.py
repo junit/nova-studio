@@ -2,7 +2,7 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
-from typing import Callable
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,19 @@ runtime_openapi_env_pins: ContextVar[dict[str, str] | None] = ContextVar(
 runtime_tool_call_id: ContextVar[str] = ContextVar(
     "runtime_tool_call_id", default="",
 )
+runtime_handle_registry: ContextVar[Any | None] = ContextVar(
+    "runtime_handle_registry", default=None,
+)
+
+
+@contextmanager
+def handle_registry_scope(registry: Any | None):
+    """Bind a session-scoped opaque handle registry for the duration of an agent run."""
+    token = runtime_handle_registry.set(registry)
+    try:
+        yield registry
+    finally:
+        runtime_handle_registry.reset(token)
 runtime_untrusted_web_tainted: ContextVar[list[bool] | None] = ContextVar(
     "runtime_untrusted_web_tainted", default=None,
 )

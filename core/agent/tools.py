@@ -1999,9 +1999,10 @@ class SearchKnowledgeTool(Tool):
         if not results:
             return f"未在企业知识库中检索到与「{query}」相关的文档段落。请尝试更通用的关键词或查阅官方接口文档。"
 
-        from ..runtime_context import record_citations
+        from ..runtime_context import record_citations, runtime_handle_registry
 
         record_citations(results)
+        handle_reg = runtime_handle_registry.get()
         mode = results[0].get("retrieval_mode") or "bm25"
         scope_parts: list[str] = []
         if include_private_kb:
@@ -2021,10 +2022,27 @@ class SearchKnowledgeTool(Tool):
             if r.get("kb_scope") == "shared":
                 kb_name = str(r.get("kb_name") or "").strip()
                 source_tag = f"共享库·{kb_name}" if kb_name else "共享库"
-                id_hint = f"doc_id=`{r.get('doc_id')}`, kb_id=`{r.get('kb_id')}`"
+                if handle_reg is not None:
+                    doc_handle = handle_reg.mint_doc(
+                        doc_id=str(r.get("doc_id") or ""),
+                        kb_scope="shared",
+                        kb_id=str(r.get("kb_id") or ""),
+                        doc_name=str(r.get("doc_name") or ""),
+                    )
+                    id_hint = f"doc_id=`{doc_handle}`"
+                else:
+                    id_hint = f"doc_id=`{r.get('doc_id')}`, kb_id=`{r.get('kb_id')}`"
             else:
                 source_tag = "私有库"
-                id_hint = f"doc_id=`{r.get('doc_id')}`"
+                if handle_reg is not None:
+                    doc_handle = handle_reg.mint_doc(
+                        doc_id=str(r.get("doc_id") or ""),
+                        kb_scope="private",
+                        doc_name=str(r.get("doc_name") or ""),
+                    )
+                    id_hint = f"doc_id=`{doc_handle}`"
+                else:
+                    id_hint = f"doc_id=`{r.get('doc_id')}`"
             citation = r.get("citation") or f"[{r.get('doc_name')}#{r.get('chunk_index', 0)}]"
             exp_range = r.get("expanded_range")
             merged_indices = r.get("merged_chunk_indices")
@@ -2041,7 +2059,10 @@ class SearchKnowledgeTool(Tool):
             if r.get("faq_direct_hit"):
                 lines.append("【FAQ 高置信标准答案：请优先直接采用以下标准回答，勿随意改写关键结论】")
             lines.append(f"{content_text}\n")
-        lines.append("提示：如需查看某篇命中文档的完整相邻章节，可调用 `read_knowledge_doc(doc_id=..., kb_scope=..., kb_id=..., start_chunk=...)`。")
+        if handle_reg is not None:
+            lines.append("提示：如需查看某篇命中文档的完整相邻章节，请直接传入上方返回的文档句柄，例如 `read_knowledge_doc(doc_id='doc_1', start_chunk=...)`。")
+        else:
+            lines.append("提示：如需查看某篇命中文档的完整相邻章节，可调用 `read_knowledge_doc(doc_id=..., kb_scope=..., kb_id=..., start_chunk=...)`。")
         return "\n".join(lines)
 
 
@@ -2049,13 +2070,13 @@ class ReadKnowledgeDocTool(Tool):
     name = "read_knowledge_doc"
     concurrent_safe = True
     description = (
-        "按文档 ID 分段精读当前会话有权访问的知识库文档（私有库或已挂载/本会话选定的共享库）。"
-        "当 `search_knowledge` 命中线索后需要阅读完整 SOP、排障步骤或代码样例时调用。"
+        "按文档句柄或 ID 分段精读当前会话有权访问的知识库文档（私有库或已挂载/本会话选定的共享库）。"
+        "当 `search_knowledge` 命中线索后需要阅读完整 SOP、排障步骤或代码样例时调用；在会话中请直接传入返回的文档句柄（如 `doc_1`）。"
     )
     inputs = {
         "doc_id": {
             "type": "string",
-            "description": "`search_knowledge` 返回的文档 ID（doc_id）",
+            "description": "`search_knowledge` 返回的文档句柄（如 `doc_1`）或文档 ID",
         },
         "kb_scope": {
             "type": "string",
@@ -2132,6 +2153,21 @@ class ReadKnowledgeDocTool(Tool):
         detail: dict[str, Any] | None = None
         kb_name = "私有知识库"
         clean_kb_id = str(kb_id or "").strip()
+        display_doc_id = clean_doc_id
+
+        from ..runtime_context import runtime_handle_registry
+        from .handle_registry import HandleResolutionError
+
+        handle_reg = runtime_handle_registry.get()
+        if handle_reg is not None:
+            try:
+                resolved_doc = handle_reg.resolve_doc(clean_doc_id)
+            except HandleResolutionError as exc:
+                return f"❌ {exc} 请先调用 `search_knowledge` 检索并传入返回的有效文档句柄（如 `doc_1`）。"
+            clean_doc_id = resolved_doc["doc_id"]
+            norm_scope = resolved_doc["kb_scope"]
+            clean_kb_id = resolved_doc["kb_id"]
+            display_doc_id = resolved_doc["handle"]
 
         if norm_scope == "private":
             if not allow_private_knowledge:
@@ -2242,14 +2278,17 @@ class ReadKnowledgeDocTool(Tool):
         record_citations(citation_items)
         source_tag = f"共享库·{kb_name}" if norm_scope == "shared" else "私有库"
         header = (
-            f"📖 文档《{doc_name}》（{source_tag}, doc_id=`{clean_doc_id}`, "
+            f"📖 文档《{doc_name}》（{source_tag}, doc_id=`{display_doc_id}`, "
             f"本次读取 #{int(window[0].get('chunk_index', 0) or 0)}-#{last_shown_idx} / 共 {total_chunks} 个启用切片）：\n\n"
         )
         next_candidates = [c for c in all_chunks if int(c.get("chunk_index", 0) or 0) > last_shown_idx]
         footer = ""
         if truncated or next_candidates:
             next_start = int(next_candidates[0].get("chunk_index", last_shown_idx + 1) or (last_shown_idx + 1)) if next_candidates else last_shown_idx + 1
-            footer = f"\n---\n后续还有内容，可继续调用 `read_knowledge_doc(doc_id='{clean_doc_id}', kb_scope='{norm_scope}'{f', kb_id={clean_kb_id!r}' if norm_scope == 'shared' else ''}, start_chunk={next_start})`。"
+            if handle_reg is not None:
+                footer = f"\n---\n后续还有内容，可继续调用 `read_knowledge_doc(doc_id='{display_doc_id}', start_chunk={next_start})`。"
+            else:
+                footer = f"\n---\n后续还有内容，可继续调用 `read_knowledge_doc(doc_id='{clean_doc_id}', kb_scope='{norm_scope}'{f', kb_id={clean_kb_id!r}' if norm_scope == 'shared' else ''}, start_chunk={next_start})`。"
         return header + "\n".join(rendered_parts) + footer
 
 

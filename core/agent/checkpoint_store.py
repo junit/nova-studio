@@ -1137,6 +1137,7 @@ class StepCheckpointHook(AgentLoopHook):
             except Exception:
                 plan_items = []
         auto_resume_attempts = int(getattr(agent, "_auto_resume_attempts", 0) or 0)
+        handle_reg = getattr(agent, "_handle_registry", None)
         state = {
             "task": ctx.task,
             "step_number": int(ctx.step_number),
@@ -1144,6 +1145,7 @@ class StepCheckpointHook(AgentLoopHook):
             "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
             "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
             "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
+            "handles": handle_reg.to_dict() if handle_reg is not None and hasattr(handle_reg, "to_dict") else {},
             "prefix_diverged_at": ctx.prefix_diverged_at,
             "plan": plan_items,
             "auto_resume_attempts": auto_resume_attempts,

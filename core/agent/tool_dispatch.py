@@ -407,9 +407,13 @@ def _serialize_tool_output(
     spill_dir: str | None = None,
     step: int = 1,
     tool_name: str = "tool",
+    tool: Any | None = None,
 ) -> str:
     if result is None:
         return "(执行完成，无返回值)"
+    from .output_budget import budget_structured_output, resolve_tool_output_budget
+
+    effective_limit = resolve_tool_output_budget(tool_name, max_chars, tool=tool)
     if isinstance(result, str):
         text = result
     elif isinstance(result, (dict, list, tuple)):
@@ -417,11 +421,47 @@ def _serialize_tool_output(
             text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
         except Exception:
             text = str(result)
+        if effective_limit and effective_limit > 0 and len(text) > effective_limit:
+            budgeted_obj, did_budget = budget_structured_output(
+                result,
+                total_chars=max(200, effective_limit - (260 if spill_dir else 40)),
+            )
+            if did_budget:
+                spilled_name = (
+                    _spill_to_work_dir(text, spill_dir=spill_dir, step=step, tool_name=tool_name)
+                    if spill_dir
+                    else None
+                )
+                if spilled_name and isinstance(budgeted_obj, dict):
+                    meta = dict(budgeted_obj.get("_output_budget") or {})
+                    meta["spill_file"] = spilled_name
+                    budgeted_obj["_output_budget"] = meta
+                try:
+                    budgeted_text = json.dumps(
+                        budgeted_obj, ensure_ascii=False, indent=2, default=str
+                    )
+                except Exception:
+                    budgeted_text = ""
+                if budgeted_text:
+                    if spilled_name and not isinstance(budgeted_obj, dict):
+                        budgeted_text = (
+                            f"{budgeted_text}\n\n"
+                            f'[完整输出已脱敏暂存至临时文件 "{spilled_name}"，可用 read_file/grep_files 查阅]'
+                        )
+                    if len(budgeted_text) <= effective_limit:
+                        return budgeted_text
+                    return _spill_and_truncate_output(
+                        budgeted_text,
+                        limit=effective_limit,
+                        spill_dir=None if spilled_name else spill_dir,
+                        step=step,
+                        tool_name=tool_name,
+                    )
     else:
         text = str(result)
     return _spill_and_truncate_output(
         text,
-        limit=max_chars,
+        limit=effective_limit,
         spill_dir=spill_dir,
         step=step,
         tool_name=tool_name,
@@ -483,6 +523,7 @@ def _run_tool_call_in_worker(
             spill_dir=spill_dir,
             step=step_number,
             tool_name=tool_name,
+            tool=tool,
         )
         return output_text, False, None
     except Exception as exc:
