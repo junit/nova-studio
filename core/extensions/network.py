@@ -58,6 +58,10 @@ class NetworkResolutionError(ValueError):
     """A safe DNS failure without resolver or local network details."""
 
 
+class TransportGuardError(ValueError):
+    """Host-authored safe transport guard denial."""
+
+
 def _format_origin(key: tuple[str, str, int]) -> str:
     scheme, host, port = key
     host_display = f"[{host}]" if ":" in host else host
@@ -297,7 +301,7 @@ class _BoundedStream(httpx2.AsyncByteStream):
                         pending = None
                 total += len(chunk)
                 if total > self.limit:
-                    raise ValueError("扩展服务响应超过大小限制")
+                    raise TransportGuardError("扩展服务响应超过大小限制")
                 yield chunk
         finally:
             with anyio.CancelScope(shield=True):
@@ -314,7 +318,7 @@ class _BoundedStream(httpx2.AsyncByteStream):
 
 class GuardedTransport(httpx2.AsyncBaseTransport):
     def __init__(self, policy: NetworkPolicy, *, resource_url: str, secret_headers: set[str] | None = None,
-                 verify: ssl.SSLContext | bool = True, max_response_bytes: int = 4 * 1024 * 1024,
+                 verify: ssl.SSLContext | bool = True, max_response_bytes: int = 8 * 1024 * 1024,
                  request_guard: Callable[[], None] | None = None):
         self.policy, self.resource_origin = policy, origin(resource_url)
         self.secret_headers = {name.lower() for name in secret_headers or set()}
@@ -376,7 +380,7 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         response = await self._transports[pool_key].handle_async_request(pinned)
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             await response.aclose()
-            raise ValueError("扩展服务不支持压缩响应；请返回有界未压缩内容")
+            raise TransportGuardError("扩展服务不支持压缩响应；请返回有界未压缩内容")
         response.stream = _BoundedStream(response.stream, self.max_response_bytes,
                                         lambda: self.policy.check_resolved(str(request.url), address))
         return response

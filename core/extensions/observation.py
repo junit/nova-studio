@@ -24,7 +24,7 @@ from .contracts import validate_schema
 from .mcp_runtime import McpRuntime, UpstreamError, bounded_result
 from .oauth import AuthorizationRequired
 from .observation_store import McpObservations
-from .store import ExtensionConflict, ExtensionPermissionError, encode
+from .store import ExtensionConflict, ExtensionPermissionError, MCP_MAX_CATALOG_BYTES, encode
 
 LEGACY_PING_SECONDS = 10
 LEGACY_SNAPSHOT_SECONDS = 30
@@ -99,10 +99,10 @@ class McpObserver:
                 await anyio.to_thread.run_sync(validate_schema, definition["inputSchema"], "json-schema-2020-12")
                 if definition.get("outputSchema"):
                     await anyio.to_thread.run_sync(validate_schema, definition["outputSchema"], "json-schema-2020-12")
-            text = encode(catalog, limit=2 * 1024 * 1024).encode()
+            text = encode(catalog, limit=MCP_MAX_CATALOG_BYTES).encode()
             summary = {"digest": hashlib.sha256(text).hexdigest(), "updated_at": time.time(),
                        **{field: len(values) for field, values in catalog.items()},
-                       "tools_digest": hashlib.sha256(encode(catalog["tools"], limit=2 * 1024 * 1024).encode()).hexdigest()}
+                       "tools_digest": hashlib.sha256(encode(catalog["tools"], limit=MCP_MAX_CATALOG_BYTES).encode()).hexdigest()}
             resources = []
             known = {item["uri"] for item in catalog["resources"]}
             for uri in uris:
@@ -222,7 +222,7 @@ class McpObserver:
                     field: approved["catalog"].get(field, [])
                     for field in ("tools", "resources", "resource_templates", "prompts")
                 }
-                approved_text = encode(approved_catalog, limit=2 * 1024 * 1024).encode()
+                approved_text = encode(approved_catalog, limit=MCP_MAX_CATALOG_BYTES).encode()
                 catalog_changed = hashlib.sha256(approved_text).hexdigest() != summary["digest"]
                 result.update(catalog_snapshot=summary, resource_snapshots=resources)
                 await anyio.to_thread.run_sync(

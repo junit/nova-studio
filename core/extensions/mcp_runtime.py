@@ -14,6 +14,7 @@ from typing import Any, Callable
 import anyio
 import httpx2
 from mcp import Client, types
+from mcp.shared.exceptions import MCPError
 from pydantic import TypeAdapter
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
@@ -26,23 +27,66 @@ from .contracts import validate_arguments, validate_schema
 from .inputs import McpInputs
 from .activity import tracked_activity
 from .interaction import INTERACTION_SECONDS, McpInteraction
-from .network import GuardedTransport, NetworkPolicy, NetworkPolicyError, NetworkResolutionError, WebsitePolicyError, origin
+from .network import (
+    GuardedTransport,
+    NetworkPolicy,
+    NetworkPolicyError,
+    NetworkResolutionError,
+    TransportGuardError,
+    WebsitePolicyError,
+    origin,
+)
 from .mcp_failures import McpFeedback, remote_deadline
 from .oauth import AuthorizationRequired, DurableProvider, TokenStorage
 from .machine_auth import machine_provider
 from .quotas import ExtensionQuotaExceeded
 from .secrets import SecretConfigurationError, SecretVault
 from .stdio import StdioUnavailable, open_stdio
-from .store import ExtensionConflict, ExtensionPermissionError, ExtensionStore, encode
+from .store import (
+    ExtensionConflict,
+    ExtensionPermissionError,
+    ExtensionStore,
+    MCP_MAX_CATALOG_BYTES,
+    MCP_MAX_CATALOG_ENTRIES,
+    MCP_MAX_SSE_EVENT_BYTES,
+    encode,
+)
 
 
 class UpstreamError(ValueError):
     """Safe public error; upstream exception text can contain OAuth response bodies."""
 
 
-def _network_failure_message(error: BaseException) -> str | None:
+class CatalogValidationError(UpstreamError):
+    """Host-authored safe MCP catalog/schema diagnostic."""
+
+
+def _http_status_failure_message(status_code: int) -> str:
+    if status_code == 401:
+        return "MCP 服务要求身份认证（HTTP 401），请检查认证方式（如 Bearer Token / API Key / OAuth）及个人凭据"
+    if status_code == 403:
+        return "MCP 服务拒绝访问（HTTP 403），请检查凭据权限或目标服务访问策略"
+    if status_code == 404:
+        return "MCP 服务端点不存在（HTTP 404），请核对服务 URL 路径及传输协议（Streamable HTTP / SSE）"
+    if status_code == 405:
+        return "MCP 服务不支持当前请求方式（HTTP 405），请核对端点路径或切换传输协议（Streamable HTTP / SSE）"
+    if status_code == 406:
+        return "MCP 服务拒绝了请求头协商（HTTP 406），请确认该地址支持标准 MCP Streamable HTTP / SSE 协议"
+    if status_code in {301, 302, 303, 307, 308}:
+        return f"MCP 服务返回了重定向（HTTP {status_code}），出于安全限制未自动跟随；请填写重定向后的最终 URL（例如检查末尾斜杠）"
+    if status_code == 429:
+        return "MCP 服务触发限流（HTTP 429），请稍后重试"
+    if status_code >= 500:
+        return f"MCP 服务返回服务端错误（HTTP {status_code}），请检查目标服务运行状态"
+    return f"MCP 服务拒绝请求（HTTP {status_code}），请检查连接参数、认证方式与协议版本"
+
+
+def _network_failure_message(error: BaseException, *, last_http_status: int | None = None) -> str | None:
     """Recover local denial types from SDK task groups without echoing details."""
     pending, visited = [error], 0
+    saw_sse_error = False
+    saw_connect_error = False
+    saw_timeout = False
     while pending and visited < 128:
         current = pending.pop()
         visited += 1
@@ -54,6 +98,24 @@ def _network_failure_message(error: BaseException) -> str | None:
             return "此 MCP 连接被部署网络策略阻止。若域名经代理解析为内部地址，请管理员在「配置 → 网络访问 → 部署级私网例外」核对并批准该服务的准确来源。"
         elif isinstance(current, NetworkResolutionError):
             return "此 MCP 服务的域名 DNS 解析失败，请检查部署 DNS／代理配置后重新读取工具。"
+        elif isinstance(current, (CatalogValidationError, TransportGuardError)):
+            return str(current)
+        elif isinstance(current, httpx2.SSEError):
+            saw_sse_error = True
+        elif isinstance(current, (httpx2.ConnectError, ConnectionError)):
+            saw_connect_error = True
+        elif isinstance(current, (TimeoutError, httpx2.TimeoutException)) or (
+            isinstance(current, MCPError) and current.code == types.REQUEST_TIMEOUT
+        ):
+            saw_timeout = True
+    if saw_sse_error:
+        return "MCP SSE 事件流解析失败或单条事件超过 4 MiB 上限，请检查服务响应格式与传输协议"
+    if saw_connect_error:
+        return "无法连接到 MCP 服务端口（连接被拒绝或网络不可达），请确认服务已启动且监听地址可达"
+    if saw_timeout:
+        return "MCP 连接或请求超时，请检查网络连通性、代理配置或适当调大超时时间"
+    if last_http_status is not None and last_http_status >= 300:
+        return _http_status_failure_message(last_http_status)
     return None
 
 
@@ -274,6 +336,7 @@ class McpRuntime:
                 allow_optimistic_freeze = attempt == 0
                 used_optimistic_freeze = False
                 saw_init_401 = False
+                last_http_status: int | None = None
                 ready = False
                 try:
                     async with AsyncExitStack() as stack:
@@ -328,6 +391,13 @@ class McpRuntime:
                                 if not ready and response.status_code == 401:
                                     saw_init_401 = True
 
+                            async def track_http_status(response):
+                                nonlocal last_http_status
+                                if response.status_code >= 300:
+                                    last_http_status = response.status_code
+                                elif 200 <= response.status_code < 300:
+                                    last_http_status = None
+
                             async def freeze_oauth(request=None):
                                 nonlocal oauth_lease, used_optimistic_freeze
                                 with oauth_state_lock:
@@ -368,7 +438,7 @@ class McpRuntime:
                                     headers={**static_headers, **(headers or {})}, auth=auth if auth is not None else provider_auth,
                                     timeout=timeout if timeout is not None else httpx2.Timeout(config.stream_timeout, connect=config.connect_timeout),
                                     trust_env=False, follow_redirects=False,
-                                    event_hooks={"response": [track_init_401, feedback.response], "request": [before_request]},
+                                    event_hooks={"response": [track_init_401, track_http_status, feedback.response], "request": [before_request]},
                                     transport=GuardedTransport(NetworkPolicy(scope=scope, database_path=self.store.path), resource_url=config.url,
                                                                secret_headers=set(static_headers), request_guard=check_request),
                                 )
@@ -395,7 +465,7 @@ class McpRuntime:
                                 )
                             else:
                                 http = await stack.enter_async_context(factory())
-                                transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=256 * 1024)
+                                transport = streamable_http_client(config.url, http_client=http, max_sse_event_size=MCP_MAX_SSE_EVENT_BYTES)
                                 if allow_optimistic_freeze:
                                     await freeze_oauth()
                         # Some stdio MCP servers close the pipe when they receive
@@ -427,12 +497,12 @@ class McpRuntime:
                         ready = True
                         yield client, http, storage, asset, config
                         return
-                except (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable):
+                except (AuthorizationRequired, CatalogValidationError, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable):
                     raise
                 except ExceptionGroup as group:
                     # Preserve SDK task-group wrapped domain errors; discard raw bodies.
                     def find(error):
-                        if isinstance(error, (AuthorizationRequired, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable)):
+                        if isinstance(error, (AuthorizationRequired, CatalogValidationError, ExtensionConflict, ExtensionPermissionError, SecretConfigurationError, ExtensionQuotaExceeded, StdioUnavailable)):
                             return error
                         if isinstance(error, BaseExceptionGroup):
                             return next((item for child in error.exceptions if (item := find(child)) is not None), None)
@@ -446,7 +516,7 @@ class McpRuntime:
                         continue
                     if not _candidate_artifact_id:
                         feedback.record(group, connecting=not ready)
-                    raise UpstreamError(_network_failure_message(group) or "MCP 连接中断或服务响应无效，请检查连接并重试") from None
+                    raise UpstreamError(_network_failure_message(group, last_http_status=last_http_status) or "MCP 连接中断或服务响应无效，请检查连接并重试") from None
                 except Exception as exc:
                     if interaction and interaction.resource_failed:
                         raise ExtensionPermissionError("MCP 输入或资源权限请求已被拒绝、取消或失效") from None
@@ -454,7 +524,7 @@ class McpRuntime:
                         continue
                     if not _candidate_artifact_id:
                         feedback.record(exc, connecting=not ready)
-                    raise UpstreamError(_network_failure_message(exc) or "MCP 连接失败或请求超时，请检查连接和个人授权") from None
+                    raise UpstreamError(_network_failure_message(exc, last_http_status=last_http_status) or "MCP 连接失败或请求超时，请检查连接和个人授权") from None
                 finally:
                     release_oauth_lease_locked()
 
@@ -468,18 +538,18 @@ class McpRuntime:
             if guard:
                 guard()
             values.extend(item.model_dump(mode="json", by_alias=True, exclude_none=True) for item in getattr(page, field))
-            if len(values) > 512:
-                raise ValueError("MCP 目录条目超过 512")
+            if len(values) > MCP_MAX_CATALOG_ENTRIES:
+                raise CatalogValidationError(f"MCP 目录条目超过 {MCP_MAX_CATALOG_ENTRIES}")
             cursor = page.next_cursor
             if not cursor:
                 names = [item.get("name", item.get("uri", item.get("uriTemplate"))) for item in values]
                 if len(set(names)) != len(names):
-                    raise ValueError("MCP 目录存在重复标识")
+                    raise CatalogValidationError("MCP 目录存在重复标识")
                 return values
             if cursor in cursors or len(cursor) > 2048:
-                raise ValueError("MCP 目录分页游标异常")
+                raise CatalogValidationError("MCP 目录分页游标异常")
             cursors.add(cursor)
-        raise ValueError("MCP 目录分页超过上限")
+        raise CatalogValidationError("MCP 目录分页超过上限")
 
     async def discover(self, scope: AuthScope, asset_id: str, *, persist: bool = True, allow_authorization: bool = False,
                        _candidate_artifact_id: str = "", binding_nonce: str | None = None) -> dict[str, Any]:
@@ -493,9 +563,13 @@ class McpRuntime:
 
                 def validate_tools():
                     for tool in tools:
-                        validate_schema(tool["inputSchema"], "json-schema-2020-12")
-                        if tool.get("outputSchema"):
-                            validate_schema(tool["outputSchema"], "json-schema-2020-12")
+                        safe_name = "".join(ch for ch in str(tool.get("name") or "") if ord(ch) >= 32)[:64] or "unnamed"
+                        try:
+                            validate_schema(tool["inputSchema"], "json-schema-2020-12")
+                            if tool.get("outputSchema"):
+                                validate_schema(tool["outputSchema"], "json-schema-2020-12")
+                        except ValueError as exc:
+                            raise CatalogValidationError(f"工具 {safe_name} 的 Schema 校验失败：{exc}") from None
 
                 await _settled_local(validate_tools)
                 resources = await self._pages(client.list_resources, "resources") if capabilities.resources else []
@@ -505,7 +579,10 @@ class McpRuntime:
                            "tools": tools, "resources": resources, "resource_templates": templates, "prompts": prompts}
 
                 def publish():
-                    encode(catalog, limit=2 * 1024 * 1024)
+                    try:
+                        encode(catalog, limit=MCP_MAX_CATALOG_BYTES)
+                    except ValueError:
+                        raise CatalogValidationError("MCP 工具目录超过 8 MiB 大小限制") from None
                     latest = self.store.get_asset(scope, asset_id)
                     if latest["version"] != asset["version"] or not latest["enabled"]:
                         raise ExtensionConflict("连接已变更，丢弃目录响应")

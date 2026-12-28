@@ -22,6 +22,11 @@ _schema_lock = threading.RLock()
 _initialized_files: set[tuple[str, int, int]] = set()
 
 
+MCP_MAX_CATALOG_ENTRIES = 2048
+MCP_MAX_CATALOG_BYTES = 8 * 1024 * 1024
+MCP_MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
+
+
 class ExtensionNotFound(ValueError):
     pass
 
@@ -944,7 +949,7 @@ class ExtensionStore:
 
     def save_catalog(self, scope: AuthScope, asset_id: str, catalog: dict[str, Any], *, version: int, credential_version: int,
                      revision: int | None = None, connection=None) -> None:
-        payload = encode(catalog, limit=2 * 1024 * 1024)
+        payload = encode(catalog, limit=MCP_MAX_CATALOG_BYTES)
         with nullcontext(connection) if connection is not None else self.connection(write=True) as connection:
             asset = self._get(connection, scope, asset_id)
             if not asset["enabled"] or asset["version"] != version or asset["credential_version"] != credential_version:
@@ -1029,7 +1034,7 @@ class ExtensionStore:
         the binding share one short transaction; unrelated bindings survive.
         """
         import hashlib
-        if not isinstance(policies, dict) or len(policies) > 512:
+        if not isinstance(policies, dict) or len(policies) > MCP_MAX_CATALOG_ENTRIES:
             raise ValueError("工具策略无效")
         for tool_name, policy in policies.items():
             if (not isinstance(tool_name, str) or not 1 <= len(tool_name) <= 256

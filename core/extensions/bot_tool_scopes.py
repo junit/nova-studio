@@ -5,7 +5,7 @@ import re
 import time
 
 from .mcp_runtime import definition_digest
-from .store import ExtensionConflict, ExtensionPermissionError, encode, scope_values
+from .store import ExtensionConflict, ExtensionPermissionError, MCP_MAX_CATALOG_ENTRIES, encode, scope_values
 
 
 class BotToolScopes:
@@ -47,7 +47,7 @@ class BotToolScopes:
                 [name for name, digest in permitted.items() if result["tools"].get(name) == digest]}
 
     def save(self, scope, bot_id, asset_id, *, expected_generation, expected_version, mode, tools):
-        if (mode not in {"connection", "selected"} or not isinstance(tools, dict) or len(tools) > 512
+        if (mode not in {"connection", "selected"} or not isinstance(tools, dict) or len(tools) > MCP_MAX_CATALOG_ENTRIES
                 or mode == "connection" and tools or any(not isinstance(name, str) or not 1 <= len(name) <= 256
                     or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in tools.items())):
             raise ValueError("智能体工具范围无效")
@@ -71,7 +71,7 @@ class BotToolScopes:
                     "INSERT INTO extension_bot_tool_scopes VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(issuer,tenant_id,owner_subject,bot_id,asset_id) "
                     "DO UPDATE SET generation=excluded.generation,tools_json=excluded.tools_json,updated_at=excluded.updated_at",
                     (*scope_values(scope), bot_id, asset_id, expected_generation + 1,
-                     encode(tools) if mode == "selected" else None, time.time()),
+                     encode(tools, limit=512 * 1024) if mode == "selected" else None, time.time()),
                 )
                 self.store._audit(connection, scope, asset_id, "bot.tools")
         return self.get(scope, bot_id, asset_id)

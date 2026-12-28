@@ -41,7 +41,7 @@ from core.extensions.service import ExtensionService
 from core.extensions.stdio import StdioTemplate, StdioUnavailable, resolve_stdio
 from core.extensions.build_specs import BuildRequest, available as package_builds_available
 from core.extensions.builds import PackageBuilds
-from core.extensions.store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError
+from core.extensions.store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, MCP_MAX_CATALOG_ENTRIES
 from core.extensions.sources import SkillSource, parse_source, fetch_source, token_headers
 from core.extensions.source_access import source_snapshot
 from core.extensions.marketplace import AddMcp, MarketNetworkError, ResolveSkill, discovery_slot, search_skills, search_mcp, resolve_skill, resolve_mcp
@@ -198,7 +198,7 @@ class PolicyPayload(Payload):
 
 class McpSetupPayload(Payload):
     expected_version: int = Field(ge=1, strict=True)
-    tools: dict[str, PolicyPayload] = Field(max_length=512)
+    tools: dict[str, PolicyPayload] = Field(max_length=MCP_MAX_CATALOG_ENTRIES)
     bot_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -214,7 +214,7 @@ class BotToolScopePayload(Payload):
     expected_generation: int = Field(ge=0, strict=True)
     expected_version: int = Field(ge=1, strict=True)
     mode: Literal["connection", "selected"]
-    tools: dict[str, str] = Field(default_factory=dict, max_length=512)
+    tools: dict[str, str] = Field(default_factory=dict, max_length=MCP_MAX_CATALOG_ENTRIES)
 
 
 @router.get("/bots/{bot_id}/mcp/{asset_id}/tools")

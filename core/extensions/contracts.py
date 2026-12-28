@@ -14,12 +14,18 @@ from referencing.exceptions import Unresolvable
 from .store import encode
 
 SCHEMA_FORMATS = {"description-map", "json-schema-2020-12"}
+MAX_SCHEMA_BYTES = 128 * 1024
 
 
 def validate_schema(schema: dict[str, Any], schema_format: str) -> None:
     if schema_format not in SCHEMA_FORMATS or not isinstance(schema, dict):
         raise ValueError("技能入参格式无效")
-    encode(schema, limit=32 * 1024)
+    try:
+        encode(schema, limit=MAX_SCHEMA_BYTES)
+    except ValueError as exc:
+        if "超过大小限制" in str(exc):
+            raise ValueError("技能 JSON Schema 超过 128 KiB 大小限制") from None
+        raise
     if schema_format == "description-map":
         return
     if schema.get("type") != "object":

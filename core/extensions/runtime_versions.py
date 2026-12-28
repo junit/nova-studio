@@ -10,7 +10,7 @@ from .build_specs import BuildRequest
 from .builds import PackageBuilds
 from .config import McpConfig
 from .mcp_runtime import definition_digest
-from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, encode, scope_values
+from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionError, MCP_MAX_CATALOG_BYTES, encode, scope_values
 
 
 class RuntimeVersions:
@@ -112,7 +112,7 @@ class RuntimeVersions:
         # This discovery overrides only this operation's runtime; active calls,
         # health, catalog, secrets, policies and bindings keep their old state.
         catalog = await self.service.mcp.discover(scope, asset_id, persist=False, _candidate_artifact_id=version["artifact_id"])
-        payload = encode(catalog, limit=2 * 1024 * 1024)
+        payload = encode(catalog, limit=MCP_MAX_CATALOG_BYTES)
         def publish():
             with self.store.connection(write=True) as connection:
                 current = self._asset(connection, scope, asset_id, expected_version)
