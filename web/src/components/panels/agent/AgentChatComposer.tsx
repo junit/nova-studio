@@ -557,13 +557,13 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
           />
 
           {/* 下层：底部紧凑工具行（左侧素材图标，右侧模型/思考强度 + 发送/停止） */}
-          <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
+          <div className="@container mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex items-center gap-1 min-w-0">
               {/* 文件上传触发按钮 */}
               <label
                 title="上传文件 (DOCX, XLSX, CSV, TXT, PDF, 图片等)"
-                className={`h-7 px-2 rounded-lg text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs cursor-pointer shrink-0 ${
-                  isUploadingFile ? 'opacity-50 cursor-not-allowed' : ''
+                className={`h-7 px-2 rounded-lg text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs shrink-0 ${
+                  isUploadingFile || isGenerating ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                 }`}
               >
                 {isUploadingFile ? (
@@ -595,7 +595,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                       setIsKnowledgePopoverOpen((prev) => !prev)
                     }}
                     title="查看已挂载知识库，或临时选用其他共享知识库"
-                    className={`h-7 px-2 rounded-lg transition-colors flex items-center gap-1 text-xs cursor-pointer disabled:opacity-50 ${
+                    className={`h-7 px-2 rounded-lg transition-colors flex items-center gap-1 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       hasKnowledgeOverride
                         ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300'
                         : activeSessionSharedKbs.length > 0 || (includePrivateKb && enabledPrivateDocsCount > 0)
@@ -645,9 +645,9 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
             </div>
 
             {/* 右侧：模型/思考强度切换 + 发送 / 补充 / 停止主按钮 */}
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
+            <div className="flex items-center gap-1 @[480px]:gap-1.5 shrink-0 min-w-0">
               {/* 会话内模型临时切换器（不修改智能体持久化配置） */}
-              <div className="relative" ref={composerModelRef}>
+              <div className="relative min-w-0" ref={composerModelRef}>
                 {(() => {
                   const selectorOptions: ModelSelectorOption[] =
                     availableModelCatalog.models && availableModelCatalog.models.length > 0
@@ -683,6 +683,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                       variant="compact"
                       placement="top"
                       align="right"
+                      className="min-w-0"
                       triggerTestId="composer-model"
                       ariaLabel="切换当前会话模型"
                       disabled={isGenerating || !canQuickEditModel}
@@ -733,14 +734,14 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                   }}
                   disabled={isGenerating || !canQuickEditModel}
                   title="仅对当前会话临时切换思考强度"
-                  className={`h-7 px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 shrink-0 ${
+                  className={`h-7 px-1.5 @[480px]:px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0 ${
                     hasExplicitReasoningOverride
                       ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'
                       : 'border-transparent hover:border-slate-200 dark:hover:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
                   <Brain className="h-3 w-3 shrink-0 opacity-80" />
-                  <span className="hidden sm:inline">
+                  <span className="hidden @[480px]:inline">
                     {reasoningShortLabels[effectiveBotReasoning] || '默认'}
                   </span>
                   <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
@@ -764,7 +765,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                           type="button"
                           disabled={!canQuickEditModel}
                           onClick={() => void onQuickUpdateModelOverride({ reasoning_effort: opt.value })}
-                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left cursor-pointer disabled:opacity-50 ${
+                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                             selected
                               ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium'
                               : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
@@ -791,17 +792,17 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                 title={isReadOnlyMode
                   ? '只读安全模式已开启：本轮将拦截所有写云 API、工作区 Shell 与浏览器交互写操作（点击关闭）'
                   : '开启只读安全模式：巡检期间全局禁止写操作，仅允许只读查询'}
-                className={`h-7 px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+                className={`h-7 px-1.5 @[480px]:px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
                   isReadOnlyMode
                     ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold'
                     : 'border-transparent hover:border-slate-200 dark:hover:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400'
                 }`}
               >
                 <ShieldCheck className="h-3 w-3 shrink-0" />
-                <span className="hidden sm:inline">只读</span>
+                <span className="hidden @[480px]:inline">只读</span>
               </button>
 
-              <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 shrink-0 hidden sm:inline-block" />
+              <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 shrink-0 hidden @[480px]:inline-block" />
 
               {pendingQuestion && (
                 <button
@@ -810,13 +811,13 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                   disabled={isStopping || isClearingHistory || !inputMessage.trim() || submittingQuestionId !== null}
                   title="回复智能体的提问"
                   aria-label="回复智能体的提问"
-                  className="h-7.5 w-7.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
+                  className="h-7.5 w-7.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
                 >
                   <Send className="h-3.5 w-3.5" />
                 </button>
               )}
               {isBotBusy ? (
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 @[480px]:gap-1.5 shrink-0">
                   {!pendingQuestion && inputMessage.trim().length > 0 && !isStopping && (
                     <>
                       <button
@@ -824,7 +825,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                         onClick={onSteerSubmit}
                         disabled={isClearingHistory}
                         title="注入补充或纠偏指令到当前运行任务"
-                        className="h-7.5 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
+                        className="h-7.5 px-2 @[480px]:px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white flex items-center gap-1 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
                       >
                         <Send className="h-3 w-3" />
                         <span>补充</span>
@@ -835,7 +836,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                           onClick={onFollowUpSubmit}
                           disabled={isClearingHistory}
                           title="排队等待当前轮完成后自动接续执行，不打断进行中的工具调用"
-                          className="h-7.5 px-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/60 dark:text-indigo-300 flex items-center gap-1 text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
+                          className="h-7.5 px-2 @[480px]:px-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/60 dark:text-indigo-300 flex items-center gap-1 text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
                         >
                           <span>排队</span>
                         </button>
@@ -846,7 +847,8 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                     type="button"
                     onClick={onStopGeneration}
                     disabled={isStopping || isClearingHistory}
-                    className="h-7.5 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
+                    title={isStopping ? '正在停止生成' : '停止当前生成'}
+                    className="h-7.5 px-2 @[480px]:px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white flex items-center gap-1 @[480px]:gap-1.5 text-xs font-semibold shadow-xs cursor-pointer transition-colors"
                   >
                     <Square className="h-3 w-3" />
                     <span>{isStopping ? '正在停止' : '停止'}</span>
@@ -857,7 +859,15 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                   type="button"
                   onClick={() => void onSubmit()}
                   disabled={isClearingHistory || (!inputMessage.trim() && attachedFiles.length === 0)}
-                  className="h-7.5 w-7.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
+                  aria-label="发送消息"
+                  title={
+                    isClearingHistory
+                      ? '正在清空对话'
+                      : !inputMessage.trim() && attachedFiles.length === 0
+                      ? '请输入消息或添加附件后发送'
+                      : '发送消息 (Enter)'
+                  }
+                  className="h-7.5 w-7.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center shadow-xs cursor-pointer transition-transform active:scale-95 shrink-0"
                 >
                   <Send className="h-3.5 w-3.5" />
                 </button>

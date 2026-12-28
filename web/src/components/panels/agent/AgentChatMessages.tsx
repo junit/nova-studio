@@ -68,6 +68,15 @@ interface AgentChatMessagesProps {
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
   onToggleActionMenu?: (msgId: string | null) => void
+  isMetricsMenuOpen?: boolean
+  onToggleMetricsMenu?: (msgId: string | null) => void
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens)) return '0'
+  if (tokens >= 100_000) return `${Math.round(tokens / 1000)}k`
+  if (tokens >= 10_000) return `${(tokens / 1000).toFixed(1)}k`
+  return String(tokens)
 }
 
 // 渲染包含智能体名称/协同的用户发言气泡 (支持自然语言及 @ 智能体)
@@ -151,6 +160,8 @@ interface AgentMessageRowProps {
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
   onToggleActionMenu?: (msgId: string | null) => void
+  isMetricsMenuOpen?: boolean
+  onToggleMetricsMenu?: (msgId: string | null) => void
 }
 
 const AgentMessageRow = React.memo<AgentMessageRowProps>(({
@@ -196,6 +207,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   handleSendMessage,
   isActionMenuOpen = false,
   onToggleActionMenu,
+  isMetricsMenuOpen = false,
+  onToggleMetricsMenu,
 }) => {
   if (msg.role === 'system') {
     const reason = (msg.metadata as Record<string, unknown> | undefined)?.reason
@@ -282,8 +295,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
           {renderUserContentWithMentions(msg.content, bots)}
         </div>
 
-        {/* ChatGPT 风格 Hover/Focus 悬浮操作栏：默认隐藏不占界面，鼠标划过或键盘聚焦时平滑淡入 */}
-        <div className="flex items-center gap-1.5 mt-1 mr-1 text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity duration-150 select-none">
+        {/* ChatGPT 风格 Hover/Focus 悬浮操作栏：默认隐藏不占界面，鼠标划过或键盘聚焦时平滑淡入；触屏设备常显 */}
+        <div className="flex items-center gap-1.5 mt-1 mr-1 text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity duration-150 select-none">
           {msg.timestamp && (
             <span className="text-[10px] text-slate-400/70 mr-1 font-mono">
               {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -581,7 +594,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 !showDiagnosticsProminently,
             )
             return (
-            <div className={`@container flex items-center justify-between gap-2 text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently || isActionMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
+            <div className={`@container flex items-center justify-between gap-2 text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently || isActionMenuOpen || isMetricsMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100'}`}>
               <div className="flex items-center gap-1">
                 {msg.content && (
                 <button
@@ -865,134 +878,226 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 )}
               </div>
 
-              <div className="font-mono text-[10px] text-slate-400 flex items-center gap-1.5 flex-wrap">
-                {msg.metadata?.metrics ? (
+              {msg.metadata?.metrics ? (() => {
+                const m = msg.metadata.metrics
+                const diag = formatCacheDiagnostics(m)
+                const usage = (m.context_usage?.context_window ?? 0) > 0 ? m.context_usage! : null
+                const usagePct = usage ? Math.min(100, Math.round((usage.ratio || 0) * 100)) : 0
+                const usageTone = usagePct >= 85
+                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 hover:bg-rose-100/80 dark:hover:bg-rose-900/60'
+                  : usagePct >= 70
+                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 hover:bg-amber-100/80 dark:hover:bg-amber-900/60'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
+                const elapsedRows: Array<{ label: string; value: string }> = [
+                  { label: '总耗时', value: `${m.elapsed_seconds}s` },
+                ]
+                if (typeof m.ttft_ms === 'number') elapsedRows.push({ label: '首字延迟 (TTFT)', value: `${m.ttft_ms}ms` })
+                if (typeof m.llm_seconds === 'number' && m.llm_seconds > 0) elapsedRows.push({ label: '模型推理耗时', value: `${m.llm_seconds}s` })
+                if (typeof m.tool_seconds === 'number' && m.tool_seconds > 0) elapsedRows.push({ label: '工具调用耗时', value: `${m.tool_seconds}s` })
+                if (Array.isArray(m.steps) && m.steps.length > 0) elapsedRows.push({ label: '执行步数', value: `共 ${m.steps.length} 步` })
+                const tokenRows: Array<{ label: string; value: string }> = [
+                  { label: '输入 Token', value: String(m.input_tokens) },
+                  { label: '输出 Token', value: String(m.output_tokens) },
+                  { label: '合计', value: String(m.total_tokens) },
+                ]
+                if (typeof m.token_scale === 'number' && m.token_scale !== 1) {
+                  tokenRows.push({ label: '校准系数', value: `${m.token_scale}x` })
+                }
+                const resolvedModel = m.model || modelName || DEFAULT_MODEL_NAME
+                const hasWarnDot = diag.divergenceCount > 0 || usagePct >= 70
+                const warnDotClass = usagePct >= 85 ? 'bg-rose-500' : 'bg-amber-500'
+
+                return (
                   <>
-                    {(() => {
-                      const m = msg.metadata.metrics
-                      const rows: Array<{ label: string; value: string }> = [
-                        { label: '总耗时', value: `${m.elapsed_seconds}s` },
-                      ]
-                      if (typeof m.ttft_ms === 'number') rows.push({ label: '首字延迟 (TTFT)', value: `${m.ttft_ms}ms` })
-                      if (typeof m.llm_seconds === 'number' && m.llm_seconds > 0) rows.push({ label: '模型推理耗时', value: `${m.llm_seconds}s` })
-                      if (typeof m.tool_seconds === 'number' && m.tool_seconds > 0) rows.push({ label: '工具调用耗时', value: `${m.tool_seconds}s` })
-                      if (Array.isArray(m.steps) && m.steps.length > 0) rows.push({ label: '执行步数', value: `共 ${m.steps.length} 步` })
-                      return (
-                        <InfoTooltip title="耗时拆解" rows={rows} align="left">
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
-                            ⏱️ {m.elapsed_seconds}s
-                          </span>
-                        </InfoTooltip>
-                      )
-                    })()}
-                    {(() => {
-                      const m = msg.metadata.metrics
-                      const rows: Array<{ label: string; value: string }> = [
-                        { label: '输入 Token', value: String(m.input_tokens) },
-                        { label: '输出 Token', value: String(m.output_tokens) },
-                        { label: '合计', value: String(m.total_tokens) },
-                      ]
-                      if (typeof m.token_scale === 'number' && m.token_scale !== 1) {
-                        rows.push({ label: '校准系数', value: `${m.token_scale}x` })
-                      }
-                      return (
+                    {/* 宽容器：平铺完整指标徽章，统一右对齐 Tooltip 防裁切，模型名限宽截断 */}
+                    <div className="hidden @xl:flex items-center justify-end gap-1.5 flex-wrap min-w-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                      <InfoTooltip title="耗时拆解" rows={elapsedRows} align="right">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
+                          ⏱️ {m.elapsed_seconds}s
+                        </span>
+                      </InfoTooltip>
+                      <InfoTooltip
+                        title="Token 消耗"
+                        align="right"
+                        rows={tokenRows}
+                        note="本轮模型计费与上下文计量依据"
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
+                          🔢 {m.total_tokens} tokens
+                        </span>
+                      </InfoTooltip>
+                      {diag.showCacheBadge && (
                         <InfoTooltip
-                          title="Token 消耗"
-                          rows={rows}
-                          note="本轮模型计费与上下文计量依据"
+                          title="Prompt Cache 缓存命中"
+                          align="right"
+                          rows={[
+                            { label: '命中率', value: `${diag.hitPct}%` },
+                            ...(diag.savedPct > 0 ? [{ label: '预估节省', value: `约 ${diag.savedPct}%` }] : []),
+                          ]}
+                          note={diag.cacheTooltip}
                         >
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80 transition-colors">
-                            🔢 {m.total_tokens} tokens
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/60 transition-colors">
+                            ⚡ 缓存 {diag.hitPct}%{diag.savedPct > 0 ? ` · 省约 ${diag.savedPct}%` : ''}
                           </span>
                         </InfoTooltip>
-                      )
-                    })()}
-                    {(() => {
-                      const diag = formatCacheDiagnostics(msg.metadata.metrics)
-                      return (
-                        <>
-                          {diag.showCacheBadge && (
-                            <InfoTooltip
-                              title="Prompt Cache 缓存命中"
-                              rows={[
-                                { label: '命中率', value: `${diag.hitPct}%` },
-                                ...(diag.savedPct > 0 ? [{ label: '预估节省', value: `约 ${diag.savedPct}%` }] : []),
-                              ]}
-                              note={diag.cacheTooltip}
-                            >
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/60 transition-colors">
-                                ⚡ 缓存 {diag.hitPct}%{diag.savedPct > 0 ? ` · 省约 ${diag.savedPct}%` : ''}
-                              </span>
-                            </InfoTooltip>
-                          )}
-                          {diag.divergenceCount > 0 && (
-                            <InfoTooltip
-                              title="前缀缓存漂移"
-                              rows={[{ label: '漂移次数', value: `${diag.divergenceCount} 次` }]}
-                              note={diag.divergenceTooltip}
-                            >
-                              <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-900/60 transition-colors">
-                                ⚠ 漂移 {diag.divergenceCount}次
-                              </span>
-                            </InfoTooltip>
-                          )}
-                        </>
-                      )
-                    })()}
-                    {(msg.metadata.metrics.context_usage?.context_window ?? 0) > 0 && (() => {
-                      const usage = msg.metadata.metrics.context_usage!
-                      const pct = Math.min(100, Math.round((usage.ratio || 0) * 100))
-                      const tone = pct >= 85
-                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 hover:bg-rose-100/80 dark:hover:bg-rose-900/60'
-                        : pct >= 70
-                          ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 hover:bg-amber-100/80 dark:hover:bg-amber-900/60'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
-                      return (
+                      )}
+                      {diag.divergenceCount > 0 && (
+                        <InfoTooltip
+                          title="前缀缓存漂移"
+                          align="right"
+                          rows={[{ label: '漂移次数', value: `${diag.divergenceCount} 次` }]}
+                          note={diag.divergenceTooltip}
+                        >
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-900/60 transition-colors">
+                            ⚠ 漂移 {diag.divergenceCount}次
+                          </span>
+                        </InfoTooltip>
+                      )}
+                      {usage && (
                         <InfoTooltip
                           title="上下文窗口占用"
                           align="right"
                           rows={[
                             { label: '当前已用', value: `${usage.prompt_tokens} tokens` },
                             { label: '窗口上限', value: `${usage.context_window} tokens` },
-                            { label: '占比', value: `${pct}%` },
+                            { label: '占比', value: `${usagePct}%` },
                           ]}
                           note="达到 70% 时会自动触发后台压缩，避免超限截断"
                         >
-                          <span className={`px-1.5 py-0.5 rounded transition-colors ${tone}`}>
-                            🧠 {pct}%
+                          <span className={`px-1.5 py-0.5 rounded transition-colors ${usageTone}`}>
+                            🧠 {usagePct}%
                           </span>
                         </InfoTooltip>
-                      )
-                    })()}
-                    {msg.metadata.metrics.code_executions > 0 && (
+                      )}
+                      {m.code_executions > 0 && (
+                        <InfoTooltip
+                          title="隔离沙箱执行"
+                          align="right"
+                          rows={[{ label: '执行次数', value: `${m.code_executions} 次` }]}
+                          note="本轮在无网隔离容器中运行 Python / Shell / 脚本的次数"
+                        >
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 hover:bg-blue-100/80 dark:hover:bg-blue-900/60 transition-colors">
+                            💻 {m.code_executions}次执行
+                          </span>
+                        </InfoTooltip>
+                      )}
                       <InfoTooltip
-                        title="隔离沙箱执行"
+                        title="本轮调用模型"
                         align="right"
-                        rows={[{ label: '执行次数', value: `${msg.metadata.metrics.code_executions} 次` }]}
-                        note="本轮在无网隔离容器中运行 Python / Shell / 脚本的次数"
+                        rows={[{ label: '模型 ID', value: resolvedModel }]}
                       >
-                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 hover:bg-blue-100/80 dark:hover:bg-blue-900/60 transition-colors">
-                          💻 {msg.metadata.metrics.code_executions}次执行
+                        <span className="inline-block max-w-[160px] truncate align-bottom text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors">
+                          {m.model || modelName}
                         </span>
                       </InfoTooltip>
-                    )}
-                    <InfoTooltip
-                      title="本轮调用模型"
-                      align="right"
-                      rows={[{ label: '模型 ID', value: msg.metadata.metrics.model || modelName || DEFAULT_MODEL_NAME }]}
-                    >
-                      <span className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors">
-                        {msg.metadata.metrics.model || modelName}
-                      </span>
-                    </InfoTooltip>
+                    </div>
+
+                    {/* 窄容器 / 移动端：收成单个可点击指标摘要胶囊，触屏可点开查看详情 */}
+                    <div className="relative @xl:hidden shrink-0">
+                      <button
+                        type="button"
+                        aria-label="查看本轮指标详情"
+                        aria-expanded={isMetricsMenuOpen}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onToggleMetricsMenu?.(isMetricsMenuOpen ? null : msg.id)
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors cursor-pointer ${
+                          isMetricsMenuOpen
+                            ? 'bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-100'
+                            : 'bg-slate-100 text-slate-500 hover:bg-slate-200/80 hover:text-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-200'
+                        }`}
+                        title="点击查看本轮指标详情"
+                      >
+                        <span>⏱️ {m.elapsed_seconds}s</span>
+                        <span className="opacity-50">·</span>
+                        <span>{formatCompactTokens(m.total_tokens)}</span>
+                        {hasWarnDot && (
+                          <span className={`h-1.5 w-1.5 rounded-full ${warnDotClass} shrink-0`} aria-hidden="true" />
+                        )}
+                      </button>
+
+                      {isMetricsMenuOpen && (
+                        <div
+                          role="dialog"
+                          aria-label="本轮运行指标"
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute bottom-full right-0 z-30 mb-1.5 w-64 max-w-[calc(100vw-32px)] rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 space-y-2"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100">耗时拆解</div>
+                            {elapsedRows.map((row) => (
+                              <div key={row.label} className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="text-slate-500 dark:text-slate-400">{row.label}</span>
+                                <span className="font-mono tabular-nums">{row.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="border-t border-slate-100 pt-1.5 dark:border-slate-800 space-y-0.5">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100">Token 消耗</div>
+                            {tokenRows.map((row) => (
+                              <div key={row.label} className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="text-slate-500 dark:text-slate-400">{row.label}</span>
+                                <span className="font-mono tabular-nums">{row.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {(diag.showCacheBadge || diag.divergenceCount > 0) && (
+                            <div className="border-t border-slate-100 pt-1.5 dark:border-slate-800 space-y-0.5">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">缓存与漂移</div>
+                              {diag.showCacheBadge && (
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="text-slate-500 dark:text-slate-400">缓存命中</span>
+                                  <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                                    {diag.hitPct}%{diag.savedPct > 0 ? ` · 省约 ${diag.savedPct}%` : ''}
+                                  </span>
+                                </div>
+                              )}
+                              {diag.divergenceCount > 0 && (
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="text-slate-500 dark:text-slate-400">前缀漂移</span>
+                                  <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                                    {diag.divergenceCount} 次
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {(usage || m.code_executions > 0) && (
+                            <div className="border-t border-slate-100 pt-1.5 dark:border-slate-800 space-y-0.5">
+                              {usage && (
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="text-slate-500 dark:text-slate-400">上下文占用</span>
+                                  <span className="font-mono tabular-nums">
+                                    {usage.prompt_tokens}/{usage.context_window} ({usagePct}%)
+                                  </span>
+                                </div>
+                              )}
+                              {m.code_executions > 0 && (
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="text-slate-500 dark:text-slate-400">沙箱执行</span>
+                                  <span className="font-mono tabular-nums">{m.code_executions} 次</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div className="border-t border-slate-100 pt-1.5 dark:border-slate-800 flex items-start justify-between gap-2 text-[10px]">
+                            <span className="text-slate-500 dark:text-slate-400 shrink-0">模型</span>
+                            <span className="font-mono break-all text-right text-slate-600 dark:text-slate-300">
+                              {resolvedModel}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </>
-                ) : (
-                  <>
-                    <span>{modelName || DEFAULT_MODEL_NAME}</span>
-                    {msg.elapsedSeconds ? <span>· 耗时 {msg.elapsedSeconds}s</span> : null}
-                  </>
-                )}
-              </div>
+                )
+              })() : (
+                <div className="font-mono text-[10px] text-slate-400 flex items-center justify-end gap-1 min-w-0 max-w-[140px] @xl:max-w-[220px]">
+                  <span className="truncate">{modelName || DEFAULT_MODEL_NAME}</span>
+                  {msg.elapsedSeconds ? <span className="shrink-0 tabular-nums">· {msg.elapsedSeconds}s</span> : null}
+                </div>
+              )}
             </div>
             )
           })()}
@@ -1014,11 +1119,18 @@ export function AgentChatMessages({
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
   const [openActionMsgId, setOpenActionMsgId] = useState<string | null>(null)
+  const [openMetricsMsgId, setOpenMetricsMsgId] = useState<string | null>(null)
   useEffect(() => {
-    if (!openActionMsgId) return
-    const onDocClick = () => setOpenActionMsgId(null)
+    if (!openActionMsgId && !openMetricsMsgId) return
+    const onDocClick = () => {
+      setOpenActionMsgId(null)
+      setOpenMetricsMsgId(null)
+    }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenActionMsgId(null)
+      if (e.key === 'Escape') {
+        setOpenActionMsgId(null)
+        setOpenMetricsMsgId(null)
+      }
     }
     document.addEventListener('click', onDocClick)
     window.addEventListener('keydown', onKeyDown)
@@ -1026,7 +1138,7 @@ export function AgentChatMessages({
       document.removeEventListener('click', onDocClick)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [openActionMsgId])
+  }, [openActionMsgId, openMetricsMsgId])
 
   const followupsByMessageId = useMemo(() => {
     const index = new Map<string, ChatMessage[]>()
@@ -1095,7 +1207,15 @@ export function AgentChatMessages({
             handleQuestionResponse={handleQuestionResponse}
             handleSendMessage={handleSendMessage}
             isActionMenuOpen={openActionMsgId === msg.id}
-            onToggleActionMenu={setOpenActionMsgId}
+            onToggleActionMenu={(id) => {
+              setOpenMetricsMsgId(null)
+              setOpenActionMsgId(id)
+            }}
+            isMetricsMenuOpen={openMetricsMsgId === msg.id}
+            onToggleMetricsMenu={(id) => {
+              setOpenActionMsgId(null)
+              setOpenMetricsMsgId(id)
+            }}
           />
         )
       })}

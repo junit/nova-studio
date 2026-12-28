@@ -34,7 +34,10 @@ export const InfoTooltip: React.FC<InfoTooltipProps> = ({
       : 'left-1/2 -translate-x-1/2'
 
   return (
-    <span className={`group/tip relative inline-flex items-center ${className}`}>
+    <span
+      tabIndex={0}
+      className={`group/tip relative inline-flex items-center rounded cursor-default focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-400/70 ${className}`}
+    >
       {children}
       <span
         role="tooltip"
@@ -46,7 +49,7 @@ export const InfoTooltip: React.FC<InfoTooltipProps> = ({
             {rows.map((row) => (
               <span key={row.label} className="flex items-center justify-between gap-3">
                 <span className="text-slate-300">{row.label}</span>
-                <span className="font-mono text-slate-100">{row.value}</span>
+                <span className="font-mono tabular-nums text-slate-100">{row.value}</span>
               </span>
             ))}
           </span>

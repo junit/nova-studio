@@ -149,7 +149,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           disabled={disabled}
           title={selected ? `${displayTitle} (${selected.model_name})` : displayTitle}
           onClick={() => setOpen((prev) => !prev)}
-          className={`h-7 px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 max-w-[160px] sm:max-w-[220px] ${
+          className={`h-7 px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed max-w-[108px] @[440px]:max-w-[156px] @[620px]:max-w-[220px] min-w-0 ${
             highlighted
               ? 'border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
               : 'border-transparent hover:border-slate-200 dark:hover:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
