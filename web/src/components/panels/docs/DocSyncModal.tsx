@@ -2,10 +2,13 @@ import React, { useMemo, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Layers,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Timer,
   X,
 } from 'lucide-react'
@@ -88,6 +91,7 @@ export const DocSyncModal: React.FC<DocSyncModalProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false)
 
   const errors = syncStatus?.errors || []
   const errorSummary = useMemo(() => {
@@ -149,7 +153,7 @@ export const DocSyncModal: React.FC<DocSyncModalProps> = ({
                 {serviceName} 文档批量同步
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                抓取「{serviceName}」官方文档，遇 HTTP 567/429 自动全局冷却降速并支持失败重试
+                自动抓取「{serviceName}」官方文档，遇平台限流时自动降速重试
               </p>
             </div>
           </div>
@@ -262,41 +266,67 @@ export const DocSyncModal: React.FC<DocSyncModalProps> = ({
             </div>
           )}
 
-          {/* 策略配置：数据源模式 + 并发度 */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-850 border border-slate-200/80 dark:border-slate-700 text-xs">
-              <span className="font-semibold text-slate-800 dark:text-slate-200 shrink-0">
-                数据源模式
+          {/* 高级同步选项（默认折叠） */}
+          <div className="rounded-xl bg-slate-50 dark:bg-slate-850 border border-slate-200/80 dark:border-slate-700 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedOptions((v) => !v)}
+              aria-expanded={showAdvancedOptions}
+              className="flex w-full items-center justify-between px-3 py-2 text-left cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
+                <span>高级同步选项</span>
               </span>
-              <select
-                aria-label="数据源模式"
-                value={syncMode}
-                disabled={Boolean(syncStatus?.is_running)}
-                onChange={(e) => onSyncModeChange(e.target.value as DocSyncMode)}
-                className="h-7 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 text-slate-700 dark:text-slate-200 font-medium focus:outline-none cursor-pointer min-w-0"
-              >
-                <option value="auto">智能混合 (API 优先)</option>
-                <option value="html">静态网页 (HTML 避频控)</option>
-                <option value="api">动态接口 (API 详情)</option>
-              </select>
-            </div>
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+                <span className="font-mono">
+                  {syncMode === 'html' ? '静态网页' : syncMode === 'api' ? '动态接口' : '智能混合'} · {concurrency} 线程
+                </span>
+                {showAdvancedOptions ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
 
-            <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-850 border border-slate-200/80 dark:border-slate-700 text-xs">
-              <span className="font-semibold text-slate-800 dark:text-slate-200 shrink-0">
-                并发线程
-              </span>
-              <select
-                aria-label="并发线程"
-                value={concurrency}
-                disabled={Boolean(syncStatus?.is_running)}
-                onChange={(e) => onConcurrencyChange(Number(e.target.value))}
-                className="h-7 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 text-slate-700 dark:text-slate-200 font-medium focus:outline-none cursor-pointer min-w-0"
-              >
-                <option value={1}>1 线程 · 稳健防 567</option>
-                <option value={2}>2 线程 · 均衡默认</option>
-                <option value={3}>3 线程 · 快速</option>
-              </select>
-            </div>
+            {showAdvancedOptions && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-slate-200/80 dark:border-slate-700 p-2.5">
+                <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/80 text-xs">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 shrink-0">
+                    数据源模式
+                  </span>
+                  <select
+                    aria-label="数据源模式"
+                    value={syncMode}
+                    disabled={Boolean(syncStatus?.is_running)}
+                    onChange={(e) => onSyncModeChange(e.target.value as DocSyncMode)}
+                    className="h-7 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 text-slate-700 dark:text-slate-200 font-medium focus:outline-none cursor-pointer min-w-0"
+                  >
+                    <option value="auto">智能混合 (API 优先)</option>
+                    <option value="html">静态网页 (HTML 避频控)</option>
+                    <option value="api">动态接口 (API 详情)</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/80 text-xs">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 shrink-0">
+                    并发线程
+                  </span>
+                  <select
+                    aria-label="并发线程"
+                    value={concurrency}
+                    disabled={Boolean(syncStatus?.is_running)}
+                    onChange={(e) => onConcurrencyChange(Number(e.target.value))}
+                    className="h-7 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 text-slate-700 dark:text-slate-200 font-medium focus:outline-none cursor-pointer min-w-0"
+                  >
+                    <option value={1}>1 线程 · 稳健防 567</option>
+                    <option value={2}>2 线程 · 均衡默认</option>
+                    <option value={3}>3 线程 · 快速</option>
+                  </select>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 失败诊断明细与一键重试 */}

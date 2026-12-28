@@ -403,6 +403,10 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
             )}
 
             {(() => {
+              // 选中接口且内部已有精准官方文档链接时，避免顶栏重复显示
+              if (docViewMode === 'apis' && selectedApi && safeHttpUrl(selectedApi.doc_url)) {
+                return null
+              }
               const safeDocUrl = safeHttpUrl(currentService.docUrl)
               if (!safeDocUrl) return null
               return (
@@ -459,6 +463,17 @@ export const DocsCenterPanel: React.FC<DocsCenterPanelProps> = ({
                       : '支持按名称、路径、方法或 Doc ID 即时搜索筛选。'}
                   </p>
                 </div>
+                {currentServiceApis.length === 0 && onNavigateToSettings && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={onNavigateToSettings}
+                    className="mt-1 h-8 gap-1.5 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    <span>前往服务配置导入接口</span>
+                  </Button>
+                )}
               </div>
             )}
           </main>

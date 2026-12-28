@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Download,
@@ -48,6 +48,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
   const [chunkQuery, setChunkQuery] = useState('')
   const [chunkFilter, setChunkFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [reparsing, setReparsing] = useState(false)
+  const initializedTabDocRef = useRef<string | null>(null)
 
   // Inline chunk editing
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
@@ -75,6 +76,10 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
       setDetail(data as SharedKbDocDetail)
       setEditDocTitle(String(data?.doc?.name || '').replace(/\.(md|txt)$/i, ''))
       setEditDocContent(String(data?.content || ''))
+      if (initializedTabDocRef.current !== docId) {
+        initializedTabDocRef.current = docId
+        setTab(data?.editable ? 'content' : 'chunks')
+      }
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -84,6 +89,7 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
 
   useEffect(() => {
     if (!open || !docId) return
+    initializedTabDocRef.current = null
     setTab('chunks')
     setChunkQuery('')
     setChunkFilter('all')
@@ -328,6 +334,20 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
 
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-5 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
           <div className="flex items-center gap-1">
+            {detail?.editable && (
+              <button
+                type="button"
+                onClick={() => setTab('content')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium cursor-pointer ${
+                  tab === 'content'
+                    ? 'bg-white text-sky-600 shadow-2xs dark:bg-slate-800 dark:text-sky-400'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>原文内容</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setTab('chunks')}
@@ -340,20 +360,6 @@ export const KbDocDetailDrawer: React.FC<KbDocDetailDrawerProps> = ({
               <Layers className="h-3.5 w-3.5" />
               <span>切片管理 ({detail?.chunks?.length ?? 0})</span>
             </button>
-            {detail?.editable && (
-              <button
-                type="button"
-                onClick={() => setTab('content')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium cursor-pointer ${
-                  tab === 'content'
-                    ? 'bg-white text-sky-600 shadow-2xs dark:bg-slate-800 dark:text-sky-400'
-                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-                }`}
-              >
-                <FileText className="h-3.5 w-3.5" />
-                <span>编辑原文</span>
-              </button>
-            )}
           </div>
 
           {tab === 'chunks' && (

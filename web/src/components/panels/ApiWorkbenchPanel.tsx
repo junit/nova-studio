@@ -154,9 +154,13 @@ function readSavedResponseSplit(): number {
 
 interface ApiWorkbenchPanelProps {
   onSwitchToBatch?: () => void
+  onNavigateToSettings?: () => void
 }
 
-export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchToBatch }) => {
+export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
+  onSwitchToBatch,
+  onNavigateToSettings,
+}) => {
   const {
     apis,
     activeApi,
@@ -224,6 +228,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
     detail?: string
   } | null>(null)
   const [isConfirmingHighRisk, setIsConfirmingHighRisk] = useState(false)
+  const [dismissedReadinessKeys, setDismissedReadinessKeys] = useState<Record<string, boolean>>({})
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   )
@@ -1282,6 +1287,59 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({ onSwitchTo
         onApplyPreset={handleApplyPreset}
         onNotify={(type, message) => showToast({ type, message })}
       />
+
+      {(() => {
+        if (isAdhocTab || isPreviewMode) return null
+        const envNeedsCreds =
+          Boolean(activeServiceEnv?.auth_type && activeServiceEnv.auth_type !== 'none') &&
+          'has_credentials' in (activeServiceEnv || {}) &&
+          (activeServiceEnv as { has_credentials?: boolean }).has_credentials === false
+        const missingUrl = Boolean(endpointDisplay.missingBaseUrl)
+        if (!missingUrl && !envNeedsCreds) return null
+        const readinessKey = `${activeServiceId}::${activeServiceEnv?.id || 'default'}`
+        if (dismissedReadinessKeys[readinessKey]) return null
+        const reasonText =
+          missingUrl && envNeedsCreds
+            ? '当前环境尚未配置 Base URL 与认证凭据'
+            : missingUrl
+            ? '当前环境尚未配置 Base URL'
+            : '当前环境尚未配置认证凭据'
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/90 bg-amber-50/90 px-3 sm:px-5 py-1.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200 shrink-0">
+            <span>
+              <strong>{reasonText}</strong>，直接发送真实请求可能失败。
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {onNavigateToSettings && (
+                <button
+                  type="button"
+                  onClick={onNavigateToSettings}
+                  className="rounded-md border border-amber-300 bg-white/90 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer"
+                >
+                  去配置服务环境
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPreviewMode(true)}
+                className="text-[11px] font-semibold text-violet-700 hover:underline dark:text-violet-300 cursor-pointer"
+              >
+                先切预览模式
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedReadinessKeys((prev) => ({ ...prev, [readinessKey]: true }))
+                }
+                aria-label="关闭环境提示"
+                className="rounded p-0.5 text-amber-600/80 hover:bg-amber-200/50 dark:text-amber-300 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )
+      })()}
 
       <div className="flex-1 overflow-hidden relative flex flex-col">
         <Group

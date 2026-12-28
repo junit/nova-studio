@@ -196,22 +196,9 @@ export const WorkbenchTabBar: React.FC<WorkbenchTabBarProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              setShowDropdown(true)
-              onEnsureAllApisLoaded()
-              window.setTimeout(() => searchInputRef.current?.focus(), 50)
-            }}
-            title="新建标签页 / 快捷打开接口"
-            className="flex items-center justify-center h-7 w-7 rounded-md text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 ml-0.5"
-          >
-            <Plus className="h-4 w-4" />
-          </button>
-
-          <button
-            type="button"
             onClick={onOpenAdhocTab}
             title="打开临时自由 HTTP 请求（无需提前注册服务）"
-            className="flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+            className="flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 whitespace-nowrap ml-0.5"
           >
             <Plus className="h-3 w-3" />
             <span>临时请求</span>
@@ -230,13 +217,14 @@ export const WorkbenchTabBar: React.FC<WorkbenchTabBarProps> = ({
                 window.setTimeout(() => searchInputRef.current?.focus(), 50)
               }
             }}
-            title="已打开标签列表与全局搜索"
+            title="已打开标签列表与全局搜索接口"
             className={`flex items-center gap-1.5 h-7 px-2 rounded-lg border transition-all cursor-pointer text-xs font-semibold ${
               showDropdown
                 ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-500 shadow-2xs'
                 : 'bg-white/80 dark:bg-slate-850 border-slate-200 dark:border-slate-750 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
             }`}
           >
+            <Search className="h-3 w-3 text-slate-400 dark:text-slate-500" />
             <span className="font-mono text-[11px] font-bold text-slate-500 dark:text-slate-400">
               {tabs.length}
             </span>

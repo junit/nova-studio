@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { BookOpen, HelpCircle, Loader2, X } from 'lucide-react'
+import { BookOpen, ChevronDown, ChevronUp, HelpCircle, Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { parseTagsInput, type SharedKbItem } from './types'
 
@@ -25,19 +25,22 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
   const [kbType, setKbType] = useState<'document' | 'faq'>('document')
   const [chunkSize, setChunkSize] = useState(650)
   const [chunkOverlapLines, setChunkOverlapLines] = useState(2)
+  const [showChunkOptions, setShowChunkOptions] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (!open) return
     if (initialKb) {
+      const nextSize = Number(initialKb.chunk_size) || 650
+      const nextOverlap =
+        typeof initialKb.chunk_overlap_lines === 'number' ? initialKb.chunk_overlap_lines : 2
       setName(initialKb.name)
       setDescription(initialKb.description || '')
       setTagsText((initialKb.tags || []).join(', '))
       setKbType(initialKb.kb_type === 'faq' ? 'faq' : 'document')
-      setChunkSize(Number(initialKb.chunk_size) || 650)
-      setChunkOverlapLines(
-        typeof initialKb.chunk_overlap_lines === 'number' ? initialKb.chunk_overlap_lines : 2,
-      )
+      setChunkSize(nextSize)
+      setChunkOverlapLines(nextOverlap)
+      setShowChunkOptions(nextSize !== 650 || nextOverlap !== 2)
     } else {
       setName('')
       setDescription('')
@@ -45,6 +48,7 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
       setKbType('document')
       setChunkSize(650)
       setChunkOverlapLines(2)
+      setShowChunkOptions(false)
     }
   }, [open, initialKb])
 
@@ -191,38 +195,63 @@ export const KbFormModal: React.FC<KbFormModalProps> = ({
             />
           </label>
 
-          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
-            <div className="font-semibold text-slate-700 dark:text-slate-200">切片策略</div>
-            <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1">
-                <span className="text-[11px] text-slate-500">切片目标长度 (200-2000 字符)</span>
-                <input
-                  type="number"
-                  min={200}
-                  max={2000}
-                  step={50}
-                  value={chunkSize}
-                  onChange={(e) => setChunkSize(Number(e.target.value))}
-                  className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] text-slate-500">上下文重叠行数 (0-6 行)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={6}
-                  step={1}
-                  value={chunkOverlapLines}
-                  onChange={(e) => setChunkOverlapLines(Number(e.target.value))}
-                  className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
-              </label>
+          {kbType !== 'faq' && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+              <button
+                type="button"
+                onClick={() => setShowChunkOptions((v) => !v)}
+                aria-expanded={showChunkOptions}
+                className="flex w-full items-center justify-between px-3 py-2.5 text-left cursor-pointer"
+              >
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  高级切片设置
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+                  <span className="font-mono">
+                    {chunkSize} 字 / 重叠 {chunkOverlapLines} 行
+                  </span>
+                  {showChunkOptions ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+              {showChunkOptions && (
+                <div className="space-y-2 border-t border-slate-200/80 px-3 pb-3 pt-2.5 dark:border-slate-800">
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-slate-500">切片目标长度 (200-2000 字符)</span>
+                      <input
+                        type="number"
+                        min={200}
+                        max={2000}
+                        step={50}
+                        value={chunkSize}
+                        onChange={(e) => setChunkSize(Number(e.target.value))}
+                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-slate-500">上下文重叠行数 (0-6 行)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={6}
+                        step={1}
+                        value={chunkOverlapLines}
+                        onChange={(e) => setChunkOverlapLines(Number(e.target.value))}
+                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    调整切片策略后，对新添加资料生效；已有文档可在详情抽屉点击「重新切片」应用新配置。
+                  </p>
+                </div>
+              )}
             </div>
-            <p className="text-[11px] text-slate-400">
-              调整切片策略后，对新添加资料生效；已有文档可在详情抽屉点击「重新切片」应用新配置。FAQ 条目默认整块保存以保证精准召回。
-            </p>
-          </div>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 pt-1">

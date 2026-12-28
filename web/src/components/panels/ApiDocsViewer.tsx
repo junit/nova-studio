@@ -38,7 +38,6 @@ import {
 } from '@/lib/workbench-protocol'
 import {
   DocSummary,
-  DocSyncMode,
   DocSyncStatus,
   ErrorCodeItem,
   ExampleItem,
@@ -123,6 +122,7 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
 
   const activeApiIdRef = useRef(api.api_id)
   const mountedRef = useRef(true)
+  const autoSyncedRef = useRef<Set<string>>(new Set())
 
   const fetchDoc = async (showLoading = true, signal?: AbortSignal) => {
     const requestedApiId = api.api_id
@@ -228,6 +228,15 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
       setDoc(updated)
     }
   }
+
+  // 打开未同步官方文档时静默触发一次自动同步（每接口仅一次，避免重复请求）
+  useEffect(() => {
+    if (!docConfig.supportsDocScraper || isLoading || !doc) return
+    if (doc.api_id !== api.api_id || doc.status !== 'not_synced') return
+    if (isSyncingThis || autoSyncedRef.current.has(api.api_id)) return
+    autoSyncedRef.current.add(api.api_id)
+    void handleSingleSync()
+  }, [docConfig.supportsDocScraper, isLoading, doc, api.api_id, isSyncingThis])
 
   const handleApplyExampleToRequest = (example: ExampleItem) => {
     if (onApplyExample) {
@@ -394,30 +403,16 @@ export const ApiDocsViewer: React.FC<ApiDocsViewerProps> = ({
 
             {docConfig.supportsDocScraper && (
               <>
-                <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 h-7 text-xs">
-                  <span className="text-slate-400 dark:text-slate-500 text-[10px]">模式:</span>
-                  <select
-                    value={docSync.syncMode}
-                    onChange={(e) => docSync.setSyncMode(e.target.value as DocSyncMode)}
-                    className="bg-transparent text-slate-700 dark:text-slate-200 font-medium text-xs outline-none cursor-pointer"
-                    title="切换数据源模式：智能混合 / 静态网页抓取 / 动态接口"
-                  >
-                    <option value="auto" className="dark:bg-slate-800">智能混合</option>
-                    <option value="html" className="dark:bg-slate-800">静态网页抓取</option>
-                    <option value="api" className="dark:bg-slate-800">动态接口</option>
-                  </select>
-                </div>
-
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={() => void handleSingleSync()}
                   disabled={isSyncingThis}
                   className="h-7 text-xs border-slate-200 dark:border-slate-750 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-blue-600 dark:text-blue-400 gap-1.5 font-semibold cursor-pointer shadow-2xs"
-                  title="根据所选模式重新抓取官方文档并结构化保存"
+                  title="重新抓取官方文档并结构化保存（默认智能混合模式）"
                 >
                   <RefreshCw className={`h-3 w-3 ${isSyncingThis ? 'animate-spin' : ''}`} />
-                  <span>{isSyncingThis ? '同步中...' : '同步此文档'}</span>
+                  <span>{isSyncingThis ? '同步中...' : '刷新文档'}</span>
                 </Button>
 
                 {!externalSync && (

@@ -3,12 +3,19 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Eye,
   Info,
   Loader2,
+  Pause,
   Play,
+  RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Square,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,7 +35,10 @@ interface BatchExecutionControlsProps {
   extractFields: ExtractFieldRule[]
   onExtractFieldsChange: (fields: ExtractFieldRule[]) => void
   isDryRun: boolean
+  onDryRunChange: (dry: boolean) => void
   isRunning: boolean
+  isPaused: boolean
+  failedItemsCount: number
   highRiskConfirmed: boolean
   onHighRiskConfirmedChange: (checked: boolean) => void
   onSelectNativeAlternative: (apiId: string) => void
@@ -36,6 +46,11 @@ interface BatchExecutionControlsProps {
   preflightResult: BatchPreflightResult | null
   isPreflighting: boolean
   onRunPreflight: () => void
+  onStart: () => void
+  onPause: () => void
+  onResume: () => void
+  onRequestStop: () => void
+  onRetryFailed: () => void
 }
 
 export const BatchExecutionControls: React.FC<BatchExecutionControlsProps> = ({
@@ -47,7 +62,10 @@ export const BatchExecutionControls: React.FC<BatchExecutionControlsProps> = ({
   extractFields,
   onExtractFieldsChange,
   isDryRun,
+  onDryRunChange,
   isRunning,
+  isPaused,
+  failedItemsCount,
   highRiskConfirmed,
   onHighRiskConfirmedChange,
   onSelectNativeAlternative,
@@ -55,7 +73,13 @@ export const BatchExecutionControls: React.FC<BatchExecutionControlsProps> = ({
   preflightResult,
   isPreflighting,
   onRunPreflight,
+  onStart,
+  onPause,
+  onResume,
+  onRequestStop,
+  onRetryFailed,
 }) => {
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [extractDraft, setExtractDraft] = useState(() => formatExtractFieldSpecs(extractFields))
   useEffect(() => {
     setExtractDraft(formatExtractFieldSpecs(extractFields))
@@ -84,92 +108,216 @@ export const BatchExecutionControls: React.FC<BatchExecutionControlsProps> = ({
   delayOptions.sort((a, b) => a.value - b.value)
   const minDelay = guidance?.min_delay || 0
 
+  const effectiveConcurrency = isConcurrencyLocked ? 1 : concurrency
+  const advancedSummary = `${Math.round(delaySec * 1000)}ms · ${effectiveConcurrency} 线程${
+    extractFields.length > 0 ? ` · ${extractFields.length} 提取` : ''
+  }`
+
   return (
     <div className="space-y-2.5">
-      {/* 执行参数控制栏：间隔 + 并发 + 提取字段 + 预检 */}
-      <div className="flex flex-wrap items-end gap-2.5 pt-1 border-t border-slate-100 dark:border-slate-800/80">
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-            执行间隔
-          </span>
-          <select
-            aria-label="执行间隔"
-            value={delaySec}
-            onChange={(e) => onDelaySecChange(Number(e.target.value))}
-            disabled={isRunning}
-            className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono font-medium text-slate-800 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+      {/* 统一执行操作栏：常驻可见，避免终端收起时找不到开始按钮 */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 cursor-pointer select-none text-xs text-slate-600 dark:text-slate-300 px-2.5 h-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-850">
+            <input
+              type="checkbox"
+              checked={isDryRun}
+              onChange={(e) => onDryRunChange(e.target.checked)}
+              disabled={isRunning}
+              className="rounded border-slate-300 dark:border-slate-700 h-3.5 w-3.5 cursor-pointer accent-violet-600"
+            />
+            <span
+              className={
+                isDryRun
+                  ? 'text-violet-700 dark:text-violet-300 font-semibold'
+                  : 'text-slate-600 dark:text-slate-300'
+              }
+            >
+              演练模式
+            </span>
+          </label>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={itemsCount === 0 || isPreflighting || isRunning}
+            onClick={onRunPreflight}
+            className="h-8 gap-1.5 text-xs border-violet-300 text-violet-700 bg-violet-50/60 hover:bg-violet-100 dark:border-violet-800 dark:text-violet-300 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 cursor-pointer shrink-0"
           >
-            {delayOptions.map((opt) => (
-              <option
-                key={opt.value}
-                value={opt.value}
-                disabled={minDelay > 0 && opt.value < minDelay}
-              >
-                {opt.label}
-                {minDelay > 0 && opt.value < minDelay ? ' (低于风控下限)' : ''}
-              </option>
-            ))}
-          </select>
-        </div>
+            {isPreflighting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            )}
+            <span>预检预览</span>
+          </Button>
 
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-            并发度{' '}
-            {isHighRisk
-              ? '(高危锁定 1)'
-              : isSlowDelayLocked
-              ? '(间隔≥0.5s 锁定 1)'
-              : '(1-5)'}
-          </span>
-          <select
-            aria-label="并发度"
-            value={isConcurrencyLocked ? 1 : concurrency}
-            onChange={(e) => onConcurrencyChange(Number(e.target.value))}
-            disabled={isRunning || isConcurrencyLocked}
-            className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono font-medium text-slate-800 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            aria-expanded={showAdvanced}
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-750 text-xs text-slate-600 dark:text-slate-300 cursor-pointer transition-colors"
           >
-            {[1, 2, 3, 4, 5].map((n) => (
-              <option key={n} value={n} disabled={n > maxConcurrency}>
-                {n} 线程{n === 1 ? ' (串行)' : ''}
-              </option>
-            ))}
-          </select>
+            <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
+            <span className="font-medium">高级执行设置</span>
+            <span className="hidden sm:inline font-mono text-[10px] text-slate-400">
+              {advancedSummary}
+            </span>
+            {showAdvanced ? (
+              <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            )}
+          </button>
         </div>
 
-        <div className="flex flex-col gap-1 flex-1 min-w-[200px]">
-          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-            回执字段提取 (可选，逗号分隔)
-          </span>
-          <input
-            type="text"
-            value={extractDraft}
-            onChange={(e) => {
-              const nextVal = e.target.value
-              setExtractDraft(nextVal)
-              onExtractFieldsChange(parseExtractFieldSpec(nextVal))
-            }}
-            disabled={isRunning}
-            placeholder="例: req_id=$.Response.RequestId, order_id=$.data.id"
-            className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono text-slate-800 placeholder:text-slate-400 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          />
-        </div>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={itemsCount === 0 || isPreflighting || isRunning}
-          onClick={onRunPreflight}
-          className="h-8 gap-1.5 text-xs border-violet-300 text-violet-700 bg-violet-50/60 hover:bg-violet-100 dark:border-violet-800 dark:text-violet-300 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 cursor-pointer shrink-0"
-        >
-          {isPreflighting ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <ShieldCheck className="h-3.5 w-3.5" />
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isRunning && failedItemsCount > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onRetryFailed}
+              className="h-8 gap-1.5 px-3 text-xs border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/40 cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>重试失败项 ({failedItemsCount})</span>
+            </Button>
           )}
-          <span>预检预览</span>
-        </Button>
+
+          {!isRunning ? (
+            <Button
+              type="button"
+              size="sm"
+              onClick={onStart}
+              disabled={itemsCount === 0}
+              className={`h-8 gap-1.5 px-4 text-xs font-semibold text-white shadow-xs cursor-pointer ${
+                isDryRun ? 'bg-violet-600 hover:bg-violet-700' : 'bg-emerald-600 hover:bg-emerald-700'
+              }`}
+            >
+              {isDryRun ? (
+                <>
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>模拟执行</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>开始批量调用</span>
+                </>
+              )}
+            </Button>
+          ) : (
+            <>
+              {!isPaused ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={onPause}
+                  className="h-8 gap-1 px-3 text-xs bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 cursor-pointer"
+                >
+                  <Pause className="h-3.5 w-3.5" />
+                  <span>暂停</span>
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={onResume}
+                  className="h-8 gap-1 px-3 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>继续</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={onRequestStop}
+                className="h-8 gap-1 px-3 text-xs cursor-pointer"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>强制终止</span>
+              </Button>
+            </>
+          )}
+        </div>
       </div>
+
+      {/* 高级执行参数折叠区：间隔 + 并发 + 提取字段 */}
+      {showAdvanced && (
+        <div className="flex flex-wrap items-end gap-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3">
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+              执行间隔
+            </span>
+            <select
+              aria-label="执行间隔"
+              value={delaySec}
+              onChange={(e) => onDelaySecChange(Number(e.target.value))}
+              disabled={isRunning}
+              className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono font-medium text-slate-800 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              {delayOptions.map((opt) => (
+                <option
+                  key={opt.value}
+                  value={opt.value}
+                  disabled={minDelay > 0 && opt.value < minDelay}
+                >
+                  {opt.label}
+                  {minDelay > 0 && opt.value < minDelay ? ' (低于风控下限)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+              并发度{' '}
+              {isHighRisk
+                ? '(高危锁定 1)'
+                : isSlowDelayLocked
+                ? '(间隔≥0.5s 锁定 1)'
+                : '(1-5)'}
+            </span>
+            <select
+              aria-label="并发度"
+              value={isConcurrencyLocked ? 1 : concurrency}
+              onChange={(e) => onConcurrencyChange(Number(e.target.value))}
+              disabled={isRunning || isConcurrencyLocked}
+              className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono font-medium text-slate-800 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n} disabled={n > maxConcurrency}>
+                  {n} 线程{n === 1 ? ' (串行)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-col gap-1 flex-1 min-w-[200px]">
+            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+              回执字段提取 (可选，逗号分隔)
+            </span>
+            <input
+              type="text"
+              value={extractDraft}
+              onChange={(e) => {
+                const nextVal = e.target.value
+                setExtractDraft(nextVal)
+                onExtractFieldsChange(parseExtractFieldSpec(nextVal))
+              }}
+              disabled={isRunning}
+              placeholder="例: req_id=$.Response.RequestId, order_id=$.data.id"
+              className="h-8 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-mono text-slate-800 placeholder:text-slate-400 shadow-2xs focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            />
+          </div>
+        </div>
+      )}
 
       {/* 预检结果与首行脱敏预览卡片 */}
       {preflightResult && (

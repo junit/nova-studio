@@ -34,8 +34,8 @@ interface BatchStreamTerminalProps {
   }
   logs: LogItem[]
   isMaximized: boolean
-  onDryRunChange: (dry: boolean) => void
-  onStart: () => void
+  onDryRunChange?: (dry: boolean) => void
+  onStart?: () => void
   onPause: () => void
   onResume: () => void
   onRequestStop: () => void
@@ -52,13 +52,10 @@ export const BatchStreamTerminal: React.FC<BatchStreamTerminalProps> = ({
   isDryRun,
   isRunning,
   isPaused,
-  itemsCount,
   failedItemsCount,
   progress,
   logs,
   isMaximized,
-  onDryRunChange,
-  onStart,
   onPause,
   onResume,
   onRequestStop,
@@ -87,7 +84,7 @@ export const BatchStreamTerminal: React.FC<BatchStreamTerminalProps> = ({
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
-            实时流式终端日志 (SSE Stream)
+            执行进度与日志
           </span>
           {activeTaskId && (
             <Badge
@@ -109,47 +106,7 @@ export const BatchStreamTerminal: React.FC<BatchStreamTerminalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <label
-            onClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-1.5 cursor-pointer select-none text-xs text-slate-600 dark:text-slate-300 mr-1"
-          >
-            <input
-              type="checkbox"
-              checked={isDryRun}
-              onChange={(e) => onDryRunChange(e.target.checked)}
-              disabled={isRunning}
-              className="rounded border-slate-300 dark:border-slate-700 h-3.5 w-3.5 cursor-pointer accent-violet-600"
-            />
-            <span className={isDryRun ? 'text-violet-700 dark:text-violet-300 font-semibold' : 'text-slate-500 dark:text-slate-400'}>
-              预览模式
-            </span>
-          </label>
-
-          {!isRunning ? (
-            <Button
-              size="sm"
-              onClick={(e) => {
-                e.stopPropagation()
-                onStart()
-              }}
-              disabled={itemsCount === 0}
-              className={`h-7 gap-1 px-3 text-xs text-white shadow-xs cursor-pointer ${
-                isDryRun ? 'bg-violet-600 hover:bg-violet-700' : 'bg-emerald-600 hover:bg-emerald-700'
-              }`}
-            >
-              {isDryRun ? (
-                <>
-                  <Eye className="h-3 w-3" />
-                  <span>模拟执行</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-3 w-3 fill-current" />
-                  <span>开始批量调用</span>
-                </>
-              )}
-            </Button>
-          ) : (
+          {isRunning && (
             <>
               {!isPaused ? (
                 <Button

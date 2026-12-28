@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   BookOpen,
   Cpu,
@@ -15,6 +16,7 @@ import {
   Search,
   Settings2,
   Trash2,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -67,6 +69,12 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
   const [renameValue, setRenameValue] = useState('')
   const [moveFolderOpen, setMoveFolderOpen] = useState(false)
   const [moveFolderValue, setMoveFolderValue] = useState('')
+  const [retrievalStatus, setRetrievalStatus] = useState<{
+    embedding_configured: boolean
+    embedding_model?: string
+    rerank_configured?: boolean
+  } | null>(null)
+  const [dismissedEmbedHint, setDismissedEmbedHint] = useState(false)
 
   const [formModal, setFormModal] = useState<{ open: boolean; kb: SharedKbItem | null }>({
     open: false,
@@ -86,6 +94,13 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
       const data = await res.json()
       const list: SharedKbItem[] = Array.isArray(data?.knowledge_bases) ? data.knowledge_bases : []
       setKbs(list)
+      if (data?.retrieval_status && typeof data.retrieval_status === 'object') {
+        setRetrievalStatus({
+          embedding_configured: Boolean(data.retrieval_status.embedding_configured),
+          embedding_model: String(data.retrieval_status.embedding_model || ''),
+          rerank_configured: Boolean(data.retrieval_status.rerank_configured),
+        })
+      }
       setSelectedKb((prev) => (prev ? list.find((k) => k.kb_id === prev.kb_id) || null : null))
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
@@ -430,17 +445,19 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                 <Settings2 className="mr-1 h-3.5 w-3.5" />
                 库设置
               </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={reindexing}
-                onClick={() => void handleReindex()}
-                className="h-8 text-xs cursor-pointer"
-              >
-                <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reindexing ? 'animate-spin' : ''}`} />
-                重建向量
-              </Button>
+              {docs.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={reindexing}
+                  onClick={() => void handleReindex()}
+                  className="h-8 text-xs cursor-pointer"
+                >
+                  <RefreshCw className={`mr-1 h-3.5 w-3.5 ${reindexing ? 'animate-spin' : ''}`} />
+                  重建向量
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -455,6 +472,37 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
         </>
       }
     >
+        {retrievalStatus && !retrievalStatus.embedding_configured && !dismissedEmbedHint && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                当前未配置向量模型（Embedding），知识库暂仅使用关键词检索，语义召回效果有限。
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenModelSettings && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onOpenModelSettings}
+                  className="h-7 text-[11px] border-amber-300 bg-white/80 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900/60 dark:text-amber-200 cursor-pointer"
+                >
+                  去配置检索模型
+                </Button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissedEmbedHint(true)}
+                aria-label="关闭提示"
+                className="rounded p-1 text-amber-600/80 hover:bg-amber-200/50 dark:text-amber-300 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {!selectedKb ? (
           <div className="space-y-4">
             {/* Filter + Search toolbar */}
@@ -591,7 +639,17 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
             )}
           </div>
         ) : (
-          <div className={`grid grid-cols-1 gap-5 ${showFolderTree && !folderTreeCollapsed ? 'lg:grid-cols-[220px_1fr_340px]' : 'lg:grid-cols-[1fr_360px]'}`}>
+          <div
+            className={`grid grid-cols-1 gap-5 ${
+              docs.length === 0
+                ? showFolderTree && !folderTreeCollapsed
+                  ? 'lg:grid-cols-[220px_1fr]'
+                  : ''
+                : showFolderTree && !folderTreeCollapsed
+                ? 'lg:grid-cols-[220px_1fr_340px]'
+                : 'lg:grid-cols-[1fr_360px]'
+            }`}
+          >
             {showFolderTree && !folderTreeCollapsed && (
               <KbFolderTree
                 tree={folderTree}
@@ -704,10 +762,23 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
                   <Loader2 className="h-4 w-4 animate-spin" /> 加载中…
                 </div>
               ) : filteredDocs.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 py-12 text-center text-xs text-slate-400 dark:border-slate-800">
-                  {docs.length === 0
-                    ? '尚未添加资料，点击右上角「添加资料」支持多文件上传、网页 URL 导入、在线 Markdown 或 FAQ 问答。'
-                    : '没有匹配的文档，请调整搜索词或筛选条件。'}
+                <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 px-4 py-12 text-center text-xs text-slate-400 dark:border-slate-800">
+                  <p>
+                    {docs.length === 0
+                      ? '尚未添加资料，支持多文件上传、网页 URL 导入、在线 Markdown 或 FAQ 问答。'
+                      : '没有匹配的文档，请调整搜索词或筛选条件。'}
+                  </p>
+                  {docs.length === 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => setAddSourceOpen(true)}
+                      className="mt-4 h-8 gap-1.5 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>添加第一份资料</span>
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -813,49 +884,51 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
               )}
             </section>
 
-            <section className="space-y-3 rounded-xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-              <h2 className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
-                <Search className="h-3.5 w-3.5 text-blue-500" />
-                召回测试
-              </h2>
-              <div className="flex gap-2">
-                <input
-                  value={searchQ}
-                  onChange={(e) => {
-                    setSearchQ(e.target.value)
-                    if (!e.target.value.trim()) setHasSearched(false)
-                  }}
-                  onKeyDown={(e) => e.key === 'Enter' && void handleSearch()}
-                  placeholder="输入测试问题…"
-                  className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
-                />
-                <Button type="button" size="sm" disabled={searching || !searchQ.trim()} onClick={() => void handleSearch()} className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer">
-                  {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : '检索'}
-                </Button>
-              </div>
-              <div className="max-h-[480px] space-y-2 overflow-y-auto">
-                {!searching && hasSearched && searchResults.length === 0 && (
-                  <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400 dark:border-slate-800">
-                    未检索到匹配切片，可尝试更换关键词或确认文档已启用。
-                  </div>
-                )}
-                {searchResults.map((res, idx) => (
-                  <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-800 dark:bg-slate-950">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-semibold text-slate-700 dark:text-slate-200">{res.doc_name}</span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {res.retrieval_mode && (
-                          <Badge variant="outline" className="text-[9px] uppercase">{res.retrieval_mode}</Badge>
-                        )}
-                        <Badge variant="outline" className="font-mono text-[10px]">{res.score}</Badge>
-                      </div>
+            {docs.length > 0 && (
+              <section className="space-y-3 rounded-xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                <h2 className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                  <Search className="h-3.5 w-3.5 text-blue-500" />
+                  召回测试
+                </h2>
+                <div className="flex gap-2">
+                  <input
+                    value={searchQ}
+                    onChange={(e) => {
+                      setSearchQ(e.target.value)
+                      if (!e.target.value.trim()) setHasSearched(false)
+                    }}
+                    onKeyDown={(e) => e.key === 'Enter' && void handleSearch()}
+                    placeholder="输入测试问题…"
+                    className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <Button type="button" size="sm" disabled={searching || !searchQ.trim()} onClick={() => void handleSearch()} className="h-8 bg-blue-600 text-xs text-white hover:bg-blue-500 cursor-pointer">
+                    {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : '检索'}
+                  </Button>
+                </div>
+                <div className="max-h-[480px] space-y-2 overflow-y-auto">
+                  {!searching && hasSearched && searchResults.length === 0 && (
+                    <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400 dark:border-slate-800">
+                      未检索到匹配切片，可尝试更换关键词或确认文档已启用。
                     </div>
-                    {res.title && <div className="mt-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">{res.title}</div>}
-                    <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11px] text-slate-600 dark:text-slate-400">{res.content}</p>
-                  </div>
-                ))}
-              </div>
-            </section>
+                  )}
+                  {searchResults.map((res, idx) => (
+                    <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-800 dark:bg-slate-950">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold text-slate-700 dark:text-slate-200">{res.doc_name}</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {res.retrieval_mode && (
+                            <Badge variant="outline" className="text-[9px] uppercase">{res.retrieval_mode}</Badge>
+                          )}
+                          <Badge variant="outline" className="font-mono text-[10px]">{res.score}</Badge>
+                        </div>
+                      </div>
+                      {res.title && <div className="mt-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">{res.title}</div>}
+                      <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11px] text-slate-600 dark:text-slate-400">{res.content}</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
         )}
 
@@ -988,8 +1061,51 @@ export const KnowledgeCenterPanel: React.FC<KnowledgeCenterPanelProps> = ({
               移动 {selectedDocIds.length} 份文档到目录
             </h3>
             <p className="text-[11px] text-slate-500">
-              输入目标目录路径（如 <span className="font-mono">运维手册/推流</span>），留空表示移回根目录。
+              点击下方已有目录快速选择，或手动输入新目录路径（如 <span className="font-mono">运维手册/推流</span>）。
             </p>
+            {(() => {
+              const collectPaths = (nodes: KbFolderNode[]): string[] => {
+                const out: string[] = []
+                for (const n of nodes) {
+                  out.push(n.path)
+                  if (n.children && n.children.length > 0) {
+                    out.push(...collectPaths(n.children))
+                  }
+                }
+                return out
+              }
+              const folderPaths = collectPaths(folderTree.folders)
+              return (
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => setMoveFolderValue('')}
+                    className={`rounded-lg border px-2 py-1 text-[11px] cursor-pointer transition-colors ${
+                      moveFolderValue.trim() === ''
+                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300 font-medium'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                    }`}
+                  >
+                    根目录
+                  </button>
+                  {folderPaths.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setMoveFolderValue(p)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] cursor-pointer transition-colors ${
+                        moveFolderValue.trim() === p
+                          ? 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300 font-medium'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                      }`}
+                    >
+                      <Folder className="h-2.5 w-2.5 text-amber-500 shrink-0" />
+                      <span>{p}</span>
+                    </button>
+                  ))}
+                </div>
+              )
+            })()}
             <input
               type="text"
               value={moveFolderValue}

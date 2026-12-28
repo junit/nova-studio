@@ -388,7 +388,21 @@ def _shared_kb_svc():
 
 @router.get("/knowledge-bases")
 def list_shared_knowledge_bases(_user: CurrentUser = Depends(current_user)):
-    return {"knowledge_bases": _shared_kb_svc().list_kbs()}
+    from core.agent.rag_embeddings import resolve_rag_runtime_configs
+
+    emb_cfg, rerank_cfg = resolve_rag_runtime_configs(agent_dependencies.bot_manager)
+    return {
+        "knowledge_bases": _shared_kb_svc().list_kbs(),
+        "retrieval_status": {
+            "embedding_configured": bool(
+                emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url")
+            ),
+            "embedding_model": emb_cfg.get("model_name", "") if emb_cfg.get("enabled") else "",
+            "rerank_configured": bool(
+                rerank_cfg.get("enabled") and rerank_cfg.get("model_name") and rerank_cfg.get("base_url")
+            ),
+        },
+    }
 
 
 @router.post("/knowledge-bases")

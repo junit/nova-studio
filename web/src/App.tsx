@@ -460,7 +460,13 @@ export function App() {
             <section className="flex-1 h-full min-w-0 overflow-hidden relative">
               <PanelErrorBoundary>
                 <LazyBoundary fallback={<PanelFallback label="接口工作台加载中…" />}>
-                  <ApiWorkbenchPanel onSwitchToBatch={() => setActiveTab('batch')} />
+                  <ApiWorkbenchPanel
+                    onSwitchToBatch={() => setActiveTab('batch')}
+                    onNavigateToSettings={() => {
+                      useApiStore.getState().setSettingsTarget({ section: 'services' })
+                      requestSelectTab('settings')
+                    }}
+                  />
                 </LazyBoundary>
               </PanelErrorBoundary>
             </section>

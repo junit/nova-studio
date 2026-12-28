@@ -363,6 +363,14 @@ export const BatchCenter: React.FC = () => {
                         onNotifySuccess={(msg) => showToast({ type: 'success', message: msg })}
                       />
 
+                      <BatchDataAndMappingSection
+                        selectedApi={selectedApi}
+                        capabilities={selectedCapabilities}
+                        items={items}
+                        fieldMapping={fieldMapping}
+                        onFieldMappingChange={setFieldMapping}
+                      />
+
                       <BatchExecutionControls
                         guidance={guidance}
                         delaySec={delaySec}
@@ -372,7 +380,10 @@ export const BatchCenter: React.FC = () => {
                         extractFields={extractFields}
                         onExtractFieldsChange={setExtractFields}
                         isDryRun={isDryRun}
+                        onDryRunChange={setDryRun}
                         isRunning={isRunning}
+                        isPaused={isPaused}
+                        failedItemsCount={failedItems.length}
                         highRiskConfirmed={highRiskConfirmed}
                         onHighRiskConfirmedChange={setHighRiskConfirmed}
                         onSelectNativeAlternative={(id) => setApiId(id)}
@@ -380,14 +391,19 @@ export const BatchCenter: React.FC = () => {
                         preflightResult={preflightResult}
                         isPreflighting={isPreflighting}
                         onRunPreflight={() => void runPreflight()}
-                      />
-
-                      <BatchDataAndMappingSection
-                        selectedApi={selectedApi}
-                        capabilities={selectedCapabilities}
-                        items={items}
-                        fieldMapping={fieldMapping}
-                        onFieldMappingChange={setFieldMapping}
+                        onStart={handleStart}
+                        onPause={() =>
+                          pauseBatch().catch((err: any) =>
+                            showToast({ type: 'error', message: err.message || '暂停任务失败' })
+                          )
+                        }
+                        onResume={() =>
+                          resumeBatch().catch((err: any) =>
+                            showToast({ type: 'error', message: err.message || '继续任务失败' })
+                          )
+                        }
+                        onRequestStop={() => setShowStopConfirm(true)}
+                        onRetryFailed={retryFailed}
                       />
                     </CardContent>
                   </Card>
@@ -446,7 +462,7 @@ export const BatchCenter: React.FC = () => {
                 <div className="flex items-center gap-3">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
                     <ChevronUp className="h-4 w-4 text-emerald-500 animate-bounce" />
-                    <span>实时终端控制台</span>
+                    <span>执行进度与日志</span>
                     <span className="text-[10px] text-slate-500 font-normal">(已收起，点击展开)</span>
                   </div>
                   {isRunning && (

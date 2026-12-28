@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { safeHttpUrl } from '@/lib/safe-url'
 import {
   Code,
@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Layers,
+  MoreHorizontal,
   Send,
   Sparkles,
   Terminal,
@@ -84,9 +85,6 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
   fullUrl,
   usesPartitionedEditor,
   activeVariableCount,
-  headersCount,
-  paramsCount,
-  hasAutoQueryParams,
   timeoutSec,
   isPreviewMode,
   isInvoking,
@@ -108,7 +106,27 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
   onApplyPreset,
   onNotify,
 }) => {
-  const showParamsChip = usesPartitionedEditor || hasAutoQueryParams
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreMenuRef = useRef<HTMLDivElement>(null)
+  const safeDocUrl = !isAdhocTab ? safeHttpUrl(activeApi.doc_url) : null
+
+  useEffect(() => {
+    if (!moreOpen) return
+    const onOutside = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreOpen(false)
+    }
+    document.addEventListener('mousedown', onOutside)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onOutside)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [moreOpen])
 
   return (
     <div className="flex flex-col border-b border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-5 pt-3 pb-2.5 shadow-2xs gap-2 sm:gap-2.5 shrink-0">
@@ -168,7 +186,7 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
           <PresetsPopover
             serviceId={isAdhocTab ? '__adhoc__' : activeApi.service_type || activeServiceId}
             apiId={isAdhocTab ? 'quick_http' : activeApi.api_id}
@@ -177,75 +195,100 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
             onNotify={(type, message) => onNotify(type, message)}
           />
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onOpenVarsModal}
-            className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
-            title="管理 {{变量名}} 业务变量"
-          >
-            <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400">{'{{}}'}</span>
-            <span>变量</span>
-            {activeVariableCount > 0 && (
-              <span className="font-mono text-[10px] px-1 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300">
-                {activeVariableCount}
-              </span>
+          <div ref={moreMenuRef} className="relative">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-expanded={moreOpen}
+              aria-label="更多请求工具"
+              className="h-7 gap-1 px-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
+              title="变量、导入 cURL、生成代码、批量调用与接口文档"
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" />
+              <span>更多</span>
+              {activeVariableCount > 0 && (
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+              )}
+            </Button>
+
+            {moreOpen && (
+              <div className="absolute right-0 top-8 z-50 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-xl text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    onOpenVarsModal()
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400">{'{{}}'}</span>
+                    <span>业务变量</span>
+                  </span>
+                  {activeVariableCount > 0 && (
+                    <span className="font-mono text-[10px] px-1.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300">
+                      {activeVariableCount}
+                    </span>
+                  )}
+                </button>
+
+                {usesPartitionedEditor && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onOpenImportCurl()
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Terminal className="h-3.5 w-3.5 text-slate-500" />
+                    <span>导入 cURL</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    onOpenCodegen()
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Code className="h-3.5 w-3.5 text-slate-500" />
+                  <span>生成调用代码</span>
+                </button>
+
+                {!isAdhocTab && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onSetBatch()
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Layers className="h-3.5 w-3.5 text-slate-500" />
+                    <span>转为批量调用</span>
+                  </button>
+                )}
+
+                {safeDocUrl && (
+                  <a
+                    href={safeDocUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setMoreOpen(false)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-slate-500" />
+                    <span>查看官方文档</span>
+                  </a>
+                )}
+              </div>
             )}
-          </Button>
-
-          {usesPartitionedEditor && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={onOpenImportCurl}
-              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-750 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
-              title="粘贴 cURL 命令自动回填当前调试参数"
-            >
-              <Terminal className="h-3 w-3" />
-              <span>导入 cURL</span>
-            </Button>
-          )}
-
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onOpenCodegen}
-            className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
-            title="生成 cURL / Python / JavaScript / Go / Java 调用代码"
-          >
-            <Code className="h-3 w-3" />
-            <span>生成代码</span>
-          </Button>
-
-          {!isAdhocTab && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={onSetBatch}
-              className="h-7 gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border-slate-200 dark:border-slate-750 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shrink-0 cursor-pointer"
-              title="将此接口设为批量任务中心目标"
-            >
-              <Layers className="h-3 w-3" />
-              <span>批量调用</span>
-            </Button>
-          )}
-
-          {!isAdhocTab && (() => {
-            const safeDocUrl = safeHttpUrl(activeApi.doc_url)
-            if (!safeDocUrl) return null
-            return (
-            <a
-              href={safeDocUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-750 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-300 dark:hover:border-blue-600 bg-white dark:bg-slate-800 shadow-2xs transition-colors shrink-0"
-              title="在新标签页中打开接口文档"
-            >
-              <span>文档</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
-            )
-          })()}
+          </div>
         </div>
       </div>
 
@@ -356,29 +399,10 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
           <button
             type="button"
             onClick={() => onCopyText(fullUrl, `已复制接口 URL: ${fullUrl}`)}
-            className="mr-1.5 p-1 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+            className="mr-2 p-1 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
             title="复制接口完整 URL"
           >
             <Copy className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSwitchRequestTab(showParamsChip ? 'params' : 'headers')}
-            className="mr-2 hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 font-mono text-[11px] border border-slate-200/60 dark:border-slate-750 transition-colors cursor-pointer shrink-0"
-            title={showParamsChip ? '查看与配置参数' : '查看与配置 Headers'}
-          >
-            {showParamsChip ? (
-              <>
-                <span className="text-blue-600 dark:text-blue-400 font-bold">?</span>
-                <span>{paramsCount} params</span>
-              </>
-            ) : (
-              <>
-                <span className="text-emerald-600 dark:text-emerald-400 font-bold">H</span>
-                <span>{headersCount} headers</span>
-              </>
-            )}
           </button>
         </div>
 
