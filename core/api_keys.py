@@ -19,7 +19,7 @@ API_KEY_PREFIX = "nsk_"
 API_KEY_SCOPE_CATALOG: dict[str, dict[str, str]] = {
     "chat": {
         "title": "对话与运行控制",
-        "description": "聊天、流式运行、回退、分支、审批、问答、子代理、工作区与浏览器",
+        "description": "聊天、流式运行、回退、分支、审批、问答、子代理、工作区、浏览器与沙箱终端同步",
     },
     "bots:read": {
         "title": "读取智能体",
@@ -146,12 +146,14 @@ def required_scope_for_request(method: str, path: str) -> str | None:
         return "admin:system"
     if p == "/api/agent/capabilities":
         return "bots:read" if is_read else "admin:system"
+    if p == "/api/agent/sandbox" or p.startswith("/api/agent/sandbox/"):
+        return "admin:system"
     if p.startswith("/api/agent/knowledge") or re.match(
         r"^/api/agent/bots/[^/]+/knowledge(?:/|$)", p
     ):
         return "knowledge:read" if is_read else "knowledge:write"
     if re.match(
-        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|secure-forms|subagents|checkpoints|snapshots|workspace|browser)(?:/|$)",
+        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|secure-forms|subagents|checkpoints|snapshots|workspace|browser|sandbox)(?:/|$)",
         p,
     ) or p.startswith("/api/agent/runs"):
         return "chat"

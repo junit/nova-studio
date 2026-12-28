@@ -316,6 +316,11 @@ def test_middleware_scope_enforcement_both_headers_and_auth_modes(
     assert required_scope_for_request("PUT", "/api/agent/capabilities") == "admin:system"
     assert required_scope_for_request("GET", "/api/agent/bots/b1/knowledge/docs") == "knowledge:read"
     assert required_scope_for_request("POST", "/api/agent/bots/b1/knowledge/docs") == "knowledge:write"
+    assert required_scope_for_request("POST", "/api/agent/bots/b1/sandbox/terminal/ticket") == "chat"
+    assert required_scope_for_request("GET", "/api/agent/bots/b1/sandbox/workspace/status") == "chat"
+    assert required_scope_for_request("POST", "/api/agent/bots/b1/sandbox/workspace/pull") == "chat"
+    assert required_scope_for_request("GET", "/api/agent/sandbox/status") == "admin:system"
+    assert required_scope_for_request("PUT", "/api/agent/sandbox/settings") == "admin:system"
     assert required_scope_for_request("POST", "/api/unknown/mutating") == "admin:system"
 
 

@@ -41,7 +41,7 @@ test('buildTerminalWsUrl maps http/https to ws/wss and encodes query safely', ()
 
 test('parseTerminalControlFrame parses valid control frames and ignores junk', () => {
   assert.deepEqual(
-    parseTerminalControlFrame('{"type":"ready","session_key":"s1","container_name":"c1","rows":24,"cols":80,"reattached":true,"backend":"docker"}'),
+    parseTerminalControlFrame('{"type":"ready","session_key":"s1","container_name":"c1","rows":24,"cols":80,"reattached":true,"read_only":true,"backend":"docker"}'),
     {
       type: 'ready',
       session_key: 's1',
@@ -49,12 +49,16 @@ test('parseTerminalControlFrame parses valid control frames and ignores junk', (
       rows: 24,
       cols: 80,
       reattached: true,
+      read_only: true,
       backend: 'docker',
       gateway_id: undefined,
     },
   )
   assert.deepEqual(parseTerminalControlFrame('{"type":"exit","code":0}'), { type: 'exit', code: 0 })
-  assert.deepEqual(parseTerminalControlFrame('{"type":"error","error":"boom"}'), { type: 'error', error: 'boom' })
+  assert.deepEqual(
+    parseTerminalControlFrame('{"type":"error","code":"read_only","error":"boom"}'),
+    { type: 'error', code: 'read_only', error: 'boom' },
+  )
   assert.deepEqual(parseTerminalControlFrame('{"type":"pong"}'), { type: 'pong' })
   assert.equal(parseTerminalControlFrame('plain text'), null)
   assert.equal(parseTerminalControlFrame('{"type":"unknown"}'), null)

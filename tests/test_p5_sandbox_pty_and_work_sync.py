@@ -618,3 +618,178 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
             assert body["unsynced_files"] == ["outputs/report.csv"]
     finally:
         local_pool.close_all()
+
+
+def test_read_only_pty_enforced_server_side_local_remote_and_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import select
+
+    mgr = _make_bot_manager(tmp_path)
+    bot_id = "pty-test-bot"
+    user = CurrentUser(subject="alice", roles=frozenset({"admin"}))
+
+    spawner, pairs = _make_fake_pty_spawner()
+    local_pty_mgr = SandboxPtyManager(max_sessions=4, idle_ttl_seconds=60.0, spawner=spawner)
+    local_pool = PersistentSandboxPool(idle_ttl_seconds=60.0, max_sessions=4)
+    fake_cfg = SandboxConfig(backend="docker", image="nova-studio-sandbox:latest")
+
+    class _FakeEngine:
+        def get_sandbox_session_key(self, bid: str, user_id: str | None = None, **_kw: Any) -> str:
+            return f"{bid}:{user_id or 'alice'}"
+
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
+    monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
+    monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(
+        agent_sandbox_terminal,
+        "create_sandbox_executor",
+        lambda config=None: _FakeExecutor("fake-docker-ro"),
+    )
+
+    host_app = FastAPI()
+    host_app.dependency_overrides[current_user] = lambda: user
+    host_app.include_router(agent_sandbox_terminal.router, prefix="/api/agent")
+
+    try:
+        with TestClient(host_app) as client:
+            t_resp = client.post(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ticket",
+                json={"sync_workspace": False, "read_only": True},
+            )
+            assert t_resp.status_code == 200
+            ticket = t_resp.json()["ticket"]
+
+            with client.websocket_connect(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ws?ticket={ticket}"
+            ) as ws:
+                ready = json.loads(ws.receive_text())
+                assert ready["type"] == "ready"
+                assert ready["read_only"] is True
+
+                ws.send_bytes(b"echo PWNED\n")
+                err1 = json.loads(ws.receive_text())
+                assert err1["type"] == "error" and err1["code"] == "read_only"
+
+                ws.send_text(json.dumps({"type": "input", "data": "rm -rf /\n"}))
+                err2 = json.loads(ws.receive_text())
+                assert err2["type"] == "error" and err2["code"] == "read_only"
+
+                # resize and ping stay allowed on a read-only observer terminal
+                ws.send_text(json.dumps({"type": "resize", "rows": 32, "cols": 100}))
+                ws.send_text(json.dumps({"type": "ping"}))
+                assert json.loads(ws.receive_text())["type"] == "pong"
+
+                # Confirm zero bytes reached the PTY slave fd.
+                _, slave_fd, _ = pairs[0]
+                rlist, _, _ = select.select([slave_fd], [], [], 0.1)
+                assert rlist == []
+
+            # Remote proxy mode also enforces read_only at the host proxy layer without forwarding input.
+            forwarded: list[Any] = []
+            seen_urls: list[str] = []
+
+            class _FakeUpstream:
+                def __init__(self, url: str) -> None:
+                    seen_urls.append(url)
+                    self._sent = False
+
+                async def __aenter__(self) -> "_FakeUpstream":
+                    return self
+
+                async def __aexit__(self, *_exc: Any) -> None:
+                    return None
+
+                async def send(self, data: Any) -> None:
+                    forwarded.append(data)
+
+                def __aiter__(self) -> "_FakeUpstream":
+                    return self
+
+                async def __anext__(self) -> str:
+                    await asyncio.sleep(0.5)
+                    raise StopAsyncIteration
+
+            monkeypatch.setattr(
+                agent_sandbox_terminal,
+                "_resolve_sandbox_cfg",
+                lambda: SandboxConfig(
+                    backend="remote",
+                    image="nova-studio-sandbox:latest",
+                    remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions",
+                ),
+            )
+            monkeypatch.setattr(
+                agent_sandbox_terminal,
+                "_remote_ws_connect",
+                lambda url, **_kw: _FakeUpstream(url),
+            )
+            ticket_remote, _ = agent_sandbox_terminal.SandboxTerminalTicketStore(
+                mgr.metadata_store.path
+            ).issue_ticket(
+                bot_id=bot_id,
+                sandbox_key=f"{bot_id}:alice",
+                subject="alice",
+                read_only=True,
+            )
+            with client.websocket_connect(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ws?ticket={ticket_remote}"
+            ) as ws_r:
+                ws_r.send_bytes(b"echo NO\n")
+                r_err = json.loads(ws_r.receive_text())
+                assert r_err["type"] == "error" and r_err["code"] == "read_only"
+                ws_r.send_text(json.dumps({"type": "ping"}))
+            assert forwarded == [json.dumps({"type": "ping"})]
+            assert any("read_only=1" in u for u in seen_urls)
+    finally:
+        local_pty_mgr.close_all()
+        local_pool.close_all()
+
+    # Gateway direct WS ?read_only=1 enforces read-only as well.
+    gw_spawner, gw_pairs = _make_fake_pty_spawner()
+
+    class _FakeSubProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdin = None
+            self.stdout = None
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def _c_spawner():
+        return "gw-ro", _FakeSubProc(), pack_frame({"kind": "ready"})[4:]
+
+    async def _c_disposer(_name: str, _proc: Any) -> None:
+        return None
+
+    gw_app = create_sandbox_gateway_app(
+        auth_token="gw-secret",
+        config=SandboxConfig(backend="docker", image="nova-studio-sandbox:latest"),
+        bind_host="127.0.0.1",
+        container_spawner=_c_spawner,
+        container_disposer=_c_disposer,
+        pty_spawner=gw_spawner,
+    )
+    with TestClient(gw_app) as gw_client:
+        with gw_client.websocket_connect(
+            "/v1/sandbox/terminal?session_key=ro1&read_only=1",
+            headers={"Authorization": "Bearer gw-secret"},
+        ) as gw_ws:
+            gw_ready = json.loads(gw_ws.receive_text())
+            assert gw_ready["read_only"] is True
+            gw_ws.send_bytes(b"ls\n")
+            gw_err = json.loads(gw_ws.receive_text())
+            assert gw_err["code"] == "read_only"
+            gw_ws.send_text(json.dumps({"type": "ping"}))
+            assert json.loads(gw_ws.receive_text())["type"] == "pong"
+            _, gw_slave, _ = gw_pairs[0]
+            rlist, _, _ = select.select([gw_slave], [], [], 0.1)
+            assert rlist == []

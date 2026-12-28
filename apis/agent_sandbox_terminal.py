@@ -376,6 +376,15 @@ async def sandbox_terminal_websocket(
         return
 
     sandbox_key = str(consumed["sandbox_key"])
+    is_read_only = bool(consumed.get("read_only"))
+    read_only_notice = json.dumps(
+        {
+            "type": "error",
+            "code": "read_only",
+            "error": "当前处于只读终端模式，已禁止向容器写入输入",
+        },
+        ensure_ascii=False,
+    )
     cfg = _resolve_sandbox_cfg()
 
     if cfg.backend == "remote":
@@ -386,6 +395,7 @@ async def sandbox_terminal_websocket(
                 sandbox_key,
                 rows=rows,
                 cols=cols,
+                read_only=is_read_only,
             )
         except SandboxUnavailableError as exc:
             await websocket.close(code=1011, reason=str(exc)[:120])
@@ -404,9 +414,25 @@ async def sandbox_terminal_websocket(
                         if msg.get("type") == "websocket.disconnect":
                             return
                         if msg.get("bytes") is not None:
+                            if is_read_only:
+                                await websocket.send_text(read_only_notice)
+                                continue
                             await upstream.send(bytes(msg["bytes"]))
                         elif msg.get("text") is not None:
-                            await upstream.send(str(msg["text"]))
+                            raw_text = str(msg["text"])
+                            if is_read_only:
+                                try:
+                                    ctrl = json.loads(raw_text)
+                                except ValueError:
+                                    await websocket.send_text(read_only_notice)
+                                    continue
+                                if (
+                                    not isinstance(ctrl, dict)
+                                    or str(ctrl.get("type") or "").strip().lower() not in {"resize", "ping"}
+                                ):
+                                    await websocket.send_text(read_only_notice)
+                                    continue
+                            await upstream.send(raw_text)
 
                 async def _upstream_to_client() -> None:
                     async for frame in upstream:
@@ -469,6 +495,7 @@ async def sandbox_terminal_websocket(
             websocket,
             pty_session,
             reattached=reattached,
+            read_only=is_read_only,
             extra_ready={"backend": "docker"},
         )
     finally:

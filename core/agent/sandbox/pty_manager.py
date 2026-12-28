@@ -550,6 +550,7 @@ async def serve_pty_websocket(
     session: SandboxPtySession,
     *,
     reattached: bool,
+    read_only: bool = False,
     extra_ready: dict[str, Any] | None = None,
 ) -> None:
     """Pump bidirectional binary I/O and JSON control frames between a WS and PTY."""
@@ -563,12 +564,22 @@ async def serve_pty_websocket(
             "rows": session.rows,
             "cols": session.cols,
             "reattached": bool(reattached),
+            "read_only": bool(read_only),
         }
         if extra_ready:
             ready_msg.update(extra_ready)
         await websocket.send_text(json.dumps(ready_msg, ensure_ascii=False))
         if scrollback:
             await websocket.send_bytes(scrollback)
+
+        read_only_notice = json.dumps(
+            {
+                "type": "error",
+                "code": "read_only",
+                "error": "当前处于只读终端模式，已禁止向容器写入输入",
+            },
+            ensure_ascii=False,
+        )
 
         async def _ws_to_pty() -> None:
             while True:
@@ -577,6 +588,9 @@ async def serve_pty_websocket(
                     return
                 raw_bytes = msg.get("bytes")
                 if raw_bytes is not None:
+                    if read_only:
+                        await websocket.send_text(read_only_notice)
+                        continue
                     if raw_bytes:
                         session.write(bytes(raw_bytes))
                     continue
@@ -586,9 +600,14 @@ async def serve_pty_websocket(
                 try:
                     ctrl = json.loads(raw_text)
                 except ValueError:
+                    if read_only:
+                        await websocket.send_text(read_only_notice)
+                        continue
                     session.write(raw_text.encode("utf-8"))
                     continue
                 if not isinstance(ctrl, dict):
+                    if read_only:
+                        await websocket.send_text(read_only_notice)
                     continue
                 msg_type = str(ctrl.get("type") or "").strip().lower()
                 if msg_type == "resize":
@@ -597,11 +616,16 @@ async def serve_pty_websocket(
                         int(ctrl.get("cols") or session.cols),
                     )
                 elif msg_type == "input":
+                    if read_only:
+                        await websocket.send_text(read_only_notice)
+                        continue
                     data_str = str(ctrl.get("data") or "")
                     if data_str:
                         session.write(data_str.encode("utf-8"))
                 elif msg_type == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
+                elif read_only:
+                    await websocket.send_text(read_only_notice)
 
         async def _pty_to_ws() -> None:
             while True:

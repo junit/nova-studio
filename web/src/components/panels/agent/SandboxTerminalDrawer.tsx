@@ -232,6 +232,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             onConnectionChangeRef.current?.(false)
           } else if (ctrl.type === 'error') {
             const msg = ctrl.error || '终端连接异常'
+            if (ctrl.code === 'read_only') {
+              showToast?.({ type: 'info', message: msg })
+              return
+            }
             setErrorMsg(msg)
             setStatus('error')
             onConnectionChangeRef.current?.(false)
@@ -272,7 +276,8 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       return
     }
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink: !readOnly,
+      disableStdin: readOnly,
       fontSize: 13,
       lineHeight: 1.35,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
@@ -287,6 +292,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
 
     const encoder = new TextEncoder()
     const dataDisposable = term.onData((data) => {
+      if (readOnly) return
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(encoder.encode(data))
@@ -327,7 +333,14 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       termRef.current = null
       fitRef.current = null
     }
-  }, [open, botId, closeActiveSocket, connect, scheduleWorkspaceStatusCheck, sendResize])
+  }, [open, botId, readOnly, closeActiveSocket, connect, scheduleWorkspaceStatusCheck, sendResize])
+
+  useEffect(() => {
+    const term = termRef.current
+    if (!term) return
+    term.options.disableStdin = readOnly
+    term.options.cursorBlink = !readOnly
+  }, [readOnly])
 
   useEffect(() => {
     if (!open || status !== 'connected') return
@@ -470,6 +483,11 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
               {backendLabel}
             </span>
           )}
+          {readOnly && (
+            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+              只读
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
@@ -564,10 +582,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={resetting}
+              disabled={resetting || readOnly}
               onClick={() => void handleResetContainer()}
               className="h-7 px-1.5 text-rose-600 hover:text-rose-700 dark:text-rose-400 cursor-pointer"
-              title="重置容器"
+              title={readOnly ? '只读安全模式下禁止重置容器' : '重置容器'}
               aria-label="重置容器"
             >
               <RotateCcw className="h-3.5 w-3.5" />

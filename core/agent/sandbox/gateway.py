@@ -970,6 +970,8 @@ def create_sandbox_gateway_app(
             cols = int(websocket.query_params.get("cols") or DEFAULT_PTY_COLS)
         except ValueError:
             cols = DEFAULT_PTY_COLS
+        raw_ro = str(websocket.query_params.get("read_only") or "").strip().lower()
+        is_read_only = raw_ro in {"1", "true", "yes"}
 
         try:
             entry, _created = await _ensure_persistent_container(clean_key)
@@ -1008,6 +1010,7 @@ def create_sandbox_gateway_app(
                 websocket,
                 pty_session,
                 reattached=reattached,
+                read_only=is_read_only,
                 extra_ready={"gateway_id": eff_gateway_id},
             )
         finally:

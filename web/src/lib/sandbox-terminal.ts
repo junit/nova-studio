@@ -11,6 +11,7 @@ export type TerminalControlFrame =
       rows?: number
       cols?: number
       reattached?: boolean
+      read_only?: boolean
       backend?: string
       gateway_id?: string
     }
@@ -20,6 +21,7 @@ export type TerminalControlFrame =
     }
   | {
       type: 'error'
+      code?: string
       error?: string
     }
   | {
@@ -105,6 +107,7 @@ export function parseTerminalControlFrame(rawText: string): TerminalControlFrame
       rows: typeof obj.rows === 'number' ? obj.rows : undefined,
       cols: typeof obj.cols === 'number' ? obj.cols : undefined,
       reattached: typeof obj.reattached === 'boolean' ? obj.reattached : undefined,
+      read_only: typeof obj.read_only === 'boolean' ? obj.read_only : undefined,
       backend: typeof obj.backend === 'string' ? obj.backend : undefined,
       gateway_id: typeof obj.gateway_id === 'string' ? obj.gateway_id : undefined,
     }
@@ -118,6 +121,7 @@ export function parseTerminalControlFrame(rawText: string): TerminalControlFrame
   if (type === 'error') {
     return {
       type: 'error',
+      code: typeof obj.code === 'string' ? obj.code : undefined,
       error: typeof obj.error === 'string' ? obj.error : '终端连接异常',
     }
   }

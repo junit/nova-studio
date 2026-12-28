@@ -372,16 +372,28 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
                 ws.close()
 
 
-def _derive_terminal_ws_url(base_ws_url: str, session_key: str, *, rows: int = 24, cols: int = 80) -> str:
+def _derive_terminal_ws_url(
+    base_ws_url: str,
+    session_key: str,
+    *,
+    rows: int = 24,
+    cols: int = 80,
+    read_only: bool = False,
+) -> str:
     parsed = urllib.parse.urlsplit(str(base_ws_url or "").strip())
     path = parsed.path.rstrip("/")
     suffix = "/v1/sandbox/sessions"
     if path.endswith(suffix):
         path = path[: -len(suffix)]
     term_path = f"{path.rstrip('/')}/v1/sandbox/terminal"
-    query = urllib.parse.urlencode(
-        {"session_key": str(session_key).strip(), "rows": int(rows), "cols": int(cols)}
-    )
+    params: dict[str, str | int] = {
+        "session_key": str(session_key).strip(),
+        "rows": int(rows),
+        "cols": int(cols),
+    }
+    if read_only:
+        params["read_only"] = "1"
+    query = urllib.parse.urlencode(params)
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, term_path, query, ""))
 
 
@@ -460,6 +472,7 @@ def resolve_remote_terminal_ws_url(
     *,
     rows: int = 24,
     cols: int = 80,
+    read_only: bool = False,
     registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Resolve the sticky remote gateway PTY WebSocket URL and Bearer headers."""
@@ -472,7 +485,10 @@ def resolve_remote_terminal_ws_url(
     if not candidates:
         raise SandboxUnavailableError("未找到可用的远程沙箱网关")
     ws_url = str(candidates[0]["ws_url"])
-    return _derive_terminal_ws_url(ws_url, clean_key, rows=rows, cols=cols), _auth_headers(config)
+    return (
+        _derive_terminal_ws_url(ws_url, clean_key, rows=rows, cols=cols, read_only=read_only),
+        _auth_headers(config),
+    )
 
 
 def push_remote_sandbox_work(
