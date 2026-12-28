@@ -255,3 +255,67 @@ def test_rewind_restores_matching_workspace_snapshot(tmp_path: Path, monkeypatch
     assert res["workspace_restored"] is True
     assert res["restored_snapshot_id"] == snap_before["snapshot_id"]
     assert target_file.read_text(encoding="utf-8") == "v1-before-turn2"
+
+
+def test_fork_branch_include_target_false_excludes_user_message_and_handles_first_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = BotManager(data_dir=str(tmp_path / "data"))
+    bot = mgr.create_bot("fork_bot", "Fork Bot", owner_id="local")
+    q1 = _append_msg(mgr, bot.id, "user", "Q1")
+    _append_msg(mgr, bot.id, "assistant", "A1")
+    q2 = _append_msg(mgr, bot.id, "user", "Q2")
+    _append_msg(mgr, bot.id, "assistant", "A2")
+
+    stopped: list[str] = []
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(
+        agent_dependencies,
+        "agent_run_manager",
+        SimpleNamespace(stop_run=lambda bid, *_a, **_kw: stopped.append(bid)),
+    )
+
+    app = FastAPI()
+    app.include_router(agent_chat_routes.router, prefix="/api/agent")
+    app.dependency_overrides[current_user] = lambda: CurrentUser(
+        subject="local",
+        roles=frozenset({"operator"}),
+        claims={},
+    )
+    client = TestClient(app)
+
+    # Fork BEFORE middle turn Q2 via HTTP endpoint -> only Q1/A1 kept in new branch
+    resp_mid = client.post(
+        f"/api/agent/bots/{bot.id}/branches/fork",
+        json={"from_message_id": q2, "capture_workspace": False, "include_target": False},
+    )
+    assert resp_mid.status_code == 200
+    assert resp_mid.json()["success"] is True
+    mid_branch_id = resp_mid.json()["branch"]["branch_id"]
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1"]
+
+    # Switch back to main branch and verify original 4 messages are preserved intact
+    from core.agent.session_branches import SessionBranchStore
+
+    branch_store = SessionBranchStore(mgr.metadata_store.path)
+    branches = branch_store.list_branches(bot.id, owner_subject="local")
+    main_branch = next(b for b in branches if b["name"] == "main")
+    assert main_branch["message_count"] == 4
+    mgr.switch_session_branch(bot.id, main_branch["branch_id"])
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+
+    # Fork BEFORE first turn Q1 -> new branch starts empty, main branch remains intact
+    resp_first = client.post(
+        f"/api/agent/bots/{bot.id}/branches/fork",
+        json={"from_message_id": q1, "capture_workspace": False, "include_target": False},
+    )
+    assert resp_first.status_code == 200
+    first_branch_id = resp_first.json()["branch"]["branch_id"]
+    assert first_branch_id != mid_branch_id
+    assert mgr.get_history(bot.id) == []
+
+    # Switching back to main still recovers all 4 messages
+    mgr.switch_session_branch(bot.id, main_branch["branch_id"])
+    assert [m["content"] for m in mgr.get_history(bot.id)] == ["Q1", "A1", "Q2", "A2"]
+    assert stopped == [bot.id, bot.id]

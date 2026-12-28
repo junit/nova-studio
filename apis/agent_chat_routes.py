@@ -927,6 +927,7 @@ def fork_bot_branch(
                 payload.from_message_id,
                 name=payload.name,
                 workspace_tree_id=workspace_tree_id,
+                include_target=payload.include_target,
                 user_id=user.subject,
             )
         except KeyError as exc:

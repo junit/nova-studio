@@ -8,7 +8,9 @@ import { safeHttpUrl } from '@/lib/safe-url'
 import { AgentAutomationDialog } from './AgentAutomationDialog'
 import { AgentBranchSnapshotDialog } from './AgentBranchSnapshotDialog'
 import { AgentHistorySearchDialog } from './AgentHistorySearchDialog'
+import { AgentRewindDialog, type RewindDialogInitialSelection } from './AgentRewindDialog'
 import { ConsentGateCard, type ApprovalData } from './ConsentGateCard'
+import type { AttachmentData, ChatMessage } from './types'
 
 const AgentTopologyViewer = lazyComponent(() =>
   import('@/components/agent/AgentTopologyViewer').then((mod) => ({ default: mod.AgentTopologyViewer })),
@@ -51,6 +53,25 @@ export interface AgentPanelModalsProps {
   showBranchSnapshotDialog?: boolean
   branchSnapshotInitialTab?: 'workspace' | 'branches' | 'snapshots'
   onCloseBranchSnapshotDialog?: () => void
+  showRewindDialog?: boolean
+  rewindDialogInitial?: RewindDialogInitialSelection | null
+  messages?: ChatMessage[]
+  hasMoreHistory?: boolean
+  isRewindBusy?: boolean
+  onCloseRewindDialog?: () => void
+  onConfirmRewind?: (opts: {
+    messageId: string
+    uiMessageId: string
+    restoreWorkspace: boolean
+    fallbackPrompt: string
+  }) => Promise<boolean>
+  onConfirmSafeFork?: (opts: {
+    messageId: string
+    uiMessageId: string
+    fallbackPrompt: string
+    fallbackAttachments?: AttachmentData[]
+    fallbackCommand?: NonNullable<ChatMessage['metadata']>['command']
+  }) => Promise<boolean>
   onReloadHistory?: () => Promise<void> | void
   onReloadFiles?: () => Promise<void> | void
   showToast: (toast: { type: 'success' | 'error' | 'warning' | 'info'; message: string }) => void
@@ -93,6 +114,14 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
   showBranchSnapshotDialog = false,
   branchSnapshotInitialTab = 'workspace',
   onCloseBranchSnapshotDialog,
+  showRewindDialog = false,
+  rewindDialogInitial = null,
+  messages = [],
+  hasMoreHistory = false,
+  isRewindBusy = false,
+  onCloseRewindDialog,
+  onConfirmRewind,
+  onConfirmSafeFork,
   onReloadHistory,
   onReloadFiles,
   showToast,
@@ -314,6 +343,21 @@ export const AgentPanelModals: React.FC<AgentPanelModalsProps> = ({
           onReloadHistory={onReloadHistory}
           onReloadFiles={onReloadFiles}
           showToast={showToast}
+        />
+      )}
+
+      {activeBotId && onCloseRewindDialog && onConfirmRewind && onConfirmSafeFork && (
+        <AgentRewindDialog
+          isOpen={showRewindDialog}
+          activeBotId={activeBotId}
+          activeBotName={activeBotName}
+          messages={messages}
+          hasMoreHistory={hasMoreHistory}
+          initialSelection={rewindDialogInitial}
+          isBusy={isRewindBusy}
+          onClose={onCloseRewindDialog}
+          onConfirmRewind={onConfirmRewind}
+          onConfirmSafeFork={onConfirmSafeFork}
         />
       )}
     </>

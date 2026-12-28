@@ -585,9 +585,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     turns?: number
     restoreWorkspace?: boolean
     fallbackPrompt?: string
-  }) => {
+  }): Promise<boolean> => {
     const botId = activeBotId
-    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return
+    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return false
     setRewindingMessageId(uiMessageId || messageId || '__slash__')
     try {
       const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/rewind`, {
@@ -634,11 +634,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           }
         }, 50)
       }
+      return true
     } catch (err) {
       showToast({
         type: 'error',
         message: err instanceof Error ? err.message : '回退会话失败',
       })
+      return false
     } finally {
       setRewindingMessageId(null)
     }
@@ -826,6 +828,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [branchSnapshotInitialTab, setBranchSnapshotInitialTab] = useState<'workspace' | 'branches' | 'snapshots'>('workspace')
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
   const [rewindingMessageId, setRewindingMessageId] = useState<string | null>(null)
+  const [showRewindDialog, setShowRewindDialog] = useState<boolean>(false)
+  const [rewindDialogInitial, setRewindDialogInitial] = useState<{
+    messageId?: string
+    turnsBack?: number
+    restoreWorkspace?: boolean
+  } | null>(null)
+  const [isInlineEditingMessage, setIsInlineEditingMessage] = useState<boolean>(false)
+  const lastEscapeAtRef = useRef<number>(0)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const modeMenuRef = useRef<HTMLDivElement>(null)
 
@@ -1841,7 +1851,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     sessionModelId: activeSessionModel?.model_id,
     sessionReasoningEffort: activeSessionReasoning || undefined,
     onResetSessionKnowledge: handleResetSessionKnowledge,
-    onRewindCommand: (opts) => handleRewindSession(opts),
+    onRewindCommand: (opts) => {
+      if (!messages.some((m) => m.role === 'user')) {
+        showToast({ type: 'info', message: '当前没有可回退的对话记录' })
+        return
+      }
+      setRewindDialogInitial({
+        turnsBack: opts.turns,
+        restoreWorkspace: opts.restoreWorkspace,
+      })
+      setShowRewindDialog(true)
+    },
     lastAssistantMessageId,
     requestEpochRef: botRequestEpochRef,
     abortControllerRef,
@@ -1875,6 +1895,237 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setTotalHistoryCount,
     showToast,
   })
+
+  const handleForkBeforeMessage = async ({
+    messageId,
+    uiMessageId,
+    fallbackPrompt,
+    fallbackAttachments,
+    fallbackCommand,
+    autoSendText,
+  }: {
+    messageId: string
+    uiMessageId: string
+    fallbackPrompt: string
+    fallbackAttachments?: AttachmentData[]
+    fallbackCommand?: NonNullable<ChatMessage['metadata']>['command']
+    autoSendText?: string
+  }): Promise<boolean> => {
+    const botId = activeBotId
+    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return false
+    setRewindingMessageId(uiMessageId || messageId)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/branches/fork`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from_message_id: messageId,
+          capture_workspace: true,
+          include_target: false,
+        }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '安全分叉失败')
+      }
+      bumpEntryFence(threadLedgerRef.current, botId)
+      await loadBotHistory(botId, botRequestEpochRef.current)
+      void loadBotDetails(botId, botRequestEpochRef.current)
+      const branchName = String(data?.branch?.name || '新分支')
+      if (autoSendText !== undefined) {
+        const slashArgsOverride = fallbackCommand?.id
+          ? { [fallbackCommand.id]: { ...(fallbackCommand.arguments || {}) } }
+          : undefined
+        setRewindingMessageId(null)
+        showToast({
+          type: 'success',
+          message: `已分叉到「${branchName}」（原对话已完整保留）`,
+        })
+        return await handleSendMessage(autoSendText, undefined, {
+          attachmentsOverride: fallbackAttachments || [],
+          slashArgumentsOverride: slashArgsOverride,
+          preserveComposerDraft: true,
+        })
+      }
+      if (fallbackPrompt) {
+        setInputMessage(fallbackPrompt)
+      }
+      if (fallbackCommand?.id) {
+        setSlashArguments({ [fallbackCommand.id]: { ...(fallbackCommand.arguments || {}) } })
+      } else {
+        setSlashArguments({})
+      }
+      setIsSlashMenuOpen(false)
+      if (fallbackAttachments && fallbackAttachments.length > 0) {
+        setAttachedFiles(fallbackAttachments)
+      }
+      showToast({
+        type: 'success',
+        message: `已安全分叉到「${branchName}」（原对话已完整保留）${fallbackPrompt ? '，原提问已填回输入框' : ''}`,
+      })
+      if (fallbackPrompt) {
+        setTimeout(() => {
+          const textarea = textareaRef.current
+          if (textarea) {
+            textarea.focus()
+            textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+          }
+        }, 50)
+      }
+      return true
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message: err instanceof Error ? err.message : '安全分叉失败',
+      })
+      return false
+    } finally {
+      setRewindingMessageId(null)
+    }
+  }
+
+  const handleInlineEditResend = async (
+    msg: ChatMessage,
+    nextContent: string,
+    mode: 'rewind' | 'fork',
+  ): Promise<boolean> => {
+    const botId = activeBotId
+    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return false
+    const targetMsgId = msg.metadata?.persisted_message_id || msg.id
+    if (!targetMsgId) return false
+    if (mode === 'fork') {
+      return await handleForkBeforeMessage({
+        messageId: targetMsgId,
+        uiMessageId: msg.id,
+        fallbackPrompt: msg.content,
+        fallbackAttachments: msg.attachments,
+        fallbackCommand: msg.metadata?.command,
+        autoSendText: nextContent,
+      })
+    }
+    setRewindingMessageId(msg.id)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/rewind`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message_id: targetMsgId,
+          restore_workspace: false,
+        }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '改写前撤回失败')
+      }
+      bumpEntryFence(threadLedgerRef.current, botId)
+      await loadBotHistory(botId, botRequestEpochRef.current)
+      void loadBotDetails(botId, botRequestEpochRef.current)
+      const slashArgsOverride = msg.metadata?.command?.id
+        ? { [msg.metadata.command.id]: { ...(msg.metadata.command.arguments || {}) } }
+        : undefined
+      setRewindingMessageId(null)
+      return await handleSendMessage(nextContent, undefined, {
+        attachmentsOverride: msg.attachments || [],
+        slashArgumentsOverride: slashArgsOverride,
+        preserveComposerDraft: true,
+      })
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message: err instanceof Error ? err.message : '改写并重发失败',
+      })
+      return false
+    } finally {
+      setRewindingMessageId(null)
+    }
+  }
+
+  useEffect(() => {
+    setShowRewindDialog(false)
+    setRewindDialogInitial(null)
+    lastEscapeAtRef.current = 0
+  }, [activeBotId])
+
+  useEffect(() => {
+    const onDoubleEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.repeat) return
+      if (
+        !activeBotId
+        || !messages.some((m) => m.role === 'user')
+        || isBotBusy
+        || isClearingHistory
+        || Boolean(rewindingMessageId)
+        || showRewindDialog
+        || showBranchSnapshotDialog
+        || showHistorySearchDialog
+        || showAutomationsDialog
+        || showApprovalHistory
+        || showTopologyModal
+        || showClearHistoryConfirm
+        || isCreateBotModalOpen
+        || isSkillModalOpen
+        || isSlashMenuOpen
+        || isMentionDropdownOpen
+        || Boolean(previewImage)
+        || Boolean(previewArtifact)
+        || showMoreMenu
+        || showModeMenu
+        || isInlineEditingMessage
+      ) {
+        lastEscapeAtRef.current = 0
+        return
+      }
+      const activeEl = document.activeElement as HTMLElement | null
+      if (activeEl) {
+        const tag = activeEl.tagName.toLowerCase()
+        if (activeEl === textareaRef.current) {
+          if (inputMessage.trim() !== '') {
+            lastEscapeAtRef.current = 0
+            return
+          }
+        } else if (tag === 'input' || tag === 'textarea' || tag === 'select' || activeEl.isContentEditable) {
+          lastEscapeAtRef.current = 0
+          return
+        }
+      }
+      const now = Date.now()
+      if (now - lastEscapeAtRef.current <= 450) {
+        lastEscapeAtRef.current = 0
+        e.preventDefault()
+        setRewindDialogInitial({ turnsBack: 1, restoreWorkspace: false })
+        setShowRewindDialog(true)
+      } else {
+        lastEscapeAtRef.current = now
+      }
+    }
+    window.addEventListener('keydown', onDoubleEscape)
+    return () => window.removeEventListener('keydown', onDoubleEscape)
+  }, [
+    activeBotId,
+    messages,
+    isBotBusy,
+    isClearingHistory,
+    rewindingMessageId,
+    showRewindDialog,
+    showBranchSnapshotDialog,
+    showHistorySearchDialog,
+    showAutomationsDialog,
+    showApprovalHistory,
+    showTopologyModal,
+    showClearHistoryConfirm,
+    isCreateBotModalOpen,
+    isSkillModalOpen,
+    isSlashMenuOpen,
+    isMentionDropdownOpen,
+    previewImage,
+    previewArtifact,
+    showMoreMenu,
+    showModeMenu,
+    isInlineEditingMessage,
+    inputMessage,
+  ])
 
   const handleSteerRun = useCallback(async (text: string, mode: 'steer' | 'follow_up' = 'steer'): Promise<boolean> => {
     const trimmed = text.trim()
@@ -3645,6 +3896,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 }}
                 activeLiveSessionId={activeLiveBrowser?.session_id || ''}
                 handleEditUserMessage={handleEditUserMessage}
+                onEditAndResend={handleInlineEditResend}
+                onOpenRewindTimeline={(msg) => {
+                  setRewindDialogInitial({
+                    messageId: msg.metadata?.persisted_message_id || msg.id,
+                    restoreWorkspace: false,
+                  })
+                  setShowRewindDialog(true)
+                }}
+                onInlineEditStateChange={setIsInlineEditingMessage}
                 onRewindToMessage={(msg) =>
                   void handleRewindSession({
                     messageId: msg.metadata?.persisted_message_id || msg.id,
@@ -4296,6 +4556,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         showBranchSnapshotDialog={showBranchSnapshotDialog}
         branchSnapshotInitialTab={branchSnapshotInitialTab}
         onCloseBranchSnapshotDialog={() => setShowBranchSnapshotDialog(false)}
+        showRewindDialog={showRewindDialog}
+        rewindDialogInitial={rewindDialogInitial}
+        messages={messages}
+        hasMoreHistory={hasMoreHistory}
+        isRewindBusy={Boolean(rewindingMessageId)}
+        onCloseRewindDialog={() => {
+          setShowRewindDialog(false)
+          setRewindDialogInitial(null)
+        }}
+        onConfirmRewind={async ({ messageId, uiMessageId, restoreWorkspace, fallbackPrompt }) =>
+          await handleRewindSession({
+            messageId,
+            uiMessageId,
+            restoreWorkspace,
+            fallbackPrompt,
+          })
+        }
+        onConfirmSafeFork={async (opts) => await handleForkBeforeMessage(opts)}
         onReloadHistory={() =>
           activeBotId ? loadBotHistory(activeBotId, botRequestEpochRef.current) : undefined
         }

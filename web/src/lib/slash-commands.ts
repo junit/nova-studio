@@ -16,7 +16,7 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommand[] = [
     kind: 'builtin',
     asset_id: 'builtin',
     name: 'rewind',
-    description: '回退最近一轮对话（支持 /rewind 2 撤回最近 2 轮，或加 --workspace 同步回滚文件快照），并将原提问填回输入框',
+    description: '打开回退时间线，可视化选择要回退的轮次与文件快照（支持 /rewind 2 预选轮次，也支持连按两下 Esc）',
     token: '/rewind',
     version: 'builtin',
     arguments: [],

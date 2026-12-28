@@ -2495,6 +2495,7 @@ class BotManager:
         *,
         name: str = "",
         workspace_tree_id: str = "",
+        include_target: bool = True,
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Fork conversation non-destructively from ``from_message_id`` and activate the new branch."""
@@ -2512,6 +2513,7 @@ class BotManager:
                     from_message_id=from_message_id,
                     name=name,
                     workspace_tree_id=workspace_tree_id,
+                    include_target=include_target,
                     issuer=scope["issuer"],
                     tenant_id=scope["tenant_id"],
                     owner_subject=scope["owner_subject"],

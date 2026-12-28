@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState, type ReactNode } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, MoreHorizontal, Play, RotateCcw, Sparkles, Trash2, Undo2 } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
 import { formatCacheDiagnostics } from '@/lib/cacheDiagnostics'
+import { buildRewindTimeline } from '@/lib/rewind-timeline'
 import { AuthenticatedImage } from '@/components/common/AuthenticatedImage'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { DEFAULT_MODEL_NAME } from '@/lib/defaults'
@@ -75,6 +76,9 @@ interface AgentChatMessagesProps {
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
   onToggleActionMenu?: (msgId: string | null) => void
+  onEditAndResend?: (message: ChatMessage, nextContent: string, mode: 'rewind' | 'fork') => Promise<boolean>
+  onOpenRewindTimeline?: (message: ChatMessage) => void
+  onInlineEditStateChange?: (isEditing: boolean) => void
   isMetricsMenuOpen?: boolean
   onToggleMetricsMenu?: (msgId: string | null) => void
 }
@@ -174,6 +178,20 @@ interface AgentMessageRowProps {
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
   isActionMenuOpen?: boolean
   onToggleActionMenu?: (msgId: string | null) => void
+  onEditAndResend?: (message: ChatMessage, nextContent: string, mode: 'rewind' | 'fork') => Promise<boolean>
+  onOpenRewindTimeline?: (message: ChatMessage) => void
+  isEditing?: boolean
+  editDraft?: string
+  editingModeBusy?: 'rewind' | 'fork' | null
+  onStartEdit?: (message: ChatMessage) => void
+  onEditDraftChange?: (value: string) => void
+  onCancelEdit?: () => void
+  onSubmitEdit?: (message: ChatMessage, mode: 'rewind' | 'fork') => void
+  confirmActionKind?: 'rewind' | 'delete' | null
+  onToggleConfirmAction?: (msgId: string, kind: 'rewind' | 'delete' | null) => void
+  removedCount?: number
+  removedTurnCount?: number
+  turnMessageCount?: number
   isMetricsMenuOpen?: boolean
   onToggleMetricsMenu?: (msgId: string | null) => void
 }
@@ -208,6 +226,20 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   onOpenLiveDesktop,
   activeLiveSessionId,
   handleEditUserMessage,
+  onEditAndResend,
+  onOpenRewindTimeline,
+  isEditing = false,
+  editDraft = '',
+  editingModeBusy = null,
+  onStartEdit,
+  onEditDraftChange,
+  onCancelEdit,
+  onSubmitEdit,
+  confirmActionKind = null,
+  onToggleConfirmAction,
+  removedCount = 1,
+  removedTurnCount = 1,
+  turnMessageCount = 1,
   handleRegenerate,
   onRewindToMessage,
   onDeleteTurn,
@@ -248,22 +280,41 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
     )
   }
 
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  useEffect(() => {
+    if (!isEditing) return
+    const el = editTextareaRef.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 260)}px`
+  }, [isEditing])
+
   if (msg.role === 'user') {
+    const canSubmitEdit =
+      Boolean(editDraft.trim()) || Boolean(msg.attachments && msg.attachments.length > 0)
+    const editBusy = Boolean(editingModeBusy)
+    const actionsDisabled = isBotBusy || isClearingHistory || Boolean(rewindingMessageId) || editBusy
+    const hasOpenPopover = confirmActionKind !== null
+
     return (
-      /* 用户消息：无头像、无名字，纯粹极简右侧气泡，移动划过时才展示操作 */
+      /* 用户消息：无头像、无名字，纯粹极简右侧气泡，移动划过时才展示操作；支持原地编辑与轻量确认气泡 */
       <div
         data-chat-message
         data-message-id={msg.id}
         className={`flex flex-col items-end w-full ${containerWidthClass} mx-auto px-2 sm:px-4 group`}
       >
-        <div className="max-w-2xl 2xl:max-w-3xl p-3.5 rounded-2xl bg-blue-600 text-white text-xs leading-relaxed shadow-sm text-left select-text whitespace-pre-wrap">
+        <div
+          className={`${isEditing ? 'w-full max-w-2xl 2xl:max-w-3xl bg-white dark:bg-slate-900 border-2 border-blue-500 text-slate-900 dark:text-slate-100' : 'max-w-2xl 2xl:max-w-3xl bg-blue-600 text-white'} p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm text-left select-text whitespace-pre-wrap transition-colors`}
+        >
           {/* 消息附带的文档/图片展示 */}
           {msg.attachments && msg.attachments.length > 0 && (
             <div className="mb-2 space-y-1.5 not-prose">
               {msg.attachments.map((att, attIdx) => (
                 <div
                   key={att.id || attIdx}
-                  className="flex items-center gap-2.5 p-2 rounded-xl bg-blue-700/70 border border-blue-400/40 text-white"
+                  className={`flex items-center gap-2.5 p-2 rounded-xl border ${isEditing ? 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100' : 'bg-blue-700/70 border-blue-400/40 text-white'}`}
                 >
                   {att.data_url || (att.category === 'image' && att.url) ? (
                     <AuthenticatedImage
@@ -274,7 +325,7 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                       title="点击查看原图"
                     />
                   ) : (
-                    <div className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+                    <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${isEditing ? 'bg-slate-200 dark:bg-slate-700' : 'bg-white/15'}`}>
                       {getAttachmentIcon(att.category, att.type)}
                     </div>
                   )}
@@ -282,11 +333,11 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                     <div className="text-xs font-semibold truncate" title={att.name}>
                       {att.name}
                     </div>
-                    <div className="text-[10px] text-blue-200 truncate">
+                    <div className={`text-[10px] truncate ${isEditing ? 'text-slate-500 dark:text-slate-400' : 'text-blue-200'}`}>
                       {att.type?.toUpperCase()} · {att.size_formatted || `${Math.round(att.size / 1024)} KB`}
                     </div>
                   </div>
-                  {att.url && (
+                  {att.url && !isEditing && (
                     <button
                       type="button"
                       onClick={() => {
@@ -305,67 +356,229 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             </div>
           )}
           {msg.metadata?.command && (
-            <div className="mb-2 text-[11px] text-blue-100" title={msg.metadata.command.version}>
+            <div className={`mb-2 text-[11px] ${isEditing ? 'text-blue-600 dark:text-blue-400' : 'text-blue-100'}`} title={msg.metadata.command.version}>
               {msg.metadata.command.kind === 'skill' ? '技能包' : 'MCP 提示'} · {msg.metadata.command.name} · 版本 {msg.metadata.command.version.slice(0, 8)}
             </div>
           )}
-          {renderUserContentWithMentions(msg.content, bots)}
+          {isEditing ? (
+            <div className="space-y-2.5 not-prose">
+              <textarea
+                ref={editTextareaRef}
+                value={editDraft}
+                disabled={editBusy}
+                onChange={(e) => {
+                  onEditDraftChange?.(e.target.value)
+                  e.target.style.height = 'auto'
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 260)}px`
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (!editBusy) onCancelEdit?.()
+                    return
+                  }
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (canSubmitEdit && !actionsDisabled) {
+                      onSubmitEdit?.(msg, 'rewind')
+                    }
+                  }
+                }}
+                rows={2}
+                placeholder="修改你的提问内容…"
+                className="w-full resize-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">
+                  改写会覆盖此轮及之后的 {removedCount} 条消息 · 分叉会保留原对话（Cmd/Ctrl+Enter 改写重发，Esc 取消）
+                </span>
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    disabled={editBusy}
+                    onClick={() => onCancelEdit?.()}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canSubmitEdit || isBotBusy || isClearingHistory || editBusy}
+                    onClick={() => onSubmitEdit?.(msg, 'fork')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors cursor-pointer disabled:opacity-50"
+                    title="保留当前完整对话在原分支，新建分支并用新内容重发"
+                  >
+                    {editingModeBusy === 'fork' ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <GitBranch className="h-3 w-3" />
+                    )}
+                    分叉重发
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canSubmitEdit || isBotBusy || isClearingHistory || editBusy}
+                    onClick={() => onSubmitEdit?.(msg, 'rewind')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-[11px] font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {editingModeBusy === 'rewind' && <Loader2 className="h-3 w-3 animate-spin" />}
+                    改写并重发
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            renderUserContentWithMentions(msg.content, bots)
+          )}
         </div>
 
-        {/* ChatGPT 风格 Hover/Focus 悬浮操作栏：默认隐藏不占界面，鼠标划过或键盘聚焦时平滑淡入；触屏设备常显 */}
-        <div className="flex items-center gap-1.5 mt-1 mr-1 text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity duration-150 select-none">
-          {msg.timestamp && (
-            <span className="text-[10px] text-slate-400/70 mr-1 font-mono">
-              {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => copyToClipboard(msg.content, `${msg.id}-user-copy`)}
-            className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
-            title="复制消息内容"
-          >
-            {copiedCodeId === `${msg.id}-user-copy` ? (
-              <Check className="h-3.5 w-3.5 text-emerald-500" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
+        {/* ChatGPT 风格 Hover/Focus 悬浮操作栏：默认隐藏不占界面，鼠标划过或键盘聚焦时平滑淡入；触屏设备或确认气泡展开时常显 */}
+        {!isEditing && (
+          <div className={`flex items-center gap-1.5 mt-1 mr-1 text-[11px] text-slate-400 ${hasOpenPopover ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100'} transition-opacity duration-150 select-none`}>
+            {msg.timestamp && (
+              <span className="text-[10px] text-slate-400/70 mr-1 font-mono">
+                {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
             )}
-          </button>
-          <button
-            type="button"
-            onClick={() => handleEditUserMessage(msg)}
-            className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
-            title="载入输入框（保留历史）"
-          >
-            <Edit3 className="h-3.5 w-3.5" />
-          </button>
-          {onRewindToMessage && (
             <button
               type="button"
-              disabled={isBotBusy || isClearingHistory || Boolean(rewindingMessageId)}
-              onClick={() => onRewindToMessage(msg)}
-              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
-              title="回退到此处并重问（撤回此轮及后续上下文）"
+              onClick={() => copyToClipboard(msg.content, `${msg.id}-user-copy`)}
+              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              title="复制消息内容"
             >
-              {rewindingMessageId === msg.id ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+              {copiedCodeId === `${msg.id}-user-copy` ? (
+                <Check className="h-3.5 w-3.5 text-emerald-500" />
               ) : (
-                <Undo2 className="h-3.5 w-3.5" />
+                <Copy className="h-3.5 w-3.5" />
               )}
             </button>
-          )}
-          {onDeleteTurn && (
             <button
               type="button"
-              disabled={isBotBusy || isClearingHistory || Boolean(rewindingMessageId)}
-              onClick={() => onDeleteTurn(msg)}
-              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer disabled:opacity-50"
-              title="仅删除这一轮问答（保留后续上下文）"
+              disabled={onEditAndResend ? actionsDisabled : false}
+              onClick={() => {
+                if (onEditAndResend && onStartEdit) {
+                  onStartEdit(msg)
+                } else {
+                  handleEditUserMessage(msg)
+                }
+              }}
+              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+              title={onEditAndResend ? '原地编辑并重发' : '载入输入框（保留历史）'}
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Edit3 className="h-3.5 w-3.5" />
             </button>
-          )}
-        </div>
+            {onRewindToMessage && (
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleConfirmAction?.(msg.id, confirmActionKind === 'rewind' ? null : 'rewind')
+                }}
+                className={`p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 ${confirmActionKind === 'rewind' ? 'bg-amber-100/80 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400' : 'text-slate-400 hover:text-amber-600 dark:hover:text-amber-400'}`}
+                title="回退到此处…"
+              >
+                {rewindingMessageId === msg.id ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                ) : (
+                  <Undo2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+            {onDeleteTurn && (
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleConfirmAction?.(msg.id, confirmActionKind === 'delete' ? null : 'delete')
+                }}
+                className={`p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 ${confirmActionKind === 'delete' ? 'bg-rose-100/80 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400' : 'text-slate-400 hover:text-rose-600 dark:hover:text-rose-400'}`}
+                title="仅删除这一轮问答…"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 轻量确认气泡：防误点即删，清晰告知影响范围 */}
+        {!isEditing && confirmActionKind === 'rewind' && onRewindToMessage && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-1.5 mr-1 max-w-md rounded-xl border border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-900 shadow-lg px-3 py-2.5 text-[11px] text-slate-700 dark:text-slate-200 space-y-2"
+          >
+            <p className="leading-snug">
+              将移除此轮及之后的 <span className="font-semibold text-amber-600 dark:text-amber-400">{removedCount}</span> 条消息（共 <span className="font-semibold">{removedTurnCount}</span> 轮），原提问填回输入框。
+            </p>
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleConfirmAction?.(msg.id, null)}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                取消
+              </button>
+              {onOpenRewindTimeline && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleConfirmAction?.(msg.id, null)
+                    onOpenRewindTimeline(msg)
+                  }}
+                  className="px-2 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors cursor-pointer"
+                >
+                  选择快照 / 安全分叉…
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={() => {
+                  onToggleConfirmAction?.(msg.id, null)
+                  onRewindToMessage(msg)
+                }}
+                className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                回退对话
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!isEditing && confirmActionKind === 'delete' && onDeleteTurn && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-1.5 mr-1 max-w-sm rounded-xl border border-rose-200 dark:border-rose-800/80 bg-white dark:bg-slate-900 shadow-lg px-3 py-2.5 text-[11px] text-slate-700 dark:text-slate-200 space-y-2"
+          >
+            <p className="leading-snug">
+              仅移除这 1 轮问答（共 <span className="font-semibold text-rose-600 dark:text-rose-400">{turnMessageCount}</span> 条消息），前后上下文保留。
+            </p>
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleConfirmAction?.(msg.id, null)}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={actionsDisabled}
+                onClick={() => {
+                  onToggleConfirmAction?.(msg.id, null)
+                  onDeleteTurn(msg)
+                }}
+                className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     )
   }
@@ -1157,22 +1370,49 @@ export function AgentChatMessages({
   isBotBusy, isStopping, isClearingHistory, isResolvingApproval, submittingQuestionId,
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
-  getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
+  getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId,
+  handleEditUserMessage, onEditAndResend, onOpenRewindTimeline, onInlineEditStateChange,
   handleRegenerate, onRewindToMessage, onDeleteTurn, rewindingMessageId = null, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
   const [openActionMsgId, setOpenActionMsgId] = useState<string | null>(null)
   const [openMetricsMsgId, setOpenMetricsMsgId] = useState<string | null>(null)
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null)
+  const [editingDraft, setEditingDraft] = useState<string>('')
+  const [editingModeBusy, setEditingModeBusy] = useState<'rewind' | 'fork' | null>(null)
+  const [confirmAction, setConfirmAction] = useState<{ msgId: string; kind: 'rewind' | 'delete' } | null>(null)
+
   useEffect(() => {
-    if (!openActionMsgId && !openMetricsMsgId) return
+    setOpenActionMsgId(null)
+    setOpenMetricsMsgId(null)
+    setEditingMsgId(null)
+    setEditingDraft('')
+    setEditingModeBusy(null)
+    setConfirmAction(null)
+  }, [activeBotId])
+
+  useEffect(() => {
+    onInlineEditStateChange?.(Boolean(editingMsgId))
+    return () => {
+      if (editingMsgId) onInlineEditStateChange?.(false)
+    }
+  }, [editingMsgId, onInlineEditStateChange])
+
+  useEffect(() => {
+    if (!openActionMsgId && !openMetricsMsgId && !confirmAction) return
     const onDocClick = () => {
       setOpenActionMsgId(null)
       setOpenMetricsMsgId(null)
+      setConfirmAction(null)
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (confirmAction) {
+          e.stopPropagation()
+        }
         setOpenActionMsgId(null)
         setOpenMetricsMsgId(null)
+        setConfirmAction(null)
       }
     }
     document.addEventListener('click', onDocClick)
@@ -1181,7 +1421,54 @@ export function AgentChatMessages({
       document.removeEventListener('click', onDocClick)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [openActionMsgId, openMetricsMsgId])
+  }, [openActionMsgId, openMetricsMsgId, confirmAction])
+
+  const turnMetaByMsgId = useMemo(() => {
+    const map = new Map<string, { removedCount: number; removedTurnCount: number; turnMessageCount: number }>()
+    for (const entry of buildRewindTimeline(messages)) {
+      map.set(entry.messageId, {
+        removedCount: entry.removedCount,
+        removedTurnCount: entry.removedTurnCount,
+        turnMessageCount: entry.turnMessageCount,
+      })
+    }
+    return map
+  }, [messages])
+
+  const handleStartEdit = useCallback((message: ChatMessage) => {
+    setConfirmAction(null)
+    setEditingMsgId(message.id)
+    setEditingDraft(message.content || '')
+    setEditingModeBusy(null)
+  }, [])
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMsgId(null)
+    setEditingDraft('')
+    setEditingModeBusy(null)
+  }, [])
+
+  const handleToggleConfirmAction = useCallback((msgId: string, kind: 'rewind' | 'delete' | null) => {
+    setOpenActionMsgId(null)
+    setOpenMetricsMsgId(null)
+    setConfirmAction(kind ? { msgId, kind } : null)
+  }, [])
+
+  const handleSubmitEdit = useCallback(async (message: ChatMessage, mode: 'rewind' | 'fork') => {
+    if (!onEditAndResend) return
+    const nextContent = editingDraft.trim()
+    if (!nextContent && !(message.attachments && message.attachments.length > 0)) return
+    setEditingModeBusy(mode)
+    try {
+      const ok = await onEditAndResend(message, nextContent, mode)
+      if (ok) {
+        setEditingMsgId(null)
+        setEditingDraft('')
+      }
+    } finally {
+      setEditingModeBusy(null)
+    }
+  }, [editingDraft, onEditAndResend])
 
   const followupsByMessageId = useMemo(() => {
     const index = new Map<string, ChatMessage[]>()
@@ -1206,6 +1493,8 @@ export function AgentChatMessages({
     <>
       {messages.map((msg) => {
         const targetId = msg.metadata?.persisted_message_id || msg.id
+        const turnMeta = msg.role === 'user' ? turnMetaByMsgId.get(msg.id) : undefined
+        const isRowEditing = editingMsgId === msg.id
         return (
           <AgentMessageRow
             key={msg.id}
@@ -1238,6 +1527,20 @@ export function AgentChatMessages({
             onOpenLiveDesktop={onOpenLiveDesktop}
             activeLiveSessionId={activeLiveSessionId}
             handleEditUserMessage={handleEditUserMessage}
+            onEditAndResend={onEditAndResend}
+            onOpenRewindTimeline={onOpenRewindTimeline}
+            isEditing={isRowEditing}
+            editDraft={isRowEditing ? editingDraft : ''}
+            editingModeBusy={isRowEditing ? editingModeBusy : null}
+            onStartEdit={handleStartEdit}
+            onEditDraftChange={setEditingDraft}
+            onCancelEdit={handleCancelEdit}
+            onSubmitEdit={handleSubmitEdit}
+            confirmActionKind={confirmAction?.msgId === msg.id ? confirmAction.kind : null}
+            onToggleConfirmAction={handleToggleConfirmAction}
+            removedCount={turnMeta?.removedCount}
+            removedTurnCount={turnMeta?.removedTurnCount}
+            turnMessageCount={turnMeta?.turnMessageCount}
             handleRegenerate={handleRegenerate}
             onRewindToMessage={onRewindToMessage}
             onDeleteTurn={onDeleteTurn}

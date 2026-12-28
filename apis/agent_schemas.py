@@ -663,6 +663,10 @@ class ForkBranchPayload(BaseModel):
     from_message_id: str = Field(..., min_length=1, max_length=128)
     name: str = Field(default="", max_length=80)
     capture_workspace: bool = True
+    include_target: bool = Field(
+        default=True,
+        description="是否保留目标消息本身（False 表示从该消息之前分叉，适用于改写重发）",
+    )
 
 
 class SwitchBranchPayload(BaseModel):

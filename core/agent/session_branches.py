@@ -203,6 +203,7 @@ class SessionBranchStore:
         from_message_id: str,
         name: str = "",
         workspace_tree_id: str = "",
+        include_target: bool = True,
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "local",
@@ -217,7 +218,7 @@ class SessionBranchStore:
         if cut_idx < 0:
             raise KeyError(f"未找到指定的消息 ID: {target_id}")
 
-        prefix = msgs[: cut_idx + 1]
+        prefix = msgs[: cut_idx + 1] if include_target else msgs[:cut_idx]
         clean_issuer = str(issuer or "")
         clean_tenant = str(tenant_id or "")
         clean_owner = str(owner_subject or "local")

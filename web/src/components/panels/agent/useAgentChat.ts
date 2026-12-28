@@ -49,7 +49,7 @@ interface UseAgentChatOptions {
   sessionModelId?: string
   sessionReasoningEffort?: string
   onResetSessionKnowledge?: () => void
-  onRewindCommand?: (opts: { turns: number; restoreWorkspace: boolean }) => Promise<void>
+  onRewindCommand?: (opts: { turns: number; restoreWorkspace: boolean }) => Promise<void> | void
   lastAssistantMessageId?: string
   requestEpochRef: MutableRefObject<number>
   abortControllerRef: MutableRefObject<AbortController | null>
@@ -233,10 +233,20 @@ export function useAgentChat({
   const handleSendMessage = async (
     textToSend?: string,
     questionFollowup?: AgentQuestionFollowup,
+    options?: {
+      attachmentsOverride?: AttachmentData[]
+      slashArgumentsOverride?: Record<string, Record<string, string>>
+      preserveComposerDraft?: boolean
+    },
   ): Promise<boolean> => {
     const rawText = (textToSend ?? inputMessage).trim()
-    const currentAttachments = questionFollowup ? [] : [...attachedFiles]
-    const draftArguments = slashArguments
+    const preserveDraft = Boolean(options?.preserveComposerDraft)
+    const currentAttachments = questionFollowup
+      ? []
+      : options?.attachmentsOverride !== undefined
+        ? [...options.attachmentsOverride]
+        : [...attachedFiles]
+    const draftArguments = options?.slashArgumentsOverride ?? slashArguments
     const botId = activeBotId
     const requestEpoch = requestEpochRef.current
     const requestToken = getAccessToken()
@@ -249,9 +259,11 @@ export function useAgentChat({
     }
     const rewindCmd = questionFollowup ? null : parseRewindSlashCommand(rawText)
     if (rewindCmd && onRewindCommand) {
-      setInputMessage('')
-      setSlashMenuOpen(false)
-      setSlashArguments({})
+      if (!preserveDraft) {
+        setInputMessage('')
+        setSlashMenuOpen(false)
+        setSlashArguments({})
+      }
       await onRewindCommand(rewindCmd)
       return true
     }
@@ -259,7 +271,7 @@ export function useAgentChat({
     let command
     try {
       command = selected
-        ? commandInvocation(selected, slashArguments[selected.id] || {}, rawText)
+        ? commandInvocation(selected, draftArguments[selected.id] || {}, rawText)
         : undefined
     } catch (error) {
       showToast({ type: 'error', message: (error as Error).message })
@@ -269,7 +281,7 @@ export function useAgentChat({
     const text = rawText || (currentAttachments.length > 0 ? '请分析并处理上传的文件附件。' : '')
     invalidateHistoryRequests()
 
-    if (!questionFollowup) {
+    if (!questionFollowup && !preserveDraft) {
       setInputMessage('')
       setAttachedFiles([])
       setSlashMenuOpen(false)
@@ -421,7 +433,7 @@ export function useAgentChat({
             delete next[botId]
             return next
           })
-          if (!questionFollowup) {
+          if (!questionFollowup && !preserveDraft) {
             setInputMessage((current) => current || rawText)
             setAttachedFiles((current) => [
               ...current,
