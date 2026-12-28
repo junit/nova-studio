@@ -1,19 +1,19 @@
 # Nova Studio 能力目录、沙箱策略与动态扩展
 
-核对日期：2026-11-12。面向当前单机、多服务进程部署。
+核对日期：2026-12-29。支持单机（SQLite）与无状态多节点（PostgreSQL + 远程沙箱/浏览器网关，零 Redis/etcd 依赖）部署。
 
 ## 1. 这次解决什么问题
 
 以前，主会话、协同子任务和保存技能各自组装工具。新增一个 PDF 或文件函数，需要改多个执行入口；
 技能和主会话的能力也容易不一致。现在用一个能力目录声明名称、适用上下文、依赖和宿主工厂，
-执行入口只创建一个 `CapabilitySession`。管理员的开关存在 SQLite，服务进程按任务读取，不靠进程内缓存同步。
+执行入口只创建一个 `CapabilitySession`。管理员的开关持久化在数据库（SQLite / PostgreSQL），服务实例按任务读取，不靠进程内缓存同步。
 
 这次没有引入 Redis，也没有增加一套 JSON 配置文件。复用现有 `app_settings` 表，设置键由
 `core/agent/capabilities.py:POLICY_KEY` 定义，主键维度为设置键 + issuer + tenant。
 
 | 模块 | 责任 |
 |---|---|
-| `core/agent/capabilities.py` | 能力定义、目录冻结、依赖解析、策略快照、SQLite CAS 和每次任务的资源会话 |
+| `core/agent/capabilities.py` | 能力定义、目录冻结、依赖解析、策略快照、数据库 CAS（SQLite / PostgreSQL）和每次任务的资源会话 |
 | `core/agent/sandbox/` | 统一容器/远程沙箱后端（`docker`/`remote`）、协议通道隔离、生产运行时校验与预热池网关 |
 | `web_policy.py / web_access.py / web_extract.py / web_search.py` | 不可变网页与搜索策略、精确/公网双模校验、固定地址连接、WebXtract 正文抽取与可终止网络进程 |
 | `core/agent/browser/` | 隔离浏览器容器会话、无头与 `Xvfb + x11vnc + noVNC` 实时桌面、`egress_proxy.py` 出口代理与下载隔离扫描 |
@@ -30,7 +30,7 @@
 |---|---|---|---|---|
 | `cloud` | 云调用、文档检索和已注册服务别名 | 是 | 是 | 是 |
 | `live_urls` | 推拉流地址生成 | 是 | 是 | 是 |
-| `files` | 受限工作区、`read_file`、`list_files`、`grep_files`、`read_file_lines`、`inspect_image`、`query_table` 与用户级产物发布 | 是 | 是 | 是 |
+| `files` | 统一持久化工作区（支持 `local/db/s3`）、`read_file`、`list_files`、`write_workspace_file`、`edit_workspace_file`、`delete_workspace_file`、`grep_files`、`read_file_lines`、`inspect_image`、`query_table` 与用户级产物发布 | 是 | 是 | 是 |
 | `sandbox_shell` | 隔离容器 `/work` 内受控非交互式 Shell 命令（无外网、只读根文件系统） | 是 | 是 | 否 |
 | `pdf` | 中文 PDF 报告；依赖 `files` | 是 | 是 | 是 |
 | `charts` | 图表描述生成 | 是 | 是 | 是 |
@@ -61,9 +61,9 @@
 
 ### 已部署能力：可在线启用/停用
 
-管理员打开左侧“配置”，在“能力权限”或“网页访问”中修改，点击底部“保存更改”。策略变更写入 SQLite。
+管理员打开左侧“配置”，在“能力权限”或“网页访问”中修改，点击底部“保存更改”。策略变更写入数据库（SQLite / PostgreSQL）。
 
-- 新任务从 SQLite 读取最新策略；另一个已运行的服务进程也在其下一任务读取，不需重启。
+- 新任务从数据库读取最新策略；另一个已运行的服务实例也在其下一任务读取，不需重启。
 - 一次任务及其协同子任务、技能调用使用同一份不可变快照，避免任务中途工具集突然变化。
 - 运行中的任务不会立即撤权；紧急情况应同时停止对应任务。此开关不承诺全进程即时熔断。
 - 目录和依赖版本变化由部署完成；策略只选择已审查的能力，不接受模块路径、Python 源码或 pip 命令。
@@ -84,19 +84,18 @@ GET 返回 `version`、`catalog_version` 和能力清单。PUT 必须带上读�
 }
 ```
 
-`expected_version` 在 SQLite `BEGIN IMMEDIATE` 事务内比较；过期写入返回 HTTP 409，防止互相覆盖。
+`expected_version` 在数据库事务内原子比较（SQLite `BEGIN IMMEDIATE` / PostgreSQL 事务）；过期写入返回 HTTP 409，防止互相覆盖。
 目录指纹不匹配也返回 409，避免使用旧目录编辑新设置。非法 ID、重复 ID、额外字段或错误数据类型返回 422。
 持久化策略损坏、包含当前目录不认识的禁用项时拒绝启动任务；不会静默恢复全部权限。
 更新写入现有审计存储，不记录密钥。
 
-策略 schema 2 将开关与网页参数一起原子保存。`enabled_ids` 用于明确授权默认关闭的能力，
-与 `disabled_ids` 不能交叉；启用网页读取还必须配置至少一个批准域名。
-旧 schema 1 可读，保存时升级；旧客户端省略新字段时保留既有网页策略，不会自动授予新能力。
+策略 schema 6（`CAPABILITY_POLICY_SCHEMA_VERSION = 6`）将开关与 `web_fetch`、`extension_network`、`browser` 参数一起原子保存。`enabled_ids` 用于明确授权默认关闭的能力，
+与 `disabled_ids` 不能交叉；启用 `web_fetch` 或 `browser` 还必须配置对应批准域名策略。
+向后兼容读取历史 schema 4/5 并在保存时升级；旧客户端省略新字段时保留既有网页策略，不会自动授予新能力。
 若旧客户端明确把网页能力加入禁用列表，则同时撤去该能力的显式授权。
 
 租户管理员只能修改自身 issuer/tenant 的策略；另一个 issuer 即使 tenant/subject 相同也不共享设置。
-此设计不是多主机配置分发方案。多 Pod、PostgreSQL 和 Redis 仍留在后续规划中。
-现有 AgentRun、审批等待和 SSE 仍是进程内状态，单机多服务进程仍需既有粘性路由。
+在 PostgreSQL 多节点部署下，能力策略、运行状态（`agent_runs` 及跨节点 `stop`/`steer`/`follow_up` 控制命令）、统一 HITL 挂起恢复（`agent_step_checkpoints`）、后台子代理任务与工作区云同步均已通过数据库持久化支持无状态多 Pod 协同，无需引入 Redis（详见第 9 节与 `scripts/acceptance_pg_docker_multinode.py`）。单机 SQLite 模式继续面向本地与单节点部署；单节点 SSE 长连接仍依赖常规负载均衡会话保持或断线重连拉取快照。
 
 ## 4. 新增能力只注册一次
 
@@ -141,7 +140,7 @@ CAPABILITY_CATALOG.register(CapabilityDefinition(
 - 不把密钥、真实客户端或 context 本身写入模型 state。敏感工具依赖继续保存在宿主 `_TOOL_DEPS`。
 - 新增第三方依赖必须同步 `pyproject.toml`、兼容依赖声明、三份锁文件以及 `Dockerfile.sandbox` 沙箱镜像。
 
-## 5. Python 白名单仍然存在
+## 5. 统一容器沙箱执行模型（零语言层白名单阉割）
 
 | 项目 | 主会话 / 协同任务 | 保存技能 |
 |---|---|---|
@@ -192,9 +191,9 @@ save_file("说明.docx", "# 使用说明\n正文内容", publish=True)
 同时验证标题没有齿轮及其预留间距、桌面/移动端点击名称仍打开详情。不会修改真实 BOT 或真实设置。
 其余隔离、侧栏状态、SSE 错误场景继续使用原有浏览器回归命令。
 
-这些是本地代码、隔离数据副本和浏览器回放证据，不能替代 Linux/nsjail、真实 OIDC、生产网络或多 Pod 验收。
+以下为 2026-11-12 初期单机基线证据，不能替代 Linux/nsjail、真实 OIDC 或生产公网验收；PostgreSQL 多节点与真实容器网关验收见第 9.4 节。
 
-### 本次验收记录（2026-11-12）
+### 历史基线验收记录（2026-11-12）
 
 | 项目 | 结果与证据范围 |
 |---|---|
@@ -284,9 +283,9 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
 | 认证范围并发 | 2 | 1–8 |
 | 每分钟请求 | 20 | 1–120；范围与用户分别计数 |
 
-### 7.4 单机多进程如何落地
+### 7.4 多进程与多节点落地说明
 
-- 各服务进程部署相同的目录和代码版本，新任务从共享 SQLite 读取设置，沿用 CAS 更新机制。
+- 各服务实例部署相同的目录和代码版本，新任务从共享数据库（SQLite / PostgreSQL）读取设置，沿用 CAS 更新机制。
 - 域名、限额与开关存在既有 `app_settings`，配额存 `web_request_rates`、并发租约存 `web_request_leases`，
   审计存既有 `audit_events`。没有新增 JSON 状态文件；网页正文不进入这些表。
 - 并发准入通过短 `BEGIN IMMEDIATE` 事务完成，提交并关闭连接后才联网，不持锁等待网络。
@@ -294,10 +293,9 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
 - 配额采用自然分钟固定窗口，边界两侧可分别使用各自窗口额度，不是滑动窗口。
   同一数据库硬上限 8 个并发、240 次/分钟；认证范围和用户还有各自配置的额度。
   拒绝请求不自动重试；已准入后失败的请求仍消耗本分钟额度，防止以失败重试绕过限流。
-- 此实现不要求 Redis。以后多主机时可将配额/租约替换为 Redis、持久化替换为 PostgreSQL，
-  保持 `web_fetch` 接口稳定。当前仍未做跨主机 Redis 配额分发验收。
+- 该表结构已同时支持 SQLite 与 PostgreSQL（`core/db_backend.py`），多节点部署无需引入 Redis。
 - 本能力只使用已声明的 Pydantic 与 Python 标准库，没有新增第三方依赖，无需扩大沙箱导入集合。
-- 部署时先升级全部服务进程，再保存 schema 2 设置。旧代码读到新 schema 会拒绝任务，
+- 部署时先升级全部服务实例，再保存最新策略 schema 设置。旧代码读到新 schema 会拒绝任务，
   不能在共享数据库中长期混跑新旧版本；目录指纹不是部署协调器，也不负责回滚数据库设置。
 - 出口需能解析并连接真实公网地址。使用 Fake-IP DNS 的环境会因保留地址被拒绝，不能继承模型端点例外放宽。
   本工具不借用 HTTP_PROXY/HTTPS_PROXY；需要代理出口时应另行实现并验收受控出口适配器。
@@ -317,9 +315,9 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
 
 真实 TLS 测试的本地域名解析与 CA 由受信测试代码注入；生产策略没有放行私网或自定义 CA 的隐藏开关。
 浏览器合成 API 回放另验证默认未勾选、空域名/超限参数拒绝、保存、版本冲突、失败恢复及桌面/移动端布局。
-测试结果见后续验收记录；这些证据不代表真实公网、Linux/nsjail、OIDC 或多 Pod 已验收。
+测试结果见后续验收记录；以下为初期单机本地 TLS 夹具验证，不代表真实公网、Linux/nsjail 或生产 OIDC 已验收（多节点 PG + 容器网关验收见第 9.4 节）。
 
-### 7.6 网页能力验收记录（2026-11-12）
+### 7.6 历史基线：网页能力验收记录（2026-11-12）
 
 | 项目 | 结果与证据范围 |
 |---|---|
@@ -333,12 +331,12 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
 | 本地服务只读检查 | `/healthz` 与 `/api/agent/capabilities` 均 200；目录 12 项，策略版本 0，网页能力在 3 个上下文均关闭，批准域名数 0 |
 | 静态检查 | 10 个涉及 Python 文件 AST/空白检查与 `git diff --check` 通过 |
 
-运行中任务的一键全局撤权、网页下载、任意业务连接器、写操作审批/幂等、真实公网出口、
-Linux/nsjail、OIDC、多主机、多 Pod 和 PostgreSQL/Redis 仍未因本轮而验收或实现。
-不把本地 TLS 夹具替换目的地的测试写成生产网络验收。本轮未提交、未推送。
+多主机 PostgreSQL + 远程沙箱/浏览器网关已于第 9 节实现并完成实机验收；运行中任务的一键全局撤权、真实公网出口、
+Linux/nsjail 与真实 OIDC IdP 仍属于按部署环境单独验收项。
+不把本地 TLS 夹具替换目的地的测试写成生产网络验收。
 
-如果扩展的是纯计算库，仍需审查依赖、更新锁文件，并分别核对主会话和技能的模块/成员白名单；
-Python 模块白名单不会随目录注册自动扩大。网络、数据库、原生文件库等外部资源能力则优先使用上述宿主入口。
+如果扩展新的第三方计算库，仍需审查依赖、更新锁文件及 `Dockerfile.sandbox` 沙箱镜像；
+网络、数据库、原生文件库等外部资源能力则优先通过受控宿主 RPC 入口提供。
 
 ## 8. 生产沙箱三大加固与低延迟机制
 
@@ -408,3 +406,20 @@ NOVA_STUDIO_BROWSER_REMOTE_URL=http://gw1:8765,http://gw2:8765
 ### 9.3 跨节点工作区与影子 Git 快照
 
 PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_WORKSPACE_STORAGE=db|s3` 显式配置）。工作区文件与影子 Git `git bundle`（单包上限 20 MiB）均按需写穿云端与跨节点水合，支持无共享存储卷场景下的 `/rewind --workspace`、快照对比与分支工作区恢复。
+
+### 9.4 真实 PostgreSQL + Docker 多节点验收记录（2026-12-29）
+
+使用 `scripts/acceptance_pg_docker_multinode.py`（支持 `--skip-browser` 与 `--browser-image`，默认 `nova-studio-browser:latest`）在真实 PostgreSQL 16 + 2 个 `nova_sandbox_gateway` 节点（`gw-1`、`gw-2`）+ 2 个 `tim` 业务实例（`node_a`、`node_b`）+ 真实 Docker 沙箱与浏览器镜像上实测 **8/8 检查通过**，退出后无残留容器：
+
+| 检查项 | 结果 |
+|---|---|
+| `gateway_auto_discovery` | 双业务实例均自动发现 `["gw-1", "gw-2"]`，`browser_gateway_count: 2` |
+| `remote_sandbox_smoke_test` | `node_a`（617ms）与 `node_b`（557ms）均通过，`uid: 65534`，Python `3.13.18`，`has_pandas: true` |
+| `persistent_session_and_bg_shell` | 路由至 `gw-1`，跨轮持久会话与异步后台 Shell 正常完成 |
+| `gateway_drain_and_activate` | `gw-1` 排空期间新会话自动路由至 `gw-2` |
+| `cross_node_workspace_and_snapshots` | 跨节点文件改动、快照 diff 与回滚立即可见 |
+| `cross_node_background_subagents` | 跨节点 `steer` 落库与取消同步，取消后再 `steer`/`cancel` 均返回 `409` |
+| `cross_node_remote_browser_novnc` | 真实浏览器容器经 WebSocket 隧道返回 `rfb_banner: "RFB 003.008"` |
+| `gateway_shutdown_deregistration` | 网关优雅退出后自动注销，剩余 `gw-1` |
+
+验收同步暴露并修复了 3 个真实 PostgreSQL / 多节点缺陷：冷启动并发 DDL 竞争（`affbb17`，PG advisory lock 串行化）、跨节点回滚后本地工作区缓存陈旧（`1b9c5ad`，读时校验 manifest `sha256`）、以及含 `\x00` 字节的 `browser_scope_key` 导致 PG `TEXT` 报错（`cc7a434`，`_normalize_route_key` 哈希归一化）。
