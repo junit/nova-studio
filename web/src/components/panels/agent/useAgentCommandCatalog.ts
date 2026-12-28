@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { getAccessToken } from '@/lib/auth'
-import { commandQuery, filterCommands, selectedCommand, type SlashCommand } from '@/lib/slash-commands'
+import {
+  BUILTIN_SLASH_COMMANDS,
+  commandQuery,
+  filterCommands,
+  selectedCommand,
+  type SlashCommand,
+} from '@/lib/slash-commands'
 import type { BotSummary } from './drawer/types'
 
 interface UseAgentCommandCatalogOptions {
@@ -69,11 +75,19 @@ export function useAgentCommandCatalog({
   }, [activeBotId, packagesRefresh, identityVersion])
 
   const slashQuery = commandQuery(inputMessage)
-  const filteredSlashCommands = useMemo(
-    () => filterCommands(slashCommands, slashQuery ?? ''),
-    [slashCommands, slashQuery],
+  const allSlashCommands = useMemo(
+    () => [...BUILTIN_SLASH_COMMANDS, ...slashCommands],
+    [slashCommands],
   )
-  const activeSlashCommand = hasPendingQuestion ? undefined : selectedCommand(inputMessage, slashCommands)
+  const filteredSlashCommands = useMemo(
+    () => filterCommands(allSlashCommands, slashQuery ?? ''),
+    [allSlashCommands, slashQuery],
+  )
+  const activeSlashCommand = useMemo(() => {
+    if (hasPendingQuestion) return undefined
+    const picked = selectedCommand(inputMessage, allSlashCommands)
+    return picked && picked.kind !== 'builtin' ? picked : undefined
+  }, [hasPendingQuestion, inputMessage, allSlashCommands])
   const filteredMentionBots = useMemo(() => {
     const keyword = mentionFilter.trim().toLowerCase()
     if (!keyword) return bots

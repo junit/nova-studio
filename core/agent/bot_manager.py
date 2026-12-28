@@ -2639,6 +2639,156 @@ class BotManager:
                     pass
             return truncated
 
+    def rewind_history(
+        self,
+        bot_id: str,
+        *,
+        message_id: str | None = None,
+        turns: int = 1,
+        restore_workspace: bool = False,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """回退会话至指定消息之前（或撤回最近 N 轮），同步清理摘要、沙箱与挂起审批，可选恢复工作区快照。"""
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                res = self.metadata_store.rewind_conversation(
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    turns=turns,
+                    **scope,
+                )
+            if res is None:
+                return None
+            with suppress(Exception):
+                from .engine import agent_engine
+
+                agent_engine.clear_sandbox(bot_id, user_id)
+            with suppress(Exception):
+                from .memory import memory_manager
+
+                memory_manager.clear_session_memory(
+                    bot_id,
+                    runtime_dir,
+                    manager=self,
+                )
+            db_path = getattr(self.metadata_store, "path", None)
+            owner_subj = str(
+                user_id if user_id is not None else runtime_user_id.get() or "local"
+            )
+            if isinstance(db_path, str) and db_path.strip():
+                with suppress(Exception):
+                    from .checkpoint_store import StepCheckpointStore
+
+                    StepCheckpointStore(db_path).cancel_active_hitl_for_bot(
+                        bot_id,
+                        owner_subject=owner_subj,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                    )
+            workspace_restored = False
+            restored_snapshot_id: str | None = None
+            if restore_workspace and isinstance(db_path, str) and db_path.strip():
+                with suppress(Exception):
+                    from .workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+
+                    if ShadowGitRepo.is_available():
+                        cutoff_ts: float | None = None
+                        raw_created = str(res.get("target_created_at") or "").strip()
+                        if raw_created:
+                            iso = raw_created.replace("Z", "+00:00")
+                            parsed_dt = datetime.fromisoformat(iso)
+                            if parsed_dt.tzinfo is None:
+                                parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                            cutoff_ts = parsed_dt.timestamp()
+                        if cutoff_ts is not None:
+                            snap_store = WorkspaceSnapshotStore(db_path)
+                            snaps = snap_store.list_snapshots(
+                                bot_id,
+                                issuer=scope["issuer"],
+                                tenant_id=scope["tenant_id"],
+                                owner_subject=owner_subj,
+                                limit=50,
+                            )
+                            candidate = next(
+                                (
+                                    s
+                                    for s in snaps
+                                    if float(s.get("created_at") or 0.0) <= cutoff_ts + 1.0
+                                ),
+                                None,
+                            )
+                            if candidate is not None:
+                                work_tree = self.get_workspace_dir(bot_id, user_id=user_id)
+                                git_dir = self.get_shadow_git_dir(bot_id, user_id=user_id)
+                                snap_store.revert_to_snapshot(
+                                    candidate["snapshot_id"],
+                                    work_tree,
+                                    git_dir,
+                                    bot_id=bot_id,
+                                    issuer=scope["issuer"],
+                                    tenant_id=scope["tenant_id"],
+                                    owner_subject=owner_subj,
+                                )
+                                workspace_restored = True
+                                restored_snapshot_id = str(candidate["snapshot_id"])
+            return {
+                **res,
+                "workspace_restored": workspace_restored,
+                "restored_snapshot_id": restored_snapshot_id,
+            }
+
+    def delete_history_turn(
+        self,
+        bot_id: str,
+        message_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """精准删除单轮问答（保留前后轮次），并清理过期会话摘要；若删到尾部则同步清理沙箱与挂起审批。"""
+        with self._history_storage_lock(bot_id, user_id):
+            with self._lock:
+                runtime_dir = self._runtime_dir(bot_id, user_id)
+                self._history_clear_epochs[runtime_dir] = self._history_clear_epochs.get(runtime_dir, 0) + 1
+                scope = self._metadata_scope(bot_id, user_id=user_id)
+                res = self.metadata_store.delete_conversation_turn(
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    **scope,
+                )
+            if res is None:
+                return None
+            with suppress(Exception):
+                from .memory import memory_manager
+
+                memory_manager.clear_session_memory(
+                    bot_id,
+                    runtime_dir,
+                    manager=self,
+                )
+            if res.get("removed_tail"):
+                with suppress(Exception):
+                    from .engine import agent_engine
+
+                    agent_engine.clear_sandbox(bot_id, user_id)
+                db_path = getattr(self.metadata_store, "path", None)
+                if isinstance(db_path, str) and db_path.strip():
+                    with suppress(Exception):
+                        from .checkpoint_store import StepCheckpointStore
+
+                        owner_subj = str(
+                            user_id if user_id is not None else runtime_user_id.get() or "local"
+                        )
+                        StepCheckpointStore(db_path).cancel_active_hitl_for_bot(
+                            bot_id,
+                            owner_subject=owner_subj,
+                            issuer=scope["issuer"],
+                            tenant_id=scope["tenant_id"],
+                        )
+            return res
+
     # -------------------------------------------------------------
     # 产出物与文件管理中心 (Artifact / File Hub)
     # -------------------------------------------------------------

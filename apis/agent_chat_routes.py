@@ -38,8 +38,10 @@ from .agent_schemas import (
     ApprovalDecisionPayload,
     ChatPayload,
     CreateSnapshotPayload,
+    DeleteTurnPayload,
     ForkBranchPayload,
     QuestionResponsePayload,
+    RewindHistoryPayload,
     SwitchBranchPayload,
     TruncateHistoryPayload,
     WorkspaceFileWriteRequest,
@@ -535,6 +537,62 @@ def truncate_bot_history(
     if not ok:
         raise HTTPException(status_code=404, detail="未找到指定的消息 ID")
     return {"success": True}
+
+
+@router.post(
+    "/bots/{bot_id}/rewind",
+    dependencies=[Depends(require_bot_access)],
+)
+def rewind_bot_history(
+    bot_id: str,
+    payload: RewindHistoryPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """回退会话至指定消息之前（或撤回最近 N 轮），并返回被撤回的提问以便重发。"""
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        result = agent_dependencies.bot_manager.rewind_history(
+            bot_id,
+            message_id=payload.message_id,
+            turns=payload.turns,
+            restore_workspace=payload.restore_workspace,
+            user_id=user.subject,
+        )
+    if result is None:
+        raise HTTPException(status_code=404, detail="没有可回退的会话记录或未找到指定消息")
+    return {"success": True, **result}
+
+
+@router.post(
+    "/bots/{bot_id}/turns/delete",
+    dependencies=[Depends(require_bot_access)],
+)
+def delete_bot_turn(
+    bot_id: str,
+    payload: DeleteTurnPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    """精准删除单轮问答（保留前后轮次），并清理过期摘要。"""
+    with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
+        agent_dependencies.agent_run_manager.stop_run(
+            bot_id,
+            user.subject,
+            user.issuer,
+            user.tenant_id,
+        )
+        result = agent_dependencies.bot_manager.delete_history_turn(
+            bot_id,
+            payload.message_id,
+            user_id=user.subject,
+        )
+    if result is None:
+        raise HTTPException(status_code=404, detail="未找到指定的对话轮次")
+    return {"success": True, **result}
 
 
 @router.get(

@@ -1,6 +1,6 @@
 export interface SlashCommand {
   id: string
-  kind: 'skill' | 'mcp_prompt'
+  kind: 'skill' | 'mcp_prompt' | 'builtin'
   asset_id: string
   name: string
   description: string
@@ -8,6 +8,46 @@ export interface SlashCommand {
   version: string
   prompt_name?: string
   arguments: Array<{ name: string; description?: string; required?: boolean }>
+}
+
+export const BUILTIN_SLASH_COMMANDS: SlashCommand[] = [
+  {
+    id: 'builtin:rewind',
+    kind: 'builtin',
+    asset_id: 'builtin',
+    name: 'rewind',
+    description: '回退最近一轮对话（支持 /rewind 2 撤回最近 2 轮，或加 --workspace 同步回滚文件快照），并将原提问填回输入框',
+    token: '/rewind',
+    version: 'builtin',
+    arguments: [],
+  },
+]
+
+export function parseRewindSlashCommand(
+  text: string,
+): { turns: number; restoreWorkspace: boolean } | null {
+  const match = text.match(/^\s*\/rewind(?:\s+(.*))?$/i)
+  if (!match) return null
+  const tail = (match[1] || '').trim()
+  if (!tail) return { turns: 1, restoreWorkspace: false }
+  let turns = 1
+  let restoreWorkspace = false
+  let sawTurns = false
+  for (const part of tail.split(/\s+/)) {
+    if (part === '--workspace' || part === '-w') {
+      restoreWorkspace = true
+      continue
+    }
+    if (/^\d+$/.test(part) && !sawTurns) {
+      const parsed = Number.parseInt(part, 10)
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 50) return null
+      turns = parsed
+      sawTurns = true
+      continue
+    }
+    return null
+  }
+  return { turns, restoreWorkspace }
 }
 
 export interface CommandInvocation {

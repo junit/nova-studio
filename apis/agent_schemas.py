@@ -575,6 +575,16 @@ class TruncateHistoryPayload(BaseModel):
     message_id: str = Field(..., description="截断至此消息 ID（保留该消息及之前内容，丢弃后续内容）")
 
 
+class RewindHistoryPayload(BaseModel):
+    message_id: Optional[str] = Field(default=None, max_length=128, description="回退到此消息之前（移除该消息及后续全部轮次）")
+    turns: int = Field(default=1, ge=1, le=50, description="未指定 message_id 时，默认撤回最近 N 轮用户问答")
+    restore_workspace: bool = Field(default=False, description="是否尝试同步恢复该轮之前的影子 Git 工作区快照")
+
+
+class DeleteTurnPayload(BaseModel):
+    message_id: str = Field(..., min_length=1, max_length=128, description="要删除的该轮对话中的任意消息 ID")
+
+
 class MemoryPayload(BaseModel):
     key: str = Field(..., max_length=MAX_MEMORY_KEY_CHARS, description="记忆标识")
     content: str = Field(..., max_length=MAX_MEMORY_CONTENT_CHARS, description="记忆事实详情")

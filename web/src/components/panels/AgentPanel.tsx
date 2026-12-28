@@ -573,6 +573,111 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     }
   }
 
+  const handleRewindSession = async ({
+    messageId,
+    uiMessageId,
+    turns = 1,
+    restoreWorkspace = false,
+    fallbackPrompt,
+  }: {
+    messageId?: string
+    uiMessageId?: string
+    turns?: number
+    restoreWorkspace?: boolean
+    fallbackPrompt?: string
+  }) => {
+    const botId = activeBotId
+    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return
+    setRewindingMessageId(uiMessageId || messageId || '__slash__')
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/rewind`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(messageId ? { message_id: messageId } : { turns }),
+          restore_workspace: Boolean(restoreWorkspace),
+        }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '回退会话失败')
+      }
+      bumpEntryFence(threadLedgerRef.current, botId)
+      await loadBotHistory(botId, botRequestEpochRef.current)
+      void loadBotDetails(botId, botRequestEpochRef.current)
+      const restoredPrompt = typeof data.restored_prompt === 'string' && data.restored_prompt
+        ? data.restored_prompt
+        : (fallbackPrompt || '')
+      if (restoredPrompt) {
+        setInputMessage(restoredPrompt)
+      }
+      if (data.restored_command && typeof data.restored_command === 'object' && data.restored_command.id) {
+        setSlashArguments({ [data.restored_command.id]: { ...(data.restored_command.arguments || {}) } })
+      } else {
+        setSlashArguments({})
+      }
+      setIsSlashMenuOpen(false)
+      if (Array.isArray(data.restored_attachments) && data.restored_attachments.length > 0) {
+        setAttachedFiles(data.restored_attachments)
+      }
+      showToast({
+        type: 'success',
+        message: `已回退 ${Number(data.removed_count || 0)} 条消息${data.workspace_restored ? '并已恢复工作区文件快照' : ''}${restoredPrompt ? '，原提问已填回输入框' : ''}`,
+      })
+      if (restoredPrompt) {
+        setTimeout(() => {
+          const textarea = textareaRef.current
+          if (textarea) {
+            textarea.focus()
+            textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+          }
+        }, 50)
+      }
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message: err instanceof Error ? err.message : '回退会话失败',
+      })
+    } finally {
+      setRewindingMessageId(null)
+    }
+  }
+
+  const handleDeleteTurn = async (msg: ChatMessage) => {
+    const botId = activeBotId
+    if (!botId || rewindingMessageId || isBotBusy || isClearingHistory) return
+    const targetMsgId = msg.metadata?.persisted_message_id || msg.id
+    if (!targetMsgId) return
+    setRewindingMessageId(msg.id)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/turns/delete`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message_id: targetMsgId }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '删除该轮问答失败')
+      }
+      bumpEntryFence(threadLedgerRef.current, botId)
+      await loadBotHistory(botId, botRequestEpochRef.current)
+      void loadBotDetails(botId, botRequestEpochRef.current)
+      showToast({
+        type: 'success',
+        message: `已删除该轮问答（移除 ${Number(data.removed_count || 0)} 条消息），后续上下文已保留`,
+      })
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message: err instanceof Error ? err.message : '删除该轮问答失败',
+      })
+    } finally {
+      setRewindingMessageId(null)
+    }
+  }
+
   const handleEditUserMessage = (msg: ChatMessage) => {
     setInputMessage(msg.content)
     const command = msg.metadata?.command
@@ -720,6 +825,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
   const [showBranchSnapshotDialog, setShowBranchSnapshotDialog] = useState<boolean>(false)
   const [branchSnapshotInitialTab, setBranchSnapshotInitialTab] = useState<'workspace' | 'branches' | 'snapshots'>('workspace')
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
+  const [rewindingMessageId, setRewindingMessageId] = useState<string | null>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const modeMenuRef = useRef<HTMLDivElement>(null)
 
@@ -1735,6 +1841,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     sessionModelId: activeSessionModel?.model_id,
     sessionReasoningEffort: activeSessionReasoning || undefined,
     onResetSessionKnowledge: handleResetSessionKnowledge,
+    onRewindCommand: (opts) => handleRewindSession(opts),
     lastAssistantMessageId,
     requestEpochRef: botRequestEpochRef,
     abortControllerRef,
@@ -3538,6 +3645,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                 }}
                 activeLiveSessionId={activeLiveBrowser?.session_id || ''}
                 handleEditUserMessage={handleEditUserMessage}
+                onRewindToMessage={(msg) =>
+                  void handleRewindSession({
+                    messageId: msg.metadata?.persisted_message_id || msg.id,
+                    uiMessageId: msg.id,
+                    fallbackPrompt: msg.content,
+                  })
+                }
+                onDeleteTurn={(msg) => void handleDeleteTurn(msg)}
+                rewindingMessageId={rewindingMessageId}
                 handleRegenerate={handleRegenerate}
                 resumableCheckpoint={resumableCheckpoint}
                 onResumeCheckpoint={(ckpt, msgId) => void handleResumeCheckpoint(ckpt, msgId)}

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, MoreHorizontal, Play, RotateCcw, Sparkles } from 'lucide-react'
+import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, MoreHorizontal, Play, RotateCcw, Sparkles, Trash2, Undo2 } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
 import { formatCacheDiagnostics } from '@/lib/cacheDiagnostics'
@@ -52,6 +52,9 @@ interface AgentChatMessagesProps {
   activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
+  onRewindToMessage?: (message: ChatMessage) => void
+  onDeleteTurn?: (message: ChatMessage) => void
+  rewindingMessageId?: string | null
   resumableCheckpoint?: ResumableCheckpoint | null
   onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
   onForkFromMessage?: (message: ChatMessage) => void
@@ -148,6 +151,9 @@ interface AgentMessageRowProps {
   activeLiveSessionId?: string
   handleEditUserMessage: (message: ChatMessage) => void
   handleRegenerate: (messageId: string) => void
+  onRewindToMessage?: (message: ChatMessage) => void
+  onDeleteTurn?: (message: ChatMessage) => void
+  rewindingMessageId?: string | null
   resumableCheckpoint?: ResumableCheckpoint | null
   onResumeCheckpoint?: (checkpoint: ResumableCheckpoint, messageId: string) => void
   onForkFromMessage?: (message: ChatMessage) => void
@@ -203,6 +209,9 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   activeLiveSessionId,
   handleEditUserMessage,
   handleRegenerate,
+  onRewindToMessage,
+  onDeleteTurn,
+  rewindingMessageId = null,
   resumableCheckpoint = null,
   onResumeCheckpoint,
   onForkFromMessage,
@@ -326,10 +335,36 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             type="button"
             onClick={() => handleEditUserMessage(msg)}
             className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
-            title="编辑并重新发送"
+            title="载入输入框（保留历史）"
           >
             <Edit3 className="h-3.5 w-3.5" />
           </button>
+          {onRewindToMessage && (
+            <button
+              type="button"
+              disabled={isBotBusy || isClearingHistory || Boolean(rewindingMessageId)}
+              onClick={() => onRewindToMessage(msg)}
+              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
+              title="回退到此处并重问（撤回此轮及后续上下文）"
+            >
+              {rewindingMessageId === msg.id ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+              ) : (
+                <Undo2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+          {onDeleteTurn && (
+            <button
+              type="button"
+              disabled={isBotBusy || isClearingHistory || Boolean(rewindingMessageId)}
+              onClick={() => onDeleteTurn(msg)}
+              className="p-1 rounded-md hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer disabled:opacity-50"
+              title="仅删除这一轮问答（保留后续上下文）"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
     )
@@ -1123,7 +1158,7 @@ export function AgentChatMessages({
   copiedCodeId, copyToClipboard, canDistillSkill = false, distillingMessageId = null, onDistillSkill,
   distillingExperienceMessageId = null, onDistillExperience, capturingEvalMessageId = null, onCaptureEvalCase,
   getAttachmentIcon, setPreviewImage, onPreviewArtifact, onOpenCitationDoc, onOpenLiveDesktop, activeLiveSessionId, handleEditUserMessage,
-  handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
+  handleRegenerate, onRewindToMessage, onDeleteTurn, rewindingMessageId = null, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
   const [openActionMsgId, setOpenActionMsgId] = useState<string | null>(null)
@@ -1204,6 +1239,9 @@ export function AgentChatMessages({
             activeLiveSessionId={activeLiveSessionId}
             handleEditUserMessage={handleEditUserMessage}
             handleRegenerate={handleRegenerate}
+            onRewindToMessage={onRewindToMessage}
+            onDeleteTurn={onDeleteTurn}
+            rewindingMessageId={rewindingMessageId}
             resumableCheckpoint={resumableCheckpoint}
             onResumeCheckpoint={onResumeCheckpoint}
             onForkFromMessage={onForkFromMessage}

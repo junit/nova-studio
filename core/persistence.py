@@ -2374,6 +2374,171 @@ class SqliteBotMetadataStore:
         finally:
             connection.close()
 
+    def rewind_conversation(
+        self,
+        *,
+        bot_id: str,
+        message_id: str | None = None,
+        turns: int = 1,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> dict[str, Any] | None:
+        session_id = self.session_id(
+            bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT sequence, message_id, role, content, metadata_json, created_at
+                FROM conversation_messages
+                WHERE session_id = ?
+                ORDER BY sequence ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            if not rows:
+                connection.rollback()
+                return None
+
+            target = None
+            if message_id:
+                target_id = str(message_id)
+                target = next((r for r in rows if str(r["message_id"]) == target_id), None)
+                if target is None:
+                    connection.rollback()
+                    return None
+            else:
+                user_rows = [r for r in rows if str(r["role"]) == "user"]
+                if not user_rows:
+                    connection.rollback()
+                    return None
+                n_turns = max(1, min(int(turns or 1), len(user_rows)))
+                target = user_rows[-n_turns]
+
+            cut_seq = int(target["sequence"])
+            removed_rows = [r for r in rows if int(r["sequence"]) >= cut_seq]
+            connection.execute(
+                """
+                DELETE FROM conversation_messages
+                WHERE session_id = ? AND sequence >= ?
+                """,
+                (session_id, cut_seq),
+            )
+            connection.execute(
+                """
+                UPDATE conversation_sessions
+                SET updated_at = ?
+                WHERE session_id = ?
+                """,
+                (datetime.now(timezone.utc).isoformat(), session_id),
+            )
+            connection.commit()
+            meta = _json_load_value(target["metadata_json"], default={})
+            if not isinstance(meta, dict):
+                meta = {}
+            return {
+                "target_message_id": str(target["message_id"]),
+                "target_role": str(target["role"]),
+                "target_created_at": str(target["created_at"] or ""),
+                "removed_count": len(removed_rows),
+                "removed_message_ids": [str(r["message_id"]) for r in removed_rows],
+                "remaining_count": len(rows) - len(removed_rows),
+                "restored_prompt": str(target["content"] or "") if str(target["role"]) == "user" else "",
+                "restored_attachments": list(meta.get("attachments") or []) if isinstance(meta.get("attachments"), list) else [],
+                "restored_command": meta.get("command") if isinstance(meta.get("command"), dict) else None,
+            }
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
+    def delete_conversation_turn(
+        self,
+        *,
+        bot_id: str,
+        message_id: str,
+        issuer: str = "",
+        tenant_id: str = "",
+        owner_subject: str = "",
+    ) -> dict[str, Any] | None:
+        session_id = self.session_id(
+            bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+        )
+        connection = self._open()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT sequence, message_id, role, content
+                FROM conversation_messages
+                WHERE session_id = ?
+                ORDER BY sequence ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            target_id = str(message_id)
+            idx = next((i for i, r in enumerate(rows) if str(r["message_id"]) == target_id), -1)
+            if idx < 0:
+                connection.rollback()
+                return None
+
+            role = str(rows[idx]["role"])
+            start_idx = idx
+            end_idx = idx
+            if role == "user":
+                while end_idx + 1 < len(rows) and str(rows[end_idx + 1]["role"]) == "assistant":
+                    end_idx += 1
+            elif role == "assistant":
+                scan = idx - 1
+                while scan >= 0 and str(rows[scan]["role"]) == "assistant":
+                    scan -= 1
+                if scan >= 0 and str(rows[scan]["role"]) == "user":
+                    start_idx = scan
+                while end_idx + 1 < len(rows) and str(rows[end_idx + 1]["role"]) == "assistant":
+                    end_idx += 1
+
+            removed_rows = rows[start_idx : end_idx + 1]
+            removed_ids = [str(r["message_id"]) for r in removed_rows]
+            placeholders = ",".join("?" for _ in removed_ids)
+            connection.execute(
+                f"DELETE FROM conversation_messages WHERE session_id = ? AND message_id IN ({placeholders})",
+                (session_id, *removed_ids),
+            )
+            connection.execute(
+                """
+                UPDATE conversation_sessions
+                SET updated_at = ?
+                WHERE session_id = ?
+                """,
+                (datetime.now(timezone.utc).isoformat(), session_id),
+            )
+            connection.commit()
+            user_row = next((r for r in removed_rows if str(r["role"]) == "user"), None)
+            return {
+                "removed_count": len(removed_rows),
+                "removed_message_ids": removed_ids,
+                "remaining_count": len(rows) - len(removed_rows),
+                "removed_tail": end_idx == len(rows) - 1,
+                "removed_prompt": str(user_row["content"] or "") if user_row is not None else "",
+            }
+        except Exception:
+            with _safe_rollback(connection):
+                pass
+            raise
+        finally:
+            connection.close()
+
     def clear_conversation(
         self,
         *,

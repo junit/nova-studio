@@ -26,7 +26,7 @@ export const SlashCommandMenu: React.FC<Props> = ({ commands, selectedIndex, loa
           <button key={command.id} id={`slash-command-${index}`} type="button" role="option" aria-selected={index === selectedIndex}
             onMouseDown={event => event.preventDefault()} onMouseEnter={() => onHover(index)} onClick={() => onSelect(command)}
             className={`block w-full px-3 py-2 text-left text-sm ${index === selectedIndex ? 'bg-slate-100 dark:bg-slate-800' : 'hover:bg-slate-50 dark:hover:bg-slate-800'}`}>
-            <span className="flex items-baseline justify-between gap-3"><span className="break-all font-mono text-slate-900 dark:text-slate-100">{command.token}</span><span className="shrink-0 text-xs text-slate-500">{command.kind === 'skill' ? '技能包' : 'MCP 提示'}</span></span>
+            <span className="flex items-baseline justify-between gap-3"><span className="break-all font-mono text-slate-900 dark:text-slate-100">{command.token}</span><span className="shrink-0 text-xs text-slate-500">{command.kind === 'builtin' ? '内置命令' : command.kind === 'skill' ? '技能包' : 'MCP 提示'}</span></span>
             <span className="mt-1 block line-clamp-2 text-xs text-slate-500">{command.description || command.name}</span>
           </button>
         ))}

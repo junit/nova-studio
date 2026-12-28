@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { commandInvocation, commandQuery, filterCommands, insertCommand, selectedCommand } from '../src/lib/slash-commands.ts'
+import { BUILTIN_SLASH_COMMANDS, commandInvocation, commandQuery, filterCommands, insertCommand, parseRewindSlashCommand, selectedCommand } from '../src/lib/slash-commands.ts'
 import type { SlashCommand } from '../src/lib/slash-commands.ts'
 
 const skill: SlashCommand = { id: 'skill:1', kind: 'skill', asset_id: '1', name: 'grilling', description: '逐轮拷问方案', token: '/grilling', version: 'version-1', arguments: [] }
@@ -34,4 +34,16 @@ test('MCP raw JSON uses the same declared string parameter contract as the form'
   assert.throws(() => commandInvocation(prompt, {}, '/mcp:Review:review {"topic":3}'), /字符串参数/)
   assert.throws(() => commandInvocation(prompt, {}, '/mcp:Review:review {"topic":"x","unknown":"x"}'), /字符串参数/)
   assert.throws(() => commandInvocation(prompt, {}, '/mcp:Review:review {broken}'), /JSON/)
+})
+
+test('builtin /rewind command parses turns and workspace flags and rejects invalid arguments', () => {
+  assert.deepEqual(parseRewindSlashCommand('/rewind'), { turns: 1, restoreWorkspace: false })
+  assert.deepEqual(parseRewindSlashCommand('  /rewind 2 '), { turns: 2, restoreWorkspace: false })
+  assert.deepEqual(parseRewindSlashCommand('/rewind --workspace'), { turns: 1, restoreWorkspace: true })
+  assert.deepEqual(parseRewindSlashCommand('/rewind 3 -w'), { turns: 3, restoreWorkspace: true })
+  assert.deepEqual(parseRewindSlashCommand('/rewind -w 4'), { turns: 4, restoreWorkspace: true })
+  for (const invalid of ['/rewind 0', '/rewind 51', '/rewind foo', '/rewind 2 3', '/grilling', 'hello /rewind']) {
+    assert.equal(parseRewindSlashCommand(invalid), null)
+  }
+  assert.deepEqual(filterCommands([...BUILTIN_SLASH_COMMANDS, skill, prompt], 'rew'), BUILTIN_SLASH_COMMANDS)
 })

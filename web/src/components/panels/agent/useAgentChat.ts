@@ -10,6 +10,7 @@ import {
 import type { AgentQuestionFollowup } from '@/lib/agent-questions'
 import {
   commandInvocation,
+  parseRewindSlashCommand,
   selectedCommand,
 } from '@/lib/slash-commands'
 import type { SlashCommand } from '@/lib/slash-commands'
@@ -48,6 +49,7 @@ interface UseAgentChatOptions {
   sessionModelId?: string
   sessionReasoningEffort?: string
   onResetSessionKnowledge?: () => void
+  onRewindCommand?: (opts: { turns: number; restoreWorkspace: boolean }) => Promise<void>
   lastAssistantMessageId?: string
   requestEpochRef: MutableRefObject<number>
   abortControllerRef: MutableRefObject<AbortController | null>
@@ -117,6 +119,7 @@ export function useAgentChat({
   sessionModelId,
   sessionReasoningEffort,
   onResetSessionKnowledge,
+  onRewindCommand,
   lastAssistantMessageId,
   requestEpochRef,
   abortControllerRef,
@@ -243,6 +246,14 @@ export function useAgentChat({
     if (rawText === '/') {
       setSlashMenuOpen(true)
       return false
+    }
+    const rewindCmd = questionFollowup ? null : parseRewindSlashCommand(rawText)
+    if (rewindCmd && onRewindCommand) {
+      setInputMessage('')
+      setSlashMenuOpen(false)
+      setSlashArguments({})
+      await onRewindCommand(rewindCmd)
+      return true
     }
     const selected = questionFollowup ? undefined : selectedCommand(rawText, slashCommands)
     let command
