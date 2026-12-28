@@ -2,12 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Camera,
+  Cloud,
   FileDiff,
+  FilePlus2,
+  FolderOpen,
   GitBranch,
   History,
   Loader2,
   RefreshCw,
   RotateCcw,
+  Save,
   Trash2,
   X,
 } from 'lucide-react'
@@ -48,15 +52,59 @@ export interface WorkspaceSnapshotDiff {
   truncated: boolean
 }
 
+export interface WorkspaceFileItem {
+  path: string
+  uri: string
+  area: string
+  size_bytes: number
+  sha256: string
+  content_type: string
+  storage_backend: string
+  cloud_synced: boolean
+  hydrated: boolean
+  updated_at: number
+}
+
+export interface WorkspaceStorageStatus {
+  backend: string
+  is_cloud: boolean
+  configured: boolean
+  file_count: number
+  total_bytes: number
+  areas?: Record<string, number>
+}
+
 interface AgentBranchSnapshotDialogProps {
   isOpen: boolean
   activeBotId: string
   activeBotName: string
-  initialTab?: 'branches' | 'snapshots'
+  initialTab?: 'workspace' | 'branches' | 'snapshots'
   onClose: () => void
   onReloadHistory: () => Promise<void> | void
   onReloadFiles?: () => Promise<void> | void
   showToast: (toast: { type: 'success' | 'error' | 'warning' | 'info'; message: string }) => void
+}
+
+const WORKSPACE_AREA_LABELS: Record<string, string> = {
+  all: '全部',
+  notes: '沉淀 notes',
+  drafts: '草稿 drafts',
+  scripts: '脚本 scripts',
+  outputs: '成品 outputs',
+  inputs: '输入 inputs',
+}
+
+const STORAGE_BACKEND_LABELS: Record<string, string> = {
+  local: '本地存储',
+  db: '数据库云同步',
+  s3: 'S3 云存储',
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 const SNAPSHOT_KIND_LABELS: Record<string, string> = {
@@ -87,9 +135,17 @@ export function AgentBranchSnapshotDialog({
   onReloadFiles,
   showToast,
 }: AgentBranchSnapshotDialogProps) {
-  const [tab, setTab] = useState<'branches' | 'snapshots'>(initialTab)
+  const [tab, setTab] = useState<'workspace' | 'branches' | 'snapshots'>(initialTab)
   const [branches, setBranches] = useState<SessionBranchItem[]>([])
   const [snapshots, setSnapshots] = useState<WorkspaceSnapshotItem[]>([])
+  const [wsFiles, setWsFiles] = useState<WorkspaceFileItem[]>([])
+  const [wsStorage, setWsStorage] = useState<WorkspaceStorageStatus | null>(null)
+  const [wsArea, setWsArea] = useState<string>('all')
+  const [selectedWsPath, setSelectedWsPath] = useState<string>('')
+  const [wsDraftContent, setWsDraftContent] = useState<string>('')
+  const [wsIsText, setWsIsText] = useState<boolean>(true)
+  const [newWsPath, setNewWsPath] = useState<string>('')
+  const [loadingWsFile, setLoadingWsFile] = useState<boolean>(false)
   const [loading, setLoading] = useState(false)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [snapshotLabel, setSnapshotLabel] = useState('')
@@ -127,23 +183,31 @@ export function AgentBranchSnapshotDialog({
     setLoading(true)
     setError('')
     try {
-      const [brResp, snResp] = await Promise.all([
+      const [brResp, snResp, wsResp] = await Promise.all([
         fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/branches`, {
           credentials: 'same-origin',
         }),
         fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/snapshots?limit=50`, {
           credentials: 'same-origin',
         }),
+        fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/workspace`, {
+          credentials: 'same-origin',
+        }),
       ])
-      const [brData, snData] = await Promise.all([
+      const [brData, snData, wsData] = await Promise.all([
         brResp.json().catch(() => ({})),
         snResp.json().catch(() => ({})),
+        wsResp.json().catch(() => ({})),
       ])
       if (reqId !== epochRef.current || identityRef.current !== getAccessToken()) return
       if (!brResp.ok) throw new Error(typeof brData.detail === 'string' ? brData.detail : '加载会话分支失败')
       if (!snResp.ok) throw new Error(typeof snData.detail === 'string' ? snData.detail : '加载工作区快照失败')
       setBranches(Array.isArray(brData.branches) ? (brData.branches as SessionBranchItem[]) : [])
       setSnapshots(Array.isArray(snData.snapshots) ? (snData.snapshots as WorkspaceSnapshotItem[]) : [])
+      if (wsResp.ok) {
+        setWsFiles(Array.isArray(wsData.files) ? (wsData.files as WorkspaceFileItem[]) : [])
+        setWsStorage((wsData.storage as WorkspaceStorageStatus) || null)
+      }
     } catch (err) {
       if (reqId === epochRef.current && identityRef.current === getAccessToken()) {
         setError(err instanceof Error ? err.message : '加载分支与快照失败')
@@ -285,7 +349,110 @@ export function AgentBranchSnapshotDialog({
     }
   }
 
+  async function handleOpenWsFile(path: string) {
+    setSelectedWsPath(path)
+    setLoadingWsFile(true)
+    try {
+      const resp = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/workspace/file?path=${encodeURIComponent(path)}`,
+        { credentials: 'same-origin' },
+      )
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '读取工作区文件失败')
+      const file = data.file || {}
+      setWsIsText(Boolean(file.is_text !== false))
+      setWsDraftContent(String(file.content || ''))
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : '读取工作区文件失败' })
+    } finally {
+      setLoadingWsFile(false)
+    }
+  }
+
+  async function handleSaveWsFile(targetPath?: string, contentOverride?: string) {
+    const path = (targetPath || selectedWsPath).trim()
+    if (!path || busyKey) return
+    setBusyKey(`ws_save:${path}`)
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/workspace/file`, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path,
+          content: contentOverride !== undefined ? contentOverride : wsDraftContent,
+          area: wsArea !== 'all' && wsArea !== 'inputs' ? wsArea : 'notes',
+        }),
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '保存工作区文件失败')
+      const savedPath = String(data.file?.path || path)
+      setSelectedWsPath(savedPath)
+      setNewWsPath('')
+      await loadAll()
+      if (contentOverride !== undefined) {
+        setWsDraftContent(contentOverride)
+        setWsIsText(true)
+      }
+      showToast({ type: 'success', message: `已保存工作区文件：${savedPath}` })
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : '保存工作区文件失败' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  async function handleDeleteWsFile(path: string) {
+    if (busyKey) return
+    setBusyKey(`ws_del:${path}`)
+    try {
+      const resp = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/workspace/file?path=${encodeURIComponent(path)}`,
+        { method: 'DELETE', credentials: 'same-origin' },
+      )
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '删除工作区文件失败')
+      if (selectedWsPath === path) {
+        setSelectedWsPath('')
+        setWsDraftContent('')
+      }
+      await loadAll()
+      showToast({ type: 'success', message: `已删除 ${path}` })
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : '删除工作区文件失败' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  async function handleSyncWorkspace() {
+    if (busyKey) return
+    setBusyKey('ws_sync')
+    try {
+      const resp = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/workspace/sync`, {
+        method: 'POST',
+        credentials: 'same-origin',
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '云端同步失败')
+      const sync = data.sync || {}
+      await loadAll()
+      showToast({
+        type: 'success',
+        message: sync.is_cloud
+          ? `同步完成：上传 ${sync.pushed || 0}，拉取 ${sync.pulled || 0}`
+          : '当前为本地工作区模式（无需云端同步）',
+      })
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : '云端同步失败' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
   if (!isOpen) return null
+
+  const filteredWsFiles = wsArea === 'all' ? wsFiles : wsFiles.filter((f) => f.area === wsArea)
 
   return createPortal(
     <div
@@ -335,7 +502,19 @@ export function AgentBranchSnapshotDialog({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-2 dark:border-slate-800">
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-5 py-2 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setTab('workspace')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              tab === 'workspace'
+                ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>工作区文件 ({wsFiles.length})</span>
+          </button>
           <button
             type="button"
             onClick={() => setTab('branches')}
@@ -369,10 +548,175 @@ export function AgentBranchSnapshotDialog({
             </div>
           )}
 
-          {loading && branches.length === 0 && snapshots.length === 0 ? (
+          {loading && branches.length === 0 && snapshots.length === 0 && wsFiles.length === 0 ? (
             <div className="flex items-center justify-center py-10 text-xs text-slate-500">
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               <span>正在加载...</span>
+            </div>
+          ) : tab === 'workspace' ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/40">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                    <Cloud className="h-3 w-3" />
+                    {STORAGE_BACKEND_LABELS[wsStorage?.backend || 'local'] || wsStorage?.backend || '本地存储'}
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {wsStorage?.file_count ?? wsFiles.length} 个文件 · {formatBytes(wsStorage?.total_bytes ?? 0)}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleSyncWorkspace()}
+                  className="h-7 rounded-lg px-2.5 text-[11px] cursor-pointer"
+                >
+                  {busyKey === 'ws_sync' ? (
+                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                  ) : (
+                    <Cloud className="mr-1 h-3 w-3" />
+                  )}
+                  云同步
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['all', 'notes', 'drafts', 'scripts', 'outputs', 'inputs'] as const).map((area) => (
+                  <button
+                    key={area}
+                    type="button"
+                    onClick={() => setWsArea(area)}
+                    className={`rounded-md px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                      wsArea === area
+                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    {WORKSPACE_AREA_LABELS[area]}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newWsPath}
+                  onChange={(e) => setNewWsPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newWsPath.trim()) {
+                      e.preventDefault()
+                      void handleSaveWsFile(newWsPath.trim(), '')
+                    }
+                  }}
+                  placeholder="新建文件路径（如 notes/todo.md、drafts/plan.md）"
+                  className="h-8 flex-1 min-w-[180px] rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus-visible:border-indigo-500 focus-visible:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!newWsPath.trim() || Boolean(busyKey)}
+                  onClick={() => void handleSaveWsFile(newWsPath.trim(), '')}
+                  className="h-8 rounded-lg px-2.5 text-[11px] bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                >
+                  <FilePlus2 className="mr-1 h-3.5 w-3.5" />
+                  新建
+                </Button>
+              </div>
+
+              {filteredWsFiles.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-400 dark:text-slate-500">
+                  当前分区暂无文件；智能体在排查或调研过程中沉淀的笔记、草稿与脚本会自动出现在这里。
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {filteredWsFiles.map((file) => {
+                    const isSelected = selectedWsPath === file.path
+                    return (
+                      <div
+                        key={file.path}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                          isSelected
+                            ? 'border-indigo-300 bg-indigo-50/50 dark:border-indigo-700 dark:bg-indigo-950/30'
+                            : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenWsFile(file.path)}
+                          className="min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-mono text-[11px] font-medium text-slate-900 dark:text-slate-100">
+                              {file.path}
+                            </span>
+                            {file.cloud_synced && (
+                              <span className="rounded bg-emerald-100 px-1 py-0.5 text-[9px] font-medium text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
+                                云端
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-400">
+                            {formatBytes(file.size_bytes)} · {formatTs(file.updated_at)}
+                          </div>
+                        </button>
+                        {file.area !== 'inputs' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => void handleDeleteWsFile(file.path)}
+                            className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                            title="删除文件"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {selectedWsPath && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 dark:border-slate-800 dark:bg-slate-950">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      {selectedWsPath}
+                    </span>
+                    {wsIsText && !selectedWsPath.startsWith('inputs/') && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={Boolean(busyKey) || loadingWsFile}
+                        onClick={() => void handleSaveWsFile()}
+                        className="h-7 rounded-lg px-2.5 text-[11px] bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                      >
+                        <Save className="mr-1 h-3 w-3" />
+                        保存
+                      </Button>
+                    )}
+                  </div>
+                  {loadingWsFile ? (
+                    <div className="flex items-center gap-2 py-6 text-xs text-slate-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>正在加载内容...</span>
+                    </div>
+                  ) : wsIsText ? (
+                    <textarea
+                      value={wsDraftContent}
+                      readOnly={selectedWsPath.startsWith('inputs/')}
+                      onChange={(e) => setWsDraftContent(e.target.value)}
+                      rows={8}
+                      className="w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-[11px] leading-relaxed text-slate-800 focus-visible:border-indigo-500 focus-visible:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    />
+                  ) : (
+                    <p className="py-3 text-xs text-slate-500">{wsDraftContent}</p>
+                  )}
+                </div>
+              )}
             </div>
           ) : tab === 'branches' ? (
             branches.length === 0 ? (
