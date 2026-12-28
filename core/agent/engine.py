@@ -481,6 +481,7 @@ class AgentEngine:
         include_private_kb: bool = True,
         resume_checkpoint: dict[str, Any] | None = None,
         skip_history_persist: bool = False,
+        question_suspend_enabled: bool | None = None,
     ):
         # The resource scope includes setup and every generator suspension point.
         # Even a native agent constructor error or disconnected SSE closes files.
@@ -528,6 +529,7 @@ class AgentEngine:
                     include_private_kb=bool(include_private_kb),
                     resume_checkpoint=resume_checkpoint,
                     skip_history_persist=bool(skip_history_persist),
+                    question_suspend_enabled=question_suspend_enabled,
                 )
         except Exception as exc:
             logger.exception("Agent initialization failed")
@@ -573,6 +575,7 @@ class AgentEngine:
         include_private_kb: bool = True,
         resume_checkpoint: dict[str, Any] | None = None,
         skip_history_persist: bool = False,
+        question_suspend_enabled: bool | None = None,
     ):
         """
         生成器：执行原生智能体并按结构流式产生事件 (Thought, Code, Output, Message)
@@ -774,8 +777,65 @@ class AgentEngine:
             with plan_lock:
                 return [dict(item) for item in latest_plan]
 
+        def _is_bound_run_question_requester(fn: Any) -> bool:
+            owner = getattr(fn, "__self__", None)
+            return (
+                owner is not None
+                and getattr(fn, "__name__", "") == "request_question"
+                and hasattr(owner, "pending_question")
+                and hasattr(owner, "request_approval")
+            )
+
+        use_question_suspend = bool(
+            use_hitl_suspend
+            and (
+                question_suspend_enabled is True
+                or (
+                    question_suspend_enabled is None
+                    and _is_bound_run_question_requester(question_requester)
+                )
+            )
+        )
+
+        def _hitl_question_requester(req: dict[str, Any]) -> dict[str, Any]:
+            from ..runtime_context import runtime_tool_call_id as _rt_call_id
+            from .questions import DEFAULT_QUESTION_TIMEOUT_SECONDS, MAX_QUESTIONS_PER_RUN
+
+            active_call_id = _rt_call_id.get()
+            active_agent = agent_holder[0] if agent_holder else None
+            if active_agent is not None and active_call_id:
+                resolved_map = getattr(active_agent, "_resolved_question_responses", None)
+                if isinstance(resolved_map, dict) and active_call_id in resolved_map:
+                    return resolved_map.pop(active_call_id)
+            if active_agent is not None:
+                q_count = int(getattr(active_agent, "_question_count", 0) or 0)
+                if q_count >= MAX_QUESTIONS_PER_RUN:
+                    return {
+                        "status": "unavailable",
+                        "message": (
+                            f"本轮提问次数已达上限（{MAX_QUESTIONS_PER_RUN} 次）。"
+                            "未回答事项仍待确认，本次只能汇总事实与带有明确假设的草案，不能据此定案；后续新运行补答后可继续访谈。"
+                        ),
+                    }
+                active_agent._question_count = q_count + 1
+            now_ts = time.time()
+            timeout_sec = float((req or {}).get("timeout_seconds") or DEFAULT_QUESTION_TIMEOUT_SECONDS)
+            enriched_q = {
+                **dict(req or {}),
+                "kind": "ask_user",
+                "asked_at": now_ts,
+                "expires_at": now_ts + timeout_sec,
+                "timeout_seconds": timeout_sec,
+            }
+            raise HITLSuspendException(request=enriched_q, boundary_kind="waiting_human_help")
+
         tool_question_requester = None
-        if question_requester:
+        if use_question_suspend:
+            def tool_question_requester(request: dict[str, Any]) -> dict[str, Any]:
+                if executor is not None and getattr(executor, "_in_worker", False):
+                    return {"status": "unavailable"}
+                return _hitl_question_requester(request)
+        elif question_requester:
             def tool_question_requester(request: dict[str, Any]) -> dict[str, Any]:
                 # A forked evaluator holds a copy of the run's wait primitives;
                 # waiting there would never see the user's answer.
@@ -840,7 +900,7 @@ class AgentEngine:
         )
 
         enforce_question_cards = bool(
-            question_requester and any(tool.name == "ask_user" for tool in tools)
+            (question_requester or use_question_suspend) and any(tool.name == "ask_user" for tool in tools)
             and (question_followup or is_interview_command(command))
         )
 
@@ -1051,7 +1111,9 @@ class AgentEngine:
             hooks=agent_hooks,
             checkpoint_saver=_save_context_checkpoint,
             initial_checkpoint=None,
-            hitl_suspend_enabled=bool(use_hitl_suspend and approval_requester is not None),
+            hitl_suspend_enabled=bool(
+                use_hitl_suspend and (approval_requester is not None or use_question_suspend)
+            ),
         )
         agent_holder.append(agent)
         if executor is not None:
@@ -1621,15 +1683,95 @@ class AgentEngine:
                         live_streamed_answer = False
                         break
 
-                # 5.5 统一非阻塞 HITL 挂起（审批 / MCP OAuth）
+                # 5.5 统一非阻塞 HITL 挂起（审批 / MCP OAuth / ask_user 提问）
                 elif isinstance(step, RunSuspendedEvent):
                     from .checkpoint_store import (
                         ResumeAction,
                         StepCheckpointStore,
                         checkpoint_to_approval_card,
+                        checkpoint_to_question_card,
                     )
 
                     req_payload = dict(step.request or {})
+                    serializable_steps = [
+                        s
+                        for s in (getattr(getattr(agent, "memory", None), "steps", None) or [])
+                        if isinstance(s, dict) and "assistant_message" in s
+                    ]
+                    file_ops_ledger = getattr(agent, "_file_ops_ledger", None)
+                    handle_reg = getattr(agent, "_handle_registry", None)
+                    base_state = {
+                        "task": task_prompt,
+                        "step_number": int(step.step_number),
+                        "memory_steps": serializable_steps,
+                        "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
+                        "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
+                        "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
+                        "handles": handle_reg.to_dict() if handle_reg is not None and hasattr(handle_reg, "to_dict") else {},
+                        "plan": _get_latest_plan(),
+                        "auto_resume_attempts": int(getattr(agent, "_auto_resume_attempts", 0) or 0),
+                        "question_count": int(getattr(agent, "_question_count", 0) or 0),
+                    }
+
+                    if step.boundary_kind == "waiting_human_help":
+                        from .questions import DEFAULT_QUESTION_TIMEOUT_SECONDS, new_question_set_id
+
+                        question_id = str(req_payload.get("question_id") or "").strip() or new_question_set_id()
+                        now_ts = float(req_payload.get("asked_at") or time.time())
+                        timeout_sec = float(req_payload.get("timeout_seconds") or DEFAULT_QUESTION_TIMEOUT_SECONDS)
+                        expires_at = float(req_payload.get("expires_at") or (now_ts + timeout_sec))
+                        req_payload["question_id"] = question_id
+                        req_payload["asked_at"] = now_ts
+                        req_payload["expires_at"] = expires_at
+                        req_payload["timeout_seconds"] = timeout_sec
+                        pending_hitl = {
+                            "question_id": question_id,
+                            "boundary_kind": "waiting_human_help",
+                            "step_number": int(step.step_number),
+                            "blocked_index": int(step.blocked_index),
+                            "blocked_call_id": str(step.blocked_call_id),
+                            "blocked_tool_name": str(step.blocked_tool_name),
+                            "blocked_args": dict(step.blocked_args or {}),
+                            "assistant_message": step.assistant_message,
+                            "completed_tool_messages": list(step.completed_tool_messages or []),
+                            "questions": list(req_payload.get("questions") or []),
+                            "asked_at": now_ts,
+                            "expires_at": expires_at,
+                            "timeout_seconds": timeout_sec,
+                            "request": req_payload,
+                        }
+                        saved_ckpt = StepCheckpointStore(ckpt_db_path).save_checkpoint(
+                            run_id=str(run_id),
+                            bot_id=bot_id,
+                            step_number=int(step.step_number),
+                            boundary_kind="waiting_human_help",
+                            resume_action=ResumeAction.WAIT_INPUT,
+                            hitl_key=question_id,
+                            issuer=ckpt_scope.issuer,
+                            tenant_id=ckpt_scope.tenant_id,
+                            owner_subject=ckpt_user,
+                            state={**base_state, "pending_hitl": pending_hitl},
+                        )
+                        yield {"event": "question_required", "data": checkpoint_to_question_card(saved_ckpt)}
+                        yield {
+                            "event": "suspended",
+                            "data": {
+                                "checkpoint_id": saved_ckpt["checkpoint_id"],
+                                "question_id": question_id,
+                                "boundary_kind": "waiting_human_help",
+                                "blocked_index": int(step.blocked_index),
+                            },
+                        }
+                        yield {
+                            "event": "done",
+                            "data": {
+                                "status": "waiting_human_help",
+                                "checkpoint_id": saved_ckpt["checkpoint_id"],
+                                "question_id": question_id,
+                            },
+                        }
+                        return
+
                     approval_id = str(req_payload.get("approval_id") or "").strip() or f"appr_{uuid.uuid4().hex}"
                     req_payload["approval_id"] = approval_id
                     if "expires_at" not in req_payload:
@@ -1643,13 +1785,6 @@ class AgentEngine:
                             )
                             if int(_pol.ttl_hours or 0) > 0:
                                 req_payload["expires_at"] = time.time() + int(_pol.ttl_hours) * 3600.0
-                    serializable_steps = [
-                        s
-                        for s in (getattr(getattr(agent, "memory", None), "steps", None) or [])
-                        if isinstance(s, dict) and "assistant_message" in s
-                    ]
-                    file_ops_ledger = getattr(agent, "_file_ops_ledger", None)
-                    handle_reg = getattr(agent, "_handle_registry", None)
                     pending_hitl = {
                         "approval_id": approval_id,
                         "boundary_kind": step.boundary_kind,
@@ -1678,18 +1813,7 @@ class AgentEngine:
                         issuer=ckpt_scope.issuer,
                         tenant_id=ckpt_scope.tenant_id,
                         owner_subject=ckpt_user,
-                        state={
-                            "task": task_prompt,
-                            "step_number": int(step.step_number),
-                            "memory_steps": serializable_steps,
-                            "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
-                            "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
-                            "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
-                            "handles": handle_reg.to_dict() if handle_reg is not None and hasattr(handle_reg, "to_dict") else {},
-                            "plan": _get_latest_plan(),
-                            "auto_resume_attempts": int(getattr(agent, "_auto_resume_attempts", 0) or 0),
-                            "pending_hitl": pending_hitl,
-                        },
+                        state={**base_state, "pending_hitl": pending_hitl},
                     )
                     card = checkpoint_to_approval_card(saved_ckpt)
                     yield {"event": "approval_required", "data": card}

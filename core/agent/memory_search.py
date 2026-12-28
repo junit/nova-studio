@@ -195,4 +195,110 @@ def search_memories(
     return [item[2] for item in scored[: max(1, int(limit or 50))]]
 
 
-__all__ = ["search_memories", "tokenize_for_memory_search"]
+def search_memories_hybrid(
+    memories: Sequence[Any],
+    query: str,
+    *,
+    query_vector: Any | None = None,
+    memory_vectors: Mapping[str, Any] | None = None,
+    limit: int = 50,
+    now_ts: float | None = None,
+    rrf_k: int = 60,
+    vector_min_sim: float = 0.18,
+) -> list[dict[str, Any]]:
+    """Fuse FTS5/BM25 lexical search with dense vector cosine similarity via RRF.
+
+    Falls back seamlessly to pure ``search_memories`` when vectors are absent or mismatched.
+    """
+    if not memories:
+        return []
+    q_clean = str(query or "").lower().strip()
+    if not q_clean or q_clean == "all":
+        return [_extract_memory_dict(m) for m in memories[:limit]]
+    if query_vector is None or not memory_vectors:
+        return search_memories(memories, query, limit=limit, now_ts=now_ts)
+
+    import numpy as np
+    from .rag_embeddings import cosine_similarity_batch, rrf_fuse
+
+    eff_now = float(now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp())
+    dicts = [_extract_memory_dict(m) for m in memories]
+    docs = [
+        (
+            tokenize_for_memory_search(str(d.get("key") or "")),
+            tokenize_for_memory_search(str(d.get("content") or "")),
+        )
+        for d in dicts
+    ]
+    q_tokens = tokenize_for_memory_search(q_clean)
+    bm25_map = _fts5_bm25_scores(docs, q_tokens)
+    if bm25_map is None:
+        bm25_map = _python_bm25_scores(docs, q_tokens)
+
+    bm25_scored: list[tuple[str, float]] = []
+    for idx, mem in enumerate(dicts):
+        key_low = str(mem.get("key") or "").lower()
+        body_low = str(mem.get("content") or "").lower()
+        base = float(bm25_map.get(idx, 0.0))
+        if q_clean in key_low:
+            base += 3.0
+        elif q_clean in body_low:
+            base += 1.5
+        if base > 0.0:
+            bm25_scored.append((str(idx), base))
+    bm25_scored.sort(key=lambda item: item[1], reverse=True)
+
+    q_arr = np.asarray(query_vector, dtype=np.float32).reshape(-1)
+    if q_arr.size == 0 or not np.all(np.isfinite(q_arr)):
+        return search_memories(memories, query, limit=limit, now_ts=now_ts)
+
+    vec_indices: list[int] = []
+    vec_rows: list[np.ndarray] = []
+    for idx, mem in enumerate(dicts):
+        key = str(mem.get("key") or "")
+        raw_vec = memory_vectors.get(key)
+        if raw_vec is None:
+            continue
+        arr = np.asarray(raw_vec, dtype=np.float32).reshape(-1)
+        if arr.size != q_arr.size or not np.all(np.isfinite(arr)):
+            continue
+        vec_indices.append(idx)
+        vec_rows.append(arr)
+
+    if not vec_rows:
+        return search_memories(memories, query, limit=limit, now_ts=now_ts)
+
+    matrix = np.stack(vec_rows, axis=0)
+    sims = cosine_similarity_batch(q_arr, matrix)
+    vec_ranked: list[tuple[str, float]] = []
+    for idx, sim in zip(vec_indices, sims):
+        sim_val = float(sim)
+        if sim_val >= float(vector_min_sim):
+            vec_ranked.append((str(idx), sim_val))
+    vec_ranked.sort(key=lambda item: item[1], reverse=True)
+
+    if not vec_ranked and not bm25_scored:
+        return []
+
+    fused = rrf_fuse(
+        bm25_scored,
+        vec_ranked,
+        k=max(10, int(rrf_k or 60)),
+        bm25_weight=1.0,
+        vector_weight=1.2,
+        normalize=True,
+    )
+    final: list[tuple[float, int, dict[str, Any]]] = []
+    for idx_str, fused_score in fused:
+        idx = int(idx_str)
+        mem = dicts[idx]
+        final.append((fused_score * _recency_multiplier(mem, eff_now), idx, mem))
+    final.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    return [item[2] for item in final[: max(1, int(limit or 50))]]
+
+
+__all__ = [
+    "search_memories",
+    "search_memories_hybrid",
+    "tokenize_for_memory_search",
+]

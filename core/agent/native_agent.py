@@ -201,6 +201,8 @@ class NativeToolCallingAgent:
         self._hitl_suspend_enabled = bool(hitl_suspend_enabled)
         self._approved_call_decisions: dict[str, str] = {}
         self._oauth_resumed_call_ids: set[str] = set()
+        self._resolved_question_responses: dict[str, dict[str, Any]] = {}
+        self._question_count: int = 0
         self._pending_hitl_resume: dict[str, Any] | None = None
         if isinstance(handle_registry, SessionHandleRegistry):
             self._handle_registry = handle_registry
@@ -1802,6 +1804,8 @@ class NativeToolCallingAgent:
             self._current_step_number = step_num
         if "auto_resume_attempts" in state:
             self._auto_resume_attempts = max(0, int(state.get("auto_resume_attempts") or 0))
+        if "question_count" in state:
+            self._question_count = max(0, int(state.get("question_count") or 0))
         if state.get("force_context_compaction"):
             self._overflow_compaction_level = max(
                 int(getattr(self, "_overflow_compaction_level", 0) or 0),

@@ -1530,6 +1530,20 @@ class BotManager:
                         MemoryReaddBlockedError,
                         find_recently_removed_match,
                     )
+                    from .memory_hybrid import MemoryTombstoneStore
+
+                    tomb = MemoryTombstoneStore(hist_db_path).find_matching_tombstone(
+                        bot_id,
+                        key,
+                        content,
+                        issuer=str(scope.get("issuer") or ""),
+                        tenant_id=str(scope.get("tenant_id") or ""),
+                        owner_subject=str(scope.get("owner_subject") or "local"),
+                    )
+                    if tomb is not None:
+                        raise MemoryReaddBlockedError(
+                            str(tomb.get("content_preview") or key)
+                        )
 
                     recent_removed = MemoryConsolidationHistoryStore(hist_db_path).recent_removed_items(
                         bot_id,
@@ -1557,6 +1571,42 @@ class BotManager:
                 raise ResourceQuotaExceeded(
                     f"每个认证作用域最多保存 {MAX_MEMORIES_PER_SCOPE} 条长期记忆，请先删除不再使用的记忆"
                 ) from exc
+            db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+            if isinstance(db_path, str) and db_path.strip():
+                with suppress(Exception):
+                    from .memory_hybrid import MemoryTombstoneStore
+
+                    MemoryTombstoneStore(db_path).clear_tombstone(
+                        bot_id,
+                        key,
+                        issuer=str(scope.get("issuer") or ""),
+                        tenant_id=str(scope.get("tenant_id") or ""),
+                        owner_subject=str(scope.get("owner_subject") or "local"),
+                    )
+                with suppress(Exception):
+                    from .memory_hybrid import MemoryVectorStore, memory_content_hash
+                    from .rag_embeddings import embed_texts, resolve_rag_runtime_configs
+
+                    emb_cfg, _ = resolve_rag_runtime_configs(self)
+                    if emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"):
+                        vecs = embed_texts(
+                            [f"{key}: {content}"],
+                            model_name=str(emb_cfg["model_name"]),
+                            base_url=str(emb_cfg["base_url"]),
+                            api_key=str(emb_cfg.get("api_key") or ""),
+                            db_path=db_path,
+                        )
+                        if vecs:
+                            MemoryVectorStore(db_path).upsert_vector(
+                                bot_id,
+                                key,
+                                content_hash=memory_content_hash(f"{key}: {content}"),
+                                embedding_model=str(emb_cfg["model_name"]),
+                                vector=vecs[0],
+                                issuer=str(scope.get("issuer") or ""),
+                                tenant_id=str(scope.get("tenant_id") or ""),
+                                owner_subject=str(scope.get("owner_subject") or "local"),
+                            )
             return target_item
 
     def delete_memory(self, bot_id: str, key: str) -> bool:
@@ -1564,12 +1614,152 @@ class BotManager:
             bot = self.get_bot(bot_id)
             if not bot:
                 return False
+            scope = self._metadata_scope(bot_id, bot=bot)
+            existing = next(
+                (
+                    item
+                    for item in self.metadata_store.list_memories(bot_id, **scope)
+                    if str(item.get("key")) == str(key)
+                ),
+                None,
+            )
             removed = self.metadata_store.delete_memory(
                 bot_id,
                 key,
-                **self._metadata_scope(bot_id, bot=bot),
+                **scope,
             )
+            if removed:
+                db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+                if isinstance(db_path, str) and db_path.strip():
+                    with suppress(Exception):
+                        from .memory_hybrid import MemoryTombstoneStore, MemoryVectorStore
+
+                        if existing and str(existing.get("content") or "").strip():
+                            MemoryTombstoneStore(db_path).record_tombstone(
+                                bot_id,
+                                key,
+                                str(existing.get("content") or ""),
+                                issuer=str(scope.get("issuer") or ""),
+                                tenant_id=str(scope.get("tenant_id") or ""),
+                                owner_subject=str(scope.get("owner_subject") or "local"),
+                            )
+                        MemoryVectorStore(db_path).delete_vector(
+                            bot_id,
+                            key,
+                            issuer=str(scope.get("issuer") or ""),
+                            tenant_id=str(scope.get("tenant_id") or ""),
+                            owner_subject=str(scope.get("owner_subject") or "local"),
+                        )
             return removed
+
+    def list_memory_tombstones(self, bot_id: str) -> list[dict[str, Any]]:
+        bot = self.get_bot(bot_id)
+        db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+        if not bot or not isinstance(db_path, str) or not db_path.strip():
+            return []
+        from .memory_hybrid import MemoryTombstoneStore
+
+        scope = self._metadata_scope(bot_id, bot=bot)
+        return MemoryTombstoneStore(db_path).list_tombstones(
+            bot_id,
+            issuer=str(scope.get("issuer") or ""),
+            tenant_id=str(scope.get("tenant_id") or ""),
+            owner_subject=str(scope.get("owner_subject") or "local"),
+        )
+
+    def clear_memory_tombstone(self, bot_id: str, key: str) -> bool:
+        bot = self.get_bot(bot_id)
+        db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+        if not bot or not isinstance(db_path, str) or not db_path.strip():
+            return False
+        from .memory_hybrid import MemoryTombstoneStore
+
+        scope = self._metadata_scope(bot_id, bot=bot)
+        return MemoryTombstoneStore(db_path).clear_tombstone(
+            bot_id,
+            key,
+            issuer=str(scope.get("issuer") or ""),
+            tenant_id=str(scope.get("tenant_id") or ""),
+            owner_subject=str(scope.get("owner_subject") or "local"),
+        )
+
+    def search_memories(self, bot_id: str, query: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        from .memory_search import search_memories as _bm25_search
+        from .memory_search import search_memories_hybrid
+
+        memories = self.list_memories(bot_id)
+        if not memories:
+            return []
+        q_clean = str(query or "").strip()
+        if not q_clean or q_clean.lower() == "all":
+            return [m.model_dump() for m in memories[:limit]]
+
+        bot = self.get_bot(bot_id)
+        db_path = getattr(getattr(self, "metadata_store", None), "path", None)
+        if bot and isinstance(db_path, str) and db_path.strip():
+            try:
+                from .memory_hybrid import MemoryVectorStore, memory_content_hash
+                from .rag_embeddings import embed_texts, resolve_rag_runtime_configs
+
+                emb_cfg, _ = resolve_rag_runtime_configs(self)
+                if emb_cfg.get("enabled") and emb_cfg.get("model_name") and emb_cfg.get("base_url"):
+                    scope = self._metadata_scope(bot_id, bot=bot)
+                    model_name = str(emb_cfg["model_name"])
+                    vec_store = MemoryVectorStore(db_path)
+                    cached = vec_store.list_vectors(
+                        bot_id,
+                        embedding_model=model_name,
+                        issuer=str(scope.get("issuer") or ""),
+                        tenant_id=str(scope.get("tenant_id") or ""),
+                        owner_subject=str(scope.get("owner_subject") or "local"),
+                    )
+                    missing_items: list[tuple[str, str, str]] = []
+                    mem_vectors: dict[str, Any] = {}
+                    for m in memories:
+                        text = f"{m.key}: {m.content}"
+                        c_hash = memory_content_hash(text)
+                        entry = cached.get(m.key)
+                        if entry and entry[0] == c_hash:
+                            mem_vectors[m.key] = entry[1]
+                        else:
+                            missing_items.append((m.key, c_hash, text))
+
+                    batch_texts = [q_clean] + [t for _k, _h, t in missing_items]
+                    embedded = embed_texts(
+                        batch_texts,
+                        model_name=model_name,
+                        base_url=str(emb_cfg["base_url"]),
+                        api_key=str(emb_cfg.get("api_key") or ""),
+                        db_path=db_path,
+                    )
+                    if embedded:
+                        q_vec = embedded[0]
+                        for (m_key, c_hash, _text), vec in zip(missing_items, embedded[1:]):
+                            mem_vectors[m_key] = vec
+                            vec_store.upsert_vector(
+                                bot_id,
+                                m_key,
+                                content_hash=c_hash,
+                                embedding_model=model_name,
+                                vector=vec,
+                                issuer=str(scope.get("issuer") or ""),
+                                tenant_id=str(scope.get("tenant_id") or ""),
+                                owner_subject=str(scope.get("owner_subject") or "local"),
+                            )
+                        return search_memories_hybrid(
+                            memories,
+                            q_clean,
+                            query_vector=q_vec,
+                            memory_vectors=mem_vectors,
+                            limit=limit,
+                        )
+            except Exception as exc:
+                import logging as _logging
+
+                _logging.getLogger("tim.agent.bot_manager").debug(
+                    "Hybrid memory recall fell back to BM25 for %s: %s", bot_id, exc
+                )
+        return _bm25_search(memories, q_clean, limit=limit)
 
     # -------------------------------------------------------------
     # 技能自沉淀系统 (Self-Evolving Skills)

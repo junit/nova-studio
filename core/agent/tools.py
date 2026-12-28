@@ -2365,10 +2365,15 @@ class AskUserTool(Tool):
         )
         recorder = _get_tool_dep(self, "interaction_recorder")
         if recorder and status != "unavailable":
+            recorded_qid = (
+                str(response.get("question_id") or "").strip()
+                if isinstance(response, dict)
+                else ""
+            ) or question_id
             with suppress(Exception):
                 recorder({
                     "kind": "question",
-                    "question_id": question_id,
+                    "question_id": recorded_qid,
                     "questions": normalized,
                     "status": status,
                     "answers": result["answers"],

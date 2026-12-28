@@ -286,9 +286,14 @@ class RecallMemoryTool(Tool):
     def forward(self, query: str | None = None) -> list:
         bot_manager = _get_tool_dep(self, "bot_manager")
         bot_id = _get_tool_dep(self, "bot_id")
-        memories = bot_manager.list_memories(bot_id)
         if not query or query.lower() in ("all", ""):
+            memories = bot_manager.list_memories(bot_id)
             return [memory.model_dump() for memory in memories]
+        if callable(getattr(bot_manager, "search_memories", None)):
+            res = bot_manager.search_memories(bot_id, query)
+            if isinstance(res, list):
+                return res
+        memories = bot_manager.list_memories(bot_id)
         from .memory_search import search_memories
 
         return search_memories(memories, query)

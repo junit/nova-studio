@@ -225,8 +225,13 @@ export function useAgentInteractions({
             : '提交回答失败，请检查后重试',
         )
       }
+      const resultData = await response.json().catch(() => ({}))
       if (!isCurrentSubmission()) return false
       const status = action === 'answer' ? 'answered' : action === 'skip' ? 'skipped' : 'replied'
+      const resumedRunId =
+        typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id
+          ? resultData.resumed_run_id
+          : ''
       updateQuestionCard(question.question_id, (current) =>
         applyQuestionResolution(current, {
           question_id: current.question_id,
@@ -238,6 +243,16 @@ export function useAgentInteractions({
           text: body.text,
         })
       )
+      if (resumedRunId) {
+        setMessages((previous) =>
+          previous.map((message) =>
+            message.questionCards?.some((q) => q.question_id === question.question_id)
+              ? { ...message, streamStatus: 'executing' }
+              : message
+          )
+        )
+        attachResumedRun?.(botId, resumedRunId)
+      }
       return true
     } catch (error: any) {
       if (isCurrentSubmission() && error.name !== 'AbortError') {

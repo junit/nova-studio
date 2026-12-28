@@ -980,3 +980,16 @@ def test_p1_checkpoint_and_background_subagent_schemas_translate_to_postgres():
         translated = translate_sqlite_sql_to_postgres(q, escape_percent=True)
         assert "?" not in translated
         assert "%s" in translated
+
+    from core.agent.memory_hybrid import MEMORY_HYBRID_SCHEMA_SQL
+
+    mem_stmts = [
+        translate_sqlite_sql_to_postgres(stmt, escape_percent=False)
+        for stmt in split_sql_statements(MEMORY_HYBRID_SCHEMA_SQL)
+    ]
+    mem_joined = "\n".join(mem_stmts)
+    assert "agent_memory_vectors" in mem_joined
+    assert "agent_memory_tombstones" in mem_joined
+    assert "idx_agent_mem_tomb_scope" in mem_joined
+    assert "AUTOINCREMENT" not in mem_joined.upper()
+    assert "PRAGMA" not in mem_joined.upper()

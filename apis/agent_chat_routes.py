@@ -1542,6 +1542,42 @@ def resolve_bot_question(
     except QuestionValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     if outcome == "not_found":
+        db_path = getattr(
+            getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+        )
+        if db_path:
+            try:
+                ckpt_outcome, claimed = StepCheckpointStore(db_path).resolve_question_atomic(
+                    question_id,
+                    bot_id=bot_id,
+                    action=payload.action,
+                    answers=[item.model_dump() for item in payload.answers],
+                    text=payload.text,
+                    owner_subject=user.subject,
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                )
+            except QuestionValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            if ckpt_outcome == "forbidden":
+                raise HTTPException(status_code=403, detail="只有发起本轮对话的用户可以回答该问题")
+            if ckpt_outcome in {"conflict", "expired"}:
+                raise HTTPException(status_code=409, detail="该问题已被回答、已超时或已取消")
+            if ckpt_outcome == "resolved" and claimed is not None:
+                resumed = agent_dependencies.agent_run_manager.resume_checkpoint_run(
+                    claimed,
+                    agent_dependencies.agent_engine,
+                    agent_dependencies.bot_manager,
+                    user_id=user.subject,
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                )
+                return {
+                    "success": True,
+                    "question_id": question_id,
+                    "action": payload.action,
+                    "resumed_run_id": resumed.run_id,
+                }
         raise HTTPException(status_code=404, detail="未找到进行中的对话，提问可能已结束")
     if outcome == "forbidden":
         raise HTTPException(status_code=403, detail="只有发起本轮对话的用户可以回答该问题")

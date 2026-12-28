@@ -668,23 +668,36 @@ def test_real_code_agent_question_round_trip_persists_interaction(bot_manager, m
     monkeypatch.setattr(memory_manager, "build_hierarchical_context", lambda **kwargs: SimpleNamespace(task_prompt="部署服务"))
     monkeypatch.setattr(memory_manager, "on_turn_completed", lambda **kwargs: None)
 
+    from core.agent.checkpoint_store import StepCheckpointStore
+
     runs = AgentRunManager()
     run = runs.start_run("default_assistant", "部署服务", engine, bot_manager)
-    assert _wait_for(lambda: run.pending_question is not None or run.status != "running", timeout=60), run.to_dict()
-    pending = run.to_dict()["pending_question"]
-    assert pending, run.to_dict()
-    assert run.stream_status == "waiting_input"
-    assert pending["questions"][0]["options"][0]["recommended"] is True
-    outcome = runs.resolve_question(
-        "default_assistant", run.run_id, pending["question_id"], "answer",
-        answers=[{"question_id": "q1", "selected": ["测试环境"], "other": None}],
-        user_id="local", issuer="", tenant_id="",
-    )
-    assert outcome == "resolved"
-    assert _wait_for(lambda: run.status != "running", timeout=60)
+    assert _wait_for(lambda: run.status != "running", timeout=60), run.to_dict()
     assert run.status == "done", run.error
     names = [event["event"] for event in run.events]
-    assert names.index("question_required") < names.index("question_resolved") < names.index("done")
+    assert names.index("question_required") < names.index("suspended") < names.index("done")
+    pending = next(event["data"] for event in run.events if event["event"] == "question_required")
+    assert pending["durable"] is True
+    assert pending["questions"][0]["options"][0]["recommended"] is True
+
+    ckpt_store = StepCheckpointStore(bot_manager.metadata_store.path)
+    active_qs = ckpt_store.list_active_questions_for_bot("default_assistant", owner_subject="local")
+    assert any(item["hitl_key"] == pending["question_id"] for item in active_qs)
+
+    outcome, claimed = ckpt_store.resolve_question_atomic(
+        pending["question_id"],
+        bot_id="default_assistant",
+        action="answer",
+        answers=[{"question_id": "q1", "selected": ["测试环境"], "other": None}],
+        owner_subject="local",
+    )
+    assert outcome == "resolved" and claimed is not None
+
+    resumed = runs.resume_checkpoint_run(
+        claimed, engine, bot_manager, user_id="local", issuer="", tenant_id=""
+    )
+    assert _wait_for(lambda: resumed.status != "running", timeout=60), resumed.to_dict()
+    assert resumed.status == "done", resumed.error
 
     last = bot_manager.get_history("default_assistant")[-1]
     assert last["role"] == "assistant" and "将在测试环境执行" in last["content"]
