@@ -52,16 +52,21 @@ export function ExtensionMarketPanel({ provider, onChanged, onManage, onPrepareS
         method: body ? 'POST' : 'GET', cache: 'no-store', signal: controller.signal,
         ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
       })
-      const value = await response.json()
+      const rawText = await response.text()
+      let value: any = null
+      if (rawText) {
+        try { value = JSON.parse(rawText) } catch { value = null }
+      }
       if (controller.signal.aborted) throw new Error('等待超时')
       if (!response.ok) {
+        const message = typeof value?.detail === 'string' ? value.detail : typeof value?.detail?.message === 'string' ? value.detail.message : `请求失败（HTTP ${response.status}）`
         if (relevant()) setErrors(previous => ({ ...previous, [key]: {
-          message: typeof value.detail === 'string' ? value.detail : value.detail?.message || `请求失败（HTTP ${response.status}）`,
-          network: ['market_network_policy', 'market_website_policy', 'market_dns'].includes(value.detail?.code) ? value.detail.code : undefined,
+          message,
+          network: ['market_network_policy', 'market_website_policy', 'market_dns'].includes(value?.detail?.code) ? value.detail.code : undefined,
         } }))
         return
       }
-      if (relevant()) await apply(value)
+      if (relevant()) await apply(value ?? {})
     } catch (cause) {
       if (relevant()) setErrors(previous => ({ ...previous, [key]: { message: controller.signal.aborted ? '等待超时。请重新搜索核对状态后重试。' : cause instanceof Error ? cause.message : '请求失败' } }))
     } finally {
@@ -128,11 +133,11 @@ export function ExtensionMarketPanel({ provider, onChanged, onManage, onPrepareS
     </div>
     {provider === 'mcp' && <p className="text-xs text-slate-500 dark:text-slate-400">按服务名称搜索。添加后点击“配置使用”，按提示连接、选择工具并用于当前智能体。</p>}
     {error && <p role="alert" className="break-words text-sm text-rose-600 dark:text-rose-400">{error}</p>}
-    {networkError === 'market_website_policy' && <div className="flex flex-wrap items-center gap-2 text-sm text-slate-500 dark:text-slate-400"><p>请管理员在「系统配置 → 网络访问 → 外部接口与扩展出站」检查网站规则。私网例外不能覆盖拒绝域名。</p><Button type="button" size="sm" variant="outline" onClick={() => { if (typeof window !== 'undefined') window.location.hash = '#network-settings' }}>前往网络访问配置 →</Button></div>}
+    {networkError === 'market_website_policy' && <div className="flex flex-wrap items-center gap-2 text-sm text-slate-500 dark:text-slate-400"><p>请管理员在「系统配置 → 网络访问 → 外部接口与扩展出站」检查网站规则。私网例外不能覆盖拒绝域名。</p><Button type="button" size="sm" variant="outline" onClick={() => { if (typeof document !== 'undefined') document.querySelector<HTMLDialogElement>('dialog[open]')?.close(); if (typeof window !== 'undefined') window.location.hash = '#network-settings' }}>前往网络访问配置 →</Button></div>}
     {!!networkError && networkError !== 'market_website_policy' && <details className="space-y-3 rounded-md border border-slate-200 p-3 text-sm dark:border-slate-700" open>
       <summary className="cursor-pointer font-medium">部署网络配置在哪里？</summary>
       <p className="text-slate-500 dark:text-slate-400">这是 Nova Studio 后端发出的请求。部署管理员可在「系统配置 → 网络访问 → 内网例外与代理兼容」管理；也支持独立的 network.toml 配置文件和环境变量。页面会说明哪些字段已被部署配置锁定。</p>
-      <div><Button type="button" size="sm" variant="outline" onClick={() => { if (typeof window !== 'undefined') window.location.hash = '#network-settings' }}>前往网络访问配置 →</Button></div>
+      <div><Button type="button" size="sm" variant="outline" onClick={() => { if (typeof document !== 'undefined') document.querySelector<HTMLDialogElement>('dialog[open]')?.close(); if (typeof window !== 'undefined') window.location.hash = '#network-settings' }}>前往网络访问配置 →</Button></div>
       <p className="text-slate-500 dark:text-slate-400">先检查 DNS 是否返回正常公网地址。如果使用可信代理的 Fake-IP 或内部解析，管理员可批准下面的准确来源：</p>
       <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-slate-200 p-3 text-xs dark:border-slate-700">NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS=https://skills.sh,https://registry.modelcontextprotocol.io,https://api.github.com</pre>
       <p className="text-slate-500 dark:text-slate-400">该设置只批准列出的来源，目录请求不跟随跳转，TLS 校验仍然生效。技能解析还会访问 GitHub API。需要 HTTP 代理时另设 NOVA_STUDIO_EXTENSION_PROXY_URL；通用 HTTPS_PROXY / ALL_PROXY 不会被扩展请求自动读取。</p>
@@ -163,7 +168,7 @@ export function ExtensionMarketPanel({ provider, onChanged, onManage, onPrepareS
           <h4 className="text-sm font-medium">确认安装 · {item.review.name}</h4>
           <p className="break-all text-xs text-slate-500">固定提交：{item.review.source.commit} · 内容摘要：{item.review.bundle_digest}</p>
           <p className="text-xs text-slate-500">{item.review.files?.length || 0} 个文件。Python 使用平台受控进程；其他脚本需要部署提供对应容器运行时。</p>
-          <p className="text-xs text-slate-500">脚本类型：{JSON.stringify(item.review.runtime)}。allowed-tools 为声明信息，实际权限以智能体及平台策略为准。</p>
+          <p className="text-xs text-slate-500">脚本类型：{(() => { const rt = item.review.runtime; if (!rt || typeof rt !== 'object') return '纯说明'; const list: string[] = []; if (rt.python) list.push('Python'); if (rt.shell || rt.bash) list.push('Shell'); if (rt.node || rt.javascript) list.push('Node.js'); if (Array.isArray(rt.languages) && rt.languages.length) list.push(...rt.languages); if (rt.scripts === false || (Array.isArray(rt.scripts) && !rt.scripts.length)) return '纯 Markdown 指令（无脚本）'; return list.length ? Array.from(new Set(list)).join(' / ') : (rt.requires_container ? '容器脚本' : '按包内声明运行') })()}。allowed-tools 为声明信息，实际权限以智能体及平台策略为准。</p>
           <details><summary className="cursor-pointer text-xs">文件清单</summary><pre className="max-h-40 overflow-auto text-xs">{item.review.files?.join('\n')}</pre></details>
           <div className="max-h-80 overflow-auto"><MarkdownView content={item.review.markdown.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')} passive /></div>
           <details><summary className="cursor-pointer text-xs">完整 SKILL.md</summary><CodeEditor value={item.review.markdown} filename="SKILL.md" readOnly height="20rem" /></details>

@@ -9,6 +9,7 @@ export type McpTool = {
 }
 type Props = {
   tools: McpTool[]; disabled: boolean; hasOtherCapabilities: boolean
+  scopeHint?: string
   onPolicyChange: (name: string, change: ToolPolicy) => void
   onBatchPolicyChange?: (names: string[], change: ToolPolicy) => void
 }
@@ -31,7 +32,7 @@ export function schemaParameters(schema: unknown) {
   })
 }
 
-export function McpToolList({ tools, disabled, hasOtherCapabilities, onPolicyChange, onBatchPolicyChange }: Props) {
+export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, onPolicyChange, onBatchPolicyChange }: Props) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(1)
@@ -79,7 +80,7 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, onPolicyCha
         <span className={'text-xs ' + muted}>已选 {selected} 项</span>
       </div>
     </div>
-    <p className={'text-xs leading-5 ' + muted}>勾选此连接许可使用的工具，关联它的智能体共用此许可。下方可进一步设置当前智能体的工具范围。写入和删除操作仍需逐次确认。</p>
+    <p className={'text-xs leading-5 ' + muted}>{scopeHint || '勾选此连接许可使用的工具，关联它的智能体共用此许可。下方可进一步设置当前智能体的工具范围。写入和删除操作仍需逐次确认。'}</p>
     {tools.length > 0 && <div className="flex flex-wrap gap-2">
       <div className="relative min-w-36 flex-1">
         <Search aria-hidden="true" className={'pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 ' + muted} />

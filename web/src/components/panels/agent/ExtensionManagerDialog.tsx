@@ -26,7 +26,7 @@ type JobPage = { jobs: ExtensionJob[]; next_cursor: string | null }
 type Usage = { personal: Record<string, number>; limits: Record<string, number>; shared?: Record<string, number>; deployment?: Record<string, number>; deployment_limits?: Record<string, number> }
 type OAuthStatus = { asset_version: number; authorized: boolean; expires_at: number | null; refresh_available?: boolean; remote_revocation: { state: string; retry_available: boolean; retry_after?: number } | null }
 type RuntimeCatalog = { python: string; container_enabled: boolean; profiles: { id: string; label: string; suffixes: string[]; timeout: number }[] }
-type Props = { botId: string; initialConnection?: string; initialPackage?: string; initialTab?: 'skill_package' | 'mcp'; initialDraft?: { markdown: string; files: Record<string, string> }; embedded?: boolean; onClose: () => void }
+type Props = { botId?: string; initialConnection?: string; initialPackage?: string; initialTab?: 'skill_package' | 'mcp'; initialDraft?: { markdown: string; files: Record<string, string> }; embedded?: boolean; onClose: () => void }
 const input = 'w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500'
 const budgetFields = [
   { key: 'max_concurrency', label: '此连接并发上限', value: 2, min: 1, max: 4, step: 1 },
@@ -107,7 +107,7 @@ function StorageUsage({ value }: { value: Usage }) {
 }
 
 const isNetworkPolicyError = (message: string) =>
-  /内部\s*HTTP|未经批准的内部地址|扩展网络|Fake-IP|批准准确来源|网站规则/.test(message)
+  /内部\s*HTTP|未经批准的内部地址|扩展网络|Fake-IP|批准准确来源|网站规则|部署网络策略阻止|部署级私网例外/.test(message)
 
 function openNetworkAccessSettings(closeDialog?: () => void) {
   closeDialog?.()
@@ -143,6 +143,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
   const [diagnostics, setDiagnostics] = useState(false)
   const [bindings, setBindings] = useState<string[]>([])
   const [templates, setTemplates] = useState<string[]>([])
+  const [policyRefreshSeq, setPolicyRefreshSeq] = useState(0)
   const [jobs, setJobs] = useState<JobPage>({ jobs: [], next_cursor: null })
   const [usage, setUsage] = useState<Usage | null>(null)
   const [canAdmin, setCanAdmin] = useState(false)
@@ -279,7 +280,9 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     setMcpAccess(data.mcp_access || null)
     if (selectId) choose(data.assets.find(asset => asset.id === selectId) || null)
     const [links, page, storage] = await Promise.all([
-      request<{ personal: string[]; templates: string[] }>(`/bots/${encodeURIComponent(botId)}/bindings`),
+      botId
+        ? request<{ personal: string[]; templates: string[] }>(`/bots/${encodeURIComponent(botId)}/bindings`, { cache: 'no-store' })
+        : Promise.resolve({ personal: [] as string[], templates: [] as string[] }),
       request<JobPage>('/jobs?active_only=true'), request<Usage>('/storage'),
     ])
     if (current() && at === reloadEpoch.current) { setBindings(links.personal); setTemplates(links.templates); setJobs(page); setUsage(storage); setLoaded(true) }
@@ -288,6 +291,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
   // One-asset writes: a full-list PUT from this dialog's snapshot would drop
   // links another tab or the agent added since it loaded.
   async function setLink(kind: 'bindings' | 'templates', assetId: string, linked: boolean) {
+    if (!botId) throw new Error('当前从全局扩展中心打开，请前往具体智能体的「扩展」抽屉管理关联')
     const links = await request<{ personal: string[]; templates: string[] }>(`/bots/${encodeURIComponent(botId)}/${kind}/${encodeURIComponent(assetId)}`, { method: linked ? 'PUT' : 'DELETE' })
     if (current()) { setBindings(links.personal); setTemplates(links.templates) }
   }
@@ -495,12 +499,13 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
       risk: tool.policy?.risk || 'write', require_approval: tool.policy?.require_approval ?? true,
     }]))
     const result = await request<{ catalog: Catalog; bindings: string[] | null }>(`/mcp/${selected.id}/setup`, json({
-      expected_version: selected.version, tools, ...(useForBot ? { bot_id: botId } : {}),
+      expected_version: selected.version, tools, ...(useForBot && botId ? { bot_id: botId } : {}),
     }, 'PUT'))
     if (current()) {
       acceptCatalog(result.catalog)
+      setPolicyRefreshSeq(value => value + 1)
       if (result.bindings) setBindings(result.bindings)
-      setNotice(catalog.catalog.tools.length && catalog.catalog.tools.every(tool => !tool.policy?.enabled) ? '工具选择已保存；所有工具已关闭。' : useForBot ? '已关联当前智能体。关闭后直接在会话中提出任务；新启动的任务会使用这些工具。' : '工具选择已保存。')
+      setNotice(catalog.catalog.tools.length && catalog.catalog.tools.every(tool => !tool.policy?.enabled) ? '工具选择已保存；所有工具已关闭。' : useForBot && botId ? '已关联当前智能体。关闭后直接在会话中提出任务；新启动的任务会使用这些工具。' : '工具选择已保存。')
     }
   }
   async function saveConnection(connect = false) {
@@ -512,7 +517,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     if (Array.isArray(extra.secret_header_names)) {
       extra.secret_header_names = extra.secret_header_names.map((v: unknown) => typeof v === 'string' ? v.trim() : v).filter(Boolean)
     }
-    const { transport, url, auth_type, description, mode } = config
+    const { transport, url, auth_type, description, usage_instructions, mode } = config
     const normalizedAuth = Object.fromEntries(authFields.map(key => {
       const val = config[key] ?? authDefaults[key]
       if (key === 'scopes' && Array.isArray(val)) return [key, val.map((item: unknown) => typeof item === 'string' ? item.trim() : item).filter(Boolean)]
@@ -529,7 +534,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
       let saved = selected
       if (!saved || formBaseline.current !== formValue()) {
         saved = await request<Asset>(selected ? `/mcp/${selected.id}` : '/mcp', json({
-          name, config: { ...extra, ...normalizedAuth, ...Object.fromEntries(resourceFields.map(key => [key, config[key] ?? resourceDefaults[key]])), ...budgets, transport, url: transport === 'stdio' ? '' : url, auth_type, description, mode: transport === 'sse' ? 'legacy' : mode },
+          name, config: { ...extra, ...normalizedAuth, ...Object.fromEntries(resourceFields.map(key => [key, config[key] ?? resourceDefaults[key]])), ...budgets, transport, url: transport === 'stdio' ? '' : url, auth_type, description, usage_instructions: typeof usage_instructions === 'string' ? usage_instructions : '', mode: transport === 'sse' ? 'legacy' : mode },
           visibility: shared ? 'shared' : 'personal', enabled, expected_version: selected?.version,
         }, selected ? 'PUT' : 'POST'))
         if (current()) {
@@ -560,6 +565,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
   async function saveManagedTemplate() {
     const route = tab === 'source' ? '/sources' : '/stdio-templates'
     const definition = advancedObject(advanced)
+    if (tab === 'source' && (definition.provider || 'github') !== 'archive' && definition.subdirectory === undefined) definition.subdirectory = ''
     if (tab === 'stdio_template' && Array.isArray(definition.secret_env_names)) definition.secret_env_names = definition.secret_env_names.filter(value => value !== '')
     if (tab === 'stdio_template' && Array.isArray(definition.command)) definition.command = definition.command.filter(value => value !== '')
     const saved = await request<Asset>(selected ? `${route}/${selected.id}` : route, json({
@@ -579,7 +585,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
       ? await request(`/skill-packages/${selected.id}/markdown`, json({ markdown, expected_version: selected.version }, 'PUT'))
       : await request('/skill-packages', json({ markdown, files: draftFiles, visibility: shared ? 'shared' : 'personal' }))
     await reload(result.asset.id)
-    if (current()) setNotice('技能已创建。查看内容后选择安装，再关联当前智能体。')
+    if (current()) setNotice(packageEditing && selected ? '新版本已发布。查看差异后选择安装。' : '技能已创建。查看内容后选择安装，再关联当前智能体。')
   }
   async function createPersonalSource(source: Asset) {
     const stem = Array.from(source.name).slice(0, 100).join('') + '（我的来源）'
@@ -595,7 +601,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
     const change = (key: string, value: string) => setAdvanced(JSON.stringify({ ...source, provider, [key]: value }, null, 2))
     const fields = provider === 'archive' ? [['url', '固定版本 ZIP 地址'], ['sha256', 'ZIP SHA-256']] : [...(provider === 'gitlab' ? [['base_url', 'GitLab 服务地址']] : []), ['repository', '仓库路径'], ['commit', '固定 commit（40 位）'], ['subdirectory', '技能目录']]
     return <>
-      <label className="block space-y-1 text-sm">来源类型<select aria-label="技能来源类型" className={input} value={provider} onChange={event => setAdvanced(JSON.stringify({ provider: event.target.value, license: source.license || '', description: source.description || '', ...(event.target.value === 'gitlab' ? { base_url: 'https://gitlab.com' } : {}) }, null, 2))}><option value="github">GitHub 固定提交</option><option value="gitlab">GitLab 固定提交</option><option value="archive">HTTPS 固定摘要技能包</option></select></label>
+      <label className="block space-y-1 text-sm">来源类型<select aria-label="技能来源类型" className={input} value={provider} onChange={event => setAdvanced(JSON.stringify({ provider: event.target.value, license: source.license || '', description: source.description || '', ...(event.target.value === 'gitlab' ? { base_url: 'https://gitlab.com', subdirectory: source.subdirectory || '' } : event.target.value === 'github' ? { subdirectory: source.subdirectory || '' } : {}) }, null, 2))}><option value="github">GitHub 固定提交</option><option value="gitlab">GitLab 固定提交</option><option value="archive">HTTPS 固定摘要技能包</option></select></label>
       {fields.map(([key, label]) => <label key={key} className="block space-y-1 text-sm">{label}<input aria-label={label} className={input} value={source[key] || ''} onChange={event => change(key, event.target.value)} /></label>)}
       <label className="block space-y-1 text-sm">许可证<input aria-label="来源许可证" className={input} value={source.license || ''} onChange={event => change('license', event.target.value)} /></label>
       <label className="block space-y-1 text-sm">来源说明<textarea aria-label="来源说明" className={input} rows={2} value={source.description || ''} onChange={event => change('description', event.target.value)} /></label>
@@ -959,9 +965,9 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
             </section>}
             {selected && tab === 'source' && <><label className="block space-y-1 text-sm">获取后登记到<select aria-label="来源导入目标" className={input} value={sourceUpgrade} disabled={!selected.enabled || dirty()} onChange={event => setSourceUpgrade(event.target.value)}><option value="">新建个人技能</option>{assets.filter(asset => asset.kind === 'skill_package' && asset.owned).map(asset => <option key={asset.id} value={asset.id}>已有技能：{asset.name}</option>)}</select></label><Button variant="outline" disabled={!selected.enabled || dirty() || selected.config.auth_type === 'token' && (!selected.owned || !selected.credentials['source.token']?.configured)} onClick={() => void perform('获取技能', async () => { const target = assets.find(asset => asset.id === sourceUpgrade); const query = `?expected_source_version=${selected.version}` + (target ? `&asset_id=${encodeURIComponent(target.id)}&expected_version=${target.version}` : ''); const value = await request(`/sources/${selected.id}/import${query}`, { method: 'POST' }); await reload(value.asset.id); if (current()) setNotice('来源已校验并登记版本。查看差异后选择安装。') })}>获取并检查已保存版本</Button></>}
           </>}
-          {selected && selected.kind === 'skill_package' && <section className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800"><span>{bindings.includes(selected.id) ? '已关联当前智能体' : '尚未关联当前智能体'}</span><div className="ml-auto flex flex-wrap items-center gap-3"><Button variant="outline" disabled={!selected.install} onClick={() => void perform('保存智能体关联', () => setLink('bindings', selected.id, !bindings.includes(selected.id)))}>{bindings.includes(selected.id) ? '取消个人关联' : '关联到当前智能体'}</Button>{canAdmin && selected.visibility === 'shared' && <button type="button" className="extension-action text-xs text-blue-600" onClick={() => void perform('保存公共模板关联', () => setLink('templates', selected.id, !templates.includes(selected.id)))}>{templates.includes(selected.id) ? '从智能体公共配置移除' : '设为智能体公共模板'}</button>}</div></section>}
-          {tab === 'mcp' && selected?.owned && linked && <div hidden={mcpPage !== 'tools'}><McpAgentToolsPanel key={`agent:${botId}:${selected.id}:${selected.version}`} botId={botId} assetId={selected.id} version={selected.version} tools={catalog?.catalog?.tools || []} disabled={!!busy || detailLoading || !!catalog?.stale || connectionDirty || policyDirty() || runtimeDraftDirty} request={request} run={perform} onDraftChange={setAgentDraftDirty} /></div>}
-          {tab === 'mcp' && selected && selected.kind === 'mcp' && selected.owned && <section aria-label="当前智能体关联" className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">
+          {selected && selected.kind === 'skill_package' && botId && <section className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800"><span>{bindings.includes(selected.id) ? '已关联当前智能体' : '尚未关联当前智能体'}</span><div className="ml-auto flex flex-wrap items-center gap-3"><Button variant="outline" disabled={!selected.install || (!selected.enabled && !bindings.includes(selected.id))} onClick={() => void perform('保存智能体关联', () => setLink('bindings', selected.id, !bindings.includes(selected.id)))}>{bindings.includes(selected.id) ? '取消个人关联' : '关联到当前智能体'}</Button>{canAdmin && selected.visibility === 'shared' && <button type="button" className="extension-action text-xs text-blue-600" onClick={() => void perform('保存公共模板关联', () => setLink('templates', selected.id, !templates.includes(selected.id)))}>{templates.includes(selected.id) ? '从智能体公共配置移除' : '设为智能体公共模板'}</button>}</div></section>}
+          {tab === 'mcp' && selected?.owned && linked && botId && <div hidden={mcpPage !== 'tools'}><McpAgentToolsPanel key={`agent:${botId}:${selected.id}:${selected.version}`} botId={botId} assetId={selected.id} version={selected.version} refreshSeq={policyRefreshSeq} tools={catalog?.catalog?.tools || []} disabled={!!busy || detailLoading || !!catalog?.stale || connectionDirty || policyDirty() || runtimeDraftDirty} request={request} run={perform} onDraftChange={setAgentDraftDirty} /></div>}
+          {tab === 'mcp' && selected && selected.kind === 'mcp' && selected.owned && botId && <section aria-label="当前智能体关联" className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-sm dark:border-slate-800">
             <div><p>{linked ? '已关联当前智能体' : '尚未关联当前智能体'}</p><p className="mt-1 text-xs leading-5 text-slate-500 dark:text-slate-400">保存连接只保存连接定义和工具目录；关联智能体需要在这里明确保存。</p></div>
             <div className="ml-auto flex flex-wrap items-center gap-3">
               {linked && mcpPage === 'connection' && <Button type="button" variant="outline" onClick={() => setMcpPage('tools')}>查看已关联工具</Button>}
@@ -970,7 +976,7 @@ export function ExtensionManagerDialog({ botId, initialConnection, initialPackag
               {!linked && <Button type="button" variant="outline" disabled={!!busy} onClick={() => mcpAssociationReady ? void perform('保存工具并关联当前智能体', () => saveToolSelection(true)) : setMcpPage('tools')}>{mcpAssociationReady ? '保存并关联当前智能体' : '选择工具并关联智能体'}</Button>}
             </div>
           </section>}
-          {selected && tab === 'mcp' && canAdmin && selected.visibility === 'shared' && mcpPage === 'connection' && <Button variant="outline" onClick={() => void perform('保存公共模板关联', () => setLink('templates', selected.id, !templates.includes(selected.id)))}>{templates.includes(selected.id) ? '从智能体公共配置移除' : '设为智能体公共模板'}</Button>}
+          {selected && tab === 'mcp' && canAdmin && selected.visibility === 'shared' && mcpPage === 'connection' && botId && <Button variant="outline" onClick={() => void perform('保存公共模板关联', () => setLink('templates', selected.id, !templates.includes(selected.id)))}>{templates.includes(selected.id) ? '从智能体公共配置移除' : '设为智能体公共模板'}</Button>}
           {selected && editable && !utility && (tab !== 'mcp' || mcpPage === 'connection') && <section className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
             <span className="text-sm text-slate-500 dark:text-slate-400">删除后将移除此扩展及其关联</span><Button type="button" variant="outline" size="sm" aria-label={`删除${selected.visibility === 'shared' ? '共享模板' : '个人扩展'}`} className="text-rose-600 dark:text-rose-400" onClick={() => setConfirmation({ title: `删除“${selected.name}”？`, description: selected.kind === 'skill_package' ? '删除技能包及其所有个人安装和智能体关联。必要的后台审计会保留。此操作不能在界面中撤销。' : '停用并删除此扩展及智能体关联。已保存的本地凭据一并清除，外部服务上的授权需要另行撤销。此操作不能在界面中撤销。', confirmLabel: '删除扩展', destructive: true, action: () => void perform('删除扩展', async () => { const removed = selected.name; await request(`/${selected.id}?expected_version=${selected.version}`, { method: 'DELETE' }); choose(null); await reload(''); if (current()) setNotice(`已删除“${removed}”`) }) })}>删除{selected.visibility === 'shared' ? '共享模板' : '个人扩展'}</Button>
           </section>}

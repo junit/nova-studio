@@ -27,7 +27,11 @@ export function McpConfigImportPanel(props: Props) {
       let document: any
       try { document = JSON.parse(text) } catch { throw new Error('连接配置不是有效的 JSON，请检查引号、逗号和括号') }
       const value = await callbacks.current.request('/mcp/import/preview', json({ document }))
-      if (alive.current) { setEntries(value.entries); setDefinitions(document.mcpServers || document.servers || { [document.name || '导入的 MCP']: document.config || Object.fromEntries(Object.entries(document).filter(([name]) => name !== 'name')) }); setResults({}); setReviewed(text) }
+      if (alive.current) {
+        const rawDefs: Record<string, unknown> = document.mcpServers || document.servers || { [document.name || '导入的 MCP']: document.config || Object.fromEntries(Object.entries(document).filter(([name]) => name !== 'name')) }
+        const normalizedDefs = Object.fromEntries(Object.entries(rawDefs).map(([k, v]) => [k.trim(), v]))
+        setEntries(value.entries); setDefinitions(normalizedDefs); setResults({}); setReviewed(text)
+      }
     })}>预览配置</Button></div>
     {entries.length > 0 && <ul className="divide-y divide-slate-200 dark:divide-slate-800">{entries.map(entry => <li key={entry.name} className="space-y-2 py-3">
       <p className="break-all text-sm font-medium">{entry.name}</p>

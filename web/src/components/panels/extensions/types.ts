@@ -14,6 +14,45 @@ export interface ExtAsset {
 
 export type ExtFilter = 'all' | 'enabled' | 'personal' | 'shared'
 
+export class ExtRequestError extends Error {
+  readonly status: number
+  readonly code?: string
+  readonly detail?: any
+
+  constructor(message: string, status: number, code?: string, detail?: any) {
+    super(message)
+    this.name = 'ExtRequestError'
+    this.status = status
+    this.code = code
+    this.detail = detail
+  }
+}
+
+export function formatExtensionErrorDetail(data: any, fallbackText: string, status?: number): string {
+  const detail = data?.detail
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail) && detail.length > 0) {
+    const joined = detail
+      .slice(0, 6)
+      .map((item) => {
+        if (typeof item === 'string') return item
+        const loc = Array.isArray(item?.loc) ? item.loc.filter((p: any) => p !== 'body').join('.') : ''
+        const msg = typeof item?.msg === 'string' ? item.msg.replace(/^Value error,\s*/i, '') : ''
+        return loc && msg ? `${loc}: ${msg}` : msg || loc
+      })
+      .filter(Boolean)
+      .join('；')
+    if (joined) return joined
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string' && detail.message.trim()) {
+    return detail.message
+  }
+  if (fallbackText && fallbackText.trim().length > 0 && fallbackText.length < 240) {
+    return fallbackText.trim()
+  }
+  return status ? `请求失败（HTTP ${status}）` : '请求失败，请重试'
+}
+
 export async function extRequest<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch('/api/extensions' + path, options)
   const text = await res.text()
@@ -26,11 +65,9 @@ export async function extRequest<T = any>(path: string, options: RequestInit = {
     }
   }
   if (!res.ok) {
-    const msg =
-      (typeof data?.detail === 'string' && data.detail) ||
-      (typeof data?.detail?.message === 'string' && data.detail.message) ||
-      (text && text.length < 240 ? text : `请求失败（HTTP ${res.status}）`)
-    throw new Error(msg)
+    const msg = formatExtensionErrorDetail(data, text, res.status)
+    const code = typeof data?.detail?.code === 'string' ? data.detail.code : undefined
+    throw new ExtRequestError(msg, res.status, code, data?.detail)
   }
   return (data ?? {}) as T
 }

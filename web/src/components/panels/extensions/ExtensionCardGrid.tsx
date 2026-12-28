@@ -17,8 +17,10 @@ interface Props {
   kind: 'mcp' | 'skill_package'
   items: ExtAsset[]
   togglingId: string
+  canManageTemplates?: boolean
   onAdd: () => void
   onEdit: (asset: ExtAsset, initialStep?: 1 | 2) => void
+  onClone?: (asset: ExtAsset) => void
   onDelete: (asset: ExtAsset) => void
   onToggleEnabled: (asset: ExtAsset) => void
 }
@@ -27,8 +29,10 @@ export const ExtensionCardGrid: React.FC<Props> = ({
   kind,
   items,
   togglingId,
+  canManageTemplates = false,
   onAdd,
   onEdit,
+  onClone,
   onDelete,
   onToggleEnabled,
 }) => {
@@ -64,12 +68,21 @@ export const ExtensionCardGrid: React.FC<Props> = ({
         const desc = isMcp
           ? String(asset.config?.usage_instructions || asset.config?.description || '').replace(/\s+/g, ' ').trim()
           : String(asset.config?.description || '').replace(/\s+/g, ' ').trim()
-        const toolCount = typeof asset.catalog?.tool_count === 'number' ? asset.catalog.tool_count : null
-        const stale = Boolean(asset.catalog?.stale)
+        const hasSynced = Boolean(asset.catalog?.synced_at)
+        const toolCount = hasSynced && typeof asset.catalog?.tool_count === 'number' ? asset.catalog.tool_count : null
+        const stale = hasSynced && Boolean(asset.catalog?.stale)
         const isOAuth = isMcp && asset.config?.auth_type === 'oauth'
         const oauthAuthorized = Boolean(asset.credentials?.['oauth.tokens']?.configured)
         const hasUsageInstructions = Boolean(String(asset.config?.usage_instructions || '').trim())
         const enabled = isMcp ? asset.enabled : Boolean(asset.install?.enabled)
+        const canToggle = isMcp ? asset.owned : Boolean(asset.enabled || asset.install?.enabled)
+        const canDelete = asset.owned || (asset.visibility === 'shared' && canManageTemplates)
+        const skillStatusLabel = !asset.enabled ? '已停用' : enabled ? '已安装' : '待安装'
+        const skillStatusClass = !asset.enabled
+          ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+          : enabled
+          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+          : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
 
         return (
           <div
@@ -81,14 +94,16 @@ export const ExtensionCardGrid: React.FC<Props> = ({
               <div
                 className="mt-0.5 shrink-0"
                 title={
-                  !asset.owned
-                    ? '共享模板不可直接开关'
+                  !canToggle
+                    ? isMcp
+                      ? '共享模板不可直接开关，可创建个人连接'
+                      : '此技能包已被停用'
                     : isMcp
                     ? enabled
                       ? '点击停用'
                       : '点击启用'
                     : enabled
-                    ? '点击卸载停用'
+                    ? '点击卸载个人安装'
                     : '点击安装最新版本并启用'
                 }
               >
@@ -96,7 +111,7 @@ export const ExtensionCardGrid: React.FC<Props> = ({
                   size="sm"
                   aria-label={`启用 ${asset.name}`}
                   checked={enabled}
-                  disabled={!asset.owned || togglingId === asset.id}
+                  disabled={!canToggle || togglingId === asset.id}
                   onCheckedChange={() => onToggleEnabled(asset)}
                 />
               </div>
@@ -152,14 +167,8 @@ export const ExtensionCardGrid: React.FC<Props> = ({
                       )}
                     </>
                   ) : (
-                    <span
-                      className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
-                        enabled
-                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                          : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                      }`}
-                    >
-                      {enabled ? '已安装' : '待安装'}
+                    <span className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${skillStatusClass}`}>
+                      {skillStatusLabel}
                     </span>
                   )}
                 </div>
@@ -225,6 +234,18 @@ export const ExtensionCardGrid: React.FC<Props> = ({
                 </button>
               )}
 
+              {isMcp && asset.visibility === 'shared' && asset.enabled && onClone && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={togglingId === asset.id}
+                  onClick={() => onClone(asset)}
+                  className="h-7 px-2 text-[11px] cursor-pointer"
+                >
+                  创建个人连接
+                </Button>
+              )}
               <button
                 type="button"
                 onClick={() => onEdit(asset, 1)}
@@ -234,7 +255,7 @@ export const ExtensionCardGrid: React.FC<Props> = ({
               >
                 {isMcp ? <Edit3 className="h-3.5 w-3.5" /> : <FolderOpen className="h-3.5 w-3.5" />}
               </button>
-              {asset.owned && (
+              {canDelete && (
                 <button
                   type="button"
                   disabled={togglingId === asset.id}

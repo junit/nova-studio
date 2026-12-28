@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button'
 import type { McpTool } from './McpToolList'
 
 type Selection = { generation: number; asset_version: number; mode: 'connection' | 'selected'; tools: Record<string, string>; available: Record<string, string>; effective: string[] }
-type Props = { botId: string; assetId: string; version: number; tools: McpTool[]; disabled: boolean;
+type Props = { botId: string; assetId: string; version: number; refreshSeq?: number; tools: McpTool[]; disabled: boolean;
   request: (url: string, options?: RequestInit) => Promise<any>; run: (label: string, action: () => Promise<unknown>) => Promise<void>; onDraftChange: (value: boolean) => void }
 
 export function McpAgentToolsPanel(props: Props) {
@@ -22,7 +22,7 @@ export function McpAgentToolsPanel(props: Props) {
       if (active) { setSaved(value); setMode(value.mode); setChosen(value.tools) }
     }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : '读取智能体工具范围失败') })
     return () => { active = false }
-  }, [path, props.version, retry])
+  }, [path, props.version, props.refreshSeq, retry])
   useEffect(() => { callbacks.current.onDraftChange(dirty) }, [dirty])
   const available = props.tools.filter(tool => tool.policy?.enabled && !tool.needs_review && tool.schema_digest === tool.policy.schema_digest)
   const filtered = available.filter(tool => [tool.name, tool.title].some(value => value?.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())))

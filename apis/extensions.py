@@ -159,6 +159,12 @@ class McpPayload(Payload):
     expected_version: int | None = Field(default=None, ge=1)
 
 
+class McpMetadataPayload(Payload):
+    expected_version: int = Field(ge=1, strict=True)
+    usage_instructions: str | None = Field(default=None, max_length=8000)
+    enabled: bool | None = None
+
+
 class CollectionPayload(Payload):
     dry_run: bool = True
     grace_hours: int | None = Field(default=None, ge=1, le=8760)
@@ -369,6 +375,12 @@ def retry_package_installation(intent_id: str, user: CurrentUser = Depends(requi
 def update_mcp(asset_id: str, payload: McpPayload, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
     with errors():
         return extensions.save_mcp(user.auth_scope, asset_id=asset_id, **payload.model_dump(), admin=user.is_admin)
+
+
+@router.patch("/mcp/{asset_id}/metadata")
+def update_mcp_metadata(asset_id: str, payload: McpMetadataPayload, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
+    with errors():
+        return extensions.update_mcp_metadata(user.auth_scope, asset_id, **payload.model_dump(), admin=user.is_admin)
 
 
 class PrepareRuntimePayload(BuildRequest):
@@ -1195,9 +1207,10 @@ def download_skill_resource(asset_id: str, path: str, user: CurrentUser = Depend
 
 
 @router.get("/bots/{bot_id}/bindings")
-def get_bindings(bot_id: str, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
+def get_bindings(bot_id: str, response: Response, user: CurrentUser = Depends(current_user), extensions: ExtensionService = Depends(service)):
     require_bot(bot_id, user)
     with errors():
+        response.headers["Cache-Control"] = "no-store"
         return {"personal": [item["id"] for item in extensions.store.list_bindings(user.auth_scope, bot_id)],
                 "templates": [item["id"] for item in extensions.store.list_bot_templates(user.auth_scope, bot_id)]}
 

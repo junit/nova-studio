@@ -6,6 +6,7 @@ export interface ParsedMcpJson {
   apiKeyHeader?: string
   secretValue?: string
   customHeaders?: Array<{ key: string; value: string }>
+  warning?: string
 }
 
 type ParseResult = { ok: true; data: ParsedMcpJson } | { ok: false; error: string }
@@ -44,6 +45,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
   }
 
   let name = ''
+  let warning: string | undefined
   let entry: Record<string, unknown> = parsed
 
   const wrapperKey = isRecord(parsed.mcpServers)
@@ -63,6 +65,9 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
     if (!isRecord(firstVal)) {
       return { ok: false, error: `服务「${firstKey}」的配置必须是对象` }
     }
+    if (keys.length > 1) {
+      warning = `检测到 ${keys.length} 个服务配置，当前仅填充第一个「${firstKey.trim()}」；如需批量导入全部服务，请使用「扩展市场与高级管理 → 导入 MCP 配置」。`
+    }
     name = firstKey.trim()
     entry = firstVal
   } else if (typeof parsed.name === 'string') {
@@ -79,7 +84,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
     if (typeof entry.command === 'string' && entry.command.trim()) {
       return {
         ok: false,
-        error: '检测到本地命令 (stdio) 配置，请切换到「安装 npm / PyPI 包」标签页导入。',
+        error: '检测到本地命令 (stdio) 配置，请通过「扩展市场与高级管理 → 导入 MCP 配置」自动构建或选择本地启动模板。',
       }
     }
     return { ok: false, error: '未找到有效的服务地址 (url)' }
@@ -101,7 +106,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
   if (headerEntries.length === 0) {
     return {
       ok: true,
-      data: { name, transport, url: rawUrl, authType: 'none' },
+      data: { name, transport, url: rawUrl, authType: 'none', ...(warning ? { warning } : {}) },
     }
   }
 
@@ -118,6 +123,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
           url: rawUrl,
           authType: 'bearer',
           secretValue: bearerMatch[1].trim(),
+          ...(warning ? { warning } : {}),
         },
       }
     }
@@ -131,6 +137,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
           authType: 'api-key',
           apiKeyHeader: only.key,
           secretValue: only.value,
+          ...(warning ? { warning } : {}),
         },
       }
     }
@@ -144,6 +151,7 @@ export function parseMcpJsonConfig(rawText: string): ParseResult {
       url: rawUrl,
       authType: 'headers',
       customHeaders: headerEntries,
+      ...(warning ? { warning } : {}),
     },
   }
 }

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
+  Compass,
   Loader2,
   Package,
   Plug,
@@ -23,19 +25,32 @@ import {
 
 type CenterTab = 'mcp' | 'skill_package'
 
-export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_package' }> = ({
+interface ExtensionsCenterPanelProps {
+  initialTab?: 'mcp' | 'skill_package'
+  focusAssetId?: string
+  onClearFocusAsset?: () => void
+  onDirtyChange?: (dirty: boolean) => void
+}
+
+export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
   initialTab = 'mcp',
+  focusAssetId,
+  onClearFocusAsset,
+  onDirtyChange,
 }) => {
   const showToast = useApiStore((state) => state.showToast)
   const [centerTab, setCenterTab] = useState<CenterTab>(initialTab)
   const [assets, setAssets] = useState<ExtAsset[]>([])
   const [canManageTemplates, setCanManageTemplates] = useState(false)
+  const [secretsAvailable, setSecretsAvailable] = useState(true)
+  const [mcpAccess, setMcpAccess] = useState<{ allowed: boolean; reason: string } | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<ExtFilter>('all')
   const [togglingId, setTogglingId] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<ExtAsset | null>(null)
+  const [uninstallTarget, setUninstallTarget] = useState<ExtAsset | null>(null)
   const [drawer, setDrawer] = useState<{
     open: boolean
     mode: 'add-mcp' | 'edit-mcp' | 'add-skill' | 'edit-skill'
@@ -48,15 +63,29 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
     packageId?: string
   } | null>(null)
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    setCenterTab(initialTab)
+  }, [initialTab])
+
+  const loadData = useCallback(async (): Promise<ExtAsset[]> => {
     setLoading(true)
     setLoadError('')
     try {
-      const catData = await extRequest<{ assets: ExtAsset[]; can_manage_templates?: boolean }>('', { cache: 'no-store' })
-      setAssets(Array.isArray(catData?.assets) ? catData.assets : [])
+      const catData = await extRequest<{
+        assets: ExtAsset[]
+        can_manage_templates?: boolean
+        secrets_available?: boolean
+        mcp_access?: { allowed: boolean; reason: string }
+      }>('', { cache: 'no-store' })
+      const nextAssets = Array.isArray(catData?.assets) ? catData.assets : []
+      setAssets(nextAssets)
       setCanManageTemplates(Boolean(catData?.can_manage_templates))
+      setSecretsAvailable(catData?.secrets_available !== false)
+      setMcpAccess(catData?.mcp_access || null)
+      return nextAssets
     } catch (err: any) {
       setLoadError(String(err?.message || err))
+      return []
     } finally {
       setLoading(false)
     }
@@ -65,6 +94,22 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
   useEffect(() => {
     void loadData()
   }, [loadData])
+
+  // Deep-link from Agent drawer: switch to the exact tab & open the targeted asset drawer.
+  useEffect(() => {
+    if (!focusAssetId || !assets.length) return
+    const target = assets.find((item) => item.id === focusAssetId)
+    if (target && (target.kind === 'mcp' || target.kind === 'skill_package')) {
+      setCenterTab(target.kind)
+      setDrawer({
+        open: true,
+        mode: target.kind === 'mcp' ? 'edit-mcp' : 'edit-skill',
+        asset: target,
+        step: 1,
+      })
+    }
+    onClearFocusAsset?.()
+  }, [focusAssetId, assets, onClearFocusAsset])
 
   const filteredAssets = useMemo(() => {
     const kind = centerTab === 'skill_package' ? 'skill_package' : 'mcp'
@@ -85,48 +130,86 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
   const skillCount = useMemo(() => assets.filter((a) => a.kind === 'skill_package').length, [assets])
 
   const handleToggleEnabled = async (asset: ExtAsset) => {
-    if (!asset.owned || togglingId) return
+    if (togglingId) return
+    if (asset.kind === 'mcp' && !asset.owned) return
+    if (asset.kind === 'skill_package' && asset.install?.enabled) {
+      // Uninstalling a skill removes personal bindings from all bots; confirm explicitly first.
+      setUninstallTarget(asset)
+      return
+    }
+    if (asset.kind === 'skill_package' && !asset.enabled) return
     setTogglingId(asset.id)
     try {
       if (asset.kind === 'mcp') {
-        await extRequest(`/mcp/${asset.id}`, {
-          method: 'PUT',
+        await extRequest(`/mcp/${asset.id}/metadata`, {
+          method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            name: asset.name,
-            config: asset.config,
             enabled: !asset.enabled,
             expected_version: asset.version,
           }),
         })
         showToast({ type: 'success', message: asset.enabled ? `已停用「${asset.name}」` : `已启用「${asset.name}」` })
       } else if (asset.kind === 'skill_package') {
-        if (asset.install?.enabled) {
-          await extRequest(`/skill-packages/${asset.id}/install?expected_generation=${asset.install.generation}`, {
-            method: 'DELETE',
-          })
-          showToast({ type: 'success', message: `已停用技能包「${asset.name}」` })
-        } else {
-          const data = await extRequest<{ versions: Array<{ id: string; archived_at?: string | null; archived?: boolean }> }>(
-            `/skill-packages/${asset.id}/versions`,
-          )
-          const versions = Array.isArray(data?.versions) ? data.versions : []
-          const candidate = versions.find((v) => !v.archived && !v.archived_at) || versions[0]
-          if (!candidate?.id) {
-            throw new Error('该技能包暂无可安装的版本')
-          }
-          await extRequest(`/skill-packages/${asset.id}/install`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              version_id: candidate.id,
-              expected_generation: asset.install?.generation || 0,
-            }),
-          })
-          showToast({ type: 'success', message: `已安装并启用技能包「${asset.name}」` })
+        const data = await extRequest<{ versions: Array<{ id: string }> }>(
+          `/skill-packages/${asset.id}/versions`,
+          { cache: 'no-store' },
+        )
+        const versions = Array.isArray(data?.versions) ? data.versions : []
+        const candidate = versions[0]
+        if (!candidate?.id) {
+          throw new Error('该技能包暂无可安装的版本')
         }
+        await extRequest(`/skill-packages/${asset.id}/install`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            version_id: candidate.id,
+            expected_generation: asset.install?.generation || 0,
+          }),
+        })
+        showToast({ type: 'success', message: `已安装并启用技能包「${asset.name}」` })
       }
       await loadData()
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setTogglingId('')
+    }
+  }
+
+  const handleConfirmUninstall = async () => {
+    if (!uninstallTarget?.install) return
+    const target = uninstallTarget
+    setUninstallTarget(null)
+    setTogglingId(target.id)
+    try {
+      await extRequest(
+        `/skill-packages/${target.id}/install?expected_generation=${target.install!.generation}`,
+        { method: 'DELETE' },
+      )
+      showToast({ type: 'success', message: `已卸载技能包「${target.name}」` })
+      await loadData()
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setTogglingId('')
+    }
+  }
+
+  const handleCloneMcp = async (asset: ExtAsset) => {
+    if (togglingId) return
+    setTogglingId(asset.id)
+    try {
+      const copyName = `${asset.name}（我的连接）`.slice(0, 128)
+      const cloned = await extRequest<ExtAsset>(`/mcp/${asset.id}/clone`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: copyName }),
+      })
+      showToast({ type: 'success', message: `已创建个人连接「${cloned.name}」` })
+      await loadData()
+      setDrawer({ open: true, mode: 'edit-mcp', asset: cloned, step: 1 })
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -151,10 +234,9 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
   }
 
   const handleDrawerChanged = async (focusId?: string, nextStep?: 1 | 2) => {
-    await loadData()
+    const latestAssets = await loadData()
     if (focusId) {
-      const latest = await extRequest<{ assets: ExtAsset[] }>('', { cache: 'no-store' }).catch(() => null)
-      const hit = latest?.assets?.find((a) => a.id === focusId)
+      const hit = latestAssets.find((a) => a.id === focusId)
       if (hit) {
         setDrawer((prev) => ({
           ...prev,
@@ -172,6 +254,16 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
       description={SETTINGS_SECTION_META.extensions.description}
       actions={
         <>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setLegacyModal({ tab: centerTab })}
+            className="h-8 text-xs cursor-pointer"
+          >
+            <Compass className="mr-1 h-3.5 w-3.5" />
+            扩展市场与高级管理
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -213,6 +305,21 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
             加载扩展数据失败：{loadError}
           </div>
         )}
+        {!secretsAvailable && (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              服务端尚未配置扩展主密钥（<code className="font-mono">NOVA_STUDIO_EXTENSION_MASTER_KEY</code> 或{' '}
+              <code className="font-mono">NOVA_STUDIO_CREDENTIAL_MASTER_KEY</code>），暂时无法保存 MCP 个人凭据与 OAuth 令牌。
+            </span>
+          </div>
+        )}
+        {mcpAccess && !mcpAccess.allowed && centerTab === 'mcp' && (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{mcpAccess.reason || '当前账户暂无外部 MCP 调用权限。'}</span>
+          </div>
+        )}
 
         <div className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
           {/* Filter + Search toolbar (aligned 1:1 with ModelLibraryTab) */}
@@ -251,6 +358,7 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
                 kind={centerTab}
                 items={filteredAssets}
                 togglingId={togglingId}
+                canManageTemplates={canManageTemplates}
                 onAdd={() =>
                   setDrawer({
                     open: true,
@@ -267,6 +375,7 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
                     step,
                   })
                 }
+                onClone={(asset) => void handleCloneMcp(asset)}
                 onDelete={(asset) => setDeleteTarget(asset)}
                 onToggleEnabled={(asset) => void handleToggleEnabled(asset)}
               />
@@ -280,10 +389,16 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
         asset={drawer.asset}
         initialStep={drawer.step}
         canManageTemplates={canManageTemplates}
-        onClose={() => setDrawer((prev) => ({ ...prev, open: false }))}
+        secretsAvailable={secretsAvailable}
+        onClose={() => {
+          setDrawer((prev) => ({ ...prev, open: false }))
+          onDirtyChange?.(false)
+        }}
+        onDirtyChange={onDirtyChange}
         onChanged={handleDrawerChanged}
         onOpenLegacyAdvanced={(opts) => {
           setDrawer((prev) => ({ ...prev, open: false }))
+          onDirtyChange?.(false)
           setLegacyModal(opts)
         }}
         showToast={showToast}
@@ -291,7 +406,6 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
 
       {legacyModal && (
         <ExtensionManagerDialog
-          botId="default_assistant"
           initialTab={legacyModal.tab}
           initialConnection={legacyModal.connectionId}
           initialPackage={legacyModal.packageId}
@@ -299,6 +413,17 @@ export const ExtensionsCenterPanel: React.FC<{ initialTab?: 'mcp' | 'skill_packa
             setLegacyModal(null)
             void loadData()
           }}
+        />
+      )}
+
+      {uninstallTarget && (
+        <ConfirmationDialog
+          title={`卸载技能包「${uninstallTarget.name}」？`}
+          description="卸载将停止此技能包的个人安装，并级联移除所有智能体中的个人关联。技能包和历史版本仍会保留，可随时重新安装。"
+          confirmLabel="确认卸载"
+          destructive
+          onCancel={() => setUninstallTarget(null)}
+          onConfirm={() => void handleConfirmUninstall()}
         />
       )}
 

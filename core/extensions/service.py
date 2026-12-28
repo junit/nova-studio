@@ -216,6 +216,59 @@ class ExtensionService:
                 saved = None
         return self.public_asset(scope, saved)
 
+    def update_mcp_metadata(
+        self,
+        scope: AuthScope,
+        asset_id: str,
+        *,
+        expected_version: int,
+        usage_instructions: str | None = None,
+        enabled: bool | None = None,
+        admin: bool = False,
+    ) -> dict[str, Any]:
+        """Update non-connection MCP metadata without invalidating a fresh tool catalog."""
+        if usage_instructions is None and enabled is None:
+            raise ValueError("请至少提供 usage_instructions 或 enabled 中的一项")
+        if usage_instructions is not None and not isinstance(usage_instructions, str):
+            raise ValueError("usage_instructions 必须是字符串")
+        from .store import encode
+
+        with self.store.connection(write=True) as connection:
+            current = self.store._get(connection, scope, asset_id)
+            self.store._editable(scope, current, admin)
+            if current["kind"] != "mcp" or current["version"] != expected_version:
+                raise ExtensionConflict("连接配置已变更，请重新载入后再保存")
+            new_config = dict(current["config"])
+            if usage_instructions is not None:
+                validated = McpConfig.model_validate(
+                    {**new_config, "usage_instructions": usage_instructions}
+                ).model_dump(mode="json")
+                new_config["usage_instructions"] = validated["usage_instructions"]
+            new_enabled = bool(current["enabled"]) if enabled is None else bool(enabled)
+            new_version = int(current["version"]) + 1
+            connection.execute(
+                "UPDATE extension_assets SET config_json=?,enabled=?,version=?,updated_at=? WHERE id=?",
+                (encode(new_config), int(new_enabled), new_version, time.time(), asset_id),
+            )
+            # Only carry forward catalogs that were ALREADY fresh for the prior version.
+            connection.execute(
+                "UPDATE extension_catalogs SET asset_version=? "
+                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? "
+                "AND asset_version=? AND credential_version=?",
+                (
+                    new_version,
+                    scope.issuer,
+                    scope.tenant_id,
+                    scope.subject,
+                    asset_id,
+                    current["version"],
+                    current["credential_version"],
+                ),
+            )
+            self.store._audit(connection, scope, asset_id, "metadata.update")
+            saved = self.store._get(connection, scope, asset_id)
+            return self.public_asset(scope, saved, connection=connection)
+
     def clone_mcp(self, scope: AuthScope, asset_id: str, *, name: str) -> dict[str, Any]:
         template = self.store.get_asset(scope, asset_id)
         if template["kind"] != "mcp" or template["visibility"] != "shared" or not template["enabled"]:

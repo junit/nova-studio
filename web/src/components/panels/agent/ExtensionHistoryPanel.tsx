@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 type RecordItem = { id: string; asset_id: string | null; asset_name: string | null; kind: string | null; asset_status: string; action: string; state: string; created_at: number; source: 'audit' | 'job' }
 type Page = { records: RecordItem[]; next_cursor: string | null; retention: { audit_days: number; jobs_days: number; personal_audits: number } }
 const actions: Record<string, string> = {
-  save: '保存配置', delete: '删除扩展', 'version.publish': '登记技能版本', 'version.install': '安装技能版本', uninstall: '卸载技能',
+  save: '保存配置', delete: '删除扩展', 'metadata.update': '更新说明与状态', 'version.publish': '登记技能版本', 'version.install': '安装技能版本', 'version.archive': '归档历史版本', uninstall: '卸载技能',
   'catalog.sync': '同步 MCP 目录', 'tool.policy': '修改工具权限', 'tool.call': '工具调用结果登记',
   'credentials.update': '更新个人凭据', 'credentials.rotate': '轮换凭据', 'oauth.authorized': '完成授权',
   'oauth.revoke.requested': '请求远端撤销授权', 'oauth.disconnected': '清除本地授权', 'connection.test': '测试 MCP 连接',
@@ -15,7 +15,7 @@ const actions: Record<string, string> = {
   import: '导入技能包', install: '安装任务', sync: '同步任务', validation: '技能脚本测试', 'mcp-activity': 'MCP 工具 / 资源 / 提示调用',
   'mcp-watch': 'MCP 监听', 'mcp-input': 'MCP 交互确认', other: '扩展操作',
 }
-const states: Record<string, string> = { recorded: '已记录', queued: '等待处理', running: '处理中', reconnecting: '重新连接中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
+const states: Record<string, string> = { recorded: '已记录', queued: '等待处理', running: '处理中', reconnecting: '重新连接中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', expired: '已过期', declined: '已拒绝' }
 
 export function ExtensionHistoryPanel({ onSelect }: { onSelect: (id: string) => void }) {
   const identity = useRef(getAccessToken()), generation = useRef(0), alive = useRef(true)
@@ -66,7 +66,7 @@ export function ExtensionHistoryPanel({ onSelect }: { onSelect: (id: string) => 
     {page && !page.records.length && <p className="py-4 text-sm text-slate-500">暂无操作记录。</p>}
     <ol className="divide-y divide-slate-200 dark:divide-slate-800">{page?.records.map(record => <li key={record.id} className="space-y-2 py-4">
       <div className="flex flex-wrap items-start justify-between gap-2"><span className="text-sm font-medium">{actions[record.action] || actions.other}</span>{record.source === 'job' && <span className={`text-sm ${['failed', 'interrupted'].includes(record.state) ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'}`}>{states[record.state] || '状态待确认'}</span>}</div>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm"><span className="min-w-0 break-all">{record.asset_name || '历史扩展'}</span><span className="text-xs text-slate-500">{({ skill: '技能', source: '技能来源', mcp: 'MCP', stdio_template: 'MCP 启动模板' } as Record<string, string>)[record.kind || ''] || '扩展'}</span>{record.asset_status === 'available' && record.asset_id && <button type="button" className="extension-action text-xs text-blue-600" onClick={() => onSelect(record.asset_id!)}>查看扩展</button>}</div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm"><span className="min-w-0 break-all">{record.asset_name || '历史扩展'}</span><span className="text-xs text-slate-500">{({ skill_package: '技能包', skill: '技能包', source: '技能来源', mcp: 'MCP', stdio_template: 'MCP 启动模板' } as Record<string, string>)[record.kind || ''] || '扩展'}</span>{record.asset_status === 'available' && record.asset_id && <button type="button" className="extension-action text-xs text-blue-600" onClick={() => onSelect(record.asset_id!)}>查看扩展</button>}</div>
       <time className="block text-xs text-slate-500" dateTime={new Date(record.created_at * 1000).toISOString()}>{new Date(record.created_at * 1000).toLocaleString()}</time>
       <details className="text-xs text-slate-500"><summary className="cursor-pointer">诊断详情</summary>{record.asset_status !== 'available' && <p className="mt-2">{record.asset_status === 'deleted' ? '该扩展目前已删除，以上仍是操作发生时的记录。' : '该扩展目前不可用，以上仍是操作发生时的记录。'}</p>}<p className="mt-2 break-all font-mono">{record.id}</p></details>
     </li>)}</ol>
