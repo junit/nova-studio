@@ -36,6 +36,10 @@ class CreateImBindingPayload(BaseModel):
     encoding_aes_key: str = Field(default="", max_length=256)
     encrypt_key: str = Field(default="", max_length=256)
     receive_id: str = Field(default="", max_length=128)
+    app_id: str = Field(default="", max_length=128)
+    app_secret: str = Field(default="", max_length=256)
+    agent_id: str = Field(default="", max_length=32)
+    api_base_url: str = Field(default="", max_length=512)
     reply_webhook_url: str = Field(default="", max_length=2048)
     reply_secret: str = Field(default="", max_length=256)
     allowed_senders: list[str] = Field(default_factory=list, max_length=100)
@@ -49,6 +53,10 @@ class UpdateImBindingPayload(BaseModel):
     encoding_aes_key: str | None = Field(default=None, max_length=256)
     encrypt_key: str | None = Field(default=None, max_length=256)
     receive_id: str | None = Field(default=None, max_length=128)
+    app_id: str | None = Field(default=None, max_length=128)
+    app_secret: str | None = Field(default=None, max_length=256)
+    agent_id: str | None = Field(default=None, max_length=32)
+    api_base_url: str | None = Field(default=None, max_length=512)
     reply_webhook_url: str | None = Field(default=None, max_length=2048)
     reply_secret: str | None = Field(default=None, max_length=256)
     allowed_senders: list[str] | None = Field(default=None, max_length=100)
@@ -97,6 +105,10 @@ def create_bot_im_binding(
             encoding_aes_key=payload.encoding_aes_key,
             encrypt_key=payload.encrypt_key or payload.encoding_aes_key,
             receive_id=payload.receive_id,
+            app_id=payload.app_id,
+            app_secret=payload.app_secret,
+            agent_id=payload.agent_id,
+            api_base_url=payload.api_base_url,
             reply_webhook_url=payload.reply_webhook_url,
             reply_secret=payload.reply_secret,
             allowed_senders=payload.allowed_senders,
@@ -145,6 +157,10 @@ def update_bot_im_binding(
             encoding_aes_key=payload.encoding_aes_key,
             encrypt_key=payload.encrypt_key,
             receive_id=payload.receive_id,
+            app_id=payload.app_id,
+            app_secret=payload.app_secret,
+            agent_id=payload.agent_id,
+            api_base_url=payload.api_base_url,
             reply_webhook_url=payload.reply_webhook_url,
             reply_secret=payload.reply_secret,
             allowed_senders=payload.allowed_senders,

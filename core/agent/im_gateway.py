@@ -42,6 +42,11 @@ from .im_notifier import (
     send_im_notification,
     validate_notify_webhook_url,
 )
+from .im_openapi import (
+    has_openapi_credentials,
+    send_im_openapi_reply,
+    summarize_openapi_credentials,
+)
 from .secret_redaction import redact_secrets
 
 logger = logging.getLogger("tim.agent.im_gateway")
@@ -65,6 +70,7 @@ CREATE TABLE IF NOT EXISTS agent_im_bindings (
     name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     reply_webhook_masked TEXT NOT NULL DEFAULT '',
+    openapi_summary TEXT NOT NULL DEFAULT '',
     secrets_key_id TEXT NOT NULL DEFAULT '',
     secrets_ciphertext BLOB,
     allowed_senders_json TEXT NOT NULL DEFAULT '[]',
@@ -126,6 +132,13 @@ def _ensure_im_gateway_schema(db_path: str) -> Any:
             if stamp not in _INITIALIZED_SCHEMAS:
                 connection.executescript(IM_GATEWAY_SCHEMA_SQL)
                 commit_if_needed(connection)
+                try:
+                    connection.execute(
+                        "ALTER TABLE agent_im_bindings ADD COLUMN openapi_summary TEXT NOT NULL DEFAULT ''"
+                    )
+                    commit_if_needed(connection)
+                except Exception:
+                    rollback_if_needed(connection)
                 _INITIALIZED_SCHEMAS.add(stamp)
         return connection
     except BaseException:
@@ -154,6 +167,8 @@ class ImInboundEvent:
     approval_id: str = ""
     approval_decision: str = ""
     challenge: str = ""
+    chat_type: str = ""
+    message_id: str = ""
 
 
 def _parse_timestamp_seconds(raw: str) -> float | None:
@@ -525,6 +540,7 @@ def parse_im_inbound_event(
                 kind="approval",
                 approval_id=appr_id,
                 approval_decision=decision,
+                message_id=str(body.get("open_message_id") or ""),
             )
 
         header = body.get("header") if isinstance(body.get("header"), Mapping) else {}
@@ -550,6 +566,8 @@ def parse_im_inbound_event(
             or msg.get("message_id")
             or _synth_event_id(norm_channel, chat_id, sender_id, text)
         )
+        chat_type = str(msg.get("chat_type") or "")
+        message_id = str(msg.get("message_id") or "")
         appr_cmd = _parse_approval_command(text)
         if appr_cmd:
             return ImInboundEvent(
@@ -562,6 +580,8 @@ def parse_im_inbound_event(
                 text=text,
                 approval_id=appr_cmd[0],
                 approval_decision=appr_cmd[1],
+                chat_type=chat_type,
+                message_id=message_id,
             )
         return ImInboundEvent(
             event_id=event_id,
@@ -571,6 +591,8 @@ def parse_im_inbound_event(
             sender_name=sender_id,
             kind="chat",
             text=text,
+            chat_type=chat_type,
+            message_id=message_id,
         )
 
     if norm_channel == "dingtalk":
@@ -634,7 +656,10 @@ def parse_im_inbound_event(
         )
 
     sender_id = str(body.get("from_user") or body.get("FromUserName") or body.get("userid") or "")
-    chat_id = str(body.get("chatid") or body.get("chat_id") or sender_id)
+    raw_chat = str(body.get("chatid") or body.get("chat_id") or "").strip()
+    chat_id = raw_chat or sender_id
+    wecom_chat_type = "group" if (raw_chat and raw_chat != sender_id) else "p2p"
+    wecom_msg_id = str(body.get("msgid") or body.get("MsgId") or "")
     event_key = str(body.get("event_key") or body.get("EventKey") or "").strip()
     if event_key and ":" in event_key:
         act, _, target_id = event_key.partition(":")
@@ -655,6 +680,8 @@ def parse_im_inbound_event(
                 kind="approval",
                 approval_id=appr_id,
                 approval_decision=decision,
+                chat_type=wecom_chat_type,
+                message_id=wecom_msg_id,
             )
 
     if body.get("approval_id") and str(body.get("decision") or "").lower() in {"approve", "reject"}:
@@ -670,6 +697,8 @@ def parse_im_inbound_event(
             kind="approval",
             approval_id=appr_id,
             approval_decision=decision,
+            chat_type=wecom_chat_type,
+            message_id=wecom_msg_id,
         )
 
     text_obj = body.get("text") if isinstance(body.get("text"), Mapping) else {}
@@ -694,6 +723,8 @@ def parse_im_inbound_event(
             text=text,
             approval_id=appr_cmd[0],
             approval_decision=appr_cmd[1],
+            chat_type=wecom_chat_type,
+            message_id=wecom_msg_id,
         )
     return ImInboundEvent(
         event_id=event_id,
@@ -703,6 +734,8 @@ def parse_im_inbound_event(
         sender_name=sender_id,
         kind="chat",
         text=text,
+        chat_type=wecom_chat_type,
+        message_id=wecom_msg_id,
     )
 
 
@@ -715,6 +748,11 @@ def _decode_binding_row(row: Any) -> dict[str, Any]:
         senders = []
     binding_id = str(row["binding_id"])
     masked = str(row["reply_webhook_masked"] or "")
+    try:
+        openapi_summary = str(row["openapi_summary"] or "")
+    except (KeyError, IndexError):
+        openapi_summary = ""
+    reply_mode = "openapi" if openapi_summary else ("webhook" if masked else "none")
     return {
         "binding_id": binding_id,
         "bot_id": str(row["bot_id"]),
@@ -724,6 +762,9 @@ def _decode_binding_row(row: Any) -> dict[str, Any]:
         "webhook_path": f"/api/agent/hooks/im/{binding_id}",
         "reply_webhook_masked": masked,
         "has_reply_webhook": bool(masked),
+        "openapi_summary": openapi_summary,
+        "has_openapi_reply": bool(openapi_summary),
+        "reply_mode": reply_mode,
         "allowed_senders": [str(s) for s in senders if str(s).strip()],
         "allow_approvals": bool(int(row["allow_approvals"] or 0)),
         "read_only_mode": bool(int(row["read_only_mode"] or 0)),
@@ -781,6 +822,10 @@ class ImGatewayStore:
         encoding_aes_key: str = "",
         encrypt_key: str = "",
         receive_id: str = "",
+        app_id: str = "",
+        app_secret: str = "",
+        agent_id: str = "",
+        api_base_url: str = "",
         reply_webhook_url: str = "",
         reply_secret: str = "",
         allowed_senders: Sequence[str] = (),
@@ -801,24 +846,42 @@ class ImGatewayStore:
             )
             masked_reply = mask_webhook_url(clean_reply_url)
 
+        clean_api_base = ""
+        if str(api_base_url or "").strip():
+            clean_api_base = validate_notify_webhook_url(
+                api_base_url,
+                allow_http_for_tests=allow_http_for_tests,
+            ).rstrip("/")
+
+        clean_agent_id = str(agent_id or "").strip()
+        if norm_channel == "wecom" and clean_agent_id and not clean_agent_id.isdigit():
+            raise ValueError("企业微信应用 AgentId 必须为纯数字")
+
         plain_signing = str(signing_secret or "").strip() or secrets.token_urlsafe(24)
         binding_id = f"imb_{uuid.uuid4().hex[:16]}"
         clean_senders = sorted({str(s).strip() for s in (allowed_senders or ()) if str(s).strip()})[:100]
         now = time.time()
+
+        secret_dict = {
+            "signing_secret": plain_signing,
+            "encoding_aes_key": str(encoding_aes_key or "").strip(),
+            "encrypt_key": str(encrypt_key or "").strip(),
+            "receive_id": str(receive_id or "").strip(),
+            "app_id": str(app_id or "").strip(),
+            "app_secret": str(app_secret or "").strip(),
+            "agent_id": clean_agent_id,
+            "api_base_url": clean_api_base,
+            "reply_webhook_url": clean_reply_url,
+            "reply_secret": str(reply_secret or "").strip(),
+        }
+        openapi_summary = summarize_openapi_credentials(norm_channel, secret_dict)
 
         key_id, ciphertext = self._keyring().seal_json(
             self._scope(issuer, tenant_id, owner_subject),
             visibility="personal",
             record_kind="im_gateway_binding",
             record_id=binding_id,
-            secret_dict={
-                "signing_secret": plain_signing,
-                "encoding_aes_key": str(encoding_aes_key or "").strip(),
-                "encrypt_key": str(encrypt_key or "").strip(),
-                "receive_id": str(receive_id or "").strip(),
-                "reply_webhook_url": clean_reply_url,
-                "reply_secret": str(reply_secret or "").strip(),
-            },
+            secret_dict=secret_dict,
         )
 
         conn = _ensure_im_gateway_schema(self.db_path)
@@ -827,10 +890,10 @@ class ImGatewayStore:
                 """
                 INSERT INTO agent_im_bindings (
                     binding_id, bot_id, channel, name, enabled,
-                    reply_webhook_masked, secrets_key_id, secrets_ciphertext,
+                    reply_webhook_masked, openapi_summary, secrets_key_id, secrets_ciphertext,
                     allowed_senders_json, allow_approvals, read_only_mode,
                     issuer, tenant_id, owner_subject, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     binding_id,
@@ -838,6 +901,7 @@ class ImGatewayStore:
                     norm_channel,
                     str(name or f"{norm_channel}-gateway").strip()[:120],
                     masked_reply,
+                    openapi_summary,
                     key_id,
                     ciphertext,
                     json.dumps(clean_senders, ensure_ascii=False),
@@ -909,6 +973,10 @@ class ImGatewayStore:
                     "encoding_aes_key": "",
                     "encrypt_key": "",
                     "receive_id": "",
+                    "app_id": "",
+                    "app_secret": "",
+                    "agent_id": "",
+                    "api_base_url": "",
                     "reply_webhook_url": "",
                     "reply_secret": "",
                 }
@@ -925,6 +993,10 @@ class ImGatewayStore:
                 "encoding_aes_key": str(unsealed.get("encoding_aes_key") or ""),
                 "encrypt_key": str(unsealed.get("encrypt_key") or ""),
                 "receive_id": str(unsealed.get("receive_id") or ""),
+                "app_id": str(unsealed.get("app_id") or ""),
+                "app_secret": str(unsealed.get("app_secret") or ""),
+                "agent_id": str(unsealed.get("agent_id") or ""),
+                "api_base_url": str(unsealed.get("api_base_url") or ""),
                 "reply_webhook_url": str(unsealed.get("reply_webhook_url") or ""),
                 "reply_secret": str(unsealed.get("reply_secret") or ""),
             }
@@ -969,6 +1041,10 @@ class ImGatewayStore:
         encoding_aes_key: str | None = None,
         encrypt_key: str | None = None,
         receive_id: str | None = None,
+        app_id: str | None = None,
+        app_secret: str | None = None,
+        agent_id: str | None = None,
+        api_base_url: str | None = None,
         reply_webhook_url: str | None = None,
         reply_secret: str | None = None,
         allowed_senders: Sequence[str] | None = None,
@@ -999,6 +1075,27 @@ class ImGatewayStore:
             reseal = True
         if receive_id is not None:
             secrets_cfg["receive_id"] = str(receive_id).strip()
+            reseal = True
+        if app_id is not None:
+            secrets_cfg["app_id"] = str(app_id).strip()
+            reseal = True
+        if app_secret is not None:
+            secrets_cfg["app_secret"] = str(app_secret).strip()
+            reseal = True
+        if agent_id is not None:
+            clean_agent_id = str(agent_id).strip()
+            if existing["channel"] == "wecom" and clean_agent_id and not clean_agent_id.isdigit():
+                raise ValueError("企业微信应用 AgentId 必须为纯数字")
+            secrets_cfg["agent_id"] = clean_agent_id
+            reseal = True
+        if api_base_url is not None:
+            if str(api_base_url).strip():
+                secrets_cfg["api_base_url"] = validate_notify_webhook_url(
+                    api_base_url,
+                    allow_http_for_tests=allow_http_for_tests,
+                ).rstrip("/")
+            else:
+                secrets_cfg["api_base_url"] = ""
             reseal = True
         if reply_webhook_url is not None:
             if str(reply_webhook_url).strip():
@@ -1035,6 +1132,7 @@ class ImGatewayStore:
             updates.append("read_only_mode = ?")
             params.append(1 if read_only_mode else 0)
         if reseal:
+            openapi_summary = summarize_openapi_credentials(existing["channel"], secrets_cfg)
             key_id, ciphertext = self._keyring().seal_json(
                 self._scope(existing["issuer"], existing["tenant_id"], existing["owner_subject"]),
                 visibility="personal",
@@ -1042,8 +1140,13 @@ class ImGatewayStore:
                 record_id=binding_id,
                 secret_dict=secrets_cfg,
             )
-            updates.extend(["reply_webhook_masked = ?", "secrets_key_id = ?", "secrets_ciphertext = ?"])
-            params.extend([next_masked, key_id, ciphertext])
+            updates.extend([
+                "reply_webhook_masked = ?",
+                "openapi_summary = ?",
+                "secrets_key_id = ?",
+                "secrets_ciphertext = ?",
+            ])
+            params.extend([next_masked, openapi_summary, key_id, ciphertext])
 
         params.append(str(binding_id))
         conn = _ensure_im_gateway_schema(self.db_path)
@@ -1236,6 +1339,7 @@ def dispatch_im_inbound_event(
     engine: Any,
     run_manager: Any,
     send_fn: Callable[..., dict[str, Any]] | None = None,
+    openapi_send_fn: Callable[..., dict[str, Any]] | None = None,
     run_sync: bool = False,
 ) -> dict[str, Any]:
     """Handle one verified inbound IM event (challenge, approval callback, or chat turn)."""
@@ -1277,8 +1381,33 @@ def dispatch_im_inbound_event(
     reply_url = str(secrets_cfg.get("reply_webhook_url") or "").strip()
     reply_secret = str(secrets_cfg.get("reply_secret") or "").strip()
     notifier = send_fn or send_im_notification
+    use_openapi = (openapi_send_fn is not None) or (
+        send_fn is None and has_openapi_credentials(channel, secrets_cfg)
+    )
 
     def _send_reply(title: str, body: str) -> None:
+        if use_openapi:
+            sender = openapi_send_fn or send_im_openapi_reply
+            try:
+                sender(
+                    channel,
+                    secrets_cfg,
+                    sender_id=event.sender_id,
+                    chat_id=event.chat_id,
+                    chat_type=event.chat_type,
+                    message_id=event.message_id,
+                    title=title,
+                    content=body,
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "IM OpenAPI reply failed for binding %s: %s",
+                    binding_id,
+                    redact_secrets(str(exc)),
+                )
+                if not reply_url:
+                    return
         if not reply_url:
             return
         try:
@@ -1290,7 +1419,7 @@ def dispatch_im_inbound_event(
                 secret=reply_secret,
             )
         except Exception as exc:
-            logger.warning("IM reply failed for binding %s: %s", binding_id, exc)
+            logger.warning("IM reply failed for binding %s: %s", binding_id, redact_secrets(str(exc)))
 
     if event.kind == "approval":
         if not bool(binding.get("allow_approvals", True)):
