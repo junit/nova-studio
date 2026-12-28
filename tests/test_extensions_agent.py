@@ -191,7 +191,7 @@ def test_container_script_requires_exact_consent_and_current_binding(setup, monk
             service.store.replace_bindings(scope, context.bot_id, [])
         return "reject" if decision == "reject" else "approve"
 
-    async def execute(_service, _scope, install, script, kwargs, chosen, *, guard):
+    async def execute(_service, _scope, install, script, kwargs, chosen, *, guard, skill_env=None):
         guard()
         if profile_for(script).fingerprint() != chosen.fingerprint():
             raise ExtensionConflict("runtime changed")

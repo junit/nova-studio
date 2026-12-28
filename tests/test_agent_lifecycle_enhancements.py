@@ -63,6 +63,9 @@ def test_new_read_tools_are_built_by_their_capability_factories(tmp_path):
     assert {
         "read_file",
         "list_files",
+        "write_workspace_file",
+        "edit_workspace_file",
+        "delete_workspace_file",
         "grep_files",
         "read_file_lines",
         "inspect_image",

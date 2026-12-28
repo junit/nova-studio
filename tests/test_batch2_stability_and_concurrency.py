@@ -97,14 +97,14 @@ async def test_bounded_stream_and_network_policy_offload_and_throttle_guard() ->
 
     policy = NetworkPolicy(approved_origins=["https://localhost:443"])
     check_threads: list[int] = []
-    orig_check = policy.check_resolved
+    orig_snapshot = policy._resolve_snapshot
 
-    def _wrapped_check(url: str, address: str | None = None):
+    def _wrapped_snapshot(url: str):
         check_threads.append(threading.get_ident())
-        return orig_check(url, address)
+        return orig_snapshot(url)
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(policy, "check_resolved", _wrapped_check)
+    monkeypatch.setattr(policy, "_resolve_snapshot", _wrapped_snapshot)
     try:
         key, _addr = await policy.resolve("https://localhost:443/mcp")
         assert key == ("https", "localhost", 443)
