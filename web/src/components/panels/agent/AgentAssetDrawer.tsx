@@ -147,98 +147,147 @@ export function AgentAssetDrawer({
               </div>
             )}
 
-            {/* Tab 切换栏 (7个 Tab: 设定、扩展、准则、技能、记忆、文件、知识库) */}
-            <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs overflow-x-auto scrollbar-none">
-              <button
-                onClick={() => onSelectTab('prompt')}
-                className={`flex-1 min-w-[66px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'prompt'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="模型、能力开关、基础人设与 Prompt 透视调试"
-              >
-                <FileText className="h-3 w-3 shrink-0" />
-                <span>设定</span>
-              </button>
+            {/* Tab 切换栏：收敛为 4 个面向任务的一级分类（保持底层 AgentAssetTab 类型 100% 兼容） */}
+            {(() => {
+              const isToolsGroup = activeTab === 'extensions' || activeTab === 'knowledge' || activeTab === 'skills'
+              const isMemoryGroup = activeTab === 'memory' || activeTab === 'guidelines'
+              const toolsCount = knowledge.knowledgeDocs.length + (activeBot?.script_skills?.length || 0)
+              const memoryRulesCount = (activeBot?.memories?.length || 0) + (activeBot?.learned_guidelines?.length || 0)
+              const filesCount = activeBot?.files_count ?? files.botFiles.length
+              return (
+                <>
+                  <div className="grid grid-cols-4 gap-1 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => onSelectTab('prompt')}
+                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                        activeTab === 'prompt'
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0" />
+                      <span>设定</span>
+                    </button>
 
-              {extensions && (
-                <button
-                  onClick={() => onSelectTab('extensions')}
-                  className={`flex-1 min-w-[66px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                    activeTab === 'extensions'
-                      ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                      : 'text-slate-500 hover:text-slate-700'
-                  }`}
-                  title="快速挂载或解除 MCP 服务与 SKILL.md 标准技能包"
-                >
-                  <Blocks className="h-3 w-3 shrink-0" />
-                  <span>扩展</span>
-                </button>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isToolsGroup) onSelectTab(extensions ? 'extensions' : 'knowledge')
+                      }}
+                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                        isToolsGroup
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <Blocks className="h-3.5 w-3.5 shrink-0" />
+                      <span>工具与知识{toolsCount > 0 ? ` (${toolsCount})` : ''}</span>
+                    </button>
 
-              <button
-                onClick={() => onSelectTab('guidelines')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'guidelines'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Shield className="h-3 w-3 shrink-0" />
-                <span>准则 ({activeBot?.learned_guidelines?.length || 0})</span>
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isMemoryGroup) onSelectTab('memory')
+                      }}
+                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                        isMemoryGroup
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <Brain className="h-3.5 w-3.5 shrink-0" />
+                      <span>记忆与规则{memoryRulesCount > 0 ? ` (${memoryRulesCount})` : ''}</span>
+                    </button>
 
-              <button
-                onClick={() => onSelectTab('skills')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'skills'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Zap className="h-3 w-3 shrink-0" />
-                <span>技能 ({activeBot?.script_skills?.length || 0})</span>
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectTab('files')}
+                      className={`whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                        activeTab === 'files'
+                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <FolderArchive className="h-3.5 w-3.5 shrink-0" />
+                      <span>文件 ({filesCount})</span>
+                    </button>
+                  </div>
 
-              <button
-                onClick={() => onSelectTab('memory')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'memory'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                <Brain className="h-3 w-3 shrink-0" />
-                <span>记忆 ({activeBot?.memories?.length || 0})</span>
-              </button>
+                  {isToolsGroup && (
+                    <div className="flex items-center gap-1 border-b border-slate-100 bg-white px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+                      {extensions && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectTab('extensions')}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                            activeTab === 'extensions'
+                              ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <Blocks className="h-3 w-3" />
+                          <span>MCP 与技能包</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab('knowledge')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                          activeTab === 'knowledge'
+                            ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <BookOpen className="h-3 w-3" />
+                        <span>知识库 ({knowledge.knowledgeDocs.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab('skills')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                          activeTab === 'skills'
+                            ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Zap className="h-3 w-3" />
+                        <span>专属脚本 ({activeBot?.script_skills?.length || 0})</span>
+                      </button>
+                    </div>
+                  )}
 
-              <button
-                onClick={() => onSelectTab('files')}
-                className={`flex-1 min-w-[76px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'files'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="查看与管理该智能体处理过的所有文件与产出物"
-              >
-                <FolderArchive className="h-3 w-3 shrink-0" />
-                <span>文件 ({activeBot?.files_count ?? files.botFiles.length})</span>
-              </button>
-
-              <button
-                onClick={() => onSelectTab('knowledge')}
-                className={`flex-1 min-w-[82px] whitespace-nowrap py-1.5 px-2 rounded-lg font-medium transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                  activeTab === 'knowledge'
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-bold'
-                    : 'text-slate-500 hover:text-slate-700'
-                }`}
-                title="挂载业务规范文档与排障手册 (混合 RAG)"
-              >
-                <BookOpen className="h-3 w-3" />
-                <span>知识库 ({knowledge.knowledgeDocs.length})</span>
-              </button>
-            </div>
+                  {isMemoryGroup && (
+                    <div className="flex items-center gap-1 border-b border-slate-100 bg-white px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab('memory')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                          activeTab === 'memory'
+                            ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Brain className="h-3 w-3" />
+                        <span>长期记忆 ({activeBot?.memories?.length || 0})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab('guidelines')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium cursor-pointer ${
+                          activeTab === 'guidelines'
+                            ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Shield className="h-3 w-3" />
+                        <span>行为规则 ({activeBot?.learned_guidelines?.length || 0})</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              )
+            })()}
 
             <div className="flex-1 overflow-y-auto p-3 text-xs space-y-3">
               {activeTab === 'prompt' && <AgentPromptTab key={activeBotId} {...prompt} />}

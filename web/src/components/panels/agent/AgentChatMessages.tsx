@@ -1,5 +1,5 @@
-import React, { useMemo, type ReactNode } from 'react'
-import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
+import React, { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Archive, Bug, Check, Copy, Download, Edit3, Eye, FlaskConical, FolderArchive, GitBranch, Layers, Loader2, MoreHorizontal, Play, RotateCcw, Sparkles } from 'lucide-react'
 import { downloadWithAuth } from '@/lib/auth'
 import { formatMessageDiagnostics } from '@/lib/agent-diagnostics'
 import { formatCacheDiagnostics } from '@/lib/cacheDiagnostics'
@@ -65,6 +65,8 @@ interface AgentChatMessagesProps {
     body?: { answers: AgentQuestionAnswer[] },
   ) => Promise<boolean>
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
+  isActionMenuOpen?: boolean
+  onToggleActionMenu?: (msgId: string | null) => void
 }
 
 // 渲染包含智能体名称/协同的用户发言气泡 (支持自然语言及 @ 智能体)
@@ -145,6 +147,8 @@ interface AgentMessageRowProps {
     body?: { answers: AgentQuestionAnswer[] },
   ) => Promise<boolean>
   handleSendMessage: (text: string, followup: AgentQuestionFollowup) => Promise<boolean>
+  isActionMenuOpen?: boolean
+  onToggleActionMenu?: (msgId: string | null) => void
 }
 
 const AgentMessageRow = React.memo<AgentMessageRowProps>(({
@@ -187,6 +191,8 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
   handleApprovalDecision,
   handleQuestionResponse,
   handleSendMessage,
+  isActionMenuOpen = false,
+  onToggleActionMenu,
 }) => {
   if (msg.role === 'system') {
     const reason = (msg.metadata as Record<string, unknown> | undefined)?.reason
@@ -548,8 +554,26 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
             const isErrorTurn = msg.streamStatus === 'error'
             const isInterruptedTurn = Boolean(msg.metadata?.interrupted)
             const showDiagnosticsProminently = isErrorTurn || isInterruptedTurn
+            const isActionBusy =
+              distillingMessageId === msg.id ||
+              distillingExperienceMessageId === msg.id ||
+              forkingMessageId === msg.id ||
+              capturingEvalMessageId === msg.id
+            const canShowDistillSkill = Boolean(
+              canDistillSkill &&
+                onDistillSkill &&
+                ((msg.codeBlocks?.length || 0) > 0 || (msg.metadata?.metrics?.code_executions ?? 0) > 0 || msg.content.length >= 40),
+            )
+            const canShowDistillExperience = Boolean(onDistillExperience && msg.content.length >= 20)
+            const hasMoreActions = Boolean(
+              canShowDistillExperience ||
+                canShowDistillSkill ||
+                onForkFromMessage ||
+                onCaptureEvalCase ||
+                !showDiagnosticsProminently,
+            )
             return (
-            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
+            <div className={`flex items-center justify-between text-[11px] text-slate-400 select-none mt-1.5 px-1 transition-opacity duration-150 ${showDiagnosticsProminently || isActionMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100'}`}>
               <div className="flex items-center gap-1">
                 {msg.content && (
                 <button
@@ -569,30 +593,30 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                 </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => copyToClipboard(diagText, `${msg.id}-diag`)}
-                  className={`flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors cursor-pointer ${
-                    showDiagnosticsProminently
-                      ? isErrorTurn
+                {showDiagnosticsProminently && (
+                  <button
+                    type="button"
+                    onClick={() => copyToClipboard(diagText, `${msg.id}-diag`)}
+                    className={`flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors cursor-pointer ${
+                      isErrorTurn
                         ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50'
                         : 'bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50'
-                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
-                  }`}
-                  title={`复制排障定位信息：${diagText}`}
-                >
-                  {copiedCodeId === `${msg.id}-diag` ? (
-                    <span className="flex items-center gap-1 text-emerald-600 font-medium text-[10px]">
-                      <Check className="h-3.5 w-3.5 text-emerald-500" />
-                      <span>已复制定位</span>
-                    </span>
-                  ) : (
-                    <>
-                      <Bug className="h-3.5 w-3.5" />
-                      {showDiagnosticsProminently && <span className="text-[10px] font-medium">复制排障定位</span>}
-                    </>
-                  )}
-                </button>
+                    }`}
+                    title={`复制排障定位信息：${diagText}`}
+                  >
+                    {copiedCodeId === `${msg.id}-diag` ? (
+                      <span className="flex items-center gap-1 text-emerald-600 font-medium text-[10px]">
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        <span>已复制定位</span>
+                      </span>
+                    ) : (
+                      <>
+                        <Bug className="h-3.5 w-3.5" />
+                        <span className="text-[10px] font-medium">复制排障定位</span>
+                      </>
+                    )}
+                  </button>
+                )}
 
                 {isLastAssistantMessage && (msg.metadata?.interrupted || isErrorTurn)
                   && resumableCheckpoint
@@ -637,68 +661,113 @@ const AgentMessageRow = React.memo<AgentMessageRowProps>(({
                   )}
                 </button>}
 
-                {canDistillSkill && onDistillSkill && ((msg.codeBlocks?.length || 0) > 0 || (msg.metadata?.metrics?.code_executions ?? 0) > 0 || msg.content.length >= 40) && (
-                  <button
-                    type="button"
-                    onClick={() => onDistillSkill(msg)}
-                    disabled={distillingMessageId === msg.id}
-                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
-                    title="沉淀为脚本技能草案"
-                  >
-                    {distillingMessageId === msg.id ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
+                {hasMoreActions && onToggleActionMenu && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      aria-label="更多消息操作"
+                      aria-expanded={isActionMenuOpen}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleActionMenu(isActionMenuOpen ? null : msg.id)
+                      }}
+                      className={`p-1 rounded-md transition-colors cursor-pointer ${
+                        isActionMenuOpen
+                          ? 'bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-100'
+                          : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                      }`}
+                      title="更多操作（记住经验、沉淀技能、分叉、评测、排障）"
+                    >
+                      {isActionBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+                      ) : (
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      )}
+                    </button>
 
-                {onDistillExperience && msg.content.length >= 20 && (
-                  <button
-                    type="button"
-                    onClick={() => onDistillExperience(msg)}
-                    disabled={distillingExperienceMessageId === msg.id}
-                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
-                    title="沉淀经验到三库（记忆 / 准则 / 知识库）"
-                  >
-                    {distillingExperienceMessageId === msg.id ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                    ) : (
-                      <Layers className="h-3.5 w-3.5" />
+                    {isActionMenuOpen && (
+                      <div
+                        role="menu"
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute bottom-full left-0 z-30 mb-1.5 w-48 rounded-xl border border-slate-200 bg-white p-1 shadow-xl text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        {canShowDistillExperience && onDistillExperience && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={distillingExperienceMessageId === msg.id}
+                            onClick={() => {
+                              onToggleActionMenu(null)
+                              onDistillExperience(msg)
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Layers className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                            <span>记住这次经验</span>
+                          </button>
+                        )}
+                        {canShowDistillSkill && onDistillSkill && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={distillingMessageId === msg.id}
+                            onClick={() => {
+                              onToggleActionMenu(null)
+                              onDistillSkill(msg)
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                            <span>沉淀为脚本技能</span>
+                          </button>
+                        )}
+                        {onForkFromMessage && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={isBotBusy || isClearingHistory || forkingMessageId === msg.id}
+                            onClick={() => {
+                              onToggleActionMenu(null)
+                              onForkFromMessage(msg)
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <GitBranch className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                            <span>从此处分叉对话</span>
+                          </button>
+                        )}
+                        {onCaptureEvalCase && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={capturingEvalMessageId === msg.id}
+                            onClick={() => {
+                              onToggleActionMenu(null)
+                              onCaptureEvalCase(msg)
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <FlaskConical className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                            <span>收录为评测用例</span>
+                          </button>
+                        )}
+                        {!showDiagnosticsProminently && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onToggleActionMenu(null)
+                              copyToClipboard(diagText, `${msg.id}-diag`)
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Bug className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                            <span>复制排障定位</span>
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </button>
-                )}
-
-                {onForkFromMessage && (
-                  <button
-                    type="button"
-                    onClick={() => onForkFromMessage(msg)}
-                    disabled={isBotBusy || isClearingHistory || forkingMessageId === msg.id}
-                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer disabled:opacity-50"
-                    title="从此处无损分叉新分支"
-                  >
-                    {forkingMessageId === msg.id ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                    ) : (
-                      <GitBranch className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
-
-                {onCaptureEvalCase && (
-                  <button
-                    type="button"
-                    onClick={() => onCaptureEvalCase(msg)}
-                    disabled={capturingEvalMessageId === msg.id}
-                    className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer disabled:opacity-50"
-                    title="收录为评测回放用例"
-                  >
-                    {capturingEvalMessageId === msg.id ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-500" />
-                    ) : (
-                      <FlaskConical className="h-3.5 w-3.5" />
-                    )}
-                  </button>
+                  </div>
                 )}
               </div>
 
@@ -850,6 +919,21 @@ export function AgentChatMessages({
   handleRegenerate, resumableCheckpoint = null, onResumeCheckpoint, onForkFromMessage, forkingMessageId = null, handleExportAllFiles, onOpenExtensions, onSelectBot, handleApprovalDecision,
   handleQuestionResponse, handleSendMessage,
 }: AgentChatMessagesProps) {
+  const [openActionMsgId, setOpenActionMsgId] = useState<string | null>(null)
+  useEffect(() => {
+    if (!openActionMsgId) return
+    const onDocClick = () => setOpenActionMsgId(null)
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenActionMsgId(null)
+    }
+    document.addEventListener('click', onDocClick)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('click', onDocClick)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [openActionMsgId])
+
   const followupsByMessageId = useMemo(() => {
     const index = new Map<string, ChatMessage[]>()
     for (const message of messages) {
@@ -915,6 +999,8 @@ export function AgentChatMessages({
             handleApprovalDecision={handleApprovalDecision}
             handleQuestionResponse={handleQuestionResponse}
             handleSendMessage={handleSendMessage}
+            isActionMenuOpen={openActionMsgId === msg.id}
+            onToggleActionMenu={setOpenActionMsgId}
           />
         )
       })}

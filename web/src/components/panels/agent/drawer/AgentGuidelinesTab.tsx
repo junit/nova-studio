@@ -48,8 +48,8 @@ export const AgentGuidelinesTab: React.FC<AgentGuidelinesTabProps> = ({
     <div className="space-y-3">
       <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
         {isPublicBot
-          ? '这里是所有用户共用的助手准则，由对应范围的管理员显式管理。对话中自动学习的个人偏好保存在“记忆”中，仅自己可见。'
-          : '智能体可通过 enhance_self_prompt 沉淀专属行为准则，供该私有智能体后续任务使用。'}
+          ? '这里是所有用户共用的助手规则，由管理员维护。你在对话中保存的个人偏好位于“长期记忆”中，仅自己可见。'
+          : '可在对话中直接告诉助手你的长期规范与习惯，记住后后续任务会自动遵循。'}
       </div>
 
       {guidelines.length > 0 && canEdit && onBatchDeleteGuidelines && (

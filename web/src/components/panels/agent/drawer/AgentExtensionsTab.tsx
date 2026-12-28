@@ -184,7 +184,7 @@ export const AgentExtensionsTab: React.FC<Props> = ({
                       : !item.enabled
                       ? '已停用，点击前往管理'
                       : item.install?.enabled
-                      ? `已安装 · 可在对话中 @${item.name} 或 read_file('skill://${item.name}/SKILL.md')`
+                      ? `已安装 · 可在对话中 @${item.name} 直接调用`
                       : '尚未安装个人版本，点击前往安装'}
                   </div>
                 </button>

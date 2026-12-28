@@ -87,6 +87,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   const [promptViewMode, setPromptViewMode] = useState<'config' | 'base' | 'assembled'>('config')
   const [savingCapabilities, setSavingCapabilities] = useState(false)
   const [patrolEnabled, setPatrolEnabled] = useState<boolean>(Boolean(patrolConfig?.enabled))
+  const [showPatrolPanel, setShowPatrolPanel] = useState<boolean>(Boolean(patrolConfig?.enabled))
   const [patrolInterval, setPatrolInterval] = useState<number>(patrolConfig?.interval_minutes || 240)
   const [patrolFocus, setPatrolFocus] = useState<string>(patrolConfig?.focus || '')
   const [savingPatrol, setSavingPatrol] = useState(false)
@@ -341,7 +342,7 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
             }`}
           >
             <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-            <span>Prompt 透视</span>
+            <span>调试透视</span>
           </button>
         </div>
 
@@ -359,12 +360,28 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                   onOpenSystemModelSettings={isAdminUser ? onOpenModelModal : undefined}
                 />
                 {onSavePatrolConfig && (
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
+                    <button
+                      type="button"
+                      aria-expanded={showPatrolPanel}
+                      onClick={() => setShowPatrolPanel((prev) => !prev)}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
                         <Radar className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                        <span>定时只读巡检（主动发现）</span>
+                        <span>主动发现巡检（后台只读）</span>
                       </div>
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                        <span className={patrolEnabled ? 'text-emerald-600 dark:text-emerald-400 font-medium' : ''}>
+                          {patrolEnabled ? `已启用 · 每 ${patrolInterval / 60} 小时` : '未启用'}
+                        </span>
+                        {showPatrolPanel ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      </div>
+                    </button>
+                    {showPatrolPanel && (
+                    <div className="border-t border-slate-100 p-3 space-y-2.5 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300">开启主动发现</span>
                       <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
                         <input
                           type="checkbox"
@@ -437,6 +454,8 @@ export const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
                         </Button>
                       </div>
                     </div>
+                    </div>
+                    )}
                   </div>
                 )}
                 <AgentCapabilitiesSection

@@ -77,7 +77,7 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
   return (
     <div className="space-y-3">
       <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-300 leading-relaxed">
-        🧠 <strong>长期事实记忆 (Memory)</strong>：智能体会自动从对话中提炼出关键业务实体（测试群 ID、特定账号、环境地址等），自主在后台调用 <code>save_memory</code> 记录。跨会话永久有效。
+        🧠 <strong>长期记忆</strong>：助手会在对话中自动记住常用信息（如群号、账号、常用环境与个人偏好），跨会话持续有效。
       </div>
 
       {(onBatchDeleteMemories || onConsolidateMemories || (latestUndoableConsolidation && onUndoConsolidation)) && (memories.length > 0 || Boolean(latestUndoableConsolidation)) && (
@@ -110,7 +110,7 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
                   }
                 }}
                 className="h-6 px-2 text-[10px] gap-1 text-amber-700 dark:text-amber-300 border-amber-200 hover:bg-amber-50 dark:border-amber-800 dark:hover:bg-amber-950/40 cursor-pointer"
-                title="恢复上次睡眠整理前移除或合并的记忆条目"
+                title="恢复上次整理前移除或合并的记忆条目"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
                 <span>{isUndoing ? '撤销中...' : '撤销上次整理'}</span>
@@ -123,7 +123,7 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
                 disabled={isConsolidating}
                 onClick={() => void handlePreviewConsolidation()}
                 className="h-6 px-2 text-[10px] gap-1 text-blue-600 dark:text-blue-400 border-blue-200 hover:bg-blue-50 dark:border-blue-800 dark:hover:bg-blue-950/40 cursor-pointer"
-                title="执行三层睡眠整理预览（精确去重 / 过期清理 / 相似聚类）"
+                title="智能整理预览（去重 / 清理过期 / 合并相似）"
               >
                 <Sparkles className="h-2.5 w-2.5" />
                 <span>{isConsolidating ? '整理中...' : '一键整理'}</span>

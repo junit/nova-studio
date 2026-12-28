@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { ExternalLink, ShieldCheck } from 'lucide-react'
 import { useApiStore } from '@/stores/apiStore'
 
@@ -62,6 +62,7 @@ export const AgentCapabilitiesSection: React.FC<Props> = ({
   onOpenSystemSettings,
 }) => {
   const cloudServices = useApiStore((state) => state.cloudServices)
+  const [showFineGrained, setShowFineGrained] = useState(false)
   const normScope = (serviceScope || 'all').toLowerCase()
   const isLightweight = normScope === 'none'
 
@@ -73,6 +74,7 @@ export const AgentCapabilitiesSection: React.FC<Props> = ({
     if (isLightweight && item.lightweightOff) return false
     return true
   }
+  const enabledCount = CAPABILITY_ITEMS.filter((item) => effectiveValue(item)).length
 
   const toggleItem = (item: CapabilityItemMeta) => {
     if (!canEdit || isSaving) return
@@ -120,7 +122,20 @@ export const AgentCapabilitiesSection: React.FC<Props> = ({
         </select>
       </label>
 
-      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+      <div className="rounded-lg border border-slate-200/80 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/30">
+        <button
+          type="button"
+          aria-expanded={showFineGrained}
+          onClick={() => setShowFineGrained((prev) => !prev)}
+          className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100"
+        >
+          <span>细粒度能力开关（高级）</span>
+          <span className="text-[10px] font-normal text-slate-400">
+            已开启 {enabledCount} / {CAPABILITY_ITEMS.length} 项 {showFineGrained ? '▾' : '▸'}
+          </span>
+        </button>
+        {showFineGrained && (
+        <div className="grid grid-cols-1 gap-1.5 border-t border-slate-200/70 p-2.5 sm:grid-cols-2 dark:border-slate-800">
         {CAPABILITY_ITEMS.map((item) => {
           const globalOn = globalCapabilities[item.key] !== false
           const checked = effectiveValue(item)
@@ -165,6 +180,8 @@ export const AgentCapabilitiesSection: React.FC<Props> = ({
             </button>
           )
         })}
+        </div>
+        )}
       </div>
 
       <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/40 px-3 py-2 text-[11px] dark:border-emerald-900/50 dark:bg-emerald-950/20">

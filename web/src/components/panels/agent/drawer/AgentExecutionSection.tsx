@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Cpu, ExternalLink, RotateCcw } from 'lucide-react'
+import { ChevronDown, ChevronRight, Cpu, ExternalLink, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ModelSelector, type ModelSelectorOption } from '@/components/common/ModelSelector'
 import { DEFAULT_MODEL_NAME } from '@/lib/defaults'
@@ -20,10 +20,10 @@ type ReasoningSelection = '' | ReasoningEffort
 const REASONING_OPTIONS: Array<{ value: ReasoningSelection; label: string }> = [
   { value: '', label: '跟随全局' },
   { value: 'default', label: '模型默认' },
-  { value: 'off', label: '关闭思考' },
-  { value: 'low', label: '低 (快速)' },
-  { value: 'medium', label: '中 (均衡)' },
-  { value: 'high', label: '高 (深度)' },
+  { value: 'off', label: '关闭' },
+  { value: 'low', label: '轻度' },
+  { value: 'medium', label: '中度' },
+  { value: 'high', label: '深度' },
 ]
 
 export const AgentExecutionSection: React.FC<Props> = ({
@@ -40,6 +40,14 @@ export const AgentExecutionSection: React.FC<Props> = ({
   const [reasoning, setReasoning] = useState<ReasoningSelection>('')
   const [selectedModelId, setSelectedModelId] = useState<string>('')
   const [saving, setSaving] = useState(false)
+  const [showLimits, setShowLimits] = useState<boolean>(false)
+
+  useEffect(() => {
+    const profile = activeBot?.runtime_profile || {}
+    if (profile.max_steps || profile.max_context_turns || profile.context_budget) {
+      setShowLimits(true)
+    }
+  }, [activeBot?.id])
 
   const modelOptions = useMemo<Array<ModelSelectorOption & { modelId?: string; provider: string }>>(() => {
     const out: Array<ModelSelectorOption & { modelId?: string; provider: string }> = []
@@ -266,48 +274,68 @@ export const AgentExecutionSection: React.FC<Props> = ({
           </select>
         </label>
 
-        <label className="space-y-1 text-[11px]">
-          <span className="font-medium text-slate-600 dark:text-slate-300">最大执行步数</span>
-          <input
-            type="number"
-            min={5}
-            max={100}
-            placeholder={`全局默认 (${llmConfig.max_steps || 30})`}
-            value={maxSteps}
-            disabled={!canEdit || saving}
-            onChange={(e) => setMaxSteps(e.target.value)}
-            className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-          />
-        </label>
+        <div className="sm:col-span-2 rounded-lg border border-slate-200/80 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/30">
+          <button
+            type="button"
+            aria-expanded={showLimits}
+            onClick={() => setShowLimits((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100"
+          >
+            <span>
+              高级执行限制
+              <span className="ml-2 font-normal text-slate-400">
+                最多 {maxSteps || llmConfig.max_steps || 30} 步 · 记忆 {maxTurns || llmConfig.max_context_turns || 25} 轮
+              </span>
+            </span>
+            {showLimits ? <ChevronDown className="h-3.5 w-3.5 text-slate-400" /> : <ChevronRight className="h-3.5 w-3.5 text-slate-400" />}
+          </button>
+          {showLimits && (
+            <div className="grid grid-cols-1 gap-2.5 border-t border-slate-200/70 p-3 sm:grid-cols-3 dark:border-slate-800">
+              <label className="space-y-1 text-[11px]">
+                <span className="font-medium text-slate-600 dark:text-slate-300">最大执行步数</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  placeholder={`全局默认 (${llmConfig.max_steps || 30})`}
+                  value={maxSteps}
+                  disabled={!canEdit || saving}
+                  onChange={(e) => setMaxSteps(e.target.value)}
+                  className="h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </label>
 
-        <label className="space-y-1 text-[11px]">
-          <span className="font-medium text-slate-600 dark:text-slate-300">工作记忆最大轮数</span>
-          <input
-            type="number"
-            min={4}
-            max={200}
-            placeholder={`全局默认 (${llmConfig.max_context_turns || 25})`}
-            value={maxTurns}
-            disabled={!canEdit || saving}
-            onChange={(e) => setMaxTurns(e.target.value)}
-            className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-          />
-        </label>
+              <label className="space-y-1 text-[11px]">
+                <span className="font-medium text-slate-600 dark:text-slate-300">工作记忆最大轮数</span>
+                <input
+                  type="number"
+                  min={4}
+                  max={200}
+                  placeholder={`全局默认 (${llmConfig.max_context_turns || 25})`}
+                  value={maxTurns}
+                  disabled={!canEdit || saving}
+                  onChange={(e) => setMaxTurns(e.target.value)}
+                  className="h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </label>
 
-        <label className="space-y-1 text-[11px]">
-          <span className="font-medium text-slate-600 dark:text-slate-300">工作记忆字符预算</span>
-          <input
-            type="number"
-            min={8000}
-            max={500000}
-            step={1000}
-            placeholder={`全局默认 (${llmConfig.context_budget || 32000})`}
-            value={contextBudget}
-            disabled={!canEdit || saving}
-            onChange={(e) => setContextBudget(e.target.value)}
-            className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-          />
-        </label>
+              <label className="space-y-1 text-[11px]">
+                <span className="font-medium text-slate-600 dark:text-slate-300">工作记忆字符预算</span>
+                <input
+                  type="number"
+                  min={8000}
+                  max={500000}
+                  step={1000}
+                  placeholder={`全局默认 (${llmConfig.context_budget || 32000})`}
+                  value={contextBudget}
+                  disabled={!canEdit || saving}
+                  onChange={(e) => setContextBudget(e.target.value)}
+                  className="h-9 w-full rounded-xl border border-slate-200 bg-white px-2.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </label>
+            </div>
+          )}
+        </div>
       </div>
 
       {canEdit && (

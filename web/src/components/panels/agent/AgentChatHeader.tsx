@@ -401,43 +401,14 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
         <Button
           variant="outline"
           size="sm"
-          data-chat-width-toggle="true"
-          onClick={onToggleChatWidth}
-          className="hidden lg:inline-flex h-8 px-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-          aria-label={chatWidthMode === 'wide' ? '切换为标准阅读宽度' : '切换为宽屏阅读模式'}
-          title={chatWidthMode === 'wide' ? '切换为标准阅读宽度' : '切换为宽屏阅读模式'}
-        >
-          {chatWidthMode === 'wide' ? (
-            <Minimize2 className="h-3.5 w-3.5" />
-          ) : (
-            <Maximize2 className="h-3.5 w-3.5" />
-          )}
-        </Button>
-
-        <Button
-          variant="outline"
-          size="sm"
           onClick={onNewTopic}
           disabled={isStartingNewTopic || isClearingHistory}
           className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
           aria-label="开启新话题"
-          title="开启新话题（保留长期记忆与滚动历史，隔离上文与沙箱变量）"
+          title="开启新话题（保留历史与记忆，开启一段新对话）"
         >
           <MessageSquarePlus className="h-3.5 w-3.5 sm:mr-1" />
           <span className="hidden sm:inline">{isStartingNewTopic ? '切换中' : '新话题'}</span>
-        </Button>
-
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onRequestClearHistory}
-          disabled={isClearingHistory || isStartingNewTopic}
-          className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
-          aria-label="清空聊天记录"
-          title="清空聊天记录"
-        >
-          <History className="h-3.5 w-3.5 sm:mr-1" />
-          <span className="hidden sm:inline">{isClearingHistory ? '正在清空' : '清空'}</span>
         </Button>
 
         {activeBotId && onOpenWorkspace && (
@@ -447,7 +418,7 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
             onClick={onOpenWorkspace}
             className="h-8 px-2 sm:px-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
             aria-label="打开智能体工作区"
-            title="打开智能体工作区（持久化笔记、草稿、脚本、产出与云端同步）"
+            title="打开工作区（笔记、草稿、脚本与产出文件）"
           >
             <FolderOpen className="h-3.5 w-3.5 sm:mr-1 text-indigo-500" />
             <span className="hidden sm:inline">工作区</span>
@@ -497,6 +468,25 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
 
           {showMoreMenu && (
             <div className="absolute right-0 top-full mt-1.5 w-60 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-50 text-xs space-y-0.5 animate-in fade-in duration-100">
+              <button
+                type="button"
+                data-chat-width-toggle="true"
+                onClick={() => {
+                  setShowMoreMenu(false)
+                  onToggleChatWidth()
+                }}
+                className="hidden lg:flex w-full items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-left cursor-pointer transition-colors"
+              >
+                {chatWidthMode === 'wide' ? (
+                  <Minimize2 className="h-4 w-4 text-slate-500 shrink-0" />
+                ) : (
+                  <Maximize2 className="h-4 w-4 text-slate-500 shrink-0" />
+                )}
+                <span className="font-medium">
+                  {chatWidthMode === 'wide' ? '切换为标准阅读宽度' : '切换为宽屏阅读模式'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -637,6 +627,20 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
                   <span className="font-medium">下载 Markdown 报告</span>
                   <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">.md</span>
                 </div>
+              </button>
+
+              <div className="h-px bg-slate-100 dark:bg-slate-800 my-1" />
+              <button
+                type="button"
+                disabled={isClearingHistory || isStartingNewTopic}
+                onClick={() => {
+                  setShowMoreMenu(false)
+                  onRequestClearHistory()
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-left cursor-pointer transition-colors disabled:opacity-50"
+              >
+                <History className="h-3.5 w-3.5 shrink-0" />
+                <span className="font-medium">{isClearingHistory ? '正在清空…' : '清空聊天记录'}</span>
               </button>
             </div>
           )}

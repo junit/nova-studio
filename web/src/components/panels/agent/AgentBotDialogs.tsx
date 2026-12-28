@@ -104,11 +104,11 @@ export const AgentBotDialogs: React.FC<AgentBotDialogsProps> = ({
                 执行后系统将严格清理并彻底抹除以下全部数据：
               </p>
               <ul className="text-[11px] text-slate-500 dark:text-slate-400 list-disc list-inside space-y-1 pl-1">
-                <li>智能体人设身份与配置文件 (<code className="text-slate-600 dark:text-slate-300">config.json</code>)</li>
-                <li>该智能体积累的全部长期事实记忆 (<code className="text-slate-600 dark:text-slate-300">memory.json</code>)</li>
-                <li>该智能体自主沉淀的全部 Python 专属技能代码 (<code className="text-slate-600 dark:text-slate-300">skills/*.py</code>)</li>
-                <li>全部历史对话记录与分析执行轨迹 (<code className="text-slate-600 dark:text-slate-300">history.json</code>)</li>
-                <li>立即中断并终止后台运行中的所有会话任务与沙箱</li>
+                <li>助手的人设、简介与全部配置</li>
+                <li>该助手积累的全部长期记忆与规则</li>
+                <li>该助手保存的专属自动化脚本</li>
+                <li>全部历史对话记录与执行记录</li>
+                <li>立即中断并终止后台运行中的任务</li>
               </ul>
             </div>
 

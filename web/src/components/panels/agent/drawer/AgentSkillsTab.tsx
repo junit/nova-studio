@@ -1,5 +1,4 @@
-import React, { useEffect, useState } from 'react'
-import { getAccessToken } from '@/lib/auth'
+import React from 'react'
 import { Trash2 } from 'lucide-react'
 import { ScriptSkillItem } from './types'
 
@@ -24,36 +23,20 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
   onDeleteScriptSkill,
   onRunScriptSkill,
   onCreateScriptSkill,
-  onEditScriptSkill, onPackageDraft, botId, refreshKey, onOpenPackages,
+  onEditScriptSkill, onPackageDraft, onOpenPackages,
 }) => {
-  const [packages, setPackages] = useState<{ id: string; name: string; enabled?: boolean; install?: { enabled: boolean } }[]>([])
-  const [error, setError] = useState('')
-  useEffect(() => {
-    const controller = new AbortController()
-    let active = true
-    const token = getAccessToken()
-    setPackages([]); setError('')
-    void Promise.all(['/api/extensions', `/api/extensions/bots/${encodeURIComponent(botId)}/bindings`].map(async path => {
-      const response = await fetch(path, { cache: 'no-store', signal: controller.signal })
-      if (!response.ok) throw new Error('无法读取已关联技能包')
-      return response.json()
-    })).then(([catalog, links]) => {
-      if (active && token === getAccessToken()) setPackages(catalog.assets.filter((item: any) => item.kind === 'skill_package' && [...links.personal, ...links.templates].includes(item.id)))
-    }).catch(cause => { if (active && token === getAccessToken()) setError(cause.message) })
-    return () => { active = false; controller.abort() }
-  }, [botId, refreshKey])
   return (
     <div className="space-y-3">
       <h3 className="text-sm font-semibold">专属脚本技能</h3>
       <div className="flex items-start justify-between gap-3 text-xs text-slate-500">
-        <p>{isPublicBot ? '我的脚本技能仅当前用户可见。保存会检查语法和源码完整性，业务结果需另行验证。' : '保存可复用的 Python 脚本；保存与业务验证分别记录。'}</p>
-        <button type="button" onClick={onCreateScriptSkill} className="shrink-0 text-blue-600 hover:underline">新建脚本技能</button>
+        <p>{isPublicBot ? '我的脚本技能仅当前用户可见，保存时会检查语法与完整性。' : '保存可复用的 Python 自动化脚本，可随时编辑或直接运行。'}</p>
+        <button type="button" onClick={onCreateScriptSkill} className="shrink-0 text-blue-600 hover:underline cursor-pointer">新建脚本技能</button>
       </div>
 
       {(!scriptSkills || scriptSkills.length === 0) ? (
         <div className="text-center py-8 text-slate-400 text-xs">
-          当前智能体尚未保存脚本技能。<br />
-          可以手工创建，或让智能体保存可复用的脚本。
+          当前助手还没有专属脚本。<br />
+          可以手动新建，或在对话中把常用流程保存为脚本。
         </div>
       ) : (
         scriptSkills.map((s: ScriptSkillItem) => (
@@ -70,7 +53,7 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
                   type="button"
                   onClick={() => onDeleteScriptSkill(s.name)}
                   className="text-slate-400 hover:text-rose-500 p-0.5 rounded cursor-pointer"
-                  title="删除技能"
+                  title="删除脚本"
                   aria-label="删除技能"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -83,8 +66,8 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span>创建: {s.created_at?.slice(0, 10)}</span>
               <div className="flex items-center gap-1.5">
-                <button type="button" className="text-blue-600 hover:underline" onClick={() => onEditScriptSkill(s)}>编辑</button>
-                <button type="button" className="text-blue-600 hover:underline" onClick={() => onPackageDraft(s)}>生成技能包草稿</button>
+                <button type="button" className="text-blue-600 hover:underline cursor-pointer" onClick={() => onEditScriptSkill(s)}>编辑</button>
+                <button type="button" className="text-blue-600 hover:underline cursor-pointer" onClick={() => onPackageDraft(s)}>生成技能包草稿</button>
                 <button
                   type="button"
                   onClick={() => onInspectScriptSkill(s)}
@@ -104,13 +87,12 @@ export const AgentSkillsTab: React.FC<AgentSkillsTabProps> = ({
           </div>
         ))
       )}
-      <section className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-        <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">已关联技能包</h3><button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => onOpenPackages()}>管理技能包</button></div>
-        <p className="text-xs text-slate-500">SKILL.md、参考资料及可选脚本组成的可共享包；可与专属脚本独立使用。</p>
-        {error && <p role="alert" className="text-xs text-rose-600">{error}</p>}
-        {!packages.length && !error && <p className="text-xs text-slate-400">尚未关联技能包</p>}
-        {packages.map(item => <button type="button" key={item.id} className="block w-full rounded-md border border-slate-200 p-3 text-left text-xs dark:border-slate-800" onClick={() => onOpenPackages(item.id)}>{item.name}<span className="ml-2 text-slate-500">{item.enabled === false ? '已停用' : item.install?.enabled ? '已安装' : '待安装'} · 查看与管理</span></button>)}
-      </section>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <span>MCP 服务与标准技能包请在上方「MCP 与技能包」中统一管理。</span>
+        <button type="button" className="text-blue-600 hover:underline cursor-pointer" onClick={() => onOpenPackages()}>
+          管理技能包 →
+        </button>
+      </div>
     </div>
   )
 }
