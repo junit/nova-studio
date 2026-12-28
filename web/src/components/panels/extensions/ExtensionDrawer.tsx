@@ -539,17 +539,18 @@ export const ExtensionDrawer: React.FC<Props> = ({
     }
   }, [asset, loadCatalog, loadOAuthStatus, onChanged, showToast])
 
-  // Auto-sync tools once when entering Step 2 on an unsynced non-OAuth (or authorized OAuth) asset.
+  // Auto-sync tools once per asset version when entering Step 2 on an unsynced or stale asset.
   useEffect(() => {
     if (!open || mode !== 'edit-mcp' || step !== 2 || !asset) return
     if (!asset.owned || !asset.enabled) return
-    if (asset.catalog?.synced_at != null) return
-    if (autoSyncedAssetRef.current === asset.id) return
+    if (asset.catalog?.synced_at != null && !asset.catalog?.stale) return
+    const syncKey = `${asset.id}:${asset.version}`
+    if (autoSyncedAssetRef.current === syncKey) return
     const isOAuth = asset.config?.auth_type === 'oauth'
     if (isOAuth && !oauthStatus?.authorized) return
-    autoSyncedAssetRef.current = asset.id
+    autoSyncedAssetRef.current = syncKey
     void syncTools(asset)
-  }, [open, mode, step, asset?.id, asset?.owned, asset?.enabled, asset?.catalog?.synced_at, asset?.config?.auth_type, oauthStatus?.authorized, syncTools])
+  }, [open, mode, step, asset?.id, asset?.version, asset?.owned, asset?.enabled, asset?.catalog?.synced_at, asset?.catalog?.stale, asset?.config?.auth_type, oauthStatus?.authorized, syncTools])
 
   const currentFormSnap =
     mode === 'edit-mcp' && asset
@@ -858,6 +859,10 @@ export const ExtensionDrawer: React.FC<Props> = ({
       }
     }
 
+    if (mode === 'edit-mcp' && currentFormSnap) {
+      setInitialFormSnap(currentFormSnap)
+    }
+
     return finalAsset
   }
 
@@ -959,11 +964,18 @@ export const ExtensionDrawer: React.FC<Props> = ({
         await onChanged(saved.id)
       }
       if (!target?.id) return
-      const res = await extRequest<{ connected?: boolean; protocol_version?: string; tool_count?: number }>(
+      const res = await extRequest<{ connected?: boolean; protocol_version?: string; tool_count?: number; synced?: boolean }>(
         `/mcp/${target.id}/test`,
         { method: 'POST' },
       )
-      const message = `连接成功（协议 ${res?.protocol_version || 'MCP'}，发现 ${res?.tool_count ?? 0} 个工具）`
+      if (res?.synced !== false) {
+        await loadCatalog(target.id)
+      }
+      await onChanged(target.id)
+      const message =
+        res?.synced !== false
+          ? `测试成功并已同步 ${res?.tool_count ?? 0} 个工具（协议 ${res?.protocol_version || 'MCP'}）`
+          : `连接成功（协议 ${res?.protocol_version || 'MCP'}，发现 ${res?.tool_count ?? 0} 个工具）`
       setTestResult({ ok: true, message })
       showToast({ type: 'success', message })
     } catch (err: any) {

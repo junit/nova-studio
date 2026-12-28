@@ -198,11 +198,16 @@ class ExtensionService:
                     raise ExtensionConflict("连接配置已变更")
                 current_config = McpConfig.model_validate(current["config"]).model_dump(mode="json")
                 changed = any(current_config.get(key) != checked.get(key) for key in credential_fields)
+                connection_changed = changed or any(
+                    current_config.get(key) != checked.get(key)
+                    for key in ("mode", "template_id", "template_version")
+                )
+                new_version = int(current["version"]) + 1
                 from .store import encode
                 try:
                     connection.execute(
-                        "UPDATE extension_assets SET name=?,config_json=?,enabled=?,version=version+1,updated_at=? WHERE id=?",
-                        (name.strip(), encode(checked), int(enabled), time.time(), asset_id),
+                        "UPDATE extension_assets SET name=?,config_json=?,enabled=?,version=?,updated_at=? WHERE id=?",
+                        (name.strip(), encode(checked), int(enabled), new_version, time.time(), asset_id),
                     )
                 except (sqlite3.IntegrityError, DbIntegrityError):
                     raise ExtensionConflict("当前作用域已有同名扩展") from None
@@ -210,6 +215,22 @@ class ExtensionService:
                     connection.execute("DELETE FROM extension_secrets WHERE asset_id=?", (asset_id,))
                     connection.execute("DELETE FROM extension_oauth_states WHERE asset_id=?", (asset_id,))
                     connection.execute("UPDATE extension_assets SET credential_version=? WHERE id=?", (current["credential_version"] + 1, asset_id))
+                elif not connection_changed:
+                    # Only carry forward catalogs that were ALREADY fresh for the prior version.
+                    connection.execute(
+                        "UPDATE extension_catalogs SET asset_version=? "
+                        "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? "
+                        "AND asset_version=? AND credential_version=?",
+                        (
+                            new_version,
+                            scope.issuer,
+                            scope.tenant_id,
+                            scope.subject,
+                            asset_id,
+                            current["version"],
+                            current["credential_version"],
+                        ),
+                    )
                 self.store._audit(connection, scope, asset_id, "save")
                 saved = self.store._get(connection, scope, asset_id)
             else:

@@ -60,7 +60,7 @@ def test_failed_mcp_setup_cannot_partially_grant_tools_or_bind(client, failure):
         actor[0] = CurrentUser("alice", original.roles, {**original.claims, "tenant_id": "other"})
     else:
         updated = service.save_mcp(scope, asset_id=asset["id"], name=asset["name"], expected_version=asset["version"],
-                                   config={**asset["config"], "description": "Changed after discovery"})
+                                   config={**asset["config"], "url": "https://example.org/mcp-v2"})
         payload["expected_version"] = updated["version"]
     result = http.put(f"/api/extensions/mcp/{asset['id']}/setup", json=payload)
     expected = {"digest": 409, "version": 409, "approval": 422, "bot": 404, "identity": 404, "catalog-stale": 409}

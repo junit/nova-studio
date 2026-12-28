@@ -107,13 +107,13 @@ def test_patch_metadata_keeps_already_stale_catalog_stale(client):
     scope = actor[0].auth_scope
     asset, _tool = _create_mcp_with_catalog(service, scope)
 
-    # Full PUT /mcp/{id} modifying description intentionally marks catalog stale.
+    # Full PUT /mcp/{id} modifying connection target (url) intentionally marks catalog stale.
     changed = service.save_mcp(
         scope,
         asset_id=asset["id"],
         name=asset["name"],
         expected_version=asset["version"],
-        config={**asset["config"], "description": "changed description"},
+        config={**asset["config"], "url": "https://example.org/mcp-v2"},
     )
     assert service.store.get_catalog(scope, asset["id"])["stale"] is True
 
@@ -166,3 +166,87 @@ def test_get_bindings_sets_no_store_cache_control(client):
     res = http.get("/api/extensions/bots/default_assistant/bindings")
     assert res.status_code == 200, res.text
     assert res.headers.get("cache-control") == "no-store"
+
+
+def test_put_mcp_non_connection_edits_preserve_fresh_catalog_while_url_or_mode_stales(client):
+    http, actor, _manager, service = client
+    scope = actor[0].auth_scope
+    asset, _tool = _create_mcp_with_catalog(service, scope)
+    assert service.store.get_catalog(scope, asset["id"])["stale"] is False
+
+    # Updating name, description, usage_instructions, connect_timeout, enabled via PUT keeps catalog fresh!
+    res = http.put(
+        f"/api/extensions/mcp/{asset['id']}",
+        json={
+            "name": "renamed-demo",
+            "visibility": "personal",
+            "enabled": True,
+            "expected_version": asset["version"],
+            "config": {
+                **asset["config"],
+                "description": "new description",
+                "usage_instructions": "new instructions",
+                "connect_timeout": 25.0,
+            },
+        },
+    )
+    assert res.status_code == 200, res.text
+    updated = res.json()
+    assert updated["version"] == asset["version"] + 1
+    assert updated["catalog"]["stale"] is False
+
+    # Changing mode marks catalog stale.
+    mode_res = http.put(
+        f"/api/extensions/mcp/{asset['id']}",
+        json={
+            "name": updated["name"],
+            "visibility": "personal",
+            "enabled": True,
+            "expected_version": updated["version"],
+            "config": {**updated["config"], "mode": "legacy"},
+        },
+    )
+    assert mode_res.status_code == 200, mode_res.text
+    assert mode_res.json()["catalog"]["stale"] is True
+
+
+def test_post_mcp_test_persists_catalog_by_default_and_respects_sync_false(client, monkeypatch):
+    http, actor, _manager, service = client
+    scope = actor[0].auth_scope
+    asset = service.save_mcp(
+        scope,
+        name="test-sync-mcp",
+        config={"transport": "streamable-http", "url": "https://example.org/mcp", "mode": "auto", "auth_type": "none"},
+    )
+    assert service.store.get_catalog(scope, asset["id"])["synced_at"] is None
+
+    recorded = []
+
+    async def fake_discover(sc, aid, *, persist=True, **kwargs):
+        recorded.append(persist)
+        catalog = {
+            "protocol_version": "2025-06-18",
+            "server": {"name": "demo"},
+            "tools": [{"name": "hello", "description": "Hello", "inputSchema": {"type": "object", "properties": {}}}],
+            "resources": [],
+            "resource_templates": [],
+            "prompts": [],
+        }
+        if persist:
+            service.store.save_catalog(sc, aid, catalog, version=asset["version"], credential_version=asset["credential_version"])
+        return catalog
+
+    monkeypatch.setattr(service.mcp, "discover", fake_discover)
+
+    dry = http.post(f"/api/extensions/mcp/{asset['id']}/test?sync=false")
+    assert dry.status_code == 200, dry.text
+    assert dry.json() == {"connected": True, "protocol_version": "2025-06-18", "tool_count": 1, "synced": False}
+    assert service.store.get_catalog(scope, asset["id"])["synced_at"] is None
+
+    res = http.post(f"/api/extensions/mcp/{asset['id']}/test")
+    assert res.status_code == 200, res.text
+    assert res.json() == {"connected": True, "protocol_version": "2025-06-18", "tool_count": 1, "synced": True}
+    snap = service.store.get_catalog(scope, asset["id"])
+    assert snap["synced_at"] is not None
+    assert snap["stale"] is False
+    assert recorded == [False, True]

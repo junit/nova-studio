@@ -507,10 +507,20 @@ def mcp_capacity(asset_id: str, response: Response, user: CurrentUser = Depends(
 
 
 @router.post("/mcp/{asset_id}/test")
-async def test_mcp(asset_id: str, user: CurrentUser = Depends(require_mcp_enabled), extensions: ExtensionService = Depends(service)):
+async def test_mcp(
+    asset_id: str,
+    sync: bool = Query(default=True),
+    user: CurrentUser = Depends(require_mcp_enabled),
+    extensions: ExtensionService = Depends(service),
+):
     with errors():
-        catalog = await extensions.mcp.discover(user.auth_scope, asset_id, persist=False)
-        return {"connected": True, "protocol_version": catalog["protocol_version"], "tool_count": len(catalog["tools"])}
+        catalog = await extensions.mcp.discover(user.auth_scope, asset_id, persist=sync)
+        return {
+            "connected": True,
+            "protocol_version": catalog["protocol_version"],
+            "tool_count": len(catalog["tools"]),
+            "synced": sync,
+        }
 
 
 @router.get("/mcp/{asset_id}/catalog")
