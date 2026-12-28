@@ -70,6 +70,40 @@ def add_or_update_memory(
     return {"success": True, "memory": item.model_dump()}
 
 
+@router.get(
+    "/bots/{bot_id}/memory/tombstones",
+    dependencies=[Depends(require_bot_access)],
+)
+def list_memory_tombstones(bot_id: str):
+    """获取当前智能体已遗忘屏蔽的记忆墓碑列表（防自动重加记录）。"""
+    return {
+        "success": True,
+        "tombstones": agent_dependencies.bot_manager.list_memory_tombstones(bot_id),
+    }
+
+
+@router.delete(
+    "/bots/{bot_id}/memory/tombstones/{key}",
+    dependencies=[Depends(require_bot_access)],
+)
+def clear_memory_tombstone(
+    bot_id: str,
+    key: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """解除指定记忆键的遗忘屏蔽（误删后允许助手重新记住该信息）。"""
+    cleared = agent_dependencies.bot_manager.clear_memory_tombstone(bot_id, key)
+    if not cleared:
+        raise HTTPException(status_code=404, detail="未找到对应的已遗忘记忆记录")
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.memory.tombstone_clear",
+        bot_id=bot_id,
+        metadata={"key": key},
+    )
+    return {"success": True, "cleared": True, "key": key}
+
+
 @router.delete(
     "/bots/{bot_id}/memory/{key}",
     dependencies=[Depends(require_bot_access)],

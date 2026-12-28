@@ -329,11 +329,28 @@ async def lifespan(_app: FastAPI):
     from core.agent.run_state_store import RUN_HEARTBEAT_TTL_SECONDS, AgentRunStateStore
     from core.db_backend import is_postgres_url
     from core.db_pubsub import close_all_notification_hubs
-    from core.persistence import SqliteSyncJobStore, SqliteTaskStore, cleanup_retention_records
+    from core.persistence import (
+        SqliteSyncJobStore,
+        SqliteTaskStore,
+        cleanup_retention_records,
+        load_retention_policy,
+    )
     # Open the SQLite/PostgreSQL store during startup so storage failures stop startup.
     await run_in_threadpool(lambda: bot_manager.metadata_store)
     _startup_db_path = bot_manager.metadata_store.path
     _startup_is_pg = is_postgres_url(_startup_db_path)
+
+    def _prune_memory_tombstones(target_db_path: str, days: int) -> None:
+        if days <= 0:
+            return
+        from core.agent.memory_hybrid import MemoryTombstoneStore
+
+        try:
+            MemoryTombstoneStore(target_db_path).prune_old(max_age_seconds=days * 86400.0)
+        except Exception as prune_exc:
+            print(f"[WARN] Retention sweep failed for memory_tombstones: {prune_exc}")
+
+    _startup_retention_policy = load_retention_policy()
     await run_in_threadpool(
         lambda: (
             SqliteDurableApprovalStore(
@@ -366,6 +383,10 @@ async def lifespan(_app: FastAPI):
                 stale_seconds=SUBAGENT_HEARTBEAT_TTL_SECONDS if _startup_is_pg else None,
             ),
             cleanup_retention_records(_startup_db_path),
+            _prune_memory_tombstones(
+                _startup_db_path,
+                _startup_retention_policy["memory_tombstone_retention_days"],
+            ),
         )
     )
 
@@ -384,7 +405,9 @@ async def lifespan(_app: FastAPI):
         memory_sleep_scheduler_enabled = os.getenv("NOVA_STUDIO_MEMORY_SLEEP_SCHEDULER_ENABLED", "true").lower() == "true"
 
         def _run_retention_sweep(target_db_path: str) -> None:
+            policy = load_retention_policy()
             cleanup_retention_records(target_db_path)
+            _prune_memory_tombstones(target_db_path, policy["memory_tombstone_retention_days"])
             from core.agent.run_state_store import AgentRunStateStore
 
             run_store = AgentRunStateStore(target_db_path)
@@ -416,7 +439,8 @@ async def lifespan(_app: FastAPI):
 
         async def _daily_retention_worker(db_path: str) -> None:
             while True:
-                await anyio.sleep(24 * 3600)
+                interval_seconds = load_retention_policy()["sweep_interval_seconds"]
+                await anyio.sleep(interval_seconds)
                 try:
                     await run_in_threadpool(_run_retention_sweep, db_path)
                 except Exception as exc:

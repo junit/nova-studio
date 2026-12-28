@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { RotateCcw, Sparkles, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, RotateCcw, ShieldOff, Sparkles, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import type { MemoryConsolidationHistoryItem, MemoryConsolidationReport } from '../types'
-import { MemoryItem } from './types'
+import { MemoryItem, MemoryTombstoneItem } from './types'
 
 interface AgentMemoryTabProps {
   memories: MemoryItem[]
@@ -12,6 +12,17 @@ interface AgentMemoryTabProps {
   onConsolidateMemories?: (dryRun: boolean) => Promise<MemoryConsolidationReport | null>
   latestUndoableConsolidation?: MemoryConsolidationHistoryItem | null
   onUndoConsolidation?: (historyId: string) => Promise<boolean> | void
+  tombstones?: MemoryTombstoneItem[]
+  onClearTombstone?: (key: string) => Promise<boolean> | void
+}
+
+function formatTombstoneTime(ts: number): string {
+  if (!ts) return '-'
+  try {
+    return new Date(ts * 1000).toLocaleString()
+  } catch {
+    return '-'
+  }
 }
 
 export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
@@ -21,18 +32,29 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
   onConsolidateMemories,
   latestUndoableConsolidation = null,
   onUndoConsolidation,
+  tombstones = [],
+  onClearTombstone,
 }) => {
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [isBatchDeleting, setIsBatchDeleting] = useState(false)
   const [isConsolidating, setIsConsolidating] = useState(false)
   const [isUndoing, setIsUndoing] = useState(false)
   const [consolidationPreview, setConsolidationPreview] = useState<MemoryConsolidationReport | null>(null)
+  const [showTombstones, setShowTombstones] = useState(false)
+  const [clearingTombstoneKey, setClearingTombstoneKey] = useState<string | null>(null)
 
   useEffect(() => {
     const valid = new Set((memories || []).map((m) => m.key))
     setSelectedKeys((prev) => prev.filter((k) => valid.has(k)))
     setConsolidationPreview(null)
   }, [memories])
+
+  useEffect(() => {
+    if (tombstones.length === 0) {
+      setShowTombstones(false)
+      setClearingTombstoneKey(null)
+    }
+  }, [tombstones.length])
 
   const allSelected = memories.length > 0 && selectedKeys.length === memories.length
   const toggleSelect = (key: string) => {
@@ -247,6 +269,80 @@ export const AgentMemoryTab: React.FC<AgentMemoryTabProps> = ({
             )}
           </div>
         ))
+      )}
+
+      {tombstones.length > 0 && (
+        <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <button
+            type="button"
+            onClick={() => setShowTombstones((prev) => !prev)}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 hover:bg-slate-100/80 dark:hover:bg-slate-900 text-left transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              {showTombstones ? (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+              )}
+              <ShieldOff className="h-3 w-3 text-amber-500" />
+              已遗忘屏蔽 ({tombstones.length})
+            </span>
+            <span className="text-[10px] text-slate-400">
+              {showTombstones ? '收起' : '展开查看 / 解封'}
+            </span>
+          </button>
+
+          {showTombstones && (
+            <div className="space-y-2">
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 px-1 leading-relaxed">
+                手动删除的记忆会被屏蔽防自动重加，误删可点「解封」。
+              </p>
+              {tombstones.map((item) => {
+                const isClearing = clearingTombstoneKey === item.memory_key
+                return (
+                  <div
+                    key={item.memory_key}
+                    className="p-2.5 rounded-xl border border-amber-200/70 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge
+                        variant="outline"
+                        className="font-mono text-[10px] text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800 truncate max-w-[180px]"
+                        title={item.memory_key}
+                      >
+                        {item.memory_key}
+                      </Badge>
+                      {onClearTombstone && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={isClearing}
+                          onClick={async () => {
+                            setClearingTombstoneKey(item.memory_key)
+                            try {
+                              await onClearTombstone(item.memory_key)
+                            } finally {
+                              setClearingTombstoneKey(null)
+                            }
+                          }}
+                          className="h-6 px-2 text-[10px] text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer shrink-0"
+                        >
+                          {isClearing ? '解封中...' : '解封'}
+                        </Button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed break-all">
+                      {item.content_preview}
+                    </p>
+                    <div className="text-[9px] text-slate-400 font-mono">
+                      删除于 {formatTombstoneTime(item.deleted_at)}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
       )}
     </div>
   )

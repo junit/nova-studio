@@ -727,3 +727,72 @@ def test_maybe_wake_waiting_parent_checkpoint_retries_transient_lock(
     assert attempts["n"] == 3
     latest = ckpt_store.get_latest("run_retry_wake", owner_subject="alice")
     assert latest is not None and latest["resume_action"] == ResumeAction.AUTO_AT
+
+
+def test_wait_for_job_and_cancel_job_wake_waiting_parent_checkpoint_deterministically(
+    tmp_path: Path,
+) -> None:
+    from core.agent.collab.background import background_subagent_manager
+
+    db_path = str(tmp_path / "wait_wake.sqlite3")
+    bg_store = BackgroundSubagentStore(db_path)
+    ckpt_store = StepCheckpointStore(db_path)
+
+    # Case 1: Job already marked completed in DB before worker finally ran wake.
+    job1 = bg_store.create_job(
+        parent_bot_id="lead",
+        parent_run_id="run_wait_wake",
+        target_bot_id="worker",
+        role_name="w1",
+        task="task 1",
+        owner_subject="alice",
+    )
+    ckpt_store.save_checkpoint(
+        run_id="run_wait_wake",
+        bot_id="lead",
+        step_number=1,
+        boundary_kind="waiting_delegation",
+        resume_action=ResumeAction.HANDOFF,
+        owner_subject="alice",
+        state={"task_prompt": "汇总"},
+    )
+    assert bg_store.mark_completed(job1["job_id"], result_text="done") is True
+    ckpt_before = ckpt_store.get_latest("run_wait_wake", owner_subject="alice")
+    assert ckpt_before is not None and ckpt_before["resume_action"] == ResumeAction.HANDOFF
+
+    waited = background_subagent_manager.wait_for_job(
+        db_path,
+        job1["job_id"],
+        timeout_seconds=1.0,
+        owner_subject="alice",
+    )
+    assert waited is not None and waited["status"] == "completed"
+    ckpt_after = ckpt_store.get_latest("run_wait_wake", owner_subject="alice")
+    assert ckpt_after is not None and ckpt_after["resume_action"] == ResumeAction.AUTO_AT
+
+    # Case 2: Cross-node cancel_job (no live object) wakes waiting parent checkpoint.
+    job2 = bg_store.create_job(
+        parent_bot_id="lead",
+        parent_run_id="run_cancel_wake",
+        target_bot_id="worker",
+        role_name="w2",
+        task="task 2",
+        owner_subject="alice",
+    )
+    ckpt_store.save_checkpoint(
+        run_id="run_cancel_wake",
+        bot_id="lead",
+        step_number=1,
+        boundary_kind="waiting_delegation",
+        resume_action=ResumeAction.HANDOFF,
+        owner_subject="alice",
+        state={"task_prompt": "汇总2"},
+    )
+    cancelled = background_subagent_manager.cancel_job(
+        db_path,
+        job2["job_id"],
+        owner_subject="alice",
+    )
+    assert cancelled is True
+    ckpt_cancel = ckpt_store.get_latest("run_cancel_wake", owner_subject="alice")
+    assert ckpt_cancel is not None and ckpt_cancel["resume_action"] == ResumeAction.AUTO_AT

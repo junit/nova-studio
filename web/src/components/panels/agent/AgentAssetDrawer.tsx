@@ -6,6 +6,7 @@ import { AgentFilesTab } from './drawer/AgentFilesTab'
 import { AgentGuidelinesTab } from './drawer/AgentGuidelinesTab'
 import { AgentKnowledgeTab } from './drawer/AgentKnowledgeTab'
 import { AgentMemoryTab } from './drawer/AgentMemoryTab'
+import type { MemoryTombstoneItem } from './drawer/types'
 import { AgentPromptTab } from './drawer/AgentPromptTab'
 import { AgentSkillsTab } from './drawer/AgentSkillsTab'
 import type { BotSummary } from './drawer/types'
@@ -40,6 +41,8 @@ interface AgentAssetDrawerProps {
   onConsolidateMemories?: (dryRun: boolean) => Promise<MemoryConsolidationReport | null>
   latestUndoableConsolidation?: MemoryConsolidationHistoryItem | null
   onUndoConsolidation?: (historyId: string) => Promise<boolean> | void
+  memoryTombstones?: MemoryTombstoneItem[]
+  onClearMemoryTombstone?: (key: string) => Promise<boolean> | void
 }
 
 export function AgentAssetDrawer({
@@ -47,6 +50,7 @@ export function AgentAssetDrawer({
   isAdminUser, currentIdentity, ownershipSubject, setOwnershipSubject, handleTransferOwnership,
   prompt, extensions, skills, files, knowledge, onBatchDeleteGuidelines, onBatchDeleteMemories,
   onConsolidateMemories, latestUndoableConsolidation = null, onUndoConsolidation,
+  memoryTombstones = [], onClearMemoryTombstone,
 }: AgentAssetDrawerProps) {
   const isCompact = windowWidth < 1440
 
@@ -310,6 +314,8 @@ export function AgentAssetDrawer({
                   onConsolidateMemories={onConsolidateMemories}
                   latestUndoableConsolidation={latestUndoableConsolidation}
                   onUndoConsolidation={onUndoConsolidation}
+                  tombstones={memoryTombstones}
+                  onClearTombstone={onClearMemoryTombstone}
                 />
               )}
               {activeTab === 'files' && <AgentFilesTab {...files} activeBotId={activeBotId} />}

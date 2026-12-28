@@ -972,6 +972,35 @@ def _maybe_wake_waiting_parent_checkpoint(
     return True
 
 
+def _ensure_parent_checkpoint_woken_for_job(
+    db_path: str,
+    job: Mapping[str, Any] | None,
+) -> bool:
+    """Idempotently wake a job's waiting parent checkpoint once the job is terminal."""
+    if not isinstance(job, Mapping):
+        return False
+    if str(job.get("status") or "") not in _TERMINAL_STATUSES:
+        return False
+    parent_run_id = str(job.get("parent_run_id") or "").strip()
+    if not parent_run_id:
+        return False
+    try:
+        return _maybe_wake_waiting_parent_checkpoint(
+            db_path,
+            parent_run_id,
+            issuer=str(job.get("issuer") or ""),
+            tenant_id=str(job.get("tenant_id") or ""),
+            owner_subject=str(job.get("owner_subject") or "local"),
+        )
+    except Exception as exc:
+        logger.debug(
+            "Failed to ensure waiting parent checkpoint wake for run %s: %s",
+            parent_run_id,
+            exc,
+        )
+        return False
+
+
 def build_pending_background_subagents_check(
     db_path: str,
     run_id: str,
@@ -1511,6 +1540,7 @@ class BackgroundSubagentManager:
             owner_subject=owner_subject,
         )
         if job is None or job["status"] in _TERMINAL_STATUSES:
+            _ensure_parent_checkpoint_woken_for_job(db_path, job)
             return job
         deadline = time.monotonic() + max(0.05, float(timeout_seconds))
         with self._lock:
@@ -1522,12 +1552,14 @@ class BackgroundSubagentManager:
                 if remaining <= 0:
                     break
                 live.done_event.wait(timeout=min(0.05, remaining))
-            return store.get_job(
+            latest_job = store.get_job(
                 job_id,
                 issuer=issuer,
                 tenant_id=tenant_id,
                 owner_subject=owner_subject,
             )
+            _ensure_parent_checkpoint_woken_for_job(db_path, latest_job)
+            return latest_job
 
         wake_evt = threading.Event()
         unsub = get_notification_hub(store.db_path).subscribe(
@@ -1545,9 +1577,11 @@ class BackgroundSubagentManager:
                     owner_subject=owner_subject,
                 )
                 if job is None or job["status"] in _TERMINAL_STATUSES:
+                    _ensure_parent_checkpoint_woken_for_job(db_path, job)
                     return job
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    _ensure_parent_checkpoint_woken_for_job(db_path, job)
                     return job
                 self._maybe_reconcile_stale_jobs(store.db_path)
                 wake_evt.wait(timeout=min(0.25, remaining))
@@ -1611,6 +1645,15 @@ class BackgroundSubagentManager:
         if job is None or job["status"] in _TERMINAL_STATUSES:
             return False
         store.mark_cancelled(job_id)
+        parent_run_id = str(job.get("parent_run_id") or "").strip()
+        if parent_run_id:
+            _maybe_wake_waiting_parent_checkpoint(
+                db_path,
+                parent_run_id,
+                issuer=str(job.get("issuer") or ""),
+                tenant_id=str(job.get("tenant_id") or ""),
+                owner_subject=str(job.get("owner_subject") or "local"),
+            )
         with self._lock:
             live = self._live_jobs.get(job_id)
         if live is not None:

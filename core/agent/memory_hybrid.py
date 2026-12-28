@@ -399,6 +399,24 @@ class MemoryTombstoneStore:
         finally:
             conn.close()
 
+    def prune_old(self, max_age_seconds: float = 90 * 86400) -> int:
+        if max_age_seconds <= 0:
+            return 0
+        cutoff = time.time() - float(max_age_seconds)
+        conn = _ensure_memory_hybrid_schema(self.db_path)
+        try:
+            cur = conn.execute(
+                "DELETE FROM agent_memory_tombstones WHERE deleted_at < ?",
+                (cutoff,),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cur, "rowcount", 0) or 0)
+        except BaseException:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
 
 __all__ = [
     "MEMORY_HYBRID_SCHEMA_SQL",

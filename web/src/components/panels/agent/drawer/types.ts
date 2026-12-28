@@ -24,6 +24,15 @@ export interface MemoryItem {
   updated_at: string
 }
 
+export interface MemoryTombstoneItem {
+  bot_id: string
+  memory_key: string
+  content_hash?: string
+  content_preview: string
+  reason: string
+  deleted_at: number
+}
+
 export interface BotFileItem {
   name: string
   original_name: string

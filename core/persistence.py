@@ -3471,15 +3471,55 @@ class SqliteBotMetadataStore:
 
 
 
+def _read_retention_int(env_name: str, default: int, *, minimum: int = 0) -> int:
+    raw = get_env(env_name, default=None)
+    if raw is None or str(raw).strip() == "":
+        return max(minimum, int(default))
+    try:
+        parsed = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return max(minimum, int(default))
+    return max(minimum, parsed)
+
+
+def load_retention_policy() -> dict[str, int]:
+    """Load bounded retention windows and sweep cadence from environment variables."""
+    return {
+        "audit_retention_days": _read_retention_int("NOVA_STUDIO_AUDIT_RETENTION_DAYS", 90, minimum=0),
+        "sync_job_retention_days": _read_retention_int("NOVA_STUDIO_SYNC_JOB_RETENTION_DAYS", 30, minimum=0),
+        "approval_retention_days": _read_retention_int("NOVA_STUDIO_APPROVAL_RETENTION_DAYS", 90, minimum=0),
+        "tombstone_retention_days": _read_retention_int("NOVA_STUDIO_TOMBSTONE_RETENTION_DAYS", 30, minimum=0),
+        "memory_tombstone_retention_days": _read_retention_int(
+            "NOVA_STUDIO_MEMORY_TOMBSTONE_RETENTION_DAYS",
+            90,
+            minimum=0,
+        ),
+        "sweep_interval_seconds": _read_retention_int(
+            "NOVA_STUDIO_RETENTION_SWEEP_INTERVAL_SECONDS",
+            86400,
+            minimum=60,
+        ),
+    }
+
+
 def cleanup_retention_records(
     path: str | None = None,
     *,
-    audit_retention_days: int = 90,
-    sync_job_retention_days: int = 30,
-    approval_retention_days: int = 90,
-    tombstone_retention_days: int = 30,
+    audit_retention_days: int | None = None,
+    sync_job_retention_days: int | None = None,
+    approval_retention_days: int | None = None,
+    tombstone_retention_days: int | None = None,
 ) -> dict[str, int]:
     """Prune expired terminal metadata/audit rows under bounded retention windows."""
+    policy = load_retention_policy()
+    eff_audit_days = policy["audit_retention_days"] if audit_retention_days is None else int(audit_retention_days)
+    eff_sync_days = policy["sync_job_retention_days"] if sync_job_retention_days is None else int(sync_job_retention_days)
+    eff_approval_days = (
+        policy["approval_retention_days"] if approval_retention_days is None else int(approval_retention_days)
+    )
+    eff_tombstone_days = (
+        policy["tombstone_retention_days"] if tombstone_retention_days is None else int(tombstone_retention_days)
+    )
     now = time.time()
     deleted: dict[str, int] = {
         "audit_events": 0,
@@ -3490,36 +3530,36 @@ def cleanup_retention_records(
     connection = open_database(path)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        if audit_retention_days > 0:
+        if eff_audit_days > 0:
             cur = connection.execute(
                 "DELETE FROM audit_events WHERE created_at < ?",
-                (now - int(audit_retention_days) * 86400.0,),
+                (now - eff_audit_days * 86400.0,),
             )
             deleted["audit_events"] = int(cur.rowcount or 0)
-        if sync_job_retention_days > 0:
+        if eff_sync_days > 0:
             cur = connection.execute(
                 """
                 DELETE FROM sync_jobs
                 WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN')
                   AND updated_at < ?
                 """,
-                (now - int(sync_job_retention_days) * 86400.0,),
+                (now - eff_sync_days * 86400.0,),
             )
             deleted["sync_jobs"] = int(cur.rowcount or 0)
-        if approval_retention_days > 0:
+        if eff_approval_days > 0:
             cur = connection.execute(
                 """
                 DELETE FROM durable_approvals
                 WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED', 'CANCELLED', 'EXPIRED')
                   AND updated_at < ?
                 """,
-                (now - int(approval_retention_days) * 86400.0,),
+                (now - eff_approval_days * 86400.0,),
             )
             deleted["durable_approvals"] = int(cur.rowcount or 0)
-        if tombstone_retention_days > 0:
+        if eff_tombstone_days > 0:
             cur = connection.execute(
                 "DELETE FROM batch_task_tombstones WHERE deleted_at < ?",
-                (now - int(tombstone_retention_days) * 86400.0,),
+                (now - eff_tombstone_days * 86400.0,),
             )
             deleted["batch_task_tombstones"] = int(cur.rowcount or 0)
         connection.commit()

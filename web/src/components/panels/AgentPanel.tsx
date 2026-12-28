@@ -132,6 +132,7 @@ import {
 import {
   BotSummary,
   LLMConfigData,
+  MemoryTombstoneItem,
 } from './agent/drawer/types'
 
 
@@ -2379,6 +2380,52 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     }
   }
 
+  const [memoryTombstones, setMemoryTombstones] = useState<MemoryTombstoneItem[]>([])
+
+  const fetchMemoryTombstones = useCallback(async (botId: string) => {
+    if (!botId) {
+      setMemoryTombstones((prev) => (prev.length === 0 ? prev : []))
+      return
+    }
+    const token = getAccessToken()
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/memory/tombstones`,
+        { cache: 'no-store' },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      if (panelLifetimeRef.current.mounted && activeBotIdRef.current === botId && token === getAccessToken()) {
+        const nextList = Array.isArray(data?.tombstones) ? (data.tombstones as MemoryTombstoneItem[]) : []
+        setMemoryTombstones((prev) => (prev.length === 0 && nextList.length === 0 ? prev : nextList))
+      }
+    } catch {
+      // Fail-open
+    }
+  }, [])
+
+  const handleClearMemoryTombstone = async (key: string): Promise<boolean> => {
+    if (!activeBotId || !key) return false
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(activeBotId)}/memory/tombstones/${encodeURIComponent(key)}`,
+        { method: 'DELETE' },
+      )
+      if (res.ok) {
+        showToast({ type: 'success', message: `已解除记忆「${key}」的遗忘屏蔽，助手可重新记住该信息` })
+        void fetchMemoryTombstones(activeBotId)
+        return true
+      }
+      showToast({ type: 'error', message: await extractApiError(res, '解除遗忘屏蔽失败') })
+      void fetchMemoryTombstones(activeBotId)
+      return false
+    } catch {
+      showToast({ type: 'error', message: '解除遗忘屏蔽失败' })
+      void fetchMemoryTombstones(activeBotId)
+      return false
+    }
+  }
+
   const handleDeleteMemory = async (key: string) => {
     setDeletingMetaBusy(true)
     try {
@@ -2389,6 +2436,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         showToast({ type: 'success', message: `记忆 [${key}] 已删除` })
         setDeletingMemoryKey(null)
         loadBotDetails(activeBotId)
+        void fetchMemoryTombstones(activeBotId)
       } else {
         showToast({ type: 'error', message: await extractApiError(res, '删除记忆失败') })
       }
@@ -2446,6 +2494,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         const data = await res.json()
         showToast({ type: 'success', message: `已批量删除 ${data.deleted_count ?? uniqueKeys.length} 条记忆` })
         loadBotDetails(activeBotId)
+        void fetchMemoryTombstones(activeBotId)
         return true
       }
       showToast({ type: 'error', message: await extractApiError(res, '批量删除记忆失败') })
@@ -2561,15 +2610,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setEvolutionProposals((prev) => (prev.length === 0 ? prev : []))
     setResumableCheckpoint((prev) => (prev === null ? prev : null))
     setConsolidationHistory((prev) => (prev.length === 0 ? prev : []))
+    setMemoryTombstones((prev) => (prev.length === 0 ? prev : []))
     setPatrolConfig((prev) => (prev === null ? prev : null))
     setProactiveSuggestions((prev) => (prev.length === 0 ? prev : []))
     if (activeBotId) {
       void fetchEvolutionProposals(activeBotId)
       void fetchResumableCheckpoint(activeBotId)
       void fetchConsolidationHistory(activeBotId)
+      void fetchMemoryTombstones(activeBotId)
       void fetchBotPatrol(activeBotId)
     }
-  }, [activeBotId, fetchEvolutionProposals, fetchResumableCheckpoint, fetchConsolidationHistory, fetchBotPatrol])
+  }, [activeBotId, fetchEvolutionProposals, fetchResumableCheckpoint, fetchConsolidationHistory, fetchMemoryTombstones, fetchBotPatrol])
 
   useEffect(() => {
     const wasGenerating = prevGeneratingForEvoRef.current
@@ -2763,6 +2814,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       })
       loadBotDetails(activeBotId)
       void fetchConsolidationHistory(activeBotId)
+      void fetchMemoryTombstones(activeBotId)
       return true
     } catch {
       showToast({ type: 'error', message: '撤销整理失败' })
@@ -4333,6 +4385,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         onConsolidateMemories={handleConsolidateMemories}
         latestUndoableConsolidation={latestUndoableConsolidation}
         onUndoConsolidation={handleUndoConsolidation}
+        memoryTombstones={memoryTombstones}
+        onClearMemoryTombstone={handleClearMemoryTombstone}
       />
 
       <AgentBotDialogs

@@ -406,3 +406,93 @@ def test_bot_manager_memory_vector_cache_and_forget_tombstone_lifecycle(
     assert memory_content_hash("临时测试旧事实") == memory_content_hash(" 临时测试旧事实 ")
     item = manager.save_memory(bot_id, "new_k", "临时测试旧事实", bypass_readd_guard=True)
     assert item.key == "new_k"
+
+
+def test_memory_tombstone_http_api_unblock_prune_and_retention_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    from apis import agent_lifecycle
+    from core.persistence import SqliteAuditStore, cleanup_retention_records, load_retention_policy, open_database
+
+    manager = BotManager(data_dir=str(tmp_path / "tomb_api"))
+    bot = manager.create_bot("tomb_bot", "Tomb Bot", owner_id="local")
+    manager.save_memory(bot.id, "env_pref", "默认发布到预发集群 staging-hz")
+    assert manager.delete_memory(bot.id, "env_pref") is True
+
+    audits: list[dict[str, Any]] = []
+    monkeypatch.setattr(agent_dependencies, "bot_manager", manager)
+    monkeypatch.setattr(
+        agent_dependencies,
+        "_write_agent_audit",
+        lambda user, **kw: audits.append({"user": user.subject, **kw}),
+    )
+
+    api = FastAPI()
+    api.include_router(agent_lifecycle.router, prefix="/api/agent")
+    api.dependency_overrides[current_user] = lambda: CurrentUser(
+        subject="local",
+        roles=frozenset({"operator"}),
+        claims={},
+    )
+    client = TestClient(api)
+
+    list_resp = client.get(f"/api/agent/bots/{bot.id}/memory/tombstones")
+    assert list_resp.status_code == 200
+    tombs = list_resp.json()["tombstones"]
+    assert len(tombs) == 1 and tombs[0]["memory_key"] == "env_pref"
+
+    # Re-adding is blocked before unblocking the tombstone
+    with pytest.raises(MemoryReaddBlockedError):
+        manager.save_memory(bot.id, "env_pref_2", "默认发布到预发集群 staging-hz")
+
+    clear_resp = client.delete(f"/api/agent/bots/{bot.id}/memory/tombstones/env_pref")
+    assert clear_resp.status_code == 200
+    assert clear_resp.json() == {"success": True, "cleared": True, "key": "env_pref"}
+    assert any(a["action"] == "agent.memory.tombstone_clear" for a in audits)
+
+    # Clearing again returns 404
+    missing_resp = client.delete(f"/api/agent/bots/{bot.id}/memory/tombstones/env_pref")
+    assert missing_resp.status_code == 404
+
+    # After clearing, saving the same content succeeds again
+    restored = manager.save_memory(bot.id, "env_pref_2", "默认发布到预发集群 staging-hz")
+    assert restored.key == "env_pref_2"
+
+    # MemoryTombstoneStore.prune_old deletes only expired entries
+    db_path = manager.metadata_store.path
+    tomb_store = MemoryTombstoneStore(db_path)
+    now = _time.time()
+    tomb_store.record_tombstone(bot.id, "old_tomb", "过期事实", now=now - 100 * 86400.0)
+    tomb_store.record_tombstone(bot.id, "fresh_tomb", "近期事实", now=now)
+    assert tomb_store.prune_old(max_age_seconds=0) == 0
+    assert tomb_store.prune_old(max_age_seconds=90 * 86400.0) == 1
+    remaining_keys = [t["memory_key"] for t in tomb_store.list_tombstones(bot.id)]
+    assert remaining_keys == ["fresh_tomb"]
+
+    # load_retention_policy and cleanup_retention_records respect env vars and explicit overrides
+    monkeypatch.setenv("NOVA_STUDIO_AUDIT_RETENTION_DAYS", "7")
+    monkeypatch.setenv("NOVA_STUDIO_MEMORY_TOMBSTONE_RETENTION_DAYS", "45")
+    monkeypatch.setenv("NOVA_STUDIO_RETENTION_SWEEP_INTERVAL_SECONDS", "10")
+    policy = load_retention_policy()
+    assert policy["audit_retention_days"] == 7
+    assert policy["memory_tombstone_retention_days"] == 45
+    assert policy["sweep_interval_seconds"] == 60  # clamped minimum
+
+    audit_store = SqliteAuditStore(db_path)
+    old_evt = audit_store.append(action="test.old", resource_type="bot", outcome="SUCCESS")
+    fresh_evt = audit_store.append(action="test.fresh", resource_type="bot", outcome="SUCCESS")
+    conn = open_database(db_path)
+    try:
+        conn.execute("UPDATE audit_events SET created_at = ? WHERE event_id = ?", (now - 10 * 86400.0, old_evt))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Explicit override disables audit pruning even when env says 7 days
+    assert cleanup_retention_records(db_path, audit_retention_days=0)["audit_events"] == 0
+    # Default uses env policy (7 days)
+    assert cleanup_retention_records(db_path)["audit_events"] == 1
+    assert [e["event_id"] for e in audit_store.list_recent()] == [fresh_evt]
