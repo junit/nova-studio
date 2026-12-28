@@ -571,15 +571,19 @@ class SandboxShellTool(Tool):
     concurrent_safe = False
     handles_own_read_only = True
     description = (
-        "在隔离容器沙箱的 /work 目录内执行非交互式 Shell 命令（无外网、只读根文件系统、受超时与资源限制）。"
+        "在隔离容器沙箱的 /work 目录内执行 Shell 命令（无外网、只读根文件系统、受超时与资源限制），"
+        "并在当前会话生命周期内复用容器 /work 文件与后台进程。"
         "内置 head/tail/wc/grep/awk/sort/uniq/sed/jq/rg（ripgrep）等工具，适合快速分析大日志或 JSON/CSV 报文；"
+        "action 支持 run（默认前台执行）、start_bg（启动后台长任务返回 job_id）、poll_bg（按 offset 增量轮询输出并可选 wait_seconds 与 publish_files）、"
+        "stop_bg（终止后台任务进程组）、list_bg（列出后台任务）。"
         "如需读取宿主工作区文件，请通过 sync_files 声明文件名（自动同步至 /work/inputs/）；"
         "如需将 /work 中生成的结果发布回文件中心供用户下载，请通过 publish_files 声明相对路径。"
     )
     inputs = {
         "command": {
             "type": "string",
-            "description": "要在容器 /work 内执行的 Shell 命令",
+            "nullable": True,
+            "description": "要在容器 /work 内执行的 Shell 命令（action=run/start_bg 必填）",
         },
         "sync_files": {
             "type": "array",
@@ -589,12 +593,32 @@ class SandboxShellTool(Tool):
         "publish_files": {
             "type": "array",
             "nullable": True,
-            "description": "可选：命令执行完成后需从容器 /work/ 导出并发布到文件中心的相对路径列表",
+            "description": "可选：命令执行完成后需从容器 /work/ 导出并发布到文件中心的相对路径列表（支持 run / poll_bg）",
         },
         "timeout_seconds": {
             "type": "number",
             "nullable": True,
-            "description": "可选：超时秒数（1~45），默认 15",
+            "description": "可选：前台 run 超时秒数（1~45），默认 15",
+        },
+        "action": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：run（默认）/ start_bg / poll_bg / stop_bg / list_bg",
+        },
+        "job_id": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：action=poll_bg / stop_bg 时必填的后台任务 ID",
+        },
+        "offset": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：action=poll_bg 增量读取输出字节偏移量，默认 0",
+        },
+        "wait_seconds": {
+            "type": "number",
+            "nullable": True,
+            "description": "可选：action=poll_bg 最长等待新输出或结束的秒数（0~30），默认 0",
         },
     }
     output_type = "object"
@@ -657,22 +681,35 @@ class SandboxShellTool(Tool):
             )
         return payloads
 
-    def forward(
-        self,
-        command: str,
-        sync_files: list[str] | None = None,
-        publish_files: list[str] | None = None,
-        timeout_seconds: float | None = 15.0,
-    ) -> dict[str, Any]:
+    def _save_exported_files(self, res: dict[str, Any], req_publish: list[str]) -> list[dict[str, Any]]:
+        published_files: list[dict[str, Any]] = []
+        gen_files = _get_tool_dep(self, "generated_files", None)
+        if req_publish and gen_files is not None and hasattr(gen_files, "save_file"):
+            for item in res.get("exported_files") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_b64 = str(item.get("content_b64") or "")
+                name = os.path.basename(str(item.get("name") or "")).strip()
+                if not raw_b64 or not name:
+                    continue
+                with suppress(Exception):
+                    raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+                    saved = gen_files.save_file(name, raw_bytes, publish=True)
+                    if isinstance(saved, dict):
+                        published_files.append(saved)
+        return published_files
+
+    def _guard_publish_files(self, req_publish: list[str]) -> dict[str, Any] | None:
         from ..runtime_context import is_read_only_mode, is_untrusted_web_tainted
 
-        req_publish = [str(p or "").strip() for p in (publish_files or []) if str(p or "").strip()]
-        if is_read_only_mode() and req_publish:
+        if not req_publish:
+            return None
+        if is_read_only_mode():
             return {
                 "success": False,
                 "error": "当前会话处于「只读安全模式」，仅允许在隔离容器内做只读分析，已禁止通过 publish_files 发布写回文件。",
             }
-        if is_untrusted_web_tainted() and req_publish:
+        if is_untrusted_web_tainted():
             approval_requester = _get_tool_dep(self, "approval_requester", None)
             if not callable(approval_requester):
                 return {
@@ -697,15 +734,82 @@ class SandboxShellTool(Tool):
                     "taint_blocked": True,
                     "error": "未获人工批准，已阻止在未受信网页上下文下发布沙箱文件。",
                 }
+        return None
+
+    def forward(
+        self,
+        command: str | None = None,
+        sync_files: list[str] | None = None,
+        publish_files: list[str] | None = None,
+        timeout_seconds: float | None = 15.0,
+        action: str | None = "run",
+        job_id: str | None = None,
+        offset: int | None = 0,
+        wait_seconds: float | None = 0.0,
+    ) -> dict[str, Any]:
+        eff_action = str(action or "run").strip().lower() or "run"
+        if eff_action not in {"run", "start_bg", "poll_bg", "stop_bg", "list_bg"}:
+            raise ValueError(f"不支持的 sandbox_shell action: {eff_action}")
+
+        req_publish = [str(p or "").strip() for p in (publish_files or []) if str(p or "").strip()]
+        if eff_action in {"run", "poll_bg"}:
+            blocked = self._guard_publish_files(req_publish)
+            if blocked is not None:
+                return blocked
+
+        executor_getter = _get_tool_dep(self, "executor_getter")
+        executor = executor_getter() if callable(executor_getter) else None
+        owns_executor = False
+
+        if eff_action in {"start_bg", "poll_bg", "stop_bg", "list_bg"}:
+            if executor is None:
+                return {
+                    "ok": False,
+                    "action": eff_action,
+                    "error": "后台 Shell 任务依赖当前会话沙箱，请先启用沙箱执行环境。",
+                }
+            if eff_action == "start_bg":
+                cmd = str(command or "").strip()
+                if not cmd:
+                    raise ValueError("后台 Shell 命令不能为空")
+                if not hasattr(executor, "start_shell_background"):
+                    raise RuntimeError("当前沙箱执行器不支持 start_shell_background 协议")
+                payloads = self._prepare_sync_payloads(list(sync_files) if sync_files else None)
+                return executor.start_shell_background(cmd, sync_files=payloads or None)
+            if eff_action == "poll_bg":
+                clean_id = str(job_id or "").strip()
+                if not clean_id:
+                    raise ValueError("poll_bg 需要提供 job_id")
+                if not hasattr(executor, "poll_shell_background"):
+                    raise RuntimeError("当前沙箱执行器不支持 poll_shell_background 协议")
+                res = executor.poll_shell_background(
+                    clean_id,
+                    offset=max(0, int(offset or 0)),
+                    wait_seconds=max(0.0, min(float(wait_seconds or 0.0), 30.0)),
+                    export_files=req_publish or None,
+                )
+                published_files = self._save_exported_files(res, req_publish)
+                out = dict(res)
+                out.pop("exported_files", None)
+                if published_files:
+                    out["published_files"] = published_files
+                return out
+            if eff_action == "stop_bg":
+                clean_id = str(job_id or "").strip()
+                if not clean_id:
+                    raise ValueError("stop_bg 需要提供 job_id")
+                if not hasattr(executor, "stop_shell_background"):
+                    raise RuntimeError("当前沙箱执行器不支持 stop_shell_background 协议")
+                return executor.stop_shell_background(clean_id)
+            if not hasattr(executor, "list_shell_background"):
+                raise RuntimeError("当前沙箱执行器不支持 list_shell_background 协议")
+            return executor.list_shell_background()
+
         cmd = str(command or "").strip()
         if not cmd:
             raise ValueError("Shell 命令不能为空")
         eff_timeout = max(1.0, min(float(timeout_seconds if timeout_seconds is not None else 15.0), 45.0))
         payloads = self._prepare_sync_payloads(list(sync_files) if sync_files else None)
-
-        executor_getter = _get_tool_dep(self, "executor_getter")
-        executor = executor_getter() if callable(executor_getter) else None
-        owns_executor = False
 
         if executor is None:
             from .sandbox import create_sandbox_executor
@@ -727,21 +831,7 @@ class SandboxShellTool(Tool):
             if req_publish:
                 exec_kwargs["export_files"] = req_publish
             res = executor.execute_shell(cmd, **exec_kwargs)
-            published_files: list[dict[str, Any]] = []
-            gen_files = _get_tool_dep(self, "generated_files", None)
-            if req_publish and gen_files is not None and hasattr(gen_files, "save_file"):
-                for item in res.get("exported_files") or []:
-                    if not isinstance(item, dict):
-                        continue
-                    raw_b64 = str(item.get("content_b64") or "")
-                    name = os.path.basename(str(item.get("name") or "")).strip()
-                    if not raw_b64 or not name:
-                        continue
-                    with suppress(Exception):
-                        raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
-                        saved = gen_files.save_file(name, raw_bytes, publish=True)
-                        if isinstance(saved, dict):
-                            published_files.append(saved)
+            published_files = self._save_exported_files(res, req_publish)
             out: dict[str, Any] = {
                 "ok": bool(res.get("ok")),
                 "exit_code": res.get("exit_code"),

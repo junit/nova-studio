@@ -328,6 +328,7 @@ async def lifespan(_app: FastAPI):
     from core.agent.run_manager import agent_run_manager
     from core.agent.run_state_store import RUN_HEARTBEAT_TTL_SECONDS, AgentRunStateStore
     from core.db_backend import is_postgres_url
+    from core.agent.sandbox import persistent_sandbox_pool
     from core.db_pubsub import close_all_notification_hubs
     from core.persistence import (
         SqliteSyncJobStore,
@@ -391,6 +392,7 @@ async def lifespan(_app: FastAPI):
     )
 
     async with AsyncExitStack() as stack:
+        stack.callback(persistent_sandbox_pool.close_all)
         stack.callback(close_postgres_pools)
         stack.callback(close_all_notification_hubs)
         stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())
@@ -408,6 +410,8 @@ async def lifespan(_app: FastAPI):
             policy = load_retention_policy()
             cleanup_retention_records(target_db_path)
             _prune_memory_tombstones(target_db_path, policy["memory_tombstone_retention_days"])
+            with suppress(Exception):
+                persistent_sandbox_pool.prune_idle()
             from core.agent.run_state_store import AgentRunStateStore
 
             run_store = AgentRunStateStore(target_db_path)

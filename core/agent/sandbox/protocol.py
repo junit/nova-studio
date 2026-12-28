@@ -569,7 +569,7 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                         "不要直接重试写操作，请先查询确认结果。"
                     ) from exc
                 continue
-            if kind == expect_kind or kind in {"result", "error", "skill_result", "shell_result"}:
+            if kind == expect_kind or kind in {"result", "error", "skill_result", "shell_result", "shell_bg_result"}:
                 return message
 
     def __call__(self, code_action: str) -> CodeOutput:
@@ -653,6 +653,118 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                 expect_kind="shell_result",
                 execution_guard=execution_guard,
             )
+
+    def start_shell_background(
+        self,
+        command: str,
+        *,
+        sync_files: list[dict[str, str]] | None = None,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            payload: dict[str, Any] = {
+                "kind": "shell_bg_start",
+                "command": str(command or ""),
+            }
+            if sync_files:
+                payload["sync_files"] = list(sync_files)
+            self._send_message(payload)
+            return self._run_rpc_loop(
+                timeout_seconds=30.0,
+                expect_kind="shell_bg_result",
+                execution_guard=execution_guard,
+            )
+
+    def poll_shell_background(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        wait_seconds: float = 0.0,
+        export_files: list[str] | None = None,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            eff_wait = max(0.0, min(float(wait_seconds or 0.0), 30.0))
+            payload: dict[str, Any] = {
+                "kind": "shell_bg_poll",
+                "job_id": str(job_id or ""),
+                "offset": max(0, int(offset or 0)),
+                "wait_seconds": eff_wait,
+            }
+            if export_files:
+                payload["export_files"] = list(export_files)
+            self._send_message(payload)
+            return self._run_rpc_loop(
+                timeout_seconds=eff_wait + 10.0,
+                expect_kind="shell_bg_result",
+                execution_guard=execution_guard,
+            )
+
+    def stop_shell_background(
+        self,
+        job_id: str,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            self._send_message(
+                {
+                    "kind": "shell_bg_stop",
+                    "job_id": str(job_id or ""),
+                }
+            )
+            return self._run_rpc_loop(
+                timeout_seconds=15.0,
+                expect_kind="shell_bg_result",
+                execution_guard=execution_guard,
+            )
+
+    def list_shell_background(
+        self,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            self._send_message({"kind": "shell_bg_list"})
+            return self._run_rpc_loop(
+                timeout_seconds=15.0,
+                expect_kind="shell_bg_result",
+                execution_guard=execution_guard,
+            )
+
+    def is_reusable(self) -> bool:
+        with self._lifecycle_lock:
+            return not self._closed and self._is_backend_alive()
+
+    def detach_for_pool(self) -> None:
+        """Detach per-run host callbacks/tools while keeping the container session alive."""
+        with self._lifecycle_lock:
+            with suppress(Exception):
+                self._file_broker.close_all()
+            self._stdout_callback = None
+            self._approval_callback = None
+            self._approval_wait_callback = None
+            self._orchestration_callback = None
+            self.tools = {}
+            self.additional_functions = {}
+            self._initialized = False
+
+    def reconfigure_for_run(
+        self,
+        *,
+        max_print_outputs_length: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        with self._lifecycle_lock:
+            if max_print_outputs_length is not None:
+                self.max_print_outputs_length = int(max_print_outputs_length)
+            if timeout_seconds is not None:
+                self.timeout_seconds = timeout_seconds
 
     def terminate(self) -> None:
         self._closed = True

@@ -211,9 +211,14 @@ class AgentEngine:
             return dict(state) if state else {}
 
     def clear_sandbox(self, bot_id: str, user_id: str | None = None):
-        """清空指定智能体与用户的跨轮沙箱变量缓存"""
+        """清空指定智能体与用户的跨轮沙箱变量缓存与持久化容器会话"""
+        sandbox_key = self._sandbox_key(bot_id, user_id)
         with self._sandbox_lock:
-            self._bot_sandbox_states.pop(self._sandbox_key(bot_id, user_id), None)
+            self._bot_sandbox_states.pop(sandbox_key, None)
+        with suppress(Exception):
+            from .sandbox import persistent_sandbox_pool
+
+            persistent_sandbox_pool.close_session(sandbox_key)
 
     def clear_bot_sandboxes(self, bot_id: str) -> None:
         """删除智能体时清掉该智能体的全部用户沙箱，避免其他用户的状态残留。"""
@@ -225,6 +230,10 @@ class AgentEngine:
             ]
             for key in stale_keys:
                 self._bot_sandbox_states.pop(key, None)
+        with suppress(Exception):
+            from .sandbox import persistent_sandbox_pool
+
+            persistent_sandbox_pool.close_prefix(prefix)
 
     def get_effective_llm_config(self, bot: BotConfig) -> LLMConfig:
         """获取智能体生效的 LLM 配置（智能体级别覆盖 > 全局配置）"""
@@ -702,7 +711,17 @@ class AgentEngine:
         )
         sandbox_cfg = None
         code_timeout = _executor_runtime.DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS
+        sandbox_key = self._sandbox_key(bot_id)
+        keep_sandbox_alive = {"ok": True}
+        managed_sandbox = False
+        executor: Any = None
         if use_sandbox:
+            from .sandbox import (
+                is_persistent_sandbox_enabled,
+                persistent_sandbox_pool,
+                sandbox_config_fingerprint,
+            )
+
             try:
                 from .sandbox import effective_sandbox_config
 
@@ -712,18 +731,45 @@ class AgentEngine:
                 code_timeout = sandbox_rt.code_timeout_seconds
             except Exception:
                 sandbox_cfg = None
-        executor = (
-            _executor_runtime._create_code_executor(
-                AUTHORIZED_IMPORTS,
-                max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
-                timeout_seconds=code_timeout,
-                **({"config": sandbox_cfg} if sandbox_cfg is not None else {}),
-            )
-            if use_sandbox
-            else None
-        )
+
+            def _make_executor() -> Any:
+                return _executor_runtime._create_code_executor(
+                    AUTHORIZED_IMPORTS,
+                    max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
+                    timeout_seconds=code_timeout,
+                    **({"config": sandbox_cfg} if sandbox_cfg is not None else {}),
+                )
+
+            if is_persistent_sandbox_enabled():
+                executor, managed_sandbox = persistent_sandbox_pool.acquire(
+                    sandbox_key,
+                    fingerprint=sandbox_config_fingerprint(sandbox_cfg),
+                    factory=_make_executor,
+                )
+                if managed_sandbox and hasattr(executor, "reconfigure_for_run"):
+                    with suppress(Exception):
+                        executor.reconfigure_for_run(
+                            max_print_outputs_length=DEFAULT_MAX_PRINT_OUTPUTS_LENGTH,
+                            timeout_seconds=code_timeout,
+                        )
+            else:
+                executor = _make_executor()
+                managed_sandbox = False
+
         if executor is not None:
-            resources.callback(executor.close)
+            def _release_sandbox() -> None:
+                if managed_sandbox:
+                    from .sandbox import persistent_sandbox_pool as _pool
+
+                    _pool.release(
+                        sandbox_key,
+                        executor,
+                        keep_alive=keep_sandbox_alive["ok"],
+                    )
+                else:
+                    executor.close()
+
+            resources.callback(_release_sandbox)
         agent_holder: list[Any] = []
         ckpt_db_path = getattr(getattr(self.manager, "metadata_store", None), "path", None)
         use_hitl_suspend = bool(
@@ -1161,12 +1207,14 @@ class AgentEngine:
                     if cancel_model:
                         cancel_model()
                 finally:
+                    keep_sandbox_alive["ok"] = False
                     if executor is not None:
                         executor.terminate()
 
             execution_controller(terminate_run)
             resources.callback(execution_controller, None)
         if stop_checker and stop_checker():
+            keep_sandbox_alive["ok"] = False
             if executor is not None:
                 executor.close()
             return
@@ -1770,6 +1818,7 @@ class AgentEngine:
                                 "question_id": question_id,
                             },
                         }
+                        keep_sandbox_alive["ok"] = False
                         return
 
                     approval_id = str(req_payload.get("approval_id") or "").strip() or f"appr_{uuid.uuid4().hex}"
@@ -1834,6 +1883,7 @@ class AgentEngine:
                             "approval_id": approval_id,
                         },
                     }
+                    keep_sandbox_alive["ok"] = False
                     return
 
                 # 6. 最终答案事件 (FinalAnswerEvent)
@@ -2226,6 +2276,7 @@ class AgentEngine:
             }
 
         except Exception as e:
+            keep_sandbox_alive["ok"] = False
             err_event = handle_run_exception(
                 self,
                 exc=e,

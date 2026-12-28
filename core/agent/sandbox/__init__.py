@@ -21,6 +21,12 @@ from .protocol import (
     load_sandbox_config,
 )
 from .remote_backend import RemoteSandboxExecutor
+from .session_pool import (
+    PersistentSandboxPool,
+    is_persistent_sandbox_enabled,
+    persistent_sandbox_pool,
+    sandbox_config_fingerprint,
+)
 from .settings import (
     COMMON_TIMEZONES,
     DEFAULT_SKILL_TIMEOUT_SECONDS,
@@ -75,6 +81,7 @@ __all__ = [
     "MAX_TIMEOUT_SECONDS",
     "MIN_TIMEOUT_SECONDS",
     "PythonExecutor",
+    "PersistentSandboxPool",
     "RemoteSandboxExecutor",
     "SANDBOX_PREINSTALLED_PACKAGES",
     "SANDBOX_SETTINGS_KEY",
@@ -83,9 +90,12 @@ __all__ = [
     "SandboxUnavailableError",
     "create_sandbox_executor",
     "effective_sandbox_config",
+    "is_persistent_sandbox_enabled",
     "load_sandbox_config",
     "load_sandbox_runtime_settings",
+    "persistent_sandbox_pool",
     "probe_sandbox_status",
+    "sandbox_config_fingerprint",
     "save_sandbox_runtime_settings",
     "validate_docker_runtime_policy",
 ]

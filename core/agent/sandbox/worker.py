@@ -18,12 +18,14 @@ import json
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import uuid
 from contextlib import suppress
 from types import ModuleType
 from typing import Any
@@ -44,6 +46,11 @@ MAX_IPC_BYTES = 8 * 1024 * 1024
 MAX_STATE_BYTES = 512 * 1024
 MAX_SKILL_RESULT_BYTES = 128 * 1024
 DEFAULT_MAX_LEN_OUTPUT = 50_000
+MAX_BG_OUTPUT_BYTES = 256 * 1024
+MAX_CONCURRENT_BG_JOBS = 4
+MAX_RETAINED_BG_JOBS = 16
+MAX_SYNC_SINGLE_BYTES = 10 * 1024 * 1024
+MAX_SYNC_TOTAL_BYTES = 25 * 1024 * 1024
 _SENTINEL_LAST_EXPR = "__nova_sb_last_expr__"
 _LOCAL_FS_ROOTS = ("/work", "/tmp")
 
@@ -454,6 +461,138 @@ def _strict_json_bytes(value: Any, limit: int) -> bytes:
     return bytes(output)
 
 
+class _BackgroundShellJob:
+    def __init__(
+        self,
+        job_id: str,
+        command: str,
+        proc: subprocess.Popen[bytes],
+    ) -> None:
+        self.job_id = job_id
+        self.command = command
+        self.proc = proc
+        self.started_at = time.monotonic()
+        self.finished_at: float | None = None
+        self.status = "running"
+        self.exit_code: int | None = None
+        self.killed = False
+        self._cond = threading.Condition()
+        self.done_event = threading.Event()
+        self._buf = bytearray()
+        self.total_bytes = 0
+        self.dropped_bytes = 0
+        self._reader_thread = threading.Thread(
+            target=self._pump_stdout,
+            daemon=True,
+            name=f"SandboxBg-{job_id}",
+        )
+        self._reader_thread.start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            stream = self.proc.stdout
+            if stream is not None:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    self.append_output(chunk)
+        except Exception:
+            pass
+        finally:
+            code = self.proc.wait()
+            self.mark_finished(int(code))
+
+    def append_output(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._cond:
+            self._buf.extend(chunk)
+            self.total_bytes += len(chunk)
+            overflow = len(self._buf) - MAX_BG_OUTPUT_BYTES
+            if overflow > 0:
+                del self._buf[:overflow]
+                self.dropped_bytes += overflow
+            self._cond.notify_all()
+
+    def mark_finished(self, exit_code: int) -> None:
+        with self._cond:
+            if self.finished_at is None:
+                self.finished_at = time.monotonic()
+            self.exit_code = int(exit_code)
+            if self.killed:
+                self.status = "killed"
+            elif exit_code == 0:
+                self.status = "completed"
+            else:
+                self.status = "failed"
+            self.done_event.set()
+            self._cond.notify_all()
+
+    def read_output(self, offset: int = 0) -> tuple[str, int, bool]:
+        req_offset = max(0, int(offset or 0))
+        with self._cond:
+            truncated = req_offset < self.dropped_bytes
+            start_abs = max(req_offset, self.dropped_bytes)
+            rel_start = start_abs - self.dropped_bytes
+            raw = bytes(self._buf[rel_start:]) if rel_start < len(self._buf) else b""
+            return raw.decode("utf-8", errors="replace"), self.total_bytes, truncated
+
+    def wait_for_change(self, offset: int, wait_seconds: float) -> None:
+        req_offset = max(0, int(offset or 0))
+        timeout = max(0.0, min(float(wait_seconds or 0.0), 30.0))
+        if timeout <= 0:
+            return
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self.total_bytes <= req_offset and not self.done_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, remaining))
+
+    def terminate_group(self, grace_seconds: float = 1.5) -> None:
+        with self._cond:
+            self.killed = True
+        if self.proc.poll() is None:
+            with suppress(OSError, ProcessLookupError):
+                pgid = os.getpgid(self.proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + max(0.1, float(grace_seconds))
+            while self.proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self.proc.poll() is None:
+                with suppress(OSError, ProcessLookupError):
+                    pgid = os.getpgid(self.proc.pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                with suppress(OSError, ProcessLookupError):
+                    self.proc.kill()
+        with suppress(Exception):
+            self.proc.wait(timeout=1.0)
+        self._reader_thread.join(timeout=1.0)
+        if not self.done_event.is_set():
+            code = self.proc.poll()
+            self.mark_finished(-signal.SIGKILL if code is None else int(code))
+
+    def duration_ms(self) -> int:
+        with self._cond:
+            end = self.finished_at if self.finished_at is not None else time.monotonic()
+            return max(0, int((end - self.started_at) * 1000))
+
+    def summary(self) -> dict[str, Any]:
+        with self._cond:
+            end = self.finished_at if self.finished_at is not None else time.monotonic()
+            return {
+                "job_id": self.job_id,
+                "command": self.command[:240],
+                "status": self.status,
+                "exit_code": self.exit_code,
+                "duration_ms": max(0, int((end - self.started_at) * 1000)),
+                "output_bytes": self.total_bytes,
+                "pid": self.proc.pid,
+            }
+
+
 class _SandboxSession:
     def __init__(self, channel: _ProtocolChannel, *, fd_pump: _FdCapturePump | None = None) -> None:
         self._channel = channel
@@ -462,6 +601,8 @@ class _SandboxSession:
         self.tools: dict[str, Any] = {}
         self.functions: dict[str, Any] = {}
         self.max_logs = DEFAULT_MAX_LEN_OUTPUT
+        self._bg_lock = threading.RLock()
+        self._bg_jobs: dict[str, _BackgroundShellJob] = {}
 
     def configure(self, message: dict[str, Any]) -> None:
         tool_names = [str(name) for name in message.get("tool_names", [])]
@@ -693,6 +834,95 @@ class _SandboxSession:
                 self._fd_pump.drain_and_detach()
 
 
+    def _prepare_work_dir(self) -> tuple[str, str]:
+        work_dir = str(getattr(self, "_work_dir", "/work") or "/work")
+        os.makedirs(work_dir, exist_ok=True)
+        return work_dir, os.path.realpath(work_dir)
+
+    def _shell_env(self, work_dir: str) -> dict[str, str]:
+        return {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": work_dir,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TZ": os.environ.get("TZ", "Asia/Shanghai"),
+        }
+
+    def _sync_files_into_inputs(
+        self,
+        sync_files: list[dict[str, str]] | None,
+        real_work: str,
+    ) -> tuple[str | None, str | None]:
+        inputs_dir = os.path.join(real_work, "inputs")
+        if not sync_files:
+            return None, None
+        os.makedirs(inputs_dir, exist_ok=True)
+        real_inputs = os.path.realpath(inputs_dir)
+        total_bytes = 0
+        for item in sync_files:
+            if not isinstance(item, dict):
+                continue
+            raw_name = str(item.get("name") or "").strip()
+            if (
+                not raw_name
+                or raw_name in {".", ".."}
+                or "/" in raw_name
+                or "\\" in raw_name
+                or "\x00" in raw_name
+                or os.path.basename(raw_name) != raw_name
+            ):
+                return None, f"非法同步文件名: {raw_name}"
+            raw_b64 = str(item.get("content_b64") or "")
+            try:
+                data = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            except Exception as exc:
+                return None, f"同步文件 {raw_name} Base64 解码失败: {exc}"
+            if len(data) > MAX_SYNC_SINGLE_BYTES:
+                return None, f"同步文件 {raw_name} 超过 10 MiB 限制"
+            total_bytes += len(data)
+            if total_bytes > MAX_SYNC_TOTAL_BYTES:
+                return None, "单次同步文件总大小超过 25 MiB 限制"
+            dest = os.path.realpath(os.path.join(real_inputs, raw_name))
+            if os.path.commonpath([real_inputs, dest]) != real_inputs:
+                return None, f"非法同步目标路径: {raw_name}"
+            with open(dest, "wb") as fh:
+                fh.write(data)
+        return real_inputs, None
+
+    def _export_files_from_work(
+        self,
+        export_files: list[str] | None,
+        real_work: str,
+    ) -> list[dict[str, Any]]:
+        if not export_files:
+            return []
+        exported_files: list[dict[str, Any]] = []
+        exp_total = 0
+        for raw_rel in export_files[:20]:
+            rel = str(raw_rel or "").strip().lstrip("/")
+            if not rel or "\x00" in rel or ".." in rel.replace("\\", "/").split("/"):
+                continue
+            candidate = os.path.realpath(os.path.join(real_work, rel))
+            if os.path.commonpath([real_work, candidate]) != real_work or not os.path.isfile(candidate):
+                continue
+            size = os.path.getsize(candidate)
+            if size <= 0 or size > MAX_SYNC_SINGLE_BYTES:
+                continue
+            exp_total += size
+            if exp_total > MAX_SYNC_TOTAL_BYTES:
+                break
+            with open(candidate, "rb") as fh:
+                content = fh.read()
+            exported_files.append(
+                {
+                    "name": os.path.basename(candidate),
+                    "rel_path": os.path.relpath(candidate, real_work),
+                    "content_b64": base64.b64encode(content).decode("ascii"),
+                    "size": size,
+                }
+            )
+        return exported_files
+
     def run_shell(
         self,
         command: str,
@@ -714,100 +944,22 @@ class _SandboxSession:
                 "work_files": [],
             }
 
-        work_dir = str(getattr(self, "_work_dir", "/work") or "/work")
-        os.makedirs(work_dir, exist_ok=True)
-        real_work = os.path.realpath(work_dir)
-        inputs_dir = os.path.join(real_work, "inputs")
-
-        max_single_bytes = 10 * 1024 * 1024
-        max_total_bytes = 25 * 1024 * 1024
-        total_bytes = 0
-
-        if sync_files:
-            os.makedirs(inputs_dir, exist_ok=True)
-            real_inputs = os.path.realpath(inputs_dir)
-            for item in sync_files:
-                if not isinstance(item, dict):
-                    continue
-                raw_name = str(item.get("name") or "").strip()
-                if (
-                    not raw_name
-                    or raw_name in {".", ".."}
-                    or "/" in raw_name
-                    or "\\" in raw_name
-                    or "\x00" in raw_name
-                    or os.path.basename(raw_name) != raw_name
-                ):
-                    return {
-                        "kind": "shell_result",
-                        "ok": False,
-                        "exit_code": 1,
-                        "output": "",
-                        "error": f"非法同步文件名: {raw_name}",
-                        "duration_ms": 0,
-                        "cwd": work_dir,
-                        "work_files": [],
-                    }
-                raw_b64 = str(item.get("content_b64") or "")
-                try:
-                    data = base64.b64decode(raw_b64.encode("ascii"), validate=True)
-                except Exception as exc:
-                    return {
-                        "kind": "shell_result",
-                        "ok": False,
-                        "exit_code": 1,
-                        "output": "",
-                        "error": f"同步文件 {raw_name} Base64 解码失败: {exc}",
-                        "duration_ms": 0,
-                        "cwd": work_dir,
-                        "work_files": [],
-                    }
-                if len(data) > max_single_bytes:
-                    return {
-                        "kind": "shell_result",
-                        "ok": False,
-                        "exit_code": 1,
-                        "output": "",
-                        "error": f"同步文件 {raw_name} 超过 10 MiB 限制",
-                        "duration_ms": 0,
-                        "cwd": work_dir,
-                        "work_files": [],
-                    }
-                total_bytes += len(data)
-                if total_bytes > max_total_bytes:
-                    return {
-                        "kind": "shell_result",
-                        "ok": False,
-                        "exit_code": 1,
-                        "output": "",
-                        "error": "单次同步文件总大小超过 25 MiB 限制",
-                        "duration_ms": 0,
-                        "cwd": work_dir,
-                        "work_files": [],
-                    }
-                dest = os.path.realpath(os.path.join(real_inputs, raw_name))
-                if os.path.commonpath([real_inputs, dest]) != real_inputs:
-                    return {
-                        "kind": "shell_result",
-                        "ok": False,
-                        "exit_code": 1,
-                        "output": "",
-                        "error": f"非法同步目标路径: {raw_name}",
-                        "duration_ms": 0,
-                        "cwd": work_dir,
-                        "work_files": [],
-                    }
-                with open(dest, "wb") as fh:
-                    fh.write(data)
+        work_dir, real_work = self._prepare_work_dir()
+        _inputs_dir, sync_err = self._sync_files_into_inputs(sync_files, real_work)
+        if sync_err:
+            return {
+                "kind": "shell_result",
+                "ok": False,
+                "exit_code": 1,
+                "output": "",
+                "error": sync_err,
+                "duration_ms": 0,
+                "cwd": work_dir,
+                "work_files": [],
+            }
 
         safe_timeout = max(1.0, min(float(timeout_seconds or 15.0), 60.0))
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": work_dir,
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "TZ": os.environ.get("TZ", "Asia/Shanghai"),
-        }
+        env = self._shell_env(work_dir)
         started = time.monotonic()
         try:
             proc = subprocess.run(
@@ -824,32 +976,7 @@ class _SandboxSession:
             raw_out = (proc.stdout or b"").decode("utf-8", errors="replace")
             output = _truncate_content(raw_out, min(self.max_logs, DEFAULT_MAX_LEN_OUTPUT))
             work_files = _list_shallow_work_files(real_work, limit=50)
-            exported_files: list[dict[str, Any]] = []
-            if export_files:
-                exp_total = 0
-                for raw_rel in export_files[:20]:
-                    rel = str(raw_rel or "").strip().lstrip("/")
-                    if not rel or "\x00" in rel or ".." in rel.replace("\\", "/").split("/"):
-                        continue
-                    candidate = os.path.realpath(os.path.join(real_work, rel))
-                    if os.path.commonpath([real_work, candidate]) != real_work or not os.path.isfile(candidate):
-                        continue
-                    size = os.path.getsize(candidate)
-                    if size <= 0 or size > max_single_bytes:
-                        continue
-                    exp_total += size
-                    if exp_total > max_total_bytes:
-                        break
-                    with open(candidate, "rb") as fh:
-                        content = fh.read()
-                    exported_files.append(
-                        {
-                            "name": os.path.basename(candidate),
-                            "rel_path": os.path.relpath(candidate, real_work),
-                            "content_b64": base64.b64encode(content).decode("ascii"),
-                            "size": size,
-                        }
-                    )
+            exported_files = self._export_files_from_work(export_files, real_work)
             reply_out: dict[str, Any] = {
                 "kind": "shell_result",
                 "ok": proc.returncode == 0,
@@ -891,6 +1018,176 @@ class _SandboxSession:
                 "cwd": work_dir,
                 "work_files": _list_shallow_work_files(real_work, limit=50),
             }
+
+    def start_bg_shell(
+        self,
+        command: str,
+        *,
+        sync_files: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        cmd = str(command or "").strip()
+        work_dir, real_work = self._prepare_work_dir()
+        if not cmd:
+            return {
+                "kind": "shell_bg_result",
+                "ok": False,
+                "action": "start_bg",
+                "error": "后台 Shell 命令不能为空",
+                "cwd": work_dir,
+            }
+        with self._bg_lock:
+            running_count = sum(1 for j in self._bg_jobs.values() if j.status == "running")
+            if running_count >= MAX_CONCURRENT_BG_JOBS:
+                return {
+                    "kind": "shell_bg_result",
+                    "ok": False,
+                    "action": "start_bg",
+                    "error": f"当前会话并发后台 Shell 任务已达上限（{MAX_CONCURRENT_BG_JOBS} 个），请先停止或等待已有任务完成",
+                    "cwd": work_dir,
+                }
+            # Evict oldest finished jobs if retained count is full.
+            if len(self._bg_jobs) >= MAX_RETAINED_BG_JOBS:
+                finished_keys = [
+                    k for k, j in self._bg_jobs.items() if j.status != "running"
+                ]
+                while len(self._bg_jobs) >= MAX_RETAINED_BG_JOBS and finished_keys:
+                    self._bg_jobs.pop(finished_keys.pop(0), None)
+
+        _inputs_dir, sync_err = self._sync_files_into_inputs(sync_files, real_work)
+        if sync_err:
+            return {
+                "kind": "shell_bg_result",
+                "ok": False,
+                "action": "start_bg",
+                "error": sync_err,
+                "cwd": work_dir,
+            }
+        try:
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                cwd=real_work,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=self._shell_env(work_dir),
+            )
+        except Exception as exc:
+            return {
+                "kind": "shell_bg_result",
+                "ok": False,
+                "action": "start_bg",
+                "error": f"启动后台 Shell 失败: {type(exc).__name__}: {exc}",
+                "cwd": work_dir,
+            }
+        job_id = f"bg_{uuid.uuid4().hex[:12]}"
+        job = _BackgroundShellJob(job_id, cmd, proc)
+        with self._bg_lock:
+            self._bg_jobs[job_id] = job
+        return {
+            "kind": "shell_bg_result",
+            "ok": True,
+            "action": "start_bg",
+            "job_id": job_id,
+            "status": "running",
+            "pid": proc.pid,
+            "cwd": work_dir,
+            "work_files": _list_shallow_work_files(real_work, limit=50),
+        }
+
+    def poll_bg_shell(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        wait_seconds: float = 0.0,
+        export_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_id = str(job_id or "").strip()
+        work_dir, real_work = self._prepare_work_dir()
+        with self._bg_lock:
+            job = self._bg_jobs.get(clean_id)
+        if job is None:
+            return {
+                "kind": "shell_bg_result",
+                "ok": False,
+                "action": "poll_bg",
+                "job_id": clean_id,
+                "error": f"未找到后台 Shell 任务: {clean_id}",
+                "cwd": work_dir,
+            }
+        if wait_seconds and wait_seconds > 0:
+            job.wait_for_change(offset, wait_seconds)
+        output, next_offset, truncated = job.read_output(offset)
+        summary = job.summary()
+        reply: dict[str, Any] = {
+            "kind": "shell_bg_result",
+            "ok": True,
+            "action": "poll_bg",
+            "job_id": clean_id,
+            "status": summary["status"],
+            "exit_code": summary["exit_code"],
+            "duration_ms": summary["duration_ms"],
+            "output": output,
+            "next_offset": next_offset,
+            "truncated": truncated,
+            "cwd": work_dir,
+            "work_files": _list_shallow_work_files(real_work, limit=50),
+        }
+        exported_files = self._export_files_from_work(export_files, real_work)
+        if exported_files:
+            reply["exported_files"] = exported_files
+        return reply
+
+    def stop_bg_shell(self, job_id: str) -> dict[str, Any]:
+        clean_id = str(job_id or "").strip()
+        work_dir, real_work = self._prepare_work_dir()
+        with self._bg_lock:
+            job = self._bg_jobs.get(clean_id)
+        if job is None:
+            return {
+                "kind": "shell_bg_result",
+                "ok": False,
+                "action": "stop_bg",
+                "job_id": clean_id,
+                "error": f"未找到后台 Shell 任务: {clean_id}",
+                "cwd": work_dir,
+            }
+        job.terminate_group()
+        output, next_offset, truncated = job.read_output(max(0, job.total_bytes - 4096))
+        summary = job.summary()
+        return {
+            "kind": "shell_bg_result",
+            "ok": True,
+            "action": "stop_bg",
+            "job_id": clean_id,
+            "status": summary["status"],
+            "exit_code": summary["exit_code"],
+            "duration_ms": summary["duration_ms"],
+            "output": output,
+            "next_offset": next_offset,
+            "truncated": truncated,
+            "cwd": work_dir,
+            "work_files": _list_shallow_work_files(real_work, limit=50),
+        }
+
+    def list_bg_shells(self) -> dict[str, Any]:
+        with self._bg_lock:
+            jobs = [j.summary() for j in self._bg_jobs.values()]
+        return {
+            "kind": "shell_bg_result",
+            "ok": True,
+            "action": "list_bg",
+            "jobs": jobs,
+        }
+
+    def close_all_bg_shells(self) -> None:
+        with self._bg_lock:
+            jobs = list(self._bg_jobs.values())
+        for job in jobs:
+            if job.status == "running":
+                with suppress(Exception):
+                    job.terminate_group(grace_seconds=0.8)
 
 
 def _list_shallow_work_files(work_dir: str, *, limit: int = 50) -> list[str]:
@@ -998,9 +1295,34 @@ def main() -> None:
                 )
                 channel.send(reply)
                 continue
+            if kind == "shell_bg_start":
+                reply = session.start_bg_shell(
+                    str(message.get("command") or ""),
+                    sync_files=list(message.get("sync_files") or []) or None,
+                )
+                channel.send(reply)
+                continue
+            if kind == "shell_bg_poll":
+                reply = session.poll_bg_shell(
+                    str(message.get("job_id") or ""),
+                    offset=int(message.get("offset") or 0),
+                    wait_seconds=float(message.get("wait_seconds") or 0.0),
+                    export_files=list(message.get("export_files") or []) or None,
+                )
+                channel.send(reply)
+                continue
+            if kind == "shell_bg_stop":
+                reply = session.stop_bg_shell(str(message.get("job_id") or ""))
+                channel.send(reply)
+                continue
+            if kind == "shell_bg_list":
+                channel.send(session.list_bg_shells())
+                continue
     except EOFError:
         return
     finally:
+        with suppress(Exception):
+            session.close_all_bg_shells()
         with suppress(Exception):
             in_stream.close()
         with suppress(Exception):
