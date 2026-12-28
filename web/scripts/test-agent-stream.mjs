@@ -9,6 +9,8 @@ import * as diagnostics from '../src/lib/agent-diagnostics.ts'
 import * as commands from '../src/lib/slash-commands.ts'
 import * as sse from '../src/lib/sse.ts'
 import * as sessionKnowledge from '../src/lib/session-knowledge.ts'
+import * as secureForms from '../src/lib/agent-secure-forms.ts'
+import * as rewindTimeline from '../src/lib/rewind-timeline.ts'
 import { providerProfileChanged } from '../src/lib/agent-settings.ts'
 import { compileComponent } from './test-mcp-observation.mjs'
 
@@ -23,14 +25,15 @@ const original = { id: 'original-answer', role: 'assistant', content: 'Original 
 
 async function mount(t, history = [original], network = {}) {
   const hooks = [], effects = [], layouts = [], calls = [], toasts = [], timers = new Map(), updatesAfterUnmount = []
+  const childHooksMap = new Map()
   const animationFrames = new Map()
   const resizeObservers = new Set()
-  let cursor = 0, dirty = true, mounted = true, tree, timerId = 0, frameId = 0, identity = 'synthetic-identity'
+  let activeHooks = hooks, activeCursor = 0, dirty = true, mounted = true, tree, timerId = 0, frameId = 0, identity = 'synthetic-identity'
   function hook(kind, initialize) {
-    const index = cursor++
-    if (!hooks[index]) hooks[index] = { kind, ...initialize() }
-    assert.equal(hooks[index].kind, kind)
-    return hooks[index]
+    const index = activeCursor++
+    if (!activeHooks[index]) activeHooks[index] = { kind, ...initialize() }
+    assert.equal(activeHooks[index].kind, kind)
+    return activeHooks[index]
   }
   const changed = (before, after) => !before || !after || before.length !== after.length
     || after.some((value, index) => !Object.is(value, before[index]))
@@ -70,7 +73,9 @@ async function mount(t, history = [original], network = {}) {
     ['@/stores/apiStore', { CLOUD_SERVICES: [], DEFAULT_CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
     ['@/lib/model-registry', { MODELS_UPDATED_EVENT: 'nova:models-updated', formatContextWindow: () => '' }],
-    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/threadLedger', threadLedger], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse], ['@/lib/session-knowledge', sessionKnowledge],
+    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/agent-secure-forms', secureForms], ['@/lib/rewind-timeline', rewindTimeline], ['@/lib/threadLedger', threadLedger], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse], ['@/lib/session-knowledge', sessionKnowledge],
+    ['../knowledge/useReparseJob', { useReparseJob: () => ({ activeJob: null, startJobFromResponse: () => {}, cancelJob: async () => {} }) }],
+    ['./knowledge/useReparseJob', { useReparseJob: () => ({ activeJob: null, startJobFromResponse: () => {}, cancelJob: async () => {} }) }],
     ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
     ['@/lib/clipboard', { copyText: async () => true }],
     ['@/components/common/LazyBoundary', { LazyBoundary: 'LazyBoundary', lazyComponent: () => 'LazyComponent' }],
@@ -151,7 +156,7 @@ async function mount(t, history = [original], network = {}) {
     if (!mounted) return
     for (let iteration = 0; dirty || layouts.length || effects.length; iteration++) {
       assert.ok(iteration < 30, 'Effects did not settle')
-      cursor = 0; dirty = false
+      activeHooks = hooks; activeCursor = 0; dirty = false
       tree = exports.AgentPanel()
       while (layouts.length) layouts.shift()()
       while (effects.length) effects.shift()()
@@ -168,11 +173,51 @@ async function mount(t, history = [original], network = {}) {
     }
     render()
   }
-  function elements(node = tree) {
+  function elements(node = tree, path = 'root') {
     if (!node || typeof node !== 'object') return []
-    if (typeof node.type === 'function') return elements(node.type(node.props))
-    return [node, ...[node.props?.children].flat(Infinity)
-      .filter(child => child && typeof child === 'object').flatMap(child => elements(child))]
+    if (typeof node.type === 'function') {
+      const key = `${path}/${node.type.name || 'fn'}#${node.key ?? ''}`
+      let slotHooks = childHooksMap.get(key)
+      if (!slotHooks) {
+        slotHooks = []
+        childHooksMap.set(key, slotHooks)
+      }
+      const prevHooks = activeHooks
+      const prevCursor = activeCursor
+      let rendered
+      activeHooks = slotHooks
+      activeCursor = 0
+      try {
+        rendered = node.type(node.props)
+      } finally {
+        activeHooks = prevHooks
+        activeCursor = prevCursor
+      }
+      return elements(rendered, key)
+    }
+    const children = [node.props?.children].flat(Infinity)
+    return [node, ...children.flatMap((child, idx) =>
+      child && typeof child === 'object' ? elements(child, `${path}.${idx}`) : [])]
+  }
+  function nodeText(node) {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(nodeText).join('')
+    if (typeof node === 'object') return nodeText(node.props?.children)
+    return ''
+  }
+  function openMoreMenu() {
+    const moreBtn = elements().find(el => el.props?.['aria-label'] === '更多操作')
+    assert.ok(moreBtn, 'Expected 更多操作 button')
+    moreBtn.props.onClick()
+    render()
+  }
+  function clickClearHistory() {
+    openMoreMenu()
+    const clearBtn = elements().find(el => el.type === 'button' && nodeText(el).includes('清空聊天记录'))
+    assert.ok(clearBtn, 'Expected 清空聊天记录 button in 更多操作 menu')
+    clearBtn.props.onClick()
+    render()
   }
   function button(title) {
     const matches = elements().filter(element => element.type === 'button' && element.props.title === title)
@@ -235,6 +280,9 @@ async function mount(t, history = [original], network = {}) {
   function unmount() {
     if (!mounted) return
     for (const slot of hooks) if (slot.kind === 'effect') slot.cleanup?.()
+    for (const slotHooks of childHooksMap.values()) {
+      for (const slot of slotHooks) if (slot.kind === 'effect') slot.cleanup?.()
+    }
     mounted = false
   }
   function triggerResize() {
@@ -245,7 +293,7 @@ async function mount(t, history = [original], network = {}) {
   }
   t.after(unmount)
   render(); await flush()
-  return { calls, toasts, flush, render, elements, button, content, messageViewport, triggerResize, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
+  return { calls, toasts, flush, render, elements, nodeText, openMoreMenu, clickClearHistory, button, content, messageViewport, triggerResize, regeneration, send, draft, switchBot, tick, unmount, updatesAfterUnmount,
     identity: value => { identity = value },
     runs: () => elements().filter(element => element.type === 'AgentExecutionRun').map(element => element.props.run),
   }
@@ -259,16 +307,22 @@ test('the asset drawer opens the current bot tabs and reloads files and knowledg
   panel.render()
   assert.equal(panel.elements().find(element => element.type === 'AgentPromptTab').key, 'default_assistant')
 
-  const select = (title, tabType, endpoint) => {
+  const selectByText = (prefix, tabType, endpoint) => {
     const previousRequests = panel.calls.filter(call => call.url === endpoint).length
-    panel.button(title).props.onClick()
+    const btn = panel.elements().find(el => el.type === 'button' && panel.nodeText(el).trim().startsWith(prefix))
+    assert.ok(btn, `Expected tab button starting with ${prefix}`)
+    btn.props.onClick()
     panel.render()
     assert.equal(panel.calls.filter(call => call.url === endpoint).length, previousRequests + 1)
     assert.ok(panel.elements().some(element => element.type === tabType))
     assert.ok(!panel.elements().some(element => element.type === 'AgentPromptTab'))
   }
-  select('查看与管理该智能体处理过的所有文件与产出物', 'AgentFilesTab', '/api/agent/bots/default_assistant/files')
-  select('挂载业务规范文档与排障手册 (混合 RAG)', 'AgentKnowledgeTab', '/api/agent/bots/default_assistant/knowledge/docs')
+  selectByText('文件', 'AgentFilesTab', '/api/agent/bots/default_assistant/files')
+  const toolsBtn = panel.elements().find(el => el.type === 'button' && panel.nodeText(el).trim().startsWith('工具与知识'))
+  assert.ok(toolsBtn, 'Expected tab button starting with 工具与知识')
+  toolsBtn.props.onClick()
+  panel.render()
+  selectByText('知识库', 'AgentKnowledgeTab', '/api/agent/bots/default_assistant/knowledge/docs')
   panel.button('关闭设置').props.onClick()
   await panel.flush()
   assert.ok(!panel.elements().some(element => element.type === 'AgentKnowledgeTab'))
@@ -537,9 +591,20 @@ test('rejecting an ordinary chat preserves a newer composer draft', async t => {
 
 test('rejected uploads return to the composer without a ghost turn', async t => {
   const attachment = { id: 'attachment', name: 'notes.txt', size: 10, path: '/synthetic/notes', type: 'txt' }
-  const panel = await mount(t, [{ id: 'user-file', role: 'user', content: 'Read my file',
-    metadata: { attachments: [attachment] } }])
-  panel.button('编辑并重新发送').props.onClick(); panel.render()
+  const panel = await mount(t)
+  const fileInput = panel.elements().find(el => el.type === 'input' && el.props?.type === 'file')
+  assert.ok(fileInput, 'Expected composer file input')
+  fileInput.props.onChange({
+    target: {
+      files: [{ name: 'notes.txt', size: 10, type: 'text/plain' }],
+      value: 'notes.txt',
+    },
+  })
+  panel.render()
+  const uploadCall = panel.calls.findLast(call => call.url.endsWith('/upload') && call.method === 'POST')
+  assert.ok(uploadCall, 'Expected upload POST request')
+  uploadCall.respond({ file: attachment })
+  await panel.flush()
   const request = panel.send('Read my file')
   assert.deepEqual(JSON.parse(request.options.body).attachments, [attachment])
   request.respond({ detail: 'Rejected' }, 403)
@@ -741,7 +806,7 @@ test('a history response from an earlier identity cannot render in the current i
 
 test('a rejected history deletion preserves messages and never announces success', async t => {
   const panel = await mount(t)
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ detail: 'History deletion denied' }, 403)
   await panel.flush()
@@ -799,7 +864,7 @@ test('a question card cannot submit twice while its first response is pending', 
 test('the composer cannot answer a question while history deletion is pending', async t => {
   const panel = await mount(t)
   await waitForQuestion(panel, 'clearing-question')
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.send('A reply during history deletion')
   assert.equal(panel.calls.some(call => call.url.includes('/questions/')), false)
@@ -911,7 +976,7 @@ test('a late history page cannot restore messages after successful deletion', as
       && child.props.children === '向上滑动或点击加载更早历史')).props.onClick()
   panel.render()
   const page = panel.calls.findLast(call => call.url.includes('before_id='))
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true })
   await panel.flush()
@@ -976,7 +1041,7 @@ test('rejected deletion preserves a live question, its draft and the continuing 
   await waitForQuestion(panel, 'preserved-question')
   const stream = panel.calls.findLast(call => call.url.endsWith('/chat'))
   panel.draft('Answer draft')
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ detail: 'Deletion denied' }, 403)
   await panel.flush()
@@ -992,7 +1057,7 @@ test('accepted deletion invalidates the live reader before any late SSE can rest
   const panel = await mount(t)
   const stream = panel.send('Synthetic task to clear')
   stream.stream([['message', { content: 'Partial result' }]], true); await panel.flush()
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true }); await panel.flush()
   stream.emit('message', { content: 'Deleted result must stay hidden' }); stream.emit('done', {}); stream.finish()
@@ -1003,7 +1068,7 @@ test('accepted deletion invalidates the live reader before any late SSE can rest
 
 test('a deletion accepted for the earlier bot cannot clear the new bot answer', async t => {
   const panel = await mount(t)
-  panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+  panel.clickClearHistory()
   panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
   const request = panel.calls.findLast(call => call.method === 'DELETE')
   panel.switchBot('Synthetic Beta'); await panel.flush()
@@ -1170,7 +1235,7 @@ for (const action of ['switch', 'unmount', 'clear']) {
     if (action === 'switch') { panel.switchBot('Synthetic Beta'); await panel.flush() }
     else if (action === 'unmount') panel.unmount()
     else {
-      panel.elements().find(element => element.props.title === '清空聊天记录').props.onClick(); panel.render()
+      panel.clickClearHistory()
       panel.elements().find(element => element.type === 'AgentPanelModals').props.onConfirmClearHistory(); panel.render()
       panel.calls.findLast(call => call.method === 'DELETE').respond({ success: true }); await panel.flush()
     }
@@ -1637,21 +1702,18 @@ test('lightweight mode adapts welcome/composer copy, hides @mention button, and 
     .join(' ')
 
   // Welcome copy and composer adapt to lightweight mode and hide @协同 + approval-history clutter.
-  assert.match(allText(), /当前处于轻量对话模式，聚焦自然沟通/)
+  assert.match(allText(), /轻量对话模式 · 聚焦自然沟通/)
   assert.equal(allText().includes('查看历史审批记录'), false)
   assert.equal(panel.elements().some(el => el.props?.title === '协同指挥其他智能体 (@)'), false)
   const textarea = panel.elements().find(el => el.type === 'textarea')
   assert.ok(textarea)
   assert.match(textarea.props.placeholder, /支持文档附件分析、知识库检索/)
 
-  // Top bar retains direct 清空聊天记录 / 智能体设置与资产 buttons and folds secondary actions into 更多.
-  assert.ok(panel.elements().find(el => el.props?.title === '清空聊天记录'))
+  // Top bar retains direct 智能体设置与资产 button and folds 清空聊天记录 and secondary actions into 更多.
   assert.ok(panel.elements().find(el => el.props?.title === '智能体设置与资产'))
-  const moreBtn = panel.elements().find(el => el.props?.['aria-label'] === '更多操作')
-  assert.ok(moreBtn)
-  moreBtn.props.onClick()
-  panel.render()
+  panel.openMoreMenu()
 
+  assert.ok(allText().includes('清空聊天记录'))
   assert.ok(allText().includes('扩展与技能挂载'))
   assert.ok(allText().includes('下载 HTML 报告'))
   assert.equal(allText().includes('协同拓扑'), false)
@@ -1912,6 +1974,7 @@ test('chat width toggle switches composer and message container between standard
   const findChatMessage = () => panel.elements().find(el => el.props && Object.prototype.hasOwnProperty.call(el.props, 'data-chat-message'))
   const toggleBtn = () => panel.elements().find(el => el.props?.['data-chat-width-toggle'] === 'true')
 
+  panel.openMoreMenu()
   assert.ok(toggleBtn())
   assert.ok(findComposer())
   assert.ok(findChatMessage())
@@ -1923,6 +1986,7 @@ test('chat width toggle switches composer and message container between standard
   assert.match(findComposer().props.className, /max-w-6xl/)
   assert.match(findChatMessage().props.className, /max-w-6xl/)
 
+  panel.openMoreMenu()
   toggleBtn().props.onClick()
   panel.render()
   assert.match(findComposer().props.className, /max-w-4xl 2xl:max-w-5xl/)

@@ -279,7 +279,10 @@ test('unprepared stdio clearly blocks add; administrator gets a package-specific
   await ctx.panel.click('搜索')
   ctx.panel.sent.at(-1).respond({ items: [{ ...mcp, options: [{ ...option, can_prepare: true }] }], skipped: 0 }); await ctx.panel.flush()
   await ctx.panel.click('准备运行环境')
-  assert.deepEqual(ctx.prepared, [['Weather', option.package]])
+  assert.deepEqual(
+    ctx.prepared.map(([label, pkg]) => [label, { ...pkg }]),
+    [['Weather', option.package]],
+  )
   assert.equal(ctx.panel.sent.length, 2)
 })
 

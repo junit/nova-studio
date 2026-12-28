@@ -22,6 +22,7 @@ from core.agent.sandbox import (
     create_sandbox_executor,
     effective_sandbox_config,
     ensure_remote_terminal_session,
+    fetch_remote_sandbox_work_manifest,
     persistent_sandbox_pool,
     pull_remote_sandbox_work,
     push_remote_sandbox_work,
@@ -34,6 +35,8 @@ from core.agent.sandbox.pty_manager import DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS
 from core.agent.sandbox.work_sync import (
     apply_container_files_to_host_workspace,
     collect_host_workspace_payloads,
+    compute_unsynced_work_files,
+    list_container_work_manifest,
     pull_files_from_container,
     push_files_to_container,
 )
@@ -494,6 +497,77 @@ def reset_sandbox_terminal(
         user=user,
     )
     return {"success": True}
+
+
+@router.get(
+    "/bots/{bot_id}/sandbox/workspace/status",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_sandbox_workspace_status(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    """Compare container /work sha256 manifest against host workspace without booting a container."""
+    cfg = _resolve_sandbox_cfg()
+    sandbox_key = _sandbox_session_key(bot_id, user)
+    manifest_files: list[dict[str, Any]]
+    try:
+        if cfg.backend == "remote":
+            manifest = fetch_remote_sandbox_work_manifest(cfg, sandbox_key)
+            manifest_files = list(manifest.get("files") or [])
+        else:
+            executor = persistent_sandbox_pool.get_executor(sandbox_key)
+            container_name = str(getattr(executor, "container_name", "") or "") if executor else ""
+            if not container_name:
+                return {
+                    "success": True,
+                    "container_active": False,
+                    "unsynced_count": 0,
+                    "unsynced_files": [],
+                }
+            docker_bin = getattr(executor, "docker_bin", None) or shutil.which("docker")
+            if not docker_bin:
+                return {
+                    "success": True,
+                    "container_active": True,
+                    "unsynced_count": 0,
+                    "unsynced_files": [],
+                }
+            manifest = list_container_work_manifest(
+                docker_bin,
+                container_name,
+                env=getattr(executor, "docker_env", None),
+            )
+            manifest_files = list(manifest.get("files") or [])
+    except FileNotFoundError:
+        return {
+            "success": True,
+            "container_active": False,
+            "unsynced_count": 0,
+            "unsynced_files": [],
+        }
+    except Exception as exc:
+        logger.debug("Sandbox workspace status check skipped (%s): %s", sandbox_key, exc)
+        return {
+            "success": True,
+            "container_active": False,
+            "unsynced_count": 0,
+            "unsynced_files": [],
+        }
+
+    ws_svc = _build_workspace_service(
+        bot_id,
+        subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+    )
+    unsynced = compute_unsynced_work_files(ws_svc, manifest_files)
+    return {
+        "success": True,
+        "container_active": True,
+        "unsynced_count": len(unsynced),
+        "unsynced_files": unsynced[:50],
+    }
 
 
 @router.post(

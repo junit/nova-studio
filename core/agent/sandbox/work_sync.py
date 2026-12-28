@@ -205,6 +205,85 @@ sys.stdout.write(json.dumps({
 }, ensure_ascii=False))
 """
 
+_CONTAINER_MANIFEST_SCRIPT = r"""
+import hashlib, json, os, sys
+
+payload = json.loads(sys.stdin.read() or "{}")
+max_files = int(payload.get("max_files") or 200)
+max_single = int(payload.get("max_single") or 10 * 1024 * 1024)
+max_total = int(payload.get("max_total") or 25 * 1024 * 1024)
+
+real_work = os.path.realpath("/work")
+files = []
+skipped = []
+total_bytes = 0
+
+if os.path.isdir(real_work):
+    for dirpath, dirnames, filenames in os.walk(real_work, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, real_work).replace(os.sep, "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d.startswith(".") or d == "__pycache__":
+                continue
+            if not rel_dir and d == "inputs":
+                continue
+            dpath = os.path.join(dirpath, d)
+            if os.path.islink(dpath):
+                skipped.append(f"{rel_dir}/{d}" if rel_dir else d)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if fname.startswith(".") or fname.endswith((".pyc", ".tmp")):
+                continue
+            rel = f"{rel_dir}/{fname}" if rel_dir else fname
+            fpath = os.path.join(dirpath, fname)
+            if os.path.islink(fpath):
+                skipped.append(rel)
+                continue
+            real_f = os.path.realpath(fpath)
+            if os.path.commonpath([real_work, real_f]) != real_work or not os.path.isfile(real_f):
+                skipped.append(rel)
+                continue
+            if len(files) >= max_files:
+                skipped.append(rel)
+                continue
+            try:
+                size = os.path.getsize(real_f)
+            except OSError:
+                skipped.append(rel)
+                continue
+            if size > max_single or (total_bytes + size) > max_total:
+                skipped.append(rel)
+                continue
+            h = hashlib.sha256()
+            try:
+                with open(real_f, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+            except OSError:
+                skipped.append(rel)
+                continue
+            total_bytes += size
+            files.append({
+                "rel_path": rel,
+                "size_bytes": size,
+                "sha256": h.hexdigest(),
+            })
+
+sys.stdout.write(json.dumps({
+    "ok": True,
+    "files": files,
+    "skipped": skipped,
+}, ensure_ascii=False))
+"""
+
 
 def map_container_rel_path_to_workspace(rel_path: str) -> str | None:
     """Map a relative path inside container ``/work`` into a valid workspace path.
@@ -312,6 +391,65 @@ def pull_files_from_container(
         env=env,
         timeout=timeout,
     )
+
+
+def list_container_work_manifest(
+    docker_bin: str,
+    container_name: str,
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Return metadata-only manifest (rel_path, size_bytes, sha256) of container ``/work``."""
+    return _run_container_sync_script(
+        docker_bin,
+        container_name,
+        _CONTAINER_MANIFEST_SCRIPT,
+        {
+            "max_files": MAX_WORK_SYNC_FILES,
+            "max_single": MAX_WORK_SYNC_SINGLE_BYTES,
+            "max_total": MAX_WORK_SYNC_TOTAL_BYTES,
+        },
+        env=env,
+        timeout=timeout,
+    )
+
+
+def compute_unsynced_work_files(
+    workspace_service: AgentWorkspaceService,
+    container_manifest_files: list[dict[str, Any]],
+) -> list[str]:
+    """Compare container manifest sha256 hashes against host workspace and return unsynced paths."""
+    existing_hashes: dict[str, str] = {}
+    with suppress(Exception):
+        for entry in workspace_service.list_files():
+            rel_key = str(entry.get("path") or entry.get("rel_path") or "").strip()
+            if not rel_key:
+                continue
+            digest = str(entry.get("sha256") or "").strip().lower()
+            if not digest:
+                with suppress(Exception):
+                    abs_path = workspace_service._abs_path(rel_key)
+                    if os.path.isfile(abs_path):
+                        h = hashlib.sha256()
+                        with open(abs_path, "rb") as fh:
+                            for chunk in iter(lambda: fh.read(65536), b""):
+                                h.update(chunk)
+                        digest = h.hexdigest().lower()
+            existing_hashes[rel_key] = digest
+
+    unsynced: set[str] = set()
+    for item in container_manifest_files or []:
+        if not isinstance(item, dict):
+            continue
+        raw_rel = str(item.get("rel_path") or "").strip()
+        ws_rel = map_container_rel_path_to_workspace(raw_rel)
+        if not ws_rel:
+            continue
+        c_sha = str(item.get("sha256") or "").strip().lower()
+        if not c_sha or existing_hashes.get(ws_rel) != c_sha:
+            unsynced.add(ws_rel)
+    return sorted(unsynced)
 
 
 def collect_host_workspace_payloads(
@@ -450,6 +588,8 @@ __all__ = [
     "MAX_WORK_SYNC_TOTAL_BYTES",
     "apply_container_files_to_host_workspace",
     "collect_host_workspace_payloads",
+    "compute_unsynced_work_files",
+    "list_container_work_manifest",
     "map_container_rel_path_to_workspace",
     "pull_files_from_container",
     "push_files_to_container",

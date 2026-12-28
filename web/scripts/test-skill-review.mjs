@@ -112,7 +112,12 @@ function mountPanel(t, overrides = {}) {
             // Intentionally permit delivery after abort: correctness must also
             // cover a response already in flight when target cleanup happens.
             const snapshot = structuredClone(value)
-            resolve({ ok: status >= 200 && status < 300, json: async () => snapshot })
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              json: async () => snapshot,
+              text: async () => (typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot)),
+            })
           },
         }
         requests.push(request)

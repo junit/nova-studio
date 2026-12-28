@@ -60,12 +60,14 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const [syncingPush, setSyncingPush] = useState(false)
   const [resetting, setResetting] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
+  const [unsyncedFiles, setUnsyncedFiles] = useState<string[]>([])
 
   const mountRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const connectSeqRef = useRef(0)
+  const statusCheckTimerRef = useRef<number | null>(null)
   const onConnectionChangeRef = useRef(onConnectionChange)
   onConnectionChangeRef.current = onConnectionChange
 
@@ -76,6 +78,32 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
     if (jsonBody) headers['Content-Type'] = 'application/json'
     return headers
   }, [])
+
+  const refreshWorkspaceStatus = useCallback(async () => {
+    if (!botId) return
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/sandbox/workspace/status`, {
+        headers: authHeaders(),
+        cache: 'no-store',
+      })
+      if (!res.ok) return
+      const data = await res.json()
+      const next = Array.isArray(data?.unsynced_files) ? data.unsynced_files.map((v: unknown) => String(v)) : []
+      setUnsyncedFiles(next)
+    } catch {
+      // Best-effort status check; ignore transient errors.
+    }
+  }, [authHeaders, botId])
+
+  const scheduleWorkspaceStatusCheck = useCallback((delayMs = 1200) => {
+    if (statusCheckTimerRef.current !== null) {
+      window.clearTimeout(statusCheckTimerRef.current)
+    }
+    statusCheckTimerRef.current = window.setTimeout(() => {
+      statusCheckTimerRef.current = null
+      void refreshWorkspaceStatus()
+    }, delayMs)
+  }, [refreshWorkspaceStatus])
 
   const closeActiveSocket = useCallback(() => {
     const ws = wsRef.current
@@ -172,6 +200,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
         setErrorMsg('')
         onConnectionChangeRef.current?.(true)
         sendResize()
+        scheduleWorkspaceStatusCheck(1200)
         termRef.current?.focus()
       }
 
@@ -261,6 +290,9 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(encoder.encode(data))
+        if (data.includes('\r') || data.includes('\n')) {
+          scheduleWorkspaceStatusCheck(1200)
+        }
       }
     })
 
@@ -283,6 +315,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
     return () => {
       connectSeqRef.current += 1
       if (resizeTimer !== null) window.clearTimeout(resizeTimer)
+      if (statusCheckTimerRef.current !== null) {
+        window.clearTimeout(statusCheckTimerRef.current)
+        statusCheckTimerRef.current = null
+      }
       resizeObserver.disconnect()
       themeObserver.disconnect()
       dataDisposable.dispose()
@@ -291,7 +327,15 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       termRef.current = null
       fitRef.current = null
     }
-  }, [open, botId, closeActiveSocket, connect, sendResize])
+  }, [open, botId, closeActiveSocket, connect, scheduleWorkspaceStatusCheck, sendResize])
+
+  useEffect(() => {
+    if (!open || status !== 'connected') return
+    const interval = window.setInterval(() => {
+      void refreshWorkspaceStatus()
+    }, 8000)
+    return () => window.clearInterval(interval)
+  }, [open, status, refreshWorkspaceStatus])
 
   useEffect(() => {
     if (!open) return
@@ -320,6 +364,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
           ? `已同步 ${syncedFiles.length} 个文件到工作区${snapshotId ? `（快照 ${snapshotId.slice(0, 8)}）` : ''}`
           : `容器 /work 无新增变更（${Number(data?.unchanged_count || 0)} 个文件一致）`
       showToast?.({ type: 'success', message: msg })
+      void refreshWorkspaceStatus()
     } catch (err: any) {
       showToast?.({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -344,6 +389,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
         type: 'success',
         message: `已推入 ${Number(data?.pushed_count || 0)} 个工作区文件到容器 /work`,
       })
+      void refreshWorkspaceStatus()
     } catch (err: any) {
       showToast?.({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -369,6 +415,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
         throw new Error(await extractApiError(res, '重置沙箱容器失败'))
       }
       termRef.current?.clear()
+      setUnsyncedFiles([])
       showToast?.({ type: 'info', message: '沙箱容器已重置，正在重新连接…' })
       await connect()
     } catch (err: any) {
@@ -376,6 +423,16 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
     } finally {
       setResetting(false)
     }
+  }
+
+  const handleClose = () => {
+    if (unsyncedFiles.length > 0) {
+      showToast?.({
+        type: 'info',
+        message: `容器 /work 仍有 ${unsyncedFiles.length} 个未同步文件（容器已保留，下次打开可点「同步到工作区」）`,
+      })
+    }
+    onClose()
   }
 
   if (!open) return null
@@ -422,11 +479,27 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             size="sm"
             disabled={syncingPull || readOnly}
             onClick={() => void handlePullWorkspace()}
-            className="h-7 px-2 text-[11px] cursor-pointer"
-            title={readOnly ? '只读安全模式下不可写回工作区' : '将容器 /work 变更同步回宿主工作区并生成快照'}
+            className={`h-7 px-2 text-[11px] cursor-pointer ${
+              unsyncedFiles.length > 0 && !readOnly
+                ? 'border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/60'
+                : ''
+            }`}
+            title={
+              readOnly
+                ? '只读安全模式下不可写回工作区'
+                : unsyncedFiles.length > 0
+                ? `未同步变更：${unsyncedFiles.slice(0, 5).join(', ')}${unsyncedFiles.length > 5 ? ' 等' : ''}`
+                : '将容器 /work 变更同步回宿主工作区并生成快照'
+            }
           >
             <Upload className="mr-1 h-3 w-3" />
-            <span>{syncingPull ? '同步中' : '同步到工作区'}</span>
+            <span>
+              {syncingPull
+                ? '同步中'
+                : unsyncedFiles.length > 0
+                ? `同步到工作区 (${unsyncedFiles.length})`
+                : '同步到工作区'}
+            </span>
           </Button>
           <Button
             type="button"
@@ -465,7 +538,11 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
           </Button>
           {confirmReset ? (
             <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-1.5 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
-              <span className="text-[10px] text-rose-700 dark:text-rose-300">确认重置？</span>
+              <span className="text-[10px] text-rose-700 dark:text-rose-300">
+                {unsyncedFiles.length > 0
+                  ? `有 ${unsyncedFiles.length} 个未同步文件，确认重置？`
+                  : '确认重置？'}
+              </span>
               <button
                 type="button"
                 disabled={resetting}
@@ -513,7 +590,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             type="button"
             variant="ghost"
             size="sm"
-            onClick={onClose}
+            onClick={handleClose}
             className="h-7 px-1.5 text-slate-600 dark:text-slate-300 cursor-pointer"
             title="关闭面板（保留容器与会话缓冲）"
             aria-label="关闭终端面板"

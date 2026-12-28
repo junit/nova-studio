@@ -47,7 +47,11 @@ from .pty_manager import (
     serve_pty_websocket,
     spawn_docker_exec_pty,
 )
-from .work_sync import pull_files_from_container, push_files_to_container
+from .work_sync import (
+    list_container_work_manifest,
+    pull_files_from_container,
+    push_files_to_container,
+)
 
 logger = logging.getLogger("tim.agent.sandbox.gateway")
 
@@ -906,6 +910,27 @@ def create_sandbox_gateway_app(
             prune_writable_areas=prune,
         )
         return {**result, "container_name": entry.container_name, "created": created}
+
+    @app.get("/v1/sandbox/sessions/{session_key}/work/manifest")
+    async def get_session_work_manifest(session_key: str, request: Request) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_key = _sanitize_session_key(session_key)
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        entry = await session_registry.get_entry(clean_key)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Sandbox session not found")
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker unavailable")
+        result = await asyncio.to_thread(
+            list_container_work_manifest,
+            docker_bin,
+            entry.container_name,
+            env=env,
+        )
+        return {**result, "container_name": entry.container_name}
 
     @app.post("/v1/sandbox/sessions/{session_key}/work/pull")
     async def pull_session_work(session_key: str, request: Request) -> dict[str, Any]:

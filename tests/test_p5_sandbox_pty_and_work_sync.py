@@ -33,6 +33,7 @@ from core.agent.sandbox.terminal_tickets import SandboxTerminalTicketStore
 from core.agent.sandbox.work_sync import (
     apply_container_files_to_host_workspace,
     collect_host_workspace_payloads,
+    compute_unsynced_work_files,
     map_container_rel_path_to_workspace,
 )
 from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
@@ -526,3 +527,94 @@ def test_gateway_terminal_ensure_ws_auth_and_healthz(tmp_path: Path) -> None:
         assert d.status_code == 200
         assert d.json()["deleted"] is True
         assert "gw-c1" in disposed
+
+        # Manifest endpoint requires auth and returns 404 after session removal
+        assert client.get("/v1/sandbox/sessions/s1/work/manifest").status_code == 401
+        assert client.get("/v1/sandbox/sessions/s1/work/manifest", headers=auth_hdr).status_code == 404
+
+
+def test_compute_unsynced_work_files_and_host_status_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    mgr = _make_bot_manager(tmp_path)
+    bot_id = "pty-test-bot"
+    user = CurrentUser(subject="alice", roles=frozenset({"admin"}))
+    work_tree = mgr.get_workspace_dir(bot_id, user_id="alice")
+    ws_svc = AgentWorkspaceService(
+        work_tree,
+        db_path=mgr.metadata_store.path,
+        bot_id=bot_id,
+        owner_subject="alice",
+    )
+    v1_bytes = b"print('same')\n"
+    ws_svc.write_file("scripts/same.py", v1_bytes)
+    same_sha = hashlib.sha256(v1_bytes).hexdigest()
+    new_sha = hashlib.sha256(b"print('new')\n").hexdigest()
+
+    unsynced = compute_unsynced_work_files(
+        ws_svc,
+        [
+            {"rel_path": "scripts/same.py", "size_bytes": len(v1_bytes), "sha256": same_sha},
+            {"rel_path": "top_new.py", "size_bytes": 13, "sha256": new_sha},
+            {"rel_path": "inputs/ignored.txt", "size_bytes": 1, "sha256": "abc"},
+        ],
+    )
+    assert unsynced == ["drafts/top_new.py"]
+
+    local_pool = PersistentSandboxPool(idle_ttl_seconds=60.0, max_sessions=4)
+    fake_cfg = SandboxConfig(backend="docker", image="nova-studio-sandbox:latest")
+
+    class _FakeEngine:
+        def get_sandbox_session_key(self, bid: str, user_id: str | None = None, **_kw: Any) -> str:
+            return f"{bid}:{user_id or 'alice'}"
+
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
+    monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+
+    app = FastAPI()
+    app.dependency_overrides[current_user] = lambda: user
+    app.include_router(agent_sandbox_terminal.router, prefix="/api/agent")
+
+    try:
+        with TestClient(app) as client:
+            # Inactive container never boots a container and reports 0 unsynced files.
+            resp_idle = client.get(f"/api/agent/bots/{bot_id}/sandbox/workspace/status")
+            assert resp_idle.status_code == 200
+            assert resp_idle.json() == {
+                "success": True,
+                "container_active": False,
+                "unsynced_count": 0,
+                "unsynced_files": [],
+            }
+
+            # Active container returns diffed unsynced list using metadata manifest.
+            local_pool.ensure_container(
+                f"{bot_id}:alice",
+                fingerprint="fp",
+                factory=lambda: _FakeExecutor("fake-docker-status"),
+            )
+            monkeypatch.setattr(
+                agent_sandbox_terminal,
+                "list_container_work_manifest",
+                lambda *_a, **_kw: {
+                    "ok": True,
+                    "files": [
+                        {"rel_path": "scripts/same.py", "size_bytes": len(v1_bytes), "sha256": same_sha},
+                        {"rel_path": "outputs/report.csv", "size_bytes": 10, "sha256": new_sha},
+                    ],
+                    "skipped": [],
+                },
+            )
+            resp_active = client.get(f"/api/agent/bots/{bot_id}/sandbox/workspace/status")
+            assert resp_active.status_code == 200
+            body = resp_active.json()
+            assert body["container_active"] is True
+            assert body["unsynced_count"] == 1
+            assert body["unsynced_files"] == ["outputs/report.csv"]
+    finally:
+        local_pool.close_all()

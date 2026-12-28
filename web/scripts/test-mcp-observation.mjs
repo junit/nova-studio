@@ -11,6 +11,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { build } from 'vite'
+import * as extensionTypes from '../src/components/panels/extensions/types.ts'
 import * as scriptSkillHelpers from '../src/lib/script-skill-helpers.ts'
 
 export async function compileComponent(filename) {
@@ -99,6 +100,7 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
     ['@/components/common/AuthenticatedImage', { AuthenticatedImage: 'AuthenticatedImage' }],
     ['./ScriptSkillEditor', { ScriptSkillDirectTest: 'ScriptSkillDirectTest' }],
     ['./SkillSecurityReportView', { SkillSecurityReportView: 'SkillSecurityReportView' }],
+    ['../extensions/types', extensionTypes],
     ['@/lib/script-skill-helpers', scriptSkillHelpers],
     ['lucide-react', new Proxy({}, { get: (_target, key) => key === '__esModule' ? false : String(key) })],
     ['@/components/common/CodeEditor', { CodeEditor: 'CodeEditor' }],
@@ -118,7 +120,8 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
     exports, module: { exports }, AbortController, URL, URLSearchParams, TextEncoder,
     HTMLInputElement: class HTMLInputElement {}, HTMLTextAreaElement: class HTMLTextAreaElement {},
     require(id) { assert.ok(modules.has(id), `Unexpected runtime import: ${id}`); return modules.get(id) },
-    document: { activeElement: null }, window: { confirm: () => true },
+    document: { activeElement: null },
+    window: { confirm: () => true, addEventListener() {}, removeEventListener() {} },
     setTimeout(callback, delay) {
       assert.ok(Number.isFinite(delay) && delay >= 0)
       const id = ++timerId
@@ -134,7 +137,10 @@ export function mountComponent(t, compiled, name, initialProps, extraModules = [
           call.settled = true; callback(value)
         }
         call.respond = (body = {}, status = 200) => settle(resolveFetch, {
-          ok: status >= 200 && status < 300, status, json: async () => structuredClone(body),
+          ok: status >= 200 && status < 300,
+          status,
+          json: async () => structuredClone(body),
+          text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
         })
         call.reject = () => settle(reject, new Error('synthetic private network detail'))
         sent.push(call)
