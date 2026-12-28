@@ -190,6 +190,7 @@ def update_deployment_network(
         metadata={
             "version": result["version"],
             "extension_origin_count": len(policy.extension_private_origins),
+            "extension_trusted_network_count": len(policy.extension_trusted_networks),
             "web_origin_count": len(policy.web_private_origins),
             "allow_proxy_fake_ip": bool(policy.allow_proxy_fake_ip),
             "local_model_allowed_ports": policy.local_model_allowed_ports,

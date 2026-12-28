@@ -121,7 +121,9 @@
 
 - **单一配置入口**（「系统配置 → 网络访问 → 内网例外与代理兼容」，优先级 `环境变量 > network.toml > SQLite UI > 默认`）：
   - `extension_private_origins`（`NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS`）：统一控制 OpenAPI、技能来源、MCP HTTP 与私有化 IM Webhook/OpenAPI 的精确内网来源；
+  - `extension_trusted_networks`（`NOVA_STUDIO_EXTENSION_TRUSTED_NETWORKS`）：面向企业内网部署，支持按私有 CIDR（如 `10.0.0.0/8`）或域名后缀（如 `*.corp.internal`、`*.svc.cluster.local`）批量放行内部 OpenAPI、MCP 与私有化 IM 的 HTTP/HTTPS，同时继续阻断公网 CIDR、云元数据、环回地址、高危基础设施端口（22/3306/5432/6379 等）与显式黑名单域名（不影响 `web_fetch` 与隔离浏览器）；
   - `private_model_hosts`（`NOVA_STUDIO_ALLOW_PRIVATE_MODEL_HOSTS`，兼容旧名 `ALLOW_PRIVATE_MODEL_HOSTS`）：控制内网私有模型（vLLM/Ollama）、联网搜索（SearXNG）与链路追踪（OTLP/Langfuse）的准确 IP/CIDR/域名；
   - `local_model_allowed_ports`、`web_private_origins`、`allow_proxy_fake_ip`：同源管理与锁状态展示；
+  - 扩展主密钥与环境凭据主密钥统一回退：未配置 `NOVA_STUDIO_EXTENSION_MASTER_KEY` 时自动复用 `NOVA_STUDIO_CREDENTIAL_MASTER_KEY`（含 `*_PREVIOUS_KEYS`）；本地开发免鉴权模式下自动生成 `0600` 本地密钥文件，生产/认证模式仍强制 fail-closed；
   - 云元数据地址（`169.254.169.254` 等）在所有模块中均为硬拦截，不可通过任何例外放开。
 - **直达报错引导**：MCP/扩展、模型与 IM 的网络策略拦截提示均附带精确来源与 UI 配置路径；扩展中心遇拦截时对管理员提供一键跳转按钮（`#network-settings`）。

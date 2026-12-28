@@ -48,11 +48,29 @@ class SecretVault:
     def __init__(self, store: ExtensionStore, *, key: bytes | None = None, previous_keys: Iterable[bytes] = ()):
         self.store = store
         if key is None:
-            value = os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "")
-            if not value:
-                raise SecretConfigurationError("尚未配置 NOVA_STUDIO_EXTENSION_MASTER_KEY")
-            key = _key(value)
-            previous = os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "[]")
+            value = (
+                os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+                or os.environ.get("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+            )
+            if value:
+                key = _key(value)
+            else:
+                from core.env_vault import (
+                    _is_local_dev_without_auth,
+                    _read_or_create_local_key,
+                )
+
+                if _is_local_dev_without_auth():
+                    key = _read_or_create_local_key(store.path)
+                else:
+                    raise SecretConfigurationError(
+                        "尚未配置 NOVA_STUDIO_EXTENSION_MASTER_KEY（或 NOVA_STUDIO_CREDENTIAL_MASTER_KEY）"
+                    )
+            previous = (
+                os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "").strip()
+                or os.environ.get("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", "").strip()
+                or "[]"
+            )
             try:
                 old = json.loads(previous)
                 if not isinstance(old, list) or len(old) > 8 or any(not isinstance(item, str) for item in old):

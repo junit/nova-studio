@@ -21,7 +21,7 @@ from .store import ExtensionConflict, ExtensionNotFound, ExtensionPermissionErro
 
 
 _SERVICE_CACHE_LOCK = threading.Lock()
-_SERVICE_CACHE: dict[tuple[str, str, str], "ExtensionService"] = {}
+_SERVICE_CACHE: dict[tuple[str, str, str, str], "ExtensionService"] = {}
 
 
 class ExtensionService:
@@ -33,9 +33,18 @@ class ExtensionService:
     @classmethod
     def for_manager(cls, manager):
         db_path = str(manager.metadata_store.path)
-        master_key = os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "")
-        prev_keys = os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "")
-        cache_key = (db_path, master_key, prev_keys)
+        from core.env_vault import _is_local_dev_without_auth
+
+        master_key = (
+            os.environ.get("NOVA_STUDIO_EXTENSION_MASTER_KEY", "").strip()
+            or os.environ.get("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", "").strip()
+        )
+        prev_keys = (
+            os.environ.get("NOVA_STUDIO_EXTENSION_PREVIOUS_KEYS", "").strip()
+            or os.environ.get("NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS", "").strip()
+        )
+        key_mode = "local_dev" if (not master_key and _is_local_dev_without_auth()) else "explicit"
+        cache_key = (db_path, master_key, prev_keys, key_mode)
         with _SERVICE_CACHE_LOCK:
             cached = _SERVICE_CACHE.get(cache_key)
             if cached is not None:

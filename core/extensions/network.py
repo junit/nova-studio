@@ -18,8 +18,17 @@ from core.network_rules import (
     is_cloud_metadata_or_unusable,
     is_ipv6_transition_address,
     is_proxy_fake_ip,
+    matches_domain,
 )
-from core.network_settings import deployment_network, extension_rules, network_scope, network_store
+from core.network_settings import (
+    BLOCKED_TRUSTED_INFRA_PORTS,
+    deployment_network,
+    extension_rules,
+    matches_trusted_network_address,
+    matches_trusted_network_host,
+    network_scope,
+    network_store,
+)
 from core.runtime_context import AuthScope
 
 
@@ -60,10 +69,12 @@ class NetworkPolicy:
     """Private HTTP requires a deployment allowlist; no browser user can grant it."""
 
     def __init__(self, *, approved_origins: list[str] | None = None,
+                 trusted_networks: list[str] | tuple[str, ...] | None = None,
                  allow_proxy_fake_ip: bool | None = None,
                  scope: AuthScope | None = None,
                  database_path: str | None = None):
         self._approved = None if approved_origins is None else {origin(value) for value in approved_origins}
+        self._trusted_networks = None if trusted_networks is None else tuple(str(v).strip() for v in trusted_networks if str(v).strip())
         self._allow_proxy_fake_ip = allow_proxy_fake_ip
         self.scope = scope or network_scope()
         self.store = network_store(database_path)
@@ -75,6 +86,12 @@ class NetworkPolicy:
         return {origin(value) for value in self.deployment()["extension_private_origins"]}
 
     @property
+    def trusted_networks(self) -> tuple[str, ...]:
+        if self._trusted_networks is not None:
+            return self._trusted_networks
+        return tuple(str(v).strip() for v in (self.deployment().get("extension_trusted_networks") or ()) if str(v).strip())
+
+    @property
     def allow_proxy_fake_ip(self) -> bool:
         if self._allow_proxy_fake_ip is not None:
             return bool(self._allow_proxy_fake_ip)
@@ -83,44 +100,95 @@ class NetworkPolicy:
     def deployment(self):
         return deployment_network(self.store)["values"]
 
-    def _approved_and_fake_ip(self) -> tuple[set[tuple[str, str, int]], bool]:
-        if self._approved is not None and self._allow_proxy_fake_ip is not None:
-            return self._approved, bool(self._allow_proxy_fake_ip)
+    @staticmethod
+    def _is_trusted_origin(key: tuple[str, str, int], trusted_networks: tuple[str, ...]) -> bool:
+        if not trusted_networks or key[2] in BLOCKED_TRUSTED_INFRA_PORTS:
+            return False
+        return matches_trusted_network_host(key[1], trusted_networks)
+
+    @staticmethod
+    def _has_trusted_ip_rule(key: tuple[str, str, int], trusted_networks: tuple[str, ...]) -> bool:
+        if not trusted_networks or key[2] in BLOCKED_TRUSTED_INFRA_PORTS:
+            return False
+        return any(not str(e).startswith("*.") for e in trusted_networks)
+
+    def _approved_and_fake_ip(self) -> tuple[set[tuple[str, str, int]], tuple[str, ...], bool]:
+        if self._approved is not None and self._trusted_networks is not None and self._allow_proxy_fake_ip is not None:
+            return self._approved, self._trusted_networks, bool(self._allow_proxy_fake_ip)
         dep = self.deployment()
         approved = (
             self._approved
             if self._approved is not None
             else {origin(value) for value in dep.get("extension_private_origins", ())}
         )
+        trusted = (
+            self._trusted_networks
+            if self._trusted_networks is not None
+            else tuple(str(v).strip() for v in (dep.get("extension_trusted_networks") or ()) if str(v).strip())
+        )
         allow_fake_ip = (
             bool(self._allow_proxy_fake_ip)
             if self._allow_proxy_fake_ip is not None
             else bool(dep.get("allow_proxy_fake_ip", False))
         )
-        return approved, allow_fake_ip
+        return approved, trusted, allow_fake_ip
+
+    def _check_rules_and_http(
+        self,
+        key: tuple[str, str, int],
+        approved: set[tuple[str, str, int]],
+        trusted: tuple[str, ...],
+        *,
+        allow_deferred_http: bool = False,
+    ) -> bool:
+        """Check HTTP scheme & website rules. Returns True when HTTP approval is deferred to DNS."""
+        is_approved = key in approved
+        is_trusted_host = self._is_trusted_origin(key, trusted)
+        deferred_http = False
+        if key[0] != "https" and not is_approved and not is_trusted_host:
+            if allow_deferred_http and self._has_trusted_ip_rule(key, trusted):
+                deferred_http = True
+            else:
+                raise NetworkPolicyError(
+                    "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
+                    f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)} 或配置可信内网网段/域名后缀）"
+                )
+        rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
+        if not rules.allows(key[1]):
+            explicitly_denied = any(matches_domain(key[1], p) for p in rules.denied_domains)
+            if rules.mode == "disabled" or explicitly_denied:
+                raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
+            if not is_approved and not is_trusted_host and not deferred_http:
+                raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
+        return deferred_http
 
     def check_resolved(self, url: str, address: str | None = None):
-        approved, allow_fake_ip = self._approved_and_fake_ip()
+        approved, trusted, allow_fake_ip = self._approved_and_fake_ip()
         key = origin(url)
-        if key[0] != "https" and key not in approved:
-            raise NetworkPolicyError(
-                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
-                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
-            )
-        rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
-        if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
-            raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
+        deferred_http = self._check_rules_and_http(
+            key, approved, trusted, allow_deferred_http=(address is not None)
+        )
         if address is not None:
             self._check_address(
                 address,
                 key,
                 approved,
                 allow_proxy_fake_ip=allow_fake_ip,
+                trusted_networks=trusted,
+                require_trusted_match=deferred_http,
             )
         return key
 
     @staticmethod
-    def _check_address(value, key, approved, *, allow_proxy_fake_ip: bool = False):
+    def _check_address(
+        value,
+        key,
+        approved,
+        *,
+        allow_proxy_fake_ip: bool = False,
+        trusted_networks: tuple[str, ...] = (),
+        require_trusted_match: bool = False,
+    ):
         address = ipaddress.ip_address(value)
         if getattr(address, "ipv4_mapped", None) is not None:
             address = address.ipv4_mapped
@@ -131,7 +199,17 @@ class NetworkPolicy:
             is_ip_literal = True
         except ValueError:
             is_ip_literal = False
-        if not address.is_global and key not in approved:
+        is_trusted_addr = (
+            bool(trusted_networks)
+            and key[2] not in BLOCKED_TRUSTED_INFRA_PORTS
+            and matches_trusted_network_address(key[1], address, trusted_networks)
+        )
+        if require_trusted_match and key not in approved and not is_trusted_addr:
+            raise NetworkPolicyError(
+                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
+                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)} 或配置可信内网网段/域名后缀）"
+            )
+        if not address.is_global and key not in approved and not is_trusted_addr:
             if is_proxy_fake_ip(address):
                 if allow_proxy_fake_ip and key[0] == "https" and not is_ip_literal:
                     pass
@@ -144,35 +222,34 @@ class NetworkPolicy:
             else:
                 raise NetworkPolicyError(
                     "扩展网络禁止访问未经批准的内部地址"
-                    f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+                    f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)} 或配置可信内网网段/域名后缀）"
                 )
         if is_ipv6_transition_address(address, include_ipv4_mapped=False):
             raise NetworkPolicyError("扩展网络不支持地址转换隧道")
 
     def validate_url(self, url: str) -> tuple[str, str, int]:
+        approved, trusted, _allow_fake_ip = self._approved_and_fake_ip()
         key = origin(url)
-        if key[0] != "https" and key not in self.approved:
+        if (
+            key[0] != "https"
+            and key not in approved
+            and not self._is_trusted_origin(key, trusted)
+            and not self._has_trusted_ip_rule(key, trusted)
+        ):
             raise NetworkPolicyError(
                 "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
-                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
+                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)} 或配置可信内网网段/域名后缀）"
             )
         return key
 
-    def _resolve_snapshot(self, url: str) -> tuple[tuple[str, str, int], set[tuple[str, str, int]], bool]:
-        approved, allow_fake_ip = self._approved_and_fake_ip()
+    def _resolve_snapshot(self, url: str) -> tuple[tuple[str, str, int], set[tuple[str, str, int]], tuple[str, ...], bool, bool]:
+        approved, trusted, allow_fake_ip = self._approved_and_fake_ip()
         key = origin(url)
-        if key[0] != "https" and key not in approved:
-            raise NetworkPolicyError(
-                "扩展连接默认要求 HTTPS；内部 HTTP 必须由部署管理员批准准确来源"
-                f"（请在「系统配置 → 网络访问 → 内网例外与代理兼容」添加精确来源：{_format_origin(key)}）"
-            )
-        rules = WebsiteRules(mode="all_public") if self._approved is not None else extension_rules(self.scope, self.store)
-        if not rules.allows(key[1]) and not (rules.mode != "disabled" and key in approved):
-            raise WebsitePolicyError("目标网站被管理员的扩展网络访问规则拒绝")
-        return key, approved, allow_fake_ip
+        deferred_http = self._check_rules_and_http(key, approved, trusted, allow_deferred_http=True)
+        return key, approved, trusted, allow_fake_ip, deferred_http
 
     async def resolve(self, url: str) -> tuple[tuple[str, str, int], str]:
-        key, approved, allow_fake_ip = await anyio.to_thread.run_sync(self._resolve_snapshot, url)
+        key, approved, trusted, allow_fake_ip, deferred_http = await anyio.to_thread.run_sync(self._resolve_snapshot, url)
         try:
             with anyio.fail_after(5):
                 records = await anyio.getaddrinfo(key[1], key[2], type=socket.SOCK_STREAM)
@@ -182,7 +259,14 @@ class NetworkPolicy:
         if not addresses or len(addresses) > 32:
             raise ValueError("扩展域名未解析到有效地址")
         for value in addresses:
-            self._check_address(value, key, approved, allow_proxy_fake_ip=allow_fake_ip)
+            self._check_address(
+                value,
+                key,
+                approved,
+                allow_proxy_fake_ip=allow_fake_ip,
+                trusted_networks=trusted,
+                require_trusted_match=deferred_http,
+            )
         return key, addresses[0]
 
 

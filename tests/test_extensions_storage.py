@@ -87,7 +87,7 @@ def test_two_processes_have_one_refresh_owner_and_generation_fence(store, scope)
             assert child.exitcode == 0
 
 
-def test_authenticated_secrets_identity_binding_and_rotation(store, scope):
+def test_authenticated_secrets_identity_binding_and_rotation(store, scope, monkeypatch):
     saved = asset(store, scope)
     old = SecretVault(store, key=b"a" * 32)
     updated = old.put(scope, saved["id"], {"token": "synthetic-sensitive-token"}, expected_version=1)
@@ -108,6 +108,9 @@ def test_authenticated_secrets_identity_binding_and_rotation(store, scope):
     assert SecretVault(store, key=b"b" * 32).get(scope, saved["id"], "token") == "synthetic-sensitive-token"
     with pytest.raises(SecretConfigurationError):
         old.get(scope, saved["id"], "token")
+    monkeypatch.setenv("NOVA_STUDIO_APP_ENV", "production")
+    monkeypatch.delenv("NOVA_STUDIO_EXTENSION_MASTER_KEY", raising=False)
+    monkeypatch.delenv("NOVA_STUDIO_CREDENTIAL_MASTER_KEY", raising=False)
     with pytest.raises(SecretConfigurationError):
         SecretVault(store)
 

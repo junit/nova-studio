@@ -64,8 +64,8 @@ def _format_origin_key(scheme: str, host: str, port: int) -> str:
 
 def _load_im_deployment_network(
     db_path: str | None = None,
-) -> tuple[set[tuple[str, str, int]], bool]:
-    """Load approved extension private origins and Fake-IP flag (fail-closed)."""
+) -> tuple[set[tuple[str, str, int]], tuple[str, ...], bool]:
+    """Load approved extension private origins, trusted intranet networks, and Fake-IP flag."""
     try:
         from core.extensions.network import origin
         from core.network_settings import deployment_network, network_store
@@ -76,9 +76,14 @@ def _load_im_deployment_network(
             for item in (values.get("extension_private_origins") or ())
             if str(item).strip()
         }
-        return approved, bool(values.get("allow_proxy_fake_ip", False))
+        trusted = tuple(
+            str(item).strip()
+            for item in (values.get("extension_trusted_networks") or ())
+            if str(item).strip()
+        )
+        return approved, trusted, bool(values.get("allow_proxy_fake_ip", False))
     except Exception:
-        return set(), False
+        return set(), (), False
 
 
 def _resolve_notify_webhook_target(
@@ -88,6 +93,12 @@ def _resolve_notify_webhook_target(
     db_path: str | None = None,
 ) -> tuple[str, str, int, str]:
     """Validate IM webhook URL, fail closed on DNS errors, and return pinned IP target."""
+    from core.network_settings import (
+        BLOCKED_TRUSTED_INFRA_PORTS,
+        matches_trusted_network_address,
+        matches_trusted_network_host,
+    )
+
     raw = str(url or "").strip()
     if not raw or len(raw) > 2048:
         raise ValueError("Webhook 通知地址不能为空且不能超过 2048 个字符")
@@ -103,24 +114,38 @@ def _resolve_notify_webhook_target(
         raise ValueError("Webhook 通知地址缺少有效主机名")
     port = parsed.port or (443 if scheme == "https" else 80)
 
-    approved_origins, allow_fake_ip = _load_im_deployment_network(db_path)
+    approved_origins, trusted_networks, allow_fake_ip = _load_im_deployment_network(db_path)
     exact_origin = _format_origin_key(scheme, host, port) if scheme in {"http", "https"} else raw
     is_approved_origin = (scheme, host, port) in approved_origins
+    is_trusted_host = (
+        port not in BLOCKED_TRUSTED_INFRA_PORTS
+        and matches_trusted_network_host(host, trusted_networks)
+    )
+    has_trusted_ip_rule = (
+        port not in BLOCKED_TRUSTED_INFRA_PORTS
+        and any(not str(e).startswith("*.") for e in trusted_networks)
+    )
 
-    allowed_schemes = {"https", "http"} if (allow_http_for_tests or is_approved_origin) else {"https"}
+    allowed_schemes = (
+        {"https", "http"}
+        if (allow_http_for_tests or is_approved_origin or is_trusted_host or has_trusted_ip_rule)
+        else {"https"}
+    )
     if scheme not in allowed_schemes:
         raise ValueError(
             "企业 IM 通知地址必须使用 HTTPS 协议"
-            f"（如需连接内网私有化 HTTP 服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin}）"
+            f"（如需连接内网私有化 HTTP 服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
         )
     if (
         (host == "localhost" or host.endswith((".local", ".internal", ".localhost")))
         and not allow_http_for_tests
         and not is_approved_origin
+        and not is_trusted_host
+        and not (has_trusted_ip_rule and host != "localhost" and not host.endswith(".localhost"))
     ):
         raise ValueError(
             "禁止配置本地或内网保留域名作为 Webhook 通知目标"
-            f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin}）"
+            f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
         )
 
     try:
@@ -132,11 +157,20 @@ def _resolve_notify_webhook_target(
         unwrapped = getattr(literal_ip, "ipv4_mapped", None) or literal_ip
         if is_cloud_metadata_or_unusable(unwrapped):
             raise ValueError("禁止将云元数据或保留不可用地址配置为 Webhook 通知目标")
+        if not allow_http_for_tests and scheme == "http" and not is_approved_origin and not is_trusted_host:
+            raise ValueError(
+                "企业 IM 通知地址必须使用 HTTPS 协议"
+                f"（如需连接内网私有化 HTTP 服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
+            )
         if not allow_http_for_tests and is_blocked_public_ip(literal_ip):
-            if not is_approved_origin:
+            is_trusted_addr = (
+                port not in BLOCKED_TRUSTED_INFRA_PORTS
+                and matches_trusted_network_address(host, literal_ip, trusted_networks)
+            )
+            if not is_approved_origin and not is_trusted_addr:
                 raise ValueError(
                     "禁止将内网或保留 IP 地址配置为 Webhook 通知目标"
-                    f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin}）"
+                    f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
                 )
         return raw, host, port, str(literal_ip)
     if allow_http_for_tests:
@@ -147,6 +181,7 @@ def _resolve_notify_webhook_target(
     except OSError as exc:
         raise ValueError("Webhook 目标域名无法安全解析") from exc
     resolved_ips: list[str] = []
+    all_trusted_for_http = True
     for info in infos:
         addr_raw = str(info[4][0]).split("%", 1)[0]
         try:
@@ -156,18 +191,29 @@ def _resolve_notify_webhook_target(
         unwrapped = getattr(resolved, "ipv4_mapped", None) or resolved
         if is_cloud_metadata_or_unusable(unwrapped):
             raise ValueError("Webhook 目标域名解析到云元数据或不可用地址，已拒绝配置")
+        is_trusted_addr = (
+            port not in BLOCKED_TRUSTED_INFRA_PORTS
+            and matches_trusted_network_address(host, resolved, trusted_networks)
+        )
+        if not is_trusted_addr:
+            all_trusted_for_http = False
         if is_blocked_public_ip(
             resolved,
             allow_proxy_fake_ip=(allow_fake_ip and scheme == "https"),
         ):
-            if not is_approved_origin:
+            if not is_approved_origin and not is_trusted_addr:
                 raise ValueError(
                     "Webhook 目标域名解析到受限内网地址，已拒绝配置"
-                    f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin}）"
+                    f"（如需连接内网服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
                 )
         resolved_ips.append(str(resolved))
     if not resolved_ips:
         raise ValueError("Webhook 目标域名无法安全解析")
+    if scheme == "http" and not is_approved_origin and not is_trusted_host and not all_trusted_for_http:
+        raise ValueError(
+            "企业 IM 通知地址必须使用 HTTPS 协议"
+            f"（如需连接内网私有化 HTTP 服务，请在「系统配置 → 网络访问 → 内网例外与代理兼容」批准精确来源 {exact_origin} 或配置可信内网网段/域名后缀）"
+        )
     return raw, host, port, resolved_ips[0]
 
 

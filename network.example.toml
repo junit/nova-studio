@@ -4,6 +4,10 @@
 [network]
 # Approve exact origins only when your deployment trusts their private/Fake-IP DNS.
 # extension_private_origins = ["https://skills.sh", "https://registry.modelcontextprotocol.io", "https://api.github.com"]
+# Batch-allow intranet HTTP/HTTPS OpenAPI, MCP, and private IM by private CIDR or domain suffix:
+# extension_trusted_networks = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "*.corp.internal", "*.svc.cluster.local"]
+# Allow intranet self-hosted vLLM/Ollama/SearXNG/OTLP/Langfuse by IP, CIDR, or exact hostname:
+# private_model_hosts = ["10.0.1.5", "192.168.10.0/24", "vllm.corp.internal"]
 # web_private_origins = []
 # local_model_allowed_ports = "11434, 8080, 1234, 3000, 4000, 8000, 8317, 30000"
 # extension_proxy_url = "http://127.0.0.1:7890"

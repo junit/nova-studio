@@ -443,7 +443,7 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
             metadata = SecretVault.metadata(extensions.store, user.auth_scope, asset_id)
             if set(payload.values) <= metadata.keys():
                 if not extensions.vault:
-                    raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后管理个人凭据")
+                    raise SecretConfigurationError("请配置服务端环境变量 NOVA_STUDIO_EXTENSION_MASTER_KEY（或 NOVA_STUDIO_CREDENTIAL_MASTER_KEY）后管理个人凭据")
                 values = dict(payload.values)
                 asset = extensions.store.get_asset(user.auth_scope, asset_id)
                 if asset.get("kind") == "mcp" and (asset.get("config") or {}).get("auth_type") in OAUTH_TYPES:
@@ -474,7 +474,7 @@ def credentials(asset_id: str, payload: CredentialsPayload, user: CurrentUser = 
             if field == "private_key":
                 validate_private_key(value, config.jwt_algorithm)
         if not extensions.vault:
-            raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
+            raise SecretConfigurationError("请配置服务端环境变量 NOVA_STUDIO_EXTENSION_MASTER_KEY（或 NOVA_STUDIO_CREDENTIAL_MASTER_KEY）后保存个人凭据")
         values = dict(payload.values)
         if config.auth_type in OAUTH_TYPES:
             # Bootstrap changes cannot reuse tokens issued to old credentials.
@@ -1362,7 +1362,7 @@ def source_credentials(source_id: str, payload: CredentialsPayload, response: Re
                 raise ValueError("来源令牌不能为空；清除请提交 null")
             token_headers(config, value)
         if not extensions.vault:
-            raise SecretConfigurationError("请配置 NOVA_STUDIO_EXTENSION_MASTER_KEY 后保存个人凭据")
+            raise SecretConfigurationError("请配置服务端环境变量 NOVA_STUDIO_EXTENSION_MASTER_KEY（或 NOVA_STUDIO_CREDENTIAL_MASTER_KEY）后保存个人凭据")
         # SecretVault checks a new credential's template under its write lock.
         # Clearing remains possible after template revocation.
         updated = extensions.vault.put(user.auth_scope, source_id, payload.values, expected_version=payload.expected_version)

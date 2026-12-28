@@ -75,6 +75,7 @@ def build_guarded_network_policy(
     deduped = list(dict.fromkeys(_normalize_origin_str(item) for item in approved))
     return NetworkPolicy(
         approved_origins=deduped,
+        trusted_networks=list(deployment_vals.get("extension_trusted_networks") or []),
         allow_proxy_fake_ip=bool(deployment_vals.get("allow_proxy_fake_ip", False)),
         scope=active_scope,
         database_path=db_path,

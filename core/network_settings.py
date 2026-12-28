@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -28,6 +29,7 @@ LEGACY_DEPLOYMENT_ISSUER = "tc-studio:deployment"
 DEPLOYMENT_TENANT = "network"
 ENV_FIELDS = {
     "extension_private_origins": "NOVA_STUDIO_EXTENSION_PRIVATE_ORIGINS",
+    "extension_trusted_networks": "NOVA_STUDIO_EXTENSION_TRUSTED_NETWORKS",
     "web_private_origins": "NOVA_STUDIO_WEB_PRIVATE_ORIGINS",
     "allow_proxy_fake_ip": "NOVA_STUDIO_ALLOW_PROXY_FAKE_IP",
     "local_model_allowed_ports": "NOVA_STUDIO_LOCAL_MODEL_ALLOWED_PORTS",
@@ -142,6 +144,164 @@ def normalize_private_model_host(value: object) -> str:
     return host
 
 
+BLOCKED_TRUSTED_INFRA_PORTS: frozenset[int] = frozenset(
+    {22, 25, 53, 2375, 2376, 3306, 5432, 5672, 6379, 9200, 11211, 27017}
+)
+_CLOUD_METADATA_SINGLE_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("168.63.129.16/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def normalize_trusted_network_entry(value: object) -> str:
+    """Validate an intranet CIDR, private IP, ``*.domain`` suffix, or exact internal hostname."""
+    if not isinstance(value, str):
+        raise ValueError("可信内网网段或域名后缀必须是字符串")
+    raw = value.strip().lower().rstrip(".")
+    if (
+        not raw
+        or len(raw) > 253
+        or any(ch.isspace() for ch in raw)
+        or "//" in raw
+        or any(ch in raw for ch in ("%", "@", "?", "#", "\\"))
+    ):
+        raise ValueError("可信内网规则仅支持私网 CIDR/IP、*.域名后缀 或准确内网域名（不含协议、端口或路径）")
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "/" in raw:
+        if "*" in raw:
+            raise ValueError("CIDR 网段不能包含通配符")
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"无效的内网 CIDR 网段: {value}") from exc
+        if (
+            net.is_global
+            or not net.is_private
+            or net.is_loopback
+            or net.is_link_local
+            or net.is_multicast
+            or net.is_unspecified
+            or any(
+                type(net) is type(meta) and net.overlaps(meta)
+                for meta in _CLOUD_METADATA_SINGLE_NETS
+            )
+        ):
+            raise ValueError("可信内网 CIDR 必须是私有网段，禁止公网、0.0.0.0/0、环回或云元数据网段")
+        return str(net)
+    if raw.startswith("*.") or raw.startswith("."):
+        suffix = raw[2:] if raw.startswith("*.") else raw[1:]
+        if not suffix or "*" in suffix or ":" in suffix or suffix == "localhost" or suffix.endswith(".localhost"):
+            raise ValueError(f"无效的内网域名后缀: {value}")
+        labels = suffix.split(".")
+        if len(labels) < 2 or any(not _PRIVATE_HOST_LABEL_RE.fullmatch(label) for label in labels):
+            raise ValueError("内网域名后缀至少包含两段有效域名，如 *.corp.internal 或 *.svc.cluster.local")
+        return f"*.{suffix}"
+    if "*" in raw:
+        raise ValueError("通配符仅支持域名前缀 *.example.internal")
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        unwrapped = getattr(ip, "ipv4_mapped", None) or ip
+        if (
+            unwrapped.is_global
+            or not unwrapped.is_private
+            or unwrapped.is_loopback
+            or unwrapped.is_link_local
+            or is_cloud_metadata_or_unusable(unwrapped)
+        ):
+            raise ValueError("可信内网 IP 必须是私有地址，禁止公网、环回或云元数据地址")
+        return str(ip)
+    if ":" in raw or raw == "localhost" or raw.endswith(".localhost"):
+        raise ValueError("可信内网域名不含端口，且不允许 localhost（精确来源请用上方列表）")
+    labels = raw.split(".")
+    if len(labels) < 2 or any(not _PRIVATE_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError(f"无效的内网域名: {value}")
+    return raw
+
+
+def matches_trusted_network_host(host: str, entries: Sequence[str]) -> bool:
+    """Return True if ``host`` matches a domain suffix, exact hostname, or private IP/CIDR entry."""
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean or not entries:
+        return False
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    try:
+        host_ip = ipaddress.ip_address(clean)
+        host_ip = getattr(host_ip, "ipv4_mapped", None) or host_ip
+    except ValueError:
+        host_ip = None
+
+    for raw in entries:
+        entry = str(raw or "").strip().lower().rstrip(".")
+        if not entry:
+            continue
+        if "/" in entry:
+            if host_ip is not None:
+                with suppress(ValueError):
+                    net = ipaddress.ip_network(entry, strict=False)
+                    if type(host_ip) is type(net.network_address) and host_ip in net:
+                        return True
+        elif entry.startswith("*."):
+            suffix = entry[2:]
+            if host_ip is None and (clean == suffix or clean.endswith("." + suffix)):
+                return True
+        else:
+            try:
+                entry_ip = ipaddress.ip_address(entry)
+                entry_ip = getattr(entry_ip, "ipv4_mapped", None) or entry_ip
+            except ValueError:
+                entry_ip = None
+            if entry_ip is not None:
+                if host_ip is not None and host_ip == entry_ip:
+                    return True
+            elif host_ip is None and clean == entry:
+                return True
+    return False
+
+
+def matches_trusted_network_address(
+    host: str,
+    address: ipaddress._BaseAddress,
+    entries: Sequence[str],
+) -> bool:
+    """Return True if a non-metadata, non-loopback resolved IP is allowed by ``entries``."""
+    if not entries:
+        return False
+    unwrapped = getattr(address, "ipv4_mapped", None) or address
+    if (
+        is_cloud_metadata_or_unusable(unwrapped)
+        or unwrapped.is_loopback
+        or unwrapped.is_link_local
+        or unwrapped.is_multicast
+        or unwrapped.is_unspecified
+    ):
+        return False
+    if matches_trusted_network_host(host, entries):
+        return True
+    for raw in entries:
+        entry = str(raw or "").strip().lower().rstrip(".")
+        if not entry:
+            continue
+        if "/" in entry:
+            with suppress(ValueError):
+                net = ipaddress.ip_network(entry, strict=False)
+                if type(unwrapped) is type(net.network_address) and unwrapped in net:
+                    return True
+        elif not entry.startswith("*."):
+            with suppress(ValueError):
+                entry_ip = ipaddress.ip_address(entry)
+                entry_ip = getattr(entry_ip, "ipv4_mapped", None) or entry_ip
+                if unwrapped == entry_ip:
+                    return True
+    return False
+
+
 def _parse_private_model_hosts_env() -> tuple[str, list[str]] | None:
     for var_name in _PRIVATE_MODEL_HOSTS_ENV_FALLBACKS:
         if var_name in os.environ:
@@ -208,6 +368,7 @@ def approved_origin(value: str) -> str:
 class PrivateOrigins(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     extension_private_origins: tuple[str, ...] = ()
+    extension_trusted_networks: tuple[str, ...] = ()
     web_private_origins: tuple[str, ...] = ()
     allow_proxy_fake_ip: bool = False
     local_model_allowed_ports: str = ""
@@ -217,6 +378,28 @@ class PrivateOrigins(BaseModel):
     @classmethod
     def validate_local_model_allowed_ports(cls, value):
         return normalize_local_model_allowed_ports(value)
+
+    @field_validator("extension_trusted_networks", mode="before")
+    @classmethod
+    def validate_extension_trusted_networks(cls, value):
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw_items: list[object] = [
+                item.strip()
+                for item in re.split(r"[\s,]+", value)
+                if item.strip()
+            ]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(value)
+        else:
+            raise ValueError("可信内网网段列表必须是数组或逗号/换行分隔字符串")
+        if len(raw_items) > 64:
+            raise ValueError("可信内网网段与域名后缀最多配置 64 项")
+        normalized = tuple(normalize_trusted_network_entry(item) for item in raw_items)
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("可信内网网段与域名后缀不能重复")
+        return normalized
 
     @field_validator("private_model_hosts", mode="before")
     @classmethod
@@ -323,6 +506,8 @@ def deployment_network(store: SqliteAppSettingsStore | None = None) -> dict:
                 value = os.environ[variable]
                 if field == "allow_proxy_fake_ip":
                     effective[field] = _parse_env_bool(value)
+                elif field == "extension_trusted_networks":
+                    effective[field] = [item.strip() for item in re.split(r"[\s,]+", value) if item.strip()]
                 elif field.endswith("origins"):
                     effective[field] = [item.strip() for item in value.split(",") if item.strip()]
                 else:
@@ -352,6 +537,7 @@ def deployment_view(store: SqliteAppSettingsStore) -> dict:
     result = deployment_network(store)
     exposed_keys = (
         "extension_private_origins",
+        "extension_trusted_networks",
         "web_private_origins",
         "allow_proxy_fake_ip",
         "local_model_allowed_ports",
