@@ -111,7 +111,17 @@ def resolve_sandbox_config_for_template(
             base,
             template=SANDBOX_TEMPLATE_ANALYTICS,
             allow_exec_in_work=False,
+            egress_allowed_domains=(),
+            egress_denied_domains=(),
+            egress_external_proxy_url="",
         )
+
+    from .egress_proxy import (
+        DEFAULT_CODING_EGRESS_MAX_MB,
+        normalize_coding_egress_domains,
+        validate_coding_egress_max_mb,
+    )
+    from .protocol import SandboxUnavailableError, _parse_bool
 
     spec = SANDBOX_TEMPLATES[SANDBOX_TEMPLATE_CODING]
     image = (
@@ -139,6 +149,59 @@ def resolve_sandbox_config_for_template(
         get_env("SANDBOX_CODING_WORK_SIZE", default=spec.default_work_size)
         or spec.default_work_size
     ).strip()
+
+    try:
+        raw_allowed = get_env("SANDBOX_CODING_EGRESS_DOMAINS", default="")
+        egress_allowed = normalize_coding_egress_domains(raw_allowed) if raw_allowed else base.egress_allowed_domains
+        raw_denied = get_env("SANDBOX_CODING_EGRESS_DENIED_DOMAINS", default="")
+        egress_denied = normalize_coding_egress_domains(raw_denied) if raw_denied else base.egress_denied_domains
+        raw_max_mb = get_env("SANDBOX_CODING_EGRESS_MAX_MB", default="")
+        egress_max_mb = (
+            validate_coding_egress_max_mb(raw_max_mb)
+            if str(raw_max_mb or "").strip()
+            else (base.egress_max_mb or DEFAULT_CODING_EGRESS_MAX_MB)
+        )
+    except ValueError as exc:
+        raise SandboxUnavailableError(f"Coding 沙箱出网环境变量配置无效: {exc}") from exc
+
+    egress_bind_host = (
+        get_env("SANDBOX_CODING_PROXY_BIND_HOST", default="")
+        or get_env("BROWSER_PROXY_BIND_HOST", default="")
+        or base.egress_proxy_bind_host
+        or "127.0.0.1"
+    ).strip()
+    egress_adv_host = (
+        get_env("SANDBOX_CODING_PROXY_HOST", default="")
+        or get_env("BROWSER_PROXY_HOST", default="")
+        or base.egress_proxy_advertised_host
+        or "host.docker.internal"
+    ).strip()
+    egress_docker_network = (
+        get_env("SANDBOX_CODING_DOCKER_NETWORK", default="")
+        or get_env("BROWSER_DOCKER_NETWORK", default="")
+        or base.egress_docker_network
+        or ""
+    ).strip()
+    raw_req_internal = get_env("SANDBOX_CODING_REQUIRE_INTERNAL_NETWORK", default="")
+    if not str(raw_req_internal or "").strip():
+        raw_req_internal = get_env("BROWSER_REQUIRE_INTERNAL_NETWORK", default="")
+    egress_req_internal = (
+        _parse_bool(raw_req_internal, default=False)
+        if str(raw_req_internal or "").strip()
+        else bool(base.egress_require_internal_network)
+    )
+    raw_allow_bridge = get_env("SANDBOX_CODING_ALLOW_BRIDGE_IN_PRODUCTION", default="")
+    egress_allow_bridge = (
+        _parse_bool(raw_allow_bridge, default=False)
+        if str(raw_allow_bridge or "").strip()
+        else bool(base.egress_allow_bridge_in_production)
+    )
+    egress_external_url = (
+        get_env("SANDBOX_CODING_EXTERNAL_PROXY_URL", default="")
+        or base.egress_external_proxy_url
+        or ""
+    ).strip()
+
     return replace(
         base,
         template=SANDBOX_TEMPLATE_CODING,
@@ -151,6 +214,15 @@ def resolve_sandbox_config_for_template(
         tmpfs_size=tmpfs_size,
         work_tmpfs_size=work_tmpfs_size,
         preimport_modules=(),
+        egress_allowed_domains=egress_allowed,
+        egress_denied_domains=egress_denied,
+        egress_max_mb=egress_max_mb,
+        egress_proxy_bind_host=egress_bind_host,
+        egress_proxy_advertised_host=egress_adv_host,
+        egress_docker_network=egress_docker_network,
+        egress_require_internal_network=egress_req_internal,
+        egress_allow_bridge_in_production=egress_allow_bridge,
+        egress_external_proxy_url=egress_external_url,
     )
 
 

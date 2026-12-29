@@ -1949,6 +1949,8 @@ def update_sandbox_settings(
             browser_display_mode=payload.browser_display_mode,
             browser_warm_pool_size=payload.browser_warm_pool_size,
             browser_idle_ttl_seconds=payload.browser_idle_ttl_seconds,
+            coding_egress_domains=payload.coding_egress_domains,
+            coding_egress_max_mb=payload.coding_egress_max_mb,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

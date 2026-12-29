@@ -572,6 +572,8 @@ def test_sandbox_runtime_settings_and_status_api(tmp_path, monkeypatch):
             "browser_display_mode": "auto",
             "browser_idle_ttl_seconds": -1,
             "browser_warm_pool_size": -1,
+            "coding_egress_domains": [],
+            "coding_egress_max_mb": 512,
         }
         assert saved["deployment"]["timezone"] == "UTC"
 

@@ -46,6 +46,8 @@ class BrowserEgressProxy:
         resolver: Callable[[str, int], list[tuple[int, tuple]]] | None = None,
         connect_timeout: float = 8.0,
         idle_timeout: float = 60.0,
+        label: str = "隔离浏览器",
+        thread_prefix: str = "BrowserEgressProxy",
     ) -> None:
         self.policy = policy
         self.bind_host = bind_host
@@ -54,6 +56,8 @@ class BrowserEgressProxy:
         self._resolver = resolver or _default_resolve
         self.connect_timeout = float(connect_timeout)
         self.idle_timeout = float(idle_timeout)
+        self.label = str(label or "隔离浏览器")
+        self._thread_prefix = str(thread_prefix or "BrowserEgressProxy")
 
         self._lock = threading.Lock()
         self._active_tunnels: int = 0
@@ -141,7 +145,7 @@ class BrowserEgressProxy:
         )
         if not allowed:
             suffix = " 与 HTTP 80 端口" if self.policy.allow_http else " 端口"
-            raise BrowserAccessError(f"隔离浏览器代理仅允许 HTTPS 443{suffix}")
+            raise BrowserAccessError(f"{self.label}代理仅允许 HTTPS 443{suffix}")
         _, canonical_host, _ = validate_browser_url(
             f"{norm_scheme}://{host}/",
             self.policy,
@@ -493,7 +497,7 @@ class BrowserEgressProxy:
         thread = threading.Thread(
             target=server.serve_forever,
             daemon=True,
-            name=f"BrowserEgressProxy-{self.bound_port}",
+            name=f"{self._thread_prefix}-{self.bound_port}",
         )
         thread.start()
         self._thread = thread

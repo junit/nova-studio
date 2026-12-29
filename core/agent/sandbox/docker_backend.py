@@ -40,13 +40,20 @@ def validate_docker_runtime_policy(
     platform_name: str | None = None,
     app_env: str | None = None,
 ) -> None:
-    """Fail closed in Linux production when bare runc would share the host kernel."""
+    """Fail closed in Linux production when bare runc or non-internal coding egress bridge is used."""
+    coding_egress_active = (
+        str(getattr(config, "template", "analytics") or "analytics").strip().lower() == "coding"
+        and bool(getattr(config, "egress_allowed_domains", ()))
+    )
     _validate_runtime_policy(
         config.docker_runtime,
         allow_runc_in_production=config.allow_runc_in_production,
+        docker_network=config.egress_docker_network if coding_egress_active else "",
+        allow_bridge_in_production=bool(getattr(config, "egress_allow_bridge_in_production", False)),
+        require_isolated_network_in_prod=coding_egress_active,
         platform_name=platform_name,
         app_env=app_env,
-        label="沙箱",
+        label="Coding 沙箱" if coding_egress_active else "沙箱",
     )
 
 
@@ -54,6 +61,9 @@ def build_docker_run_command(
     docker_bin: str,
     config: SandboxConfig,
     container_name: str,
+    *,
+    proxy_url: str = "",
+    extra_hosts: tuple[str, ...] = (),
 ) -> list[str]:
     """Single source of truth for container hardening flags (shared with gateway)."""
     template_id = str(getattr(config, "template", "analytics") or "analytics").strip().lower()
@@ -62,6 +72,8 @@ def build_docker_run_command(
     exec_opt = "" if allow_exec else ",noexec"
     work_volume = str(getattr(config, "work_volume", "") or "").strip()
     work_size = str(getattr(config, "work_tmpfs_size", "") or config.tmpfs_size).strip()
+    clean_proxy = str(proxy_url or "").strip()
+    use_allowlist_egress = template_id == "coding" and bool(clean_proxy)
     cmd = [
         docker_bin,
         "run",
@@ -77,6 +89,8 @@ def build_docker_run_command(
         "nova-studio.sandbox=agent",
         "--label",
         f"nova-studio.sandbox.template={template_id}",
+        "--label",
+        f"nova-studio.sandbox.egress={'allowlist' if use_allowlist_egress else 'none'}",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -87,10 +101,22 @@ def build_docker_run_command(
         "--ulimit",
         f"nofile={nofile}:{nofile}",
         "--user=65534:65534",
-        "--network=none",
-        "--tmpfs",
-        f"/tmp:rw{exec_opt},nosuid,nodev,size={config.tmpfs_size},mode=1777",
     ]
+    if use_allowlist_egress:
+        egress_net = str(getattr(config, "egress_docker_network", "") or "").strip()
+        if egress_net:
+            cmd.append(f"--network={egress_net}")
+        for host_entry in extra_hosts:
+            if host_entry and ":" in host_entry:
+                cmd.extend(["--add-host", host_entry])
+    else:
+        cmd.append("--network=none")
+    cmd.extend(
+        [
+            "--tmpfs",
+            f"/tmp:rw{exec_opt},nosuid,nodev,size={config.tmpfs_size},mode=1777",
+        ]
+    )
     if work_volume:
         cmd.extend(["-v", f"{work_volume}:/work:rw"])
     else:
@@ -107,6 +133,23 @@ def build_docker_run_command(
         cmd.extend(["-e", f"TZ={config.timezone}"])
     if config.preimport_modules:
         cmd.extend(["-e", f"NOVA_STUDIO_SANDBOX_PREIMPORT={','.join(config.preimport_modules)}"])
+    if use_allowlist_egress:
+        cmd.extend(
+            [
+                "-e",
+                f"HTTPS_PROXY={clean_proxy}",
+                "-e",
+                f"https_proxy={clean_proxy}",
+                "-e",
+                f"HTTP_PROXY={clean_proxy}",
+                "-e",
+                f"http_proxy={clean_proxy}",
+                "-e",
+                "NO_PROXY=localhost,127.0.0.1",
+                "-e",
+                "no_proxy=localhost,127.0.0.1",
+            ]
+        )
     cmd.extend(["-i", config.image])
     return cmd
 
@@ -143,7 +186,20 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
         self._process: subprocess.Popen[bytes] | None = None
         self._inbox: queue.Queue[Any] = queue.Queue()
         self._reader_thread: threading.Thread | None = None
+        self._egress_proxy: Any | None = None
+        self._last_egress_audit: list[dict[str, Any]] = []
         self._env = safe_docker_env()
+
+    def snapshot_egress_audit_log(self) -> list[dict[str, Any]]:
+        proxy = self._egress_proxy
+        if proxy is not None and hasattr(proxy, "snapshot_audit_log"):
+            return list(proxy.snapshot_audit_log())
+        return list(self._last_egress_audit)
+
+    def drain_egress_audit_log(self) -> list[dict[str, Any]]:
+        entries = self.snapshot_egress_audit_log()
+        self._last_egress_audit = []
+        return entries
 
     @property
     def container_name(self) -> str | None:
@@ -181,7 +237,20 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
             dockerfile_hint=get_sandbox_template(self.config.template).dockerfile,
         )
         container_name = f"nova-studio-sb-{uuid.uuid4().hex}"
-        cmd = build_docker_run_command(docker_bin, self.config, container_name)
+        from .egress_proxy import prepare_coding_egress_network
+
+        proxy, proxy_url, extra_hosts = prepare_coding_egress_network(
+            docker_bin,
+            self.config,
+            self._env,
+        )
+        cmd = build_docker_run_command(
+            docker_bin,
+            self.config,
+            container_name,
+            proxy_url=proxy_url,
+            extra_hosts=extra_hosts,
+        )
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -192,7 +261,11 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
                 bufsize=0,
             )
         except OSError as exc:
+            if proxy is not None:
+                with suppress(Exception):
+                    proxy.stop()
             raise SandboxUnavailableError(f"启动 Docker 沙箱容器失败: {exc}") from exc
+        self._egress_proxy = proxy
 
         self._docker_bin = docker_bin
         self._container_name = container_name
@@ -253,8 +326,10 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
         proc = self._process
         container_name = self._container_name
         docker_bin = self._docker_bin
+        proxy = self._egress_proxy
         self._process = None
         self._container_name = None
+        self._egress_proxy = None
         if proc is not None:
             with suppress(Exception):
                 if proc.stdin is not None:
@@ -269,6 +344,20 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
                     if stream is not None:
                         stream.close()
         remove_container_best_effort(docker_bin, container_name, self._env)
+        if proxy is not None:
+            with suppress(Exception):
+                audit = list(proxy.snapshot_audit_log())
+                self._last_egress_audit = audit
+                if audit:
+                    blocked = sum(1 for item in audit if not item.get("allowed"))
+                    logger.info(
+                        "Coding egress proxy stopped for %s (connections=%d, blocked=%d)",
+                        container_name,
+                        len(audit),
+                        blocked,
+                    )
+            with suppress(Exception):
+                proxy.stop()
 
 
 __all__ = [

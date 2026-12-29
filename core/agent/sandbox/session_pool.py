@@ -62,6 +62,11 @@ def sandbox_config_fingerprint(config: SandboxConfig | None) -> str:
         str(getattr(config, "tmpfs_size", "") or ""),
         str(getattr(config, "work_tmpfs_size", "") or ""),
         str(getattr(config, "work_volume", "") or ""),
+        ",".join(getattr(config, "egress_allowed_domains", ()) or ()),
+        ",".join(getattr(config, "egress_denied_domains", ()) or ()),
+        str(getattr(config, "egress_max_mb", 512) or 512),
+        str(getattr(config, "egress_docker_network", "") or ""),
+        str(getattr(config, "egress_external_proxy_url", "") or ""),
         str(getattr(config, "timezone", "") or ""),
         str(getattr(config, "remote_url", "") or ""),
     )

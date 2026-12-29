@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from .docker_backend import DockerSandboxExecutor, validate_docker_runtime_policy
+from .egress_proxy import (
+    CODING_EGRESS_PRESETS,
+    build_coding_egress_policy,
+    build_coding_egress_proxy,
+    normalize_coding_egress_domains,
+    prepare_coding_egress_network,
+    validate_coding_egress_max_mb,
+)
 from .gateway_registry import (
     SandboxGatewayRegistryStore,
     is_auto_gateway_url,
@@ -109,6 +117,7 @@ def create_sandbox_executor(
 
 __all__ = [
     "BaseRpcSandboxExecutor",
+    "CODING_EGRESS_PRESETS",
     "COMMON_TIMEZONES",
     "CodeOutput",
     "DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS",
@@ -141,6 +150,8 @@ __all__ = [
     "SandboxTerminalTicketStore",
     "SandboxUnavailableError",
     "VALID_SANDBOX_TEMPLATES",
+    "build_coding_egress_policy",
+    "build_coding_egress_proxy",
     "clamp_terminal_size",
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
@@ -155,10 +166,12 @@ __all__ = [
     "list_sandbox_templates_public",
     "load_sandbox_config",
     "load_sandbox_runtime_settings",
+    "normalize_coding_egress_domains",
     "normalize_gateway_urls",
     "normalize_sandbox_template",
     "parse_remote_sandbox_urls",
     "persistent_sandbox_pool",
+    "prepare_coding_egress_network",
     "probe_sandbox_status",
     "pull_remote_sandbox_work",
     "push_remote_sandbox_work",
@@ -171,5 +184,6 @@ __all__ = [
     "save_sandbox_runtime_settings",
     "select_remote_gateway_urls",
     "serve_pty_websocket",
+    "validate_coding_egress_max_mb",
     "validate_docker_runtime_policy",
 ]

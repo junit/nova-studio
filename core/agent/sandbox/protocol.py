@@ -213,6 +213,15 @@ class SandboxConfig:
     allow_exec_in_work: bool = False
     work_tmpfs_size: str = ""
     work_volume: str = ""
+    egress_allowed_domains: tuple[str, ...] = ()
+    egress_denied_domains: tuple[str, ...] = ()
+    egress_max_mb: int = 512
+    egress_proxy_bind_host: str = "127.0.0.1"
+    egress_proxy_advertised_host: str = "host.docker.internal"
+    egress_docker_network: str = ""
+    egress_require_internal_network: bool = False
+    egress_allow_bridge_in_production: bool = False
+    egress_external_proxy_url: str = ""
 
 
 def load_sandbox_config() -> SandboxConfig:

@@ -654,6 +654,7 @@ def create_sandbox_gateway_app(
         cfg = replace(cfg, preimport_modules=tuple(preimport_modules))
 
     env = safe_docker_env()
+    _container_proxies: dict[str, Any] = {}
     pool = SandboxWarmPool(
         cfg,
         env,
@@ -661,12 +662,21 @@ def create_sandbox_gateway_app(
         ttl_seconds=cfg.warm_pool_ttl_seconds,
     )
 
+    def _stop_container_proxy(name: str) -> None:
+        proxy = _container_proxies.pop(name, None)
+        if proxy is not None:
+            with suppress(Exception):
+                proxy.stop()
+
     async def _default_disposer(name: str, proc: asyncio.subprocess.Process | None) -> None:
         docker_bin = shutil.which("docker")
-        if container_disposer is not None:
-            await container_disposer(name, proc)
-            return
-        await _dispose_container(docker_bin or "docker", name, proc, env)
+        try:
+            if container_disposer is not None:
+                await container_disposer(name, proc)
+                return
+            await _dispose_container(docker_bin or "docker", name, proc, env)
+        finally:
+            _stop_container_proxy(name)
 
     async def _read_ready_frame(proc: asyncio.subprocess.Process) -> bytes:
         assert proc.stdout is not None
@@ -701,14 +711,36 @@ def create_sandbox_gateway_app(
                 return warm.container_name, warm.proc, warm.ready_payload
         assert docker_bin is not None
         name = f"nova-studio-sb-{uuid.uuid4().hex}"
-        cmd = build_docker_run_command(docker_bin, eff_cfg, name)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
+        proxy = None
+        proxy_url = ""
+        extra_hosts: tuple[str, ...] = ()
+        if eff_cfg.template == "coding" and eff_cfg.egress_allowed_domains:
+            from .egress_proxy import prepare_coding_egress_network
+
+            proxy, proxy_url, extra_hosts = await asyncio.to_thread(
+                prepare_coding_egress_network,
+                docker_bin,
+                eff_cfg,
+                env,
+            )
+            if proxy is not None:
+                _container_proxies[name] = proxy
+        cmd_kwargs: dict[str, Any] = {}
+        if proxy_url or extra_hosts:
+            cmd_kwargs["proxy_url"] = proxy_url
+            cmd_kwargs["extra_hosts"] = extra_hosts
+        cmd = build_docker_run_command(docker_bin, eff_cfg, name, **cmd_kwargs)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except BaseException:
+            _stop_container_proxy(name)
+            raise
         try:
             ready_payload = await _read_ready_frame(proc)
         except BaseException:
@@ -800,6 +832,8 @@ def create_sandbox_gateway_app(
                     await asyncio.to_thread(registry_store.deregister_node, eff_gateway_id)
             if container_spawner is None:
                 await pool.close()
+            for cname in list(_container_proxies.keys()):
+                _stop_container_proxy(cname)
 
     app = FastAPI(title="Nova Studio Sandbox Gateway", version="1.2.0", lifespan=lifespan)
     if browser_pool is not None and browser_registry is not None:
@@ -814,6 +848,10 @@ def create_sandbox_gateway_app(
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         pstats = session_registry.stats()
+        coding_egress_domains: list[str] = []
+        with suppress(Exception):
+            coding_cfg = resolve_sandbox_config_for_template(cfg, "coding")
+            coding_egress_domains = list(coding_cfg.egress_allowed_domains)
         return {
             "status": "ok",
             "gateway_id": eff_gateway_id,
@@ -832,6 +870,8 @@ def create_sandbox_gateway_app(
             "browser_max_sessions": eff_browser_max,
             "preimport": list(cfg.preimport_modules),
             "templates": list_sandbox_templates_public(cfg),
+            "coding_egress_enabled": bool(coding_egress_domains),
+            "coding_egress_domains": coding_egress_domains,
         }
 
     @app.post("/v1/gateway/drain")

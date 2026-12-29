@@ -720,6 +720,8 @@ class SandboxRuntimeSettingsPayload(BaseModel):
     browser_display_mode: str = Field(default="auto", max_length=16)
     browser_warm_pool_size: int = Field(default=-1, ge=-1, le=4)
     browser_idle_ttl_seconds: int = Field(default=-1, ge=-1, le=1800)
+    coding_egress_domains: Optional[List[str]] = Field(default=None, max_length=64)
+    coding_egress_max_mb: Optional[int] = Field(default=None, ge=16, le=4096)
 
 
 class HighRiskKeywordsPayload(BaseModel):

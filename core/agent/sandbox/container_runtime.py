@@ -45,11 +45,12 @@ def validate_docker_runtime_policy(
     allow_runc_in_production: bool = False,
     docker_network: str = "",
     allow_bridge_in_production: bool = False,
+    require_isolated_network_in_prod: bool = False,
     platform_name: str | None = None,
     app_env: str | None = None,
     label: str = "沙箱",
 ) -> None:
-    """Fail closed in Linux production when bare runc or non-internal browser bridge is used."""
+    """Fail closed in Linux production when bare runc or non-internal egress bridge is used."""
     plat = (platform_name if platform_name is not None else sys.platform).lower()
     env_mode = (
         app_env if app_env is not None else (get_env("APP_ENV", default="") or "")
@@ -68,20 +69,33 @@ def validate_docker_runtime_policy(
                 "若运行在单租户独立 VM 节点上确需放行，请显式设置 NOVA_STUDIO_SANDBOX_ALLOW_RUNC_IN_PRODUCTION=true。"
             )
     if (
-        label == "浏览器沙箱"
+        (label == "浏览器沙箱" or require_isolated_network_in_prod)
         and plat.startswith("linux")
         and env_mode in {"prod", "production"}
         and not (docker_network or "").strip()
     ):
         if allow_bridge_in_production:
-            logger.warning(
-                "Linux 生产环境已显式放行浏览器沙箱使用默认 bridge 网络（NOVA_STUDIO_BROWSER_ALLOW_BRIDGE_IN_PRODUCTION=true）。"
+            override_env = (
+                "NOVA_STUDIO_BROWSER_ALLOW_BRIDGE_IN_PRODUCTION"
+                if label == "浏览器沙箱"
+                else "NOVA_STUDIO_SANDBOX_CODING_ALLOW_BRIDGE_IN_PRODUCTION"
             )
-        else:
+            logger.warning(
+                "Linux 生产环境已显式放行%s使用默认 bridge 网络（%s=true）。",
+                label,
+                override_env,
+            )
+        elif label == "浏览器沙箱":
             raise SandboxUnavailableError(
                 "生产环境（Linux）禁止浏览器沙箱在未配置 --internal 隔离网络时直接运行于默认 bridge 网络。"
                 "请配置 NOVA_STUDIO_BROWSER_DOCKER_NETWORK 并启用 NOVA_STUDIO_BROWSER_REQUIRE_INTERNAL_NETWORK=true；"
                 "若确需放行，请显式设置 NOVA_STUDIO_BROWSER_ALLOW_BRIDGE_IN_PRODUCTION=true。"
+            )
+        else:
+            raise SandboxUnavailableError(
+                f"生产环境（Linux）禁止{label}在启用出网时未配置 --internal 隔离网络而直接运行于默认 bridge 网络。"
+                "请配置 NOVA_STUDIO_SANDBOX_CODING_DOCKER_NETWORK 并启用 NOVA_STUDIO_SANDBOX_CODING_REQUIRE_INTERNAL_NETWORK=true；"
+                "若确需放行，请显式设置 NOVA_STUDIO_SANDBOX_CODING_ALLOW_BRIDGE_IN_PRODUCTION=true。"
             )
 
 

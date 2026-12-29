@@ -999,13 +999,18 @@ class _SandboxSession:
         return work_dir, os.path.realpath(work_dir)
 
     def _shell_env(self, work_dir: str) -> dict[str, str]:
-        return {
+        env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": work_dir,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "TZ": os.environ.get("TZ", "Asia/Shanghai"),
         }
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        return env
 
     def _sync_files_into_inputs(
         self,

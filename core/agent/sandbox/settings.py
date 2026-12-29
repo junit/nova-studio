@@ -63,9 +63,13 @@ class SandboxRuntimeSettings:
     browser_display_mode: str = "auto"
     browser_warm_pool_size: int = -1
     browser_idle_ttl_seconds: int = -1
+    coding_egress_domains: tuple[str, ...] = ()
+    coding_egress_max_mb: int = 512
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["coding_egress_domains"] = list(self.coding_egress_domains)
+        return data
 
 
 def _validate_idle_ttl_seconds(value: Any) -> int:
@@ -176,6 +180,22 @@ def load_sandbox_runtime_settings(settings_store: Any | None) -> SandboxRuntimeS
         idle_ttl_seconds = _validate_idle_ttl_seconds(payload.get("browser_idle_ttl_seconds", -1))
     except ValueError:
         idle_ttl_seconds = -1
+    from .egress_proxy import (
+        DEFAULT_CODING_EGRESS_MAX_MB,
+        normalize_coding_egress_domains,
+        validate_coding_egress_max_mb,
+    )
+
+    try:
+        coding_egress_domains = normalize_coding_egress_domains(payload.get("coding_egress_domains"))
+    except ValueError:
+        coding_egress_domains = ()
+    try:
+        coding_egress_max_mb = validate_coding_egress_max_mb(
+            payload.get("coding_egress_max_mb", DEFAULT_CODING_EGRESS_MAX_MB)
+        )
+    except ValueError:
+        coding_egress_max_mb = DEFAULT_CODING_EGRESS_MAX_MB
     return SandboxRuntimeSettings(
         code_timeout_seconds=code_timeout,
         skill_timeout_seconds=skill_timeout,
@@ -183,6 +203,8 @@ def load_sandbox_runtime_settings(settings_store: Any | None) -> SandboxRuntimeS
         browser_display_mode=display_mode,
         browser_warm_pool_size=warm_pool_size,
         browser_idle_ttl_seconds=idle_ttl_seconds,
+        coding_egress_domains=coding_egress_domains,
+        coding_egress_max_mb=coding_egress_max_mb,
     )
 
 
@@ -195,8 +217,31 @@ def save_sandbox_runtime_settings(
     browser_display_mode: str = "auto",
     browser_warm_pool_size: int = -1,
     browser_idle_ttl_seconds: int = -1,
+    coding_egress_domains: Any = None,
+    coding_egress_max_mb: int | None = None,
 ) -> SandboxRuntimeSettings:
     """Validate and persist lightweight sandbox quotas in app_settings."""
+    from .egress_proxy import (
+        normalize_coding_egress_domains,
+        validate_coding_egress_max_mb,
+    )
+
+    existing = (
+        load_sandbox_runtime_settings(settings_store)
+        if (coding_egress_domains is None or coding_egress_max_mb is None)
+        else None
+    )
+    resolved_domains = (
+        existing.coding_egress_domains
+        if coding_egress_domains is None and existing is not None
+        else normalize_coding_egress_domains(coding_egress_domains)
+    )
+    resolved_max_mb = (
+        existing.coding_egress_max_mb
+        if coding_egress_max_mb is None and existing is not None
+        else validate_coding_egress_max_mb(coding_egress_max_mb)
+    )
+
     validated = SandboxRuntimeSettings(
         code_timeout_seconds=_validate_timeout(code_timeout_seconds, "代码执行超时"),
         skill_timeout_seconds=_validate_timeout(skill_timeout_seconds, "脚本技能超时"),
@@ -204,6 +249,8 @@ def save_sandbox_runtime_settings(
         browser_display_mode=_validate_browser_display_mode(browser_display_mode),
         browser_warm_pool_size=_validate_warm_pool_size(browser_warm_pool_size),
         browser_idle_ttl_seconds=_validate_idle_ttl_seconds(browser_idle_ttl_seconds),
+        coding_egress_domains=resolved_domains,
+        coding_egress_max_mb=resolved_max_mb,
     )
     settings_store.set(SANDBOX_SETTINGS_KEY, validated.to_dict())
     return validated
@@ -240,6 +287,11 @@ def effective_sandbox_config(
         cfg = replace(cfg, timezone=rt.timezone)
     if template is not None:
         cfg = resolve_sandbox_config_for_template(cfg, template)
+        if cfg.template == "coding":
+            updates: dict[str, Any] = {"egress_max_mb": rt.coding_egress_max_mb}
+            if rt.coding_egress_domains:
+                updates["egress_allowed_domains"] = rt.coding_egress_domains
+            cfg = replace(cfg, **updates)
     return cfg, rt
 
 
@@ -740,10 +792,81 @@ def probe_sandbox_status(
             }
         )
 
+    from .egress_proxy import CODING_EGRESS_PRESETS
+
+    coding_sandbox: dict[str, Any] = {
+        "image": "",
+        "image_ready": False,
+        "egress_enabled": False,
+        "egress_domains": [],
+        "egress_max_mb": rt.coding_egress_max_mb,
+        "egress_presets": CODING_EGRESS_PRESETS,
+        "docker_network": "",
+        "require_internal_network": False,
+        "internal_network_verified": None,
+        "external_proxy_configured": False,
+        "runtime_policy_ok": True,
+        "runtime_policy_error": None,
+    }
+    try:
+        coding_cfg, _ = effective_sandbox_config(settings_store, template="coding")
+        coding_policy_ok = True
+        coding_policy_error: str | None = None
+        try:
+            validate_docker_runtime_policy(coding_cfg)
+        except SandboxUnavailableError as exc:
+            coding_policy_ok = False
+            coding_policy_error = str(exc)
+        coding_image_ready = False
+        coding_net_verified: bool | None = None
+        if cfg.backend == "docker" and health.get("daemon_reachable"):
+            docker_bin_c = shutil.which("docker")
+            if docker_bin_c:
+                try:
+                    verify_docker_image(
+                        docker_bin_c,
+                        coding_cfg.image,
+                        safe_docker_env(),
+                        dockerfile_hint="Dockerfile.sandbox.coding",
+                    )
+                    coding_image_ready = True
+                except SandboxUnavailableError:
+                    coding_image_ready = False
+                if coding_cfg.egress_docker_network:
+                    from .container_runtime import verify_internal_docker_network
+
+                    try:
+                        coding_net_verified = verify_internal_docker_network(
+                            docker_bin_c,
+                            coding_cfg.egress_docker_network,
+                            safe_docker_env(),
+                        )
+                    except SandboxUnavailableError:
+                        coding_net_verified = False
+        coding_sandbox.update(
+            {
+                "image": coding_cfg.image,
+                "image_ready": coding_image_ready,
+                "egress_enabled": bool(coding_cfg.egress_allowed_domains),
+                "egress_domains": list(coding_cfg.egress_allowed_domains),
+                "egress_max_mb": int(coding_cfg.egress_max_mb),
+                "docker_network": coding_cfg.egress_docker_network,
+                "require_internal_network": bool(coding_cfg.egress_require_internal_network),
+                "internal_network_verified": coding_net_verified,
+                "external_proxy_configured": bool(coding_cfg.egress_external_proxy_url),
+                "runtime_policy_ok": coding_policy_ok,
+                "runtime_policy_error": coding_policy_error,
+            }
+        )
+    except SandboxUnavailableError as exc:
+        coding_sandbox["runtime_policy_ok"] = False
+        coding_sandbox["runtime_policy_error"] = str(exc)
+
     return {
         "health": health,
         "runtime_policy": {"ok": policy_ok, "error": policy_error},
         "deployment": deployment,
+        "coding_sandbox": coding_sandbox,
         "browser_sandbox": browser_sandbox,
         "settings": rt.to_dict(),
         "limits": {
