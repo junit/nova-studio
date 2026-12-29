@@ -1417,7 +1417,11 @@ class AgentEngine:
                     issuer=ckpt_scope.issuer,
                     tenant_id=ckpt_scope.tenant_id,
                     owner_subject=ckpt_user,
-                    container_sync_fn=_auto_sync_sandbox_work_to_host if executor is not None else None,
+                    container_sync_fn=(
+                        _auto_sync_sandbox_work_to_host
+                        if (executor is not None and not read_only_mode)
+                        else None
+                    ),
                 )
             )
 

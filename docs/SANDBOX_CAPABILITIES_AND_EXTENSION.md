@@ -437,11 +437,12 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
 - **容器 `/work` 双向增量同步与自动回写**（`core/agent/sandbox/work_sync.py`）：
   - 经 `docker exec -i <container> python3 -I -c ...` 执行自包含标准库脚本，无需重建现有 `nova-studio-sandbox:latest` 镜像；
   - 跳过 `inputs/`、点文件、符号链接与 `__pycache__/`，严格校验路径穿越与大小上限（单文件 `10 MiB`、总量 `25 MiB`、最多 `200` 个文件）；
-  - `GET /api/agent/bots/{bot_id}/sandbox/workspace/status` 与网关 `GET /v1/sandbox/sessions/{session_key}/work/manifest` 仅返回 `sha256` 元数据清单（不唤醒容器），支撑前端未同步文件角标、关闭提示与重置告警；
+  - `GET /api/agent/bots/{bot_id}/sandbox/workspace/status` 与网关 `GET /v1/sandbox/sessions/{session_key}/work/manifest` 仅返回 `sha256` 元数据清单（不唤醒容器）；`workspace/status` 在保留 `unsynced_count` / `unsynced_files` 兼容字段的同时，拆出 `auto_sync_files`（4 个标准目录内，断开自动回写）、`manual_only_files`（`/work` 根目录等，需手动点「同步到工作区」）与 `host_only_count` / `host_only_files`（宿主标准可写区有但容器 `/work` 无，排除 `inputs/`，仅提示不自动删），支撑前端精确角标、关闭提示与重置告警；
   - **严格 manifest 优先自动增量同步**（可通过 `NOVA_STUDIO_SANDBOX_AUTO_SYNC_WORK=false` 关闭）：
     - 仅同步 4 个标准可写目录（`notes/`、`drafts/`、`scripts/`、`outputs/`），绝不自动拉回 `/work` 根目录临时文件（手动 `POST /workspace/pull` 仍将根目录文件映射至 `drafts/`）；
     - 先比对 `sha256` 清单再按 `only_paths` / 网关 `paths` 精确拉取变更文件（无变更时零文件读取、零 base64、零快照）；
-    - 仅在 3 个边界触发：Agent 沙箱工具步骤结束（`WorkspaceSnapshotHook` + `container_sync_fn`，`run_python`/`sandbox_shell` 无变更时跳过冗余 `post_step` 快照）、可写 PTY WebSocket 断开（含远程多节点）、以及本地容器**被动回收**（`prune_idle` / LRU 驱逐 / `close_all` 的 `on_before_evict`）；主动销毁（`close_session`、`close_prefix`、`/rewind`、reset）绝不触发保底回写；
+    - 仅在 3 个边界触发：Agent 沙箱工具步骤结束（`WorkspaceSnapshotHook` + `container_sync_fn`，`run_python` 与即使未传 `publish_files` 的 `sandbox_shell` `run` / `poll_bg` 均会触发检查，无变更时跳过冗余 `post_step` 快照；只读任务跳过绑定）、可写 PTY WebSocket 断开（含远程多节点）、以及本地容器**被动回收**（`prune_idle` / LRU 驱逐 / `close_all` 的 `on_before_evict`）；主动销毁（`close_session`、`close_prefix`、`/rewind`、reset）绝不触发保底回写；
+    - **已知有意边界**：远程网关空闲 TTL 回收不做跨节点反向回调宿主工作区（网关不持有用户权限/污染态，长跑后台任务请在对话或终端中确认完成后再离开）；容器内删除文件绝不自动删除宿主工作区权威文件（仅通过 `host_only_files` 差异提示）。
     - 4 道安全闸门：只读模式 / 非 `operator`、不可信网页污染（`is_untrusted_web_tainted()`）、`files` 能力关闭或环境变量关闭时一律禁止自动写回；`read_only_mode` 或受污染任务退出时会主动清除该容器的 `on_before_evict` 回调。
   - `POST /api/agent/bots/{bot_id}/sandbox/workspace/pull` 按 `sha256` 增量写回宿主工作区并自动生成 `kind="sandbox_sync"` 的 `ShadowGitRepo` 快照；新建本地持久容器或无既有 PG 路由的新远程持久容器首次就绪时，自动按 `ensure_standard_dirs=True` 推送宿主工作区进 `/work`，与 `/rewind --workspace` 形成闭环。
 - **服务端硬只读安全边界与 API Key 作用域**：

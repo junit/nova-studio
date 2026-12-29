@@ -564,6 +564,51 @@ def compute_changed_container_paths(
     return sorted(changed)
 
 
+def compute_workspace_sync_status(
+    workspace_service: AgentWorkspaceService,
+    container_manifest_files: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Classify container vs host workspace diffs without ever deleting host files."""
+    existing_hashes = _host_workspace_hashes(workspace_service)
+    unsynced: set[str] = set()
+    auto_sync: set[str] = set()
+    manual_only: set[str] = set()
+    container_standard_rels: set[str] = set()
+
+    for item in container_manifest_files or []:
+        if not isinstance(item, dict):
+            continue
+        raw_rel = str(item.get("rel_path") or "").strip()
+        std_rel = map_container_rel_path_to_workspace(raw_rel, include_top_level=False)
+        any_rel = std_rel or map_container_rel_path_to_workspace(raw_rel, include_top_level=True)
+        if not any_rel:
+            continue
+        if std_rel:
+            container_standard_rels.add(std_rel)
+        c_sha = str(item.get("sha256") or "").strip().lower()
+        if not c_sha or existing_hashes.get(any_rel) != c_sha:
+            unsynced.add(any_rel)
+            if std_rel:
+                auto_sync.add(std_rel)
+            else:
+                norm_container = posixpath.normpath(
+                    "/".join(p for p in raw_rel.replace("\\", "/").split("/") if p)
+                )
+                manual_only.add(norm_container)
+
+    host_only = sorted(
+        rel
+        for rel in existing_hashes
+        if (rel.split("/", 1)[0] in WRITABLE_WORKSPACE_AREAS) and (rel not in container_standard_rels)
+    )
+    return {
+        "unsynced_files": sorted(unsynced),
+        "auto_sync_files": sorted(auto_sync),
+        "manual_only_files": sorted(manual_only),
+        "host_only_files": host_only,
+    }
+
+
 def collect_host_workspace_payloads(
     workspace_service: AgentWorkspaceService,
     *,
@@ -755,6 +800,7 @@ __all__ = [
     "collect_host_workspace_payloads",
     "compute_changed_container_paths",
     "compute_unsynced_work_files",
+    "compute_workspace_sync_status",
     "is_sandbox_auto_sync_work_enabled",
     "list_container_work_manifest",
     "map_container_rel_path_to_workspace",

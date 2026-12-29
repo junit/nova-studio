@@ -617,7 +617,7 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
 
     try:
         with TestClient(app) as client:
-            # Inactive container never boots a container and reports 0 unsynced files.
+            # Inactive container never boots a container and reports empty classified status.
             resp_idle = client.get(f"/api/agent/bots/{bot_id}/sandbox/workspace/status")
             assert resp_idle.status_code == 200
             assert resp_idle.json() == {
@@ -625,9 +625,17 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
                 "container_active": False,
                 "unsynced_count": 0,
                 "unsynced_files": [],
+                "auto_sync_files": [],
+                "manual_only_files": [],
+                "host_only_count": 0,
+                "host_only_files": [],
             }
 
-            # Active container returns diffed unsynced list using metadata manifest.
+            # Add a host-only standard file and an inputs/ file (inputs/ must never show as host_only).
+            ws_svc.write_file("notes/host_only.md", b"only on host\n")
+            ws_svc.write_file("inputs/source.csv", b"a,b\n1,2\n", allow_inputs=True)
+
+            # Active container returns classified diffs (auto_sync, manual_only, host_only).
             local_pool.ensure_container(
                 f"{bot_id}:alice",
                 fingerprint="fp",
@@ -641,6 +649,7 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
                     "files": [
                         {"rel_path": "scripts/same.py", "size_bytes": len(v1_bytes), "sha256": same_sha},
                         {"rel_path": "outputs/report.csv", "size_bytes": 10, "sha256": new_sha},
+                        {"rel_path": "root_scratch.txt", "size_bytes": 7, "sha256": new_sha},
                     ],
                     "skipped": [],
                 },
@@ -649,8 +658,12 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
             assert resp_active.status_code == 200
             body = resp_active.json()
             assert body["container_active"] is True
-            assert body["unsynced_count"] == 1
-            assert body["unsynced_files"] == ["outputs/report.csv"]
+            assert body["unsynced_count"] == 2
+            assert body["unsynced_files"] == ["drafts/root_scratch.txt", "outputs/report.csv"]
+            assert body["auto_sync_files"] == ["outputs/report.csv"]
+            assert body["manual_only_files"] == ["root_scratch.txt"]
+            assert body["host_only_count"] == 1
+            assert body["host_only_files"] == ["notes/host_only.md"]
     finally:
         local_pool.close_all()
 
@@ -1179,3 +1192,52 @@ def test_ws_disconnect_auto_sync_and_snapshot_hook_container_sync(
             owner_subject="alice",
         )
         assert not (Path(work_tree) / "outputs" / "hook_out.txt").exists()
+
+    # sandbox_shell without publish_files reports mutates_state=False (e.g., run / poll_bg),
+    # yet must still trigger container_sync_fn and skip post_step when 0 files changed.
+    shell_noop_calls = [0]
+    hook_shell_noop = WorkspaceSnapshotHook(
+        snap_store,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        run_id="r-shell-noop",
+        bot_id=bot_id,
+        owner_subject="alice",
+        container_sync_fn=lambda: (shell_noop_calls.__setitem__(0, shell_noop_calls[0] + 1) or 0),
+    )
+    ctx3 = LoopHookContext(step_number=3, task="bg poll noop")
+    hook_shell_noop.on_before_tool(ctx3, tool_name="sandbox_shell", call_id="c3", mutates_state=False)
+    hook_shell_noop.on_step_completed(ctx3)
+    assert shell_noop_calls[0] == 1
+    post_snaps_shell_noop = [
+        s
+        for s in snap_store.list_snapshots(bot_id, owner_subject="alice")
+        if s["kind"] == "post_step" and s["run_id"] == "r-shell-noop"
+    ]
+    assert post_snaps_shell_noop == []
+
+    def _sync_shell_write() -> int:
+        out_file = Path(work_tree) / "scripts" / "from_bg_shell.sh"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text("echo ok\n", encoding="utf-8")
+        return 1
+
+    hook_shell_write = WorkspaceSnapshotHook(
+        snap_store,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        run_id="r-shell-write",
+        bot_id=bot_id,
+        owner_subject="alice",
+        container_sync_fn=_sync_shell_write,
+    )
+    ctx4 = LoopHookContext(step_number=4, task="bg poll write")
+    hook_shell_write.on_before_tool(ctx4, tool_name="sandbox_shell", call_id="c4", mutates_state=False)
+    hook_shell_write.on_step_completed(ctx4)
+    post_snaps_shell_write = [
+        s
+        for s in snap_store.list_snapshots(bot_id, owner_subject="alice")
+        if s["kind"] == "post_step" and s["run_id"] == "r-shell-write"
+    ]
+    if ShadowGitRepo.is_available():
+        assert len(post_snaps_shell_write) == 1

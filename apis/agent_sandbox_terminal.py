@@ -37,7 +37,7 @@ from core.agent.sandbox.work_sync import (
     apply_container_files_to_host_workspace,
     auto_sync_standard_areas_from_container,
     collect_host_workspace_payloads,
-    compute_unsynced_work_files,
+    compute_workspace_sync_status,
     is_sandbox_auto_sync_work_enabled,
     list_container_work_manifest,
     pull_files_from_container,
@@ -715,6 +715,16 @@ def get_sandbox_workspace_status(
     cfg = _resolve_sandbox_cfg()
     sandbox_key = _sandbox_session_key(bot_id, user)
     manifest_files: list[dict[str, Any]]
+    empty_status = {
+        "success": True,
+        "container_active": False,
+        "unsynced_count": 0,
+        "unsynced_files": [],
+        "auto_sync_files": [],
+        "manual_only_files": [],
+        "host_only_count": 0,
+        "host_only_files": [],
+    }
     try:
         if cfg.backend == "remote":
             manifest = fetch_remote_sandbox_work_manifest(cfg, sandbox_key)
@@ -723,20 +733,10 @@ def get_sandbox_workspace_status(
             executor = persistent_sandbox_pool.get_executor(sandbox_key)
             container_name = str(getattr(executor, "container_name", "") or "") if executor else ""
             if not container_name:
-                return {
-                    "success": True,
-                    "container_active": False,
-                    "unsynced_count": 0,
-                    "unsynced_files": [],
-                }
+                return empty_status
             docker_bin = getattr(executor, "docker_bin", None) or shutil.which("docker")
             if not docker_bin:
-                return {
-                    "success": True,
-                    "container_active": True,
-                    "unsynced_count": 0,
-                    "unsynced_files": [],
-                }
+                return {**empty_status, "container_active": True}
             manifest = list_container_work_manifest(
                 docker_bin,
                 container_name,
@@ -744,20 +744,10 @@ def get_sandbox_workspace_status(
             )
             manifest_files = list(manifest.get("files") or [])
     except FileNotFoundError:
-        return {
-            "success": True,
-            "container_active": False,
-            "unsynced_count": 0,
-            "unsynced_files": [],
-        }
+        return empty_status
     except Exception as exc:
         logger.debug("Sandbox workspace status check skipped (%s): %s", sandbox_key, exc)
-        return {
-            "success": True,
-            "container_active": False,
-            "unsynced_count": 0,
-            "unsynced_files": [],
-        }
+        return empty_status
 
     ws_svc = _build_workspace_service(
         bot_id,
@@ -765,12 +755,20 @@ def get_sandbox_workspace_status(
         issuer=user.issuer,
         tenant_id=user.tenant_id,
     )
-    unsynced = compute_unsynced_work_files(ws_svc, manifest_files)
+    status_diff = compute_workspace_sync_status(ws_svc, manifest_files)
+    unsynced = status_diff["unsynced_files"]
+    auto_sync_files = status_diff["auto_sync_files"]
+    manual_only_files = status_diff["manual_only_files"]
+    host_only_files = status_diff["host_only_files"]
     return {
         "success": True,
         "container_active": True,
         "unsynced_count": len(unsynced),
         "unsynced_files": unsynced[:50],
+        "auto_sync_files": auto_sync_files[:50],
+        "manual_only_files": manual_only_files[:50],
+        "host_only_count": len(host_only_files),
+        "host_only_files": host_only_files[:50],
     }
 
 

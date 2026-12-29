@@ -1011,10 +1011,12 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         mutates_state: bool = False,
     ) -> None:
         del call_id
-        if not mutates_state or tool_name not in WORKSPACE_MUTATING_TOOLS:
-            return
         if tool_name in {"run_python", "sandbox_shell"} and self._container_sync_fn is not None:
+            # SandboxShellTool.is_mutating_call() returns False when publish_files is omitted
+            # (including normal run and poll_bg completion), so always track sandbox steps here.
             self._sandbox_step_used = True
+        elif not mutates_state or tool_name not in WORKSPACE_MUTATING_TOOLS:
+            return
         else:
             self._step_mutated = True
         if self._baseline_captured or not os.path.isdir(self._work_tree):

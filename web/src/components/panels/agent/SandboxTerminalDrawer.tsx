@@ -61,6 +61,9 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const [resetting, setResetting] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [unsyncedFiles, setUnsyncedFiles] = useState<string[]>([])
+  const [autoSyncFiles, setAutoSyncFiles] = useState<string[]>([])
+  const [manualOnlyFiles, setManualOnlyFiles] = useState<string[]>([])
+  const [hostOnlyFiles, setHostOnlyFiles] = useState<string[]>([])
   const [serverReadOnly, setServerReadOnly] = useState(false)
   const effectiveReadOnly = readOnly || serverReadOnly
 
@@ -92,8 +95,12 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       })
       if (!res.ok) return
       const data = await res.json()
-      const next = Array.isArray(data?.unsynced_files) ? data.unsynced_files.map((v: unknown) => String(v)) : []
-      setUnsyncedFiles(next)
+      const toStrList = (val: unknown): string[] =>
+        Array.isArray(val) ? val.map((v: unknown) => String(v)) : []
+      setUnsyncedFiles(toStrList(data?.unsynced_files))
+      setAutoSyncFiles(toStrList(data?.auto_sync_files))
+      setManualOnlyFiles(toStrList(data?.manual_only_files))
+      setHostOnlyFiles(toStrList(data?.host_only_files))
     } catch {
       // Best-effort status check; ignore transient errors.
     }
@@ -444,6 +451,9 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       }
       termRef.current?.clear()
       setUnsyncedFiles([])
+      setAutoSyncFiles([])
+      setManualOnlyFiles([])
+      setHostOnlyFiles([])
       showToast?.({ type: 'info', message: '沙箱容器已重置，正在重新连接…' })
       await connect()
     } catch (err: any) {
@@ -454,14 +464,52 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   }
 
   const handleClose = () => {
-    if (unsyncedFiles.length > 0) {
+    if (effectiveReadOnly) {
+      if (unsyncedFiles.length > 0) {
+        showToast?.({
+          type: 'info',
+          message: `只读模式下不会写回容器 /work 的 ${unsyncedFiles.length} 个变更`,
+        })
+      }
+    } else if (manualOnlyFiles.length > 0) {
+      const autoHint = autoSyncFiles.length > 0
+        ? `；标准目录 ${autoSyncFiles.length} 个变更已触发自动同步`
+        : ''
       showToast?.({
         type: 'info',
-        message: `容器 /work 仍有 ${unsyncedFiles.length} 个未同步文件（容器已保留，下次打开可点「同步到工作区」）`,
+        message: `/work 根目录有 ${manualOnlyFiles.length} 个文件不会自动同步，如需保留请下次打开点「同步到工作区」${autoHint}`,
+      })
+    } else if (autoSyncFiles.length > 0) {
+      showToast?.({
+        type: 'info',
+        message: `已触发 ${autoSyncFiles.length} 个标准目录文件自动同步到工作区`,
       })
     }
     onClose()
   }
+
+  const pullButtonTitle = (() => {
+    if (effectiveReadOnly) return '只读安全模式下不可写回工作区'
+    if (unsyncedFiles.length === 0) return '将容器 /work 变更同步回宿主工作区并生成快照'
+    const parts: string[] = []
+    if (autoSyncFiles.length > 0) {
+      parts.push(`标准目录（断开自动同步）：${autoSyncFiles.slice(0, 4).join(', ')}${autoSyncFiles.length > 4 ? ' 等' : ''}`)
+    }
+    if (manualOnlyFiles.length > 0) {
+      parts.push(`根目录/非标准路径（需手动拉取）：${manualOnlyFiles.slice(0, 4).join(', ')}${manualOnlyFiles.length > 4 ? ' 等' : ''}`)
+    }
+    if (parts.length === 0) {
+      parts.push(`未同步变更：${unsyncedFiles.slice(0, 5).join(', ')}${unsyncedFiles.length > 5 ? ' 等' : ''}`)
+    }
+    return parts.join('；')
+  })()
+
+  const pushButtonTitle = (() => {
+    if (effectiveReadOnly) return '只读安全模式下禁止向沙箱推送工作区'
+    if (hostOnlyFiles.length === 0) return '将宿主工作区文件推入容器 /work'
+    const preview = `${hostOnlyFiles.slice(0, 5).join(', ')}${hostOnlyFiles.length > 5 ? ' 等' : ''}`
+    return `宿主工作区有 ${hostOnlyFiles.length} 个文件不在容器 /work 中（容器删除不会自动删宿主文件）：${preview}。点击可重新拉入容器，或在工作区面板手动删除`
+  })()
 
   if (!open) return null
 
@@ -517,13 +565,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
                 ? 'border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/60'
                 : ''
             }`}
-            title={
-              effectiveReadOnly
-                ? '只读安全模式下不可写回工作区'
-                : unsyncedFiles.length > 0
-                ? `未同步变更：${unsyncedFiles.slice(0, 5).join(', ')}${unsyncedFiles.length > 5 ? ' 等' : ''}`
-                : '将容器 /work 变更同步回宿主工作区并生成快照'
-            }
+            title={pullButtonTitle}
           >
             <Upload className="mr-1 h-3 w-3" />
             <span>
@@ -541,10 +583,16 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             disabled={syncingPush || effectiveReadOnly}
             onClick={() => void handlePushWorkspace()}
             className="h-7 px-2 text-[11px] cursor-pointer"
-            title={effectiveReadOnly ? '只读安全模式下禁止向沙箱推送工作区' : '将宿主工作区文件推入容器 /work'}
+            title={pushButtonTitle}
           >
             <Download className="mr-1 h-3 w-3" />
-            <span>{syncingPush ? '拉入中' : '从工作区拉入'}</span>
+            <span>
+              {syncingPush
+                ? '拉入中'
+                : hostOnlyFiles.length > 0 && !effectiveReadOnly
+                ? `从工作区拉入 (${hostOnlyFiles.length})`
+                : '从工作区拉入'}
+            </span>
           </Button>
           <Button
             type="button"
