@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nova Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="header">
+      <div class="brand">
+        <img class="logo" src="icons/icon48.png" width="28" height="28" alt="Nova Browser Bridge" />
+        <div>
+          <h1 class="title">Nova Browser Bridge</h1>
+          <span id="version-text" class="version">v0.1.0</span>
+        </div>
+      </div>
+      <span id="status-pill" class="status-pill status-unpaired">
+        <i class="status-dot"></i>
+        <span id="status-label">未配对</span>
+      </span>
+    </header>
+
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <section id="pair-section" class="section">
+      <p class="hint">
+        在 Nova Studio「系统配置 → 沙箱环境 → 本机 Chrome 扩展」中复制配对包（5 分钟有效），粘贴到下方完成连接。
+      </p>
+      <label class="field">
+        <span class="field-label">配对包或配对码</span>
+        <textarea id="pair-input" rows="3" placeholder='{"server":"https://...","code":"nbp_..."}'></textarea>
+      </label>
+      <details class="advanced">
+        <summary>仅填写配对码时展开填写服务器地址</summary>
+        <label class="field">
+          <span class="field-label">Nova Studio 地址（可选）</span>
+          <input id="server-input" type="url" placeholder="https://nova.example.com" />
+        </label>
+        <label class="field">
+          <span class="field-label">设备备注名（可选）</span>
+          <input id="label-input" type="text" maxlength="80" placeholder="例如：办公 MacBook Chrome" />
+        </label>
+      </details>
+      <button id="pair-btn" type="button" class="btn btn-primary full">配对并连接</button>
+    </section>
+
+    <section id="connected-section" class="section hidden">
+      <div class="meta-box">
+        <div class="meta-row">
+          <span class="meta-key">服务器</span>
+          <span id="meta-server" class="meta-val">-</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-key">设备名</span>
+          <span id="meta-label" class="meta-val">-</span>
+        </div>
+      </div>
+
+      <div class="tasks-block">
+        <div class="tasks-header">
+          <span>AI 专属任务标签页</span>
+          <span id="tasks-count" class="tasks-count">0</span>
+        </div>
+        <div id="tasks-empty" class="tasks-empty">当前没有运行中的任务标签页</div>
+        <ul id="tasks-list" class="tasks-list hidden"></ul>
+      </div>
+
+      <div class="footer-actions">
+        <button id="reconnect-btn" type="button" class="btn btn-outline">重新连接</button>
+        <button id="disconnect-btn" type="button" class="btn btn-danger-ghost">断开并解绑</button>
+      </div>
+    </section>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

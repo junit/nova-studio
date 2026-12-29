@@ -36,7 +36,7 @@ router = APIRouter()
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _EXTENSION_DIR = _REPO_ROOT / "extensions" / "nova-browser-bridge"
-_SKIP_ZIP_NAMES = frozenset({".DS_Store", "__pycache__", "node_modules", ".git"})
+_SKIP_ZIP_NAMES = frozenset({".DS_Store", "__pycache__", "node_modules", ".git", "tests", "package.json"})
 
 _PAIR_RATE_LOCK = threading.Lock()
 _PAIR_FAILURES: dict[str, list[float]] = {}

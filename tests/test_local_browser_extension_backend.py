@@ -480,3 +480,57 @@ def test_multi_node_forwarding_and_cluster_secret_check(tmp_path: Path):
     assert ctl_res["paused"] is True
     hub_b.disconnect_devices([{"device_id": ex["device_id"], "node_id": "node-a", "node_url": "http://node-a:8000"}])
     assert [req[1]["op"] for req in seen_requests] == ["rpc", "status", "control", "disconnect"]
+
+
+def test_extension_zip_download_and_manifest_integrity(tmp_path: Path):
+    import io
+    import json
+    import zipfile
+
+    reset_local_browser_schema_cache()
+    _reset_hub(local_browser_hub)
+    tokens = _enter_scope("dave")
+    prev_mgr = agent_dependencies.bot_manager
+    try:
+        mgr = BotManager(data_dir=str(tmp_path / "bots"))
+        user = CurrentUser(subject="dave", roles=frozenset({"operator"}), claims={"iss": "https://idp.test", "tid": "t1"})
+        app = _build_test_app(mgr, user)
+        with TestClient(app) as client:
+            st = client.get("/api/agent/me/local-browser")
+            assert st.status_code == 200
+            assert st.json()["extension_package_available"] is True
+
+            zr = client.get("/api/agent/me/local-browser/extension.zip")
+            assert zr.status_code == 200
+            assert zr.headers["content-type"] == "application/zip"
+            assert zr.headers.get("cache-control") == "no-store"
+
+            with zipfile.ZipFile(io.BytesIO(zr.content), "r") as zf:
+                names = set(zf.namelist())
+                required = {
+                    "nova-browser-bridge/manifest.json",
+                    "nova-browser-bridge/background.js",
+                    "nova-browser-bridge/popup.html",
+                    "nova-browser-bridge/popup.css",
+                    "nova-browser-bridge/popup.js",
+                    "nova-browser-bridge/lib/protocol.js",
+                    "nova-browser-bridge/lib/dom-scripts.js",
+                    "nova-browser-bridge/lib/cdp-engine.js",
+                    "nova-browser-bridge/lib/ws-client.js",
+                    "nova-browser-bridge/icons/icon16.png",
+                    "nova-browser-bridge/icons/icon48.png",
+                    "nova-browser-bridge/icons/icon128.png",
+                }
+                assert required <= names
+                assert not any("/tests/" in name for name in names)
+                manifest = json.loads(zf.read("nova-browser-bridge/manifest.json").decode("utf-8"))
+                assert manifest["manifest_version"] == 3
+                assert manifest["version"] == "0.1.0"
+                assert "debugger" in manifest["permissions"]
+                popup_html = zf.read("nova-browser-bridge/popup.html").decode("utf-8")
+                assert "onclick=" not in popup_html.lower()
+                assert "<script>" not in popup_html.lower()
+    finally:
+        agent_dependencies.bot_manager = prev_mgr
+        _reset_hub(local_browser_hub)
+        _exit_scope(tokens)

@@ -1,0 +1,5 @@
+{
+  "name": "nova-browser-bridge",
+  "private": true,
+  "type": "module"
+}
