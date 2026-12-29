@@ -91,6 +91,8 @@ async function mount(t, history = [original], network = {}) {
         setLiveBrowserSessionId: () => {},
         browserViewMode: 'minimized',
         setBrowserViewMode: () => {},
+        lastOpenBrowserMode: 'pip',
+        resetLastOpenBrowserMode: () => {},
         hasActiveLiveBrowser: false,
         startingLiveBrowser: false,
         startLiveBrowser: async () => ({ ok: true }),

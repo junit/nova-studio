@@ -1,8 +1,10 @@
 /** Visibility-aware, non-overlapping live browser status polling & manual launch hook (ARCH-1 + P2-1). */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { SetStateAction } from 'react'
 import { getAccessToken } from '@/lib/auth'
 import { extractApiError } from '@/lib/http'
+import type { BrowserOpenMode, BrowserViewMode } from '@/lib/browser-live-layout'
 
 export interface ActiveLiveBrowserState {
   session_id: string
@@ -26,18 +28,45 @@ export function useAgentLiveBrowser({
 }) {
   const [activeLiveBrowser, setActiveLiveBrowser] = useState<ActiveLiveBrowserState | null>(null)
   const [liveBrowserSessionId, setLiveBrowserSessionId] = useState<string | null>(null)
-  const [browserViewMode, setBrowserViewMode] = useState<'minimized' | 'pip' | 'expanded'>('minimized')
+  const [browserViewMode, setBrowserViewModeState] = useState<BrowserViewMode>('minimized')
+  const [lastOpenBrowserMode, setLastOpenBrowserMode] = useState<BrowserOpenMode>('pip')
+  const browserViewModeRef = useRef<BrowserViewMode>('minimized')
+  const lastOpenModeRef = useRef<BrowserOpenMode>('pip')
   const [startingLiveBrowser, setStartingLiveBrowser] = useState(false)
   const autoOpenedBrowserSessionRef = useRef<string | null>(null)
   const hasActiveLiveBrowser = Boolean(activeLiveBrowser?.session_id)
 
+  const rememberOpenMode = useCallback((mode: BrowserOpenMode) => {
+    lastOpenModeRef.current = mode
+    setLastOpenBrowserMode(mode)
+  }, [])
+
+  const resetLastOpenBrowserMode = useCallback(() => {
+    lastOpenModeRef.current = 'pip'
+    setLastOpenBrowserMode('pip')
+  }, [])
+
+  const setBrowserViewMode = useCallback(
+    (action: SetStateAction<BrowserViewMode>) => {
+      const next = typeof action === 'function' ? action(browserViewModeRef.current) : action
+      browserViewModeRef.current = next
+      setBrowserViewModeState(next)
+      if (next === 'pip' || next === 'expanded') {
+        rememberOpenMode(next)
+      }
+    },
+    [rememberOpenMode],
+  )
+
   useEffect(() => {
     setActiveLiveBrowser(null)
     setLiveBrowserSessionId(null)
-    setBrowserViewMode('minimized')
+    browserViewModeRef.current = 'minimized'
+    setBrowserViewModeState('minimized')
+    resetLastOpenBrowserMode()
     setStartingLiveBrowser(false)
     autoOpenedBrowserSessionRef.current = null
-  }, [activeBotId])
+  }, [activeBotId, resetLastOpenBrowserMode])
 
   useEffect(() => {
     if (!activeBotId) return
@@ -93,12 +122,16 @@ export function useAgentLiveBrowser({
           if (autoOpenedBrowserSessionRef.current !== sid) {
             autoOpenedBrowserSessionRef.current = sid
             setLiveBrowserSessionId(sid)
-            setBrowserViewMode('pip')
+            browserViewModeRef.current = 'pip'
+            setBrowserViewModeState('pip')
+            rememberOpenMode('pip')
           }
         } else {
           setActiveLiveBrowser(null)
           setLiveBrowserSessionId(null)
-          setBrowserViewMode('minimized')
+          browserViewModeRef.current = 'minimized'
+          setBrowserViewModeState('minimized')
+          resetLastOpenBrowserMode()
         }
       } catch {
         // Ignore transient network errors or aborts when checking live browser session.
@@ -133,13 +166,13 @@ export function useAgentLiveBrowser({
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [activeBotId, isGenerating, hasActiveLiveBrowser])
+  }, [activeBotId, isGenerating, hasActiveLiveBrowser, rememberOpenMode, resetLastOpenBrowserMode])
 
   const startLiveBrowser = useCallback(
     async (opts?: {
       url?: string
       takeover?: boolean
-      openMode?: 'pip' | 'expanded'
+      openMode?: BrowserOpenMode
     }): Promise<{ ok: boolean; error?: string }> => {
       if (!activeBotId) return { ok: false, error: '当前未选择智能体' }
       if (startingLiveBrowser) return { ok: false, error: '正在启动浏览器，请稍候' }
@@ -177,7 +210,10 @@ export function useAgentLiveBrowser({
           idle_remaining_seconds: idleSec,
         })
         setLiveBrowserSessionId(sid)
-        setBrowserViewMode(opts?.openMode ?? 'expanded')
+        const targetMode: BrowserOpenMode = opts?.openMode ?? lastOpenModeRef.current
+        browserViewModeRef.current = targetMode
+        rememberOpenMode(targetMode)
+        setBrowserViewModeState(targetMode)
         return { ok: true }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : '启动隔离浏览器异常' }
@@ -185,7 +221,7 @@ export function useAgentLiveBrowser({
         setStartingLiveBrowser(false)
       }
     },
-    [activeBotId, startingLiveBrowser],
+    [activeBotId, rememberOpenMode, startingLiveBrowser],
   )
 
   const syncLiveBrowserStatus = useCallback(
@@ -222,9 +258,11 @@ export function useAgentLiveBrowser({
     } finally {
       setActiveLiveBrowser(null)
       setLiveBrowserSessionId(null)
-      setBrowserViewMode('minimized')
+      browserViewModeRef.current = 'minimized'
+      setBrowserViewModeState('minimized')
+      resetLastOpenBrowserMode()
     }
-  }, [activeBotId, activeLiveBrowser?.session_id])
+  }, [activeBotId, activeLiveBrowser?.session_id, resetLastOpenBrowserMode])
 
   return {
     activeLiveBrowser,
@@ -233,6 +271,8 @@ export function useAgentLiveBrowser({
     setLiveBrowserSessionId,
     browserViewMode,
     setBrowserViewMode,
+    lastOpenBrowserMode,
+    resetLastOpenBrowserMode,
     hasActiveLiveBrowser,
     startingLiveBrowser,
     startLiveBrowser,

@@ -673,8 +673,8 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                       : browserDrawerOpen
                       ? '收起实时浏览器窗口'
                       : hasActiveLiveBrowser
-                      ? '打开实时浏览器小窗'
-                      : '启动隔离浏览器小窗'
+                      ? '打开实时浏览器'
+                      : '启动隔离浏览器'
                   }
                   title={
                     !browserEnabled
@@ -685,9 +685,9 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                       ? '收起实时浏览器（容器保持运行）'
                       : hasActiveLiveBrowser
                       ? liveBrowserTakeover
-                        ? '隔离浏览器人工操控中 — 点击打开小窗'
-                        : '隔离浏览器运行中 — 点击打开小窗'
-                      : '启动隔离浏览器实时小窗'
+                        ? '隔离浏览器人工操控中 — 点击打开'
+                        : '隔离浏览器运行中 — 点击打开'
+                      : '启动隔离浏览器'
                   }
                   onClick={() => {
                     if (!browserEnabled) {

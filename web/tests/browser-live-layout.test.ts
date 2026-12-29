@@ -8,6 +8,7 @@ import {
   computeBrowserPipWidth,
   computeBrowserResizedWidth,
   extractDisplayHost,
+  resolveNextBrowserViewMode,
 } from '../src/lib/browser-live-layout.ts'
 import { isDocumentPipSupported } from '../src/lib/document-pip.ts'
 
@@ -93,4 +94,11 @@ test('isDocumentPipSupported checks secure top-level documentPictureInPicture AP
   assert.equal(isDocumentPipSupported(insecureWin), false)
 
   assert.equal(isDocumentPipSupported(null), false)
+})
+
+test('resolveNextBrowserViewMode defaults to pip and remembers last open mode', () => {
+  assert.equal(resolveNextBrowserViewMode('minimized', 'pip'), 'pip')
+  assert.equal(resolveNextBrowserViewMode('pip', 'pip'), 'minimized')
+  assert.equal(resolveNextBrowserViewMode('expanded', 'expanded'), 'minimized')
+  assert.equal(resolveNextBrowserViewMode('minimized', 'expanded'), 'expanded')
 })

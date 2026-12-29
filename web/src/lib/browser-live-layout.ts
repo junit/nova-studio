@@ -1,3 +1,6 @@
+export type BrowserOpenMode = 'pip' | 'expanded'
+export type BrowserViewMode = 'minimized' | BrowserOpenMode
+
 export const BROWSER_DESKTOP_WIDTH = 1280
 export const BROWSER_DESKTOP_HEIGHT = 800
 export const BROWSER_DESKTOP_ASPECT = BROWSER_DESKTOP_WIDTH / BROWSER_DESKTOP_HEIGHT
@@ -6,6 +9,16 @@ export const DEFAULT_PIP_WIDTH = 380
 export const MIN_PIP_WIDTH = 300
 export const DEFAULT_EXPANDED_MAX_WIDTH = 1280
 export const MIN_EXPANDED_WIDTH = 520
+
+export function resolveNextBrowserViewMode(
+  current: BrowserViewMode,
+  lastOpenMode: BrowserOpenMode,
+): BrowserViewMode {
+  if (current !== 'minimized') {
+    return 'minimized'
+  }
+  return lastOpenMode === 'expanded' ? 'expanded' : 'pip'
+}
 
 export function extractDisplayHost(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim()

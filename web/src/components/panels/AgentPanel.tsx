@@ -78,6 +78,7 @@ import { KbDocDetailDrawer } from './knowledge/KbDocDetailDrawer'
 import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
 import { SandboxTerminalDrawer } from './agent/SandboxTerminalDrawer'
 import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
+import { resolveNextBrowserViewMode } from '@/lib/browser-live-layout'
 import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
 import { AgentSecureFormCard } from './agent/AgentSecureFormCard'
@@ -741,12 +742,31 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setLiveBrowserSessionId,
     browserViewMode,
     setBrowserViewMode,
+    lastOpenBrowserMode = 'pip',
+    resetLastOpenBrowserMode,
     hasActiveLiveBrowser,
     startingLiveBrowser,
     startLiveBrowser,
     syncLiveBrowserStatus,
     handleCloseLiveBrowserBar,
   } = useAgentLiveBrowser({ activeBotId, isGenerating })
+
+  const handleToggleOrStartLiveBrowser = () => {
+    if (activeLiveBrowser?.session_id) {
+      const currentMode = liveBrowserSessionId ? browserViewMode : 'minimized'
+      const nextMode = resolveNextBrowserViewMode(currentMode, lastOpenBrowserMode)
+      if (nextMode !== 'minimized') {
+        setLiveBrowserSessionId(activeLiveBrowser.session_id)
+      }
+      setBrowserViewMode(nextMode)
+    } else {
+      void startLiveBrowser({ takeover: true, openMode: lastOpenBrowserMode }).then((res) => {
+        if (!res.ok) {
+          showToast({ type: 'error', message: res.error || '启动隔离浏览器失败' })
+        }
+      })
+    }
+  }
 
   const autoOpenedHelpApprovalRef = useRef<string>('')
   useEffect(() => {
@@ -3679,23 +3699,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           showBrowserButton={!isLightweightMode && Boolean(activeBotId) && Boolean(activeBot?.runtime_profile?.browser_enabled)}
           hasActiveLiveBrowser={hasActiveLiveBrowser}
           liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
+          browserDrawerOpen={Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')}
           startingLiveBrowser={startingLiveBrowser}
-          onOpenOrStartBrowser={() => {
-            if (activeLiveBrowser?.session_id) {
-              if (liveBrowserSessionId && browserViewMode !== 'minimized') {
-                setBrowserViewMode('minimized')
-              } else {
-                setLiveBrowserSessionId(activeLiveBrowser.session_id)
-                setBrowserViewMode('expanded')
-              }
-            } else {
-              void startLiveBrowser({ takeover: true, openMode: 'expanded' }).then((res) => {
-                if (!res.ok) {
-                  showToast({ type: 'error', message: res.error || '启动隔离浏览器失败' })
-                }
-              })
-            }
-          }}
+          onOpenOrStartBrowser={handleToggleOrStartLiveBrowser}
           showTerminalButton={!isLightweightMode && Boolean(activeBotId)}
           terminalOpen={terminalOpen}
           terminalConnected={terminalConnected}
@@ -4095,7 +4101,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                     type="button"
                     onClick={() => {
                       setLiveBrowserSessionId(activeLiveBrowser.session_id)
-                      setBrowserViewMode('pip')
+                      setBrowserViewMode(lastOpenBrowserMode)
                     }}
                     className="px-2 py-0.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 text-[11px] font-medium cursor-pointer transition-colors"
                   >
@@ -4260,22 +4266,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
           browserDrawerOpen={Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')}
           startingLiveBrowser={startingLiveBrowser}
-          onToggleOrStartBrowser={() => {
-            if (activeLiveBrowser?.session_id) {
-              if (liveBrowserSessionId && browserViewMode !== 'minimized') {
-                setBrowserViewMode('minimized')
-              } else {
-                setLiveBrowserSessionId(activeLiveBrowser.session_id)
-                setBrowserViewMode('pip')
-              }
-            } else {
-              void startLiveBrowser({ takeover: true, openMode: 'pip' }).then((res) => {
-                if (!res.ok) {
-                  showToast({ type: 'error', message: res.error || '启动隔离浏览器失败' })
-                }
-              })
-            }
-          }}
+          onToggleOrStartBrowser={handleToggleOrStartLiveBrowser}
           onOpenBrowserSettings={openSandboxSettings}
           submittingQuestionId={submittingQuestionId}
           onSubmit={handleComposerSubmit}
@@ -4318,6 +4309,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           setActiveLiveBrowser(null)
           setLiveBrowserSessionId(null)
           setBrowserViewMode('minimized')
+          resetLastOpenBrowserMode?.()
         }}
       />
 

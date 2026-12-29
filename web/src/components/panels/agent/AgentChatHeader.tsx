@@ -64,6 +64,7 @@ export interface AgentChatHeaderProps {
   showBrowserButton?: boolean
   hasActiveLiveBrowser?: boolean
   liveBrowserTakeover?: boolean
+  browserDrawerOpen?: boolean
   startingLiveBrowser?: boolean
   onOpenOrStartBrowser?: () => void
   showTerminalButton?: boolean
@@ -110,6 +111,7 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
   showBrowserButton = false,
   hasActiveLiveBrowser = false,
   liveBrowserTakeover = false,
+  browserDrawerOpen = false,
   startingLiveBrowser = false,
   onOpenOrStartBrowser,
   showTerminalButton = false,
@@ -378,18 +380,27 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
             size="sm"
             onClick={onOpenOrStartBrowser}
             disabled={startingLiveBrowser}
+            aria-pressed={browserDrawerOpen || hasActiveLiveBrowser}
             className={`h-8 px-2 sm:px-2.5 text-xs font-medium cursor-pointer ${
               hasActiveLiveBrowser
                 ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-700'
                 : 'text-slate-700 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400'
             }`}
-            aria-label={hasActiveLiveBrowser ? '打开实时浏览器悬浮大窗' : '启动独立隔离浏览器'}
+            aria-label={
+              browserDrawerOpen
+                ? '收起实时浏览器'
+                : hasActiveLiveBrowser
+                ? '打开实时浏览器'
+                : '启动隔离浏览器'
+            }
             title={
-              hasActiveLiveBrowser
+              browserDrawerOpen
+                ? '收起实时浏览器（容器保持运行）'
+                : hasActiveLiveBrowser
                 ? liveBrowserTakeover
-                  ? '隔离浏览器运行中（人工操控中）— 点击打开悬浮大窗'
-                  : '隔离浏览器运行中 — 点击打开悬浮大窗'
-                : '无需发消息，直接启动隔离浏览器悬浮大窗'
+                  ? '隔离浏览器运行中（人工操控中）— 点击打开'
+                  : '隔离浏览器运行中 — 点击打开'
+                : '无需发消息，直接启动隔离浏览器（默认右下角小窗）'
             }
           >
             {startingLiveBrowser ? (
