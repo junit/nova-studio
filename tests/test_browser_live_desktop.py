@@ -819,6 +819,41 @@ def test_batch2_rfb_framer_origin_novnc_headers_and_ref_validation() -> None:
             html_res = client.get(f"/api/agent/bots/bot_hdr/browser/live/bsess_hdr1/novnc/vnc_lite.html?ticket={tk2}")
             assert html_res.status_code == 200
             assert "access-control-allow-origin" not in html_res.headers
+        # Real vnc_lite.html rewriting hides legacy chrome and removes dark letterboxing,
+        # while leaving .js assets completely untouched.
+        sample_html = (
+            b"<html><head><title>noVNC</title></head><body>"
+            b"<div id='top_bar'><div id='sendCtrlAltDelButton'></div></div>"
+            b"<div id='screen'></div>"
+            b"<script>rfb.scaleViewport = readQueryVariable('scale', false);</script>"
+            b"</body></html>"
+        )
+        html_resp = MagicMock()
+        html_resp.status_code = 200
+        html_resp.iter_bytes.return_value = [sample_html]
+        html_cm = MagicMock()
+        html_cm.__enter__.return_value = html_resp
+        html_cm.__exit__.return_value = False
+        html_client = MagicMock()
+        html_client.stream.return_value = html_cm
+        html_client_cm = MagicMock()
+        html_client_cm.__enter__.return_value = html_client
+        html_client_cm.__exit__.return_value = False
+        with patch("apis.agent_browser_live.httpx2.Client", return_value=html_client_cm):
+            rewritten = client.get(
+                f"/api/agent/bots/bot_hdr/browser/live/bsess_hdr1/novnc/vnc_lite.html?ticket={tk2}"
+            )
+            assert rewritten.status_code == 200
+            body_text = rewritten.text
+            assert "<title>noVNC</title>" in body_text
+            assert "#top_bar, #sendCtrlAltDelButton { display: none !important; }" in body_text
+            assert "rfb.background = 'transparent';" in body_text
+            assert "readQueryVariable('scale', true) !== 'false'" in body_text
+            raw_js = client.get(
+                f"/api/agent/bots/bot_hdr/browser/live/bsess_hdr1/novnc/core/unchanged.js?ticket={tk2}"
+            )
+            assert raw_js.status_code == 200
+            assert raw_js.content == sample_html
     finally:
         browser_live_registry.unregister("bsess_hdr1")
 

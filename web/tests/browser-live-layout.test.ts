@@ -1,0 +1,60 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  BROWSER_DESKTOP_ASPECT,
+  DEFAULT_PIP_WIDTH,
+  MIN_EXPANDED_WIDTH,
+  computeBrowserExpandedWidth,
+  computeBrowserPipWidth,
+  computeBrowserResizedWidth,
+} from '../src/lib/browser-live-layout.ts'
+
+const VIEWPORTS: Array<{ name: string; w: number; h: number; chrome: number }> = [
+  { name: '1920x1080 desktop', w: 1920, h: 1080, chrome: 46 },
+  { name: '1440x900 laptop', w: 1440, h: 900, chrome: 46 },
+  { name: '1440x800 short laptop', w: 1440, h: 800, chrome: 82 },
+  { name: '1280x720 HD', w: 1280, h: 720, chrome: 46 },
+  { name: '2560x1080 ultrawide', w: 2560, h: 1080, chrome: 46 },
+  { name: '390x844 mobile', w: 390, h: 844, chrome: 46 },
+]
+
+test('computeBrowserExpandedWidth always preserves 16:10 fit without viewport overflow', () => {
+  for (const vp of VIEWPORTS) {
+    const margin = vp.w < 640 ? 16 : 32
+    const width = computeBrowserExpandedWidth(vp.w, vp.h, vp.chrome)
+    const stageHeight = width / BROWSER_DESKTOP_ASPECT
+    const totalHeight = stageHeight + vp.chrome
+    assert.ok(width <= vp.w - margin, `${vp.name}: width ${width} > ${vp.w - margin}`)
+    assert.ok(
+      totalHeight <= vp.h - margin + 1,
+      `${vp.name}: totalHeight ${totalHeight} > ${vp.h - margin}`,
+    )
+    assert.ok(width >= 240, `${vp.name}: width ${width} too small`)
+  }
+})
+
+test('computeBrowserExpandedWidth caps wide monitors at 1280px native desktop width', () => {
+  assert.equal(computeBrowserExpandedWidth(2560, 1080, 46), 1280)
+  assert.equal(computeBrowserExpandedWidth(1920, 1080, 46), 1280)
+})
+
+test('computeBrowserPipWidth stays compact on desktop and fits mobile cleanly', () => {
+  assert.equal(computeBrowserPipWidth(1440, 900, 46), DEFAULT_PIP_WIDTH)
+  const mobileW = computeBrowserPipWidth(390, 844, 46)
+  assert.equal(mobileW, 374)
+  assert.ok(mobileW / BROWSER_DESKTOP_ASPECT + 46 <= 844 - 16)
+})
+
+test('computeBrowserResizedWidth projects horizontal and vertical drags and clamps bounds', () => {
+  const expandedW = computeBrowserResizedWidth(800, 120, 0, 1440, 900, 46)
+  assert.equal(expandedW, 920)
+
+  const verticalDragW = computeBrowserResizedWidth(800, 0, 50, 1440, 900, 46)
+  assert.equal(verticalDragW, 880)
+
+  const clampedMin = computeBrowserResizedWidth(800, -1000, 0, 1440, 900, 46)
+  assert.equal(clampedMin, MIN_EXPANDED_WIDTH)
+
+  const clampedMax = computeBrowserResizedWidth(800, 2000, 0, 1280, 720, 46)
+  assert.equal(clampedMax, computeBrowserExpandedWidth(1280, 720, 46))
+})

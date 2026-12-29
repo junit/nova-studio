@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import posixpath
+import re
 import time
 from contextlib import suppress
 from urllib.parse import quote, urlsplit
@@ -50,6 +51,51 @@ logger = logging.getLogger("tim.agent.browser.live")
 router = APIRouter()
 
 COOKIE_NAME = "nova_browser_live_ticket"
+
+_NOVNC_CLEAN_STYLE = """<style id="nova-novnc-clean">
+#top_bar, #sendCtrlAltDelButton { display: none !important; }
+html, body {
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
+  background: transparent !important;
+}
+#screen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
+  background: transparent !important;
+}
+#screen > div {
+  overflow: hidden !important;
+  background: transparent !important;
+}
+#screen canvas {
+  display: block !important;
+}
+</style>"""
+
+_HEAD_CLOSE_RE = re.compile(r"</head>", re.IGNORECASE)
+_SCALE_ASSIGN_RE = re.compile(r"rfb\.scaleViewport\s*=\s*readQueryVariable\('scale',\s*false\);")
+
+
+def _enhance_novnc_lite_html(raw_html: bytes) -> bytes:
+    """Hide legacy noVNC chrome and remove dark letterboxing without distorting canvas coords."""
+    text = raw_html.decode("utf-8", errors="replace")
+    if "nova-novnc-clean" not in text and _HEAD_CLOSE_RE.search(text):
+        text = _HEAD_CLOSE_RE.sub(lambda _m: f"{_NOVNC_CLEAN_STYLE}\n</head>", text, count=1)
+    if _SCALE_ASSIGN_RE.search(text):
+        text = _SCALE_ASSIGN_RE.sub(
+            "rfb.scaleViewport = readQueryVariable('scale', true) !== 'false';\n"
+            "        rfb.background = 'transparent';",
+            text,
+            count=1,
+        )
+    return text.encode("utf-8")
 
 
 def _get_remote_browser_client() -> RemoteBrowserGatewayClient:
@@ -739,8 +785,11 @@ def proxy_novnc_asset(
         # can import noVNC ES module sub-scripts (<script type="module" crossorigin="anonymous">).
         headers["Access-Control-Allow-Origin"] = "*"
         headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    body_bytes = b"".join(chunks)
+    if safe_path == "vnc_lite.html" and status_code == 200:
+        body_bytes = _enhance_novnc_lite_html(body_bytes)
     out = Response(
-        content=b"".join(chunks),
+        content=body_bytes,
         status_code=status_code,
         media_type=media_type.split(";", 1)[0].strip(),
         headers=headers,
