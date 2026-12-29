@@ -221,6 +221,7 @@ class AgentRun:
         db_path: Optional[str] = None,
         original_prompt: Optional[str] = None,
         read_only_mode: bool = False,
+        browser_backend: str = "auto",
         pinned_mcp_ids: Optional[List[str]] = None,
         pinned_skill_ids: Optional[List[str]] = None,
         selected_shared_kb_ids: Optional[List[str]] = None,
@@ -233,6 +234,7 @@ class AgentRun:
         self.user_message = user_message
         self.original_prompt = str(original_prompt or user_message or "")
         self.read_only_mode = bool(read_only_mode)
+        self.browser_backend = str(browser_backend or "auto")
         self.pinned_mcp_ids = list(pinned_mcp_ids or [])
         self.pinned_skill_ids = list(pinned_skill_ids or [])
         self.selected_shared_kb_ids = (

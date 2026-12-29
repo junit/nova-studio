@@ -906,6 +906,31 @@ class RemoteBrowserSessionProxy:
         mark_untrusted_web_tainted()
         return data
 
+    def press_key(self, key: str, *, ref: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"key": str(key or "").strip()}
+        if ref and str(ref).strip():
+            params["ref"] = str(ref).strip()
+        data = self._rpc("press_key", params)
+        mark_untrusted_web_tainted()
+        return data
+
+    def scroll(
+        self,
+        *,
+        direction: str = "down",
+        amount: int = 600,
+        ref: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "direction": str(direction or "down").strip().lower(),
+            "amount": max(50, min(5000, int(amount if amount is not None else 600))),
+        }
+        if ref and str(ref).strip():
+            params["ref"] = str(ref).strip()
+        data = self._rpc("scroll", params)
+        mark_untrusted_web_tainted()
+        return data
+
     def download(self, ref: str) -> dict[str, Any]:
         data = self._rpc("download_raw", {"ref": str(ref or "").strip()})
         raw_b64 = str(data.get("content_b64") or "")

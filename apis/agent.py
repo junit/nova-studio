@@ -13,6 +13,7 @@ from . import agent_dependencies
 from .agent_automation_routes import router as automation_router
 from .agent_bot_routes import router as bot_router
 from .agent_browser_live import router as browser_live_router
+from .agent_local_browser import router as local_browser_router
 from .agent_chat_routes import router as chat_router
 from .agent_eval_routes import router as eval_router
 from .agent_dependencies import require_bot_access
@@ -513,3 +514,4 @@ router.include_router(files_router)
 router.include_router(im_gateway_router)
 router.include_router(automation_router)
 router.include_router(browser_live_router)
+router.include_router(local_browser_router)

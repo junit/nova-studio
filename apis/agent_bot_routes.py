@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from contextlib import suppress
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -202,6 +203,49 @@ def _format_bot_response(bot):
     bcfg, _ = effective_browser_container_config(
         getattr(agent_dependencies.bot_manager, "settings_store", None)
     )
+    from core.agent.browser.local_hub import local_browser_hub
+    from core.agent.browser.local_store import LocalBrowserStore
+    from core.agent.capabilities import resolve_effective_browser_backend
+    from core.runtime_context import runtime_auth_scope, runtime_user_id
+
+    _scope = runtime_auth_scope.get()
+    _subject = runtime_user_id.get() or ""
+    _db_path = str(getattr(agent_dependencies.bot_manager, "database_path", "") or "") or None
+    local_browser_paired = False
+    local_browser_connected = False
+    local_browser_preferred_backend = "auto"
+    effective_browser_backend = "sandbox" if scoped_snapshot.enabled("browser", "agent") else "none"
+    with suppress(Exception):
+        if _subject:
+            _lb_store = LocalBrowserStore(_db_path)
+            _dev = _lb_store.get_active_device(
+                issuer=_scope.issuer,
+                tenant_id=_scope.tenant_id,
+                owner_subject=_subject,
+            )
+            local_browser_paired = _dev is not None
+            local_browser_connected = bool(
+                local_browser_hub.is_owner_connected(
+                    issuer=_scope.issuer,
+                    tenant_id=_scope.tenant_id,
+                    owner_subject=_subject,
+                    db_path=_db_path,
+                )
+            )
+            local_browser_preferred_backend = _lb_store.get_preference(
+                issuer=_scope.issuer,
+                tenant_id=_scope.tenant_id,
+                owner_subject=_subject,
+            )
+            effective_browser_backend = resolve_effective_browser_backend(
+                scoped_snapshot,
+                kind="agent",
+                manager=agent_dependencies.bot_manager,
+                issuer=_scope.issuer,
+                tenant_id=_scope.tenant_id,
+                subject=_subject,
+            )
+
     bot_caps = getattr(bot, "capabilities", None)
     default_read_only = bool(getattr(bot_caps, "default_read_only", False)) if bot_caps is not None else False
     data["runtime_profile"] = {
@@ -219,11 +263,15 @@ def _format_bot_response(bot):
         "web_fetch_mode": str(scoped_snapshot.web_fetch.mode),
         "web_search_enabled": scoped_snapshot.enabled("web_search", "agent"),
         "sandbox_shell_enabled": scoped_snapshot.enabled("sandbox_shell", "agent"),
-        "browser_enabled": scoped_snapshot.enabled("browser", "agent"),
+        "browser_enabled": bool(scoped_snapshot.enabled("browser", "agent") or effective_browser_backend == "local"),
         "browser_mode": str(scoped_snapshot.browser.mode),
         "browser_allow_interactions": bool(scoped_snapshot.browser.allow_interactions),
         "browser_allow_downloads": bool(scoped_snapshot.browser.allow_downloads),
         "browser_live_desktop": bool(bcfg.enable_live_desktop),
+        "local_browser_paired": local_browser_paired,
+        "local_browser_connected": local_browser_connected,
+        "local_browser_preferred_backend": local_browser_preferred_backend,
+        "effective_browser_backend": effective_browser_backend,
         "default_read_only": default_read_only,
         "visible_services": [
             {

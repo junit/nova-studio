@@ -8,6 +8,7 @@ symbols on ``core.agent.engine`` continue to work identically.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from typing import Any
 
 from ..runtime_context import (
@@ -204,9 +205,22 @@ def assemble_system_prompt(
         sandbox_rules.append(
             "   - 联网检索公开网页线索请调用原生工具 `web_search(query, max_results)`；"
         )
-    if enabled("browser"):
+    browser_rule_enabled = enabled("browser")
+    if not browser_rule_enabled:
+        with suppress(Exception):
+            from .capabilities import resolve_effective_browser_backend
+
+            browser_rule_enabled = (
+                resolve_effective_browser_backend(
+                    snapshot,
+                    kind=kind,
+                    manager=engine.manager,
+                )
+                == "local"
+            )
+    if browser_rule_enabled:
         sandbox_rules.append(
-            "   - 访问需要 JavaScript 渲染、页面截图或交互操作的已批准 HTTPS 网页，请调用隔离浏览器工具组（`browser_open` → `browser_snapshot` → 按需 `browser_screenshot` / `browser_click` / `browser_type` / `browser_download`；遇到登录/验证码调用 `browser_request_help` 请用户协助；排查页面报错或接口失败调用 `browser_console` / `browser_network`）；会话默认会短暂保活供用户查看「实时桌面」或后续接管操作，除非用户明确要求关闭，否则无需主动调用 `browser_close`；"
+            "   - 访问需要 JavaScript 渲染、页面截图或交互操作的网页，请调用浏览器工具组（`browser_open` → `browser_snapshot` → 按需 `browser_scroll` / `browser_screenshot` / `browser_click` / `browser_type` / `browser_press` / `browser_download`；遇到登录/验证码调用 `browser_request_help` 请用户协助；排查页面报错或接口失败调用 `browser_console` / `browser_network`）；会话默认会短暂保活供用户查看或接管操作，除非用户明确要求关闭，否则无需主动调用 `browser_close`；"
         )
     if enabled("mcp"):
         sandbox_rules.append(

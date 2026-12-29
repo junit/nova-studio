@@ -22,6 +22,7 @@ def _check_browser_approval(
     target_info: dict[str, Any],
     submit: bool = False,
     text_preview: str = "",
+    key: str = "",
 ) -> dict[str, Any] | None:
     """Return denial payload if write/high-risk browser action was rejected; None to proceed."""
     risk_level, reason = classify_browser_action_risk(
@@ -29,6 +30,7 @@ def _check_browser_approval(
         target_text=str(target_info.get("text") or ""),
         target_role=str(target_info.get("role") or ""),
         submit=submit,
+        key=key,
     )
     taint_active = is_untrusted_web_tainted()
     taint_escalated = False
@@ -254,6 +256,107 @@ class BrowserTypeTool(Tool):
         return {"ok": True, **session.type_text(clean_ref, str(text or ""), submit=bool(submit))}
 
 
+class BrowserPressTool(Tool):
+    name = "browser_press"
+    concurrent_safe = False
+    mutates_state = True
+    description = (
+        "向当前浏览器页面或指定元素发送键盘按键或组合键（如 Enter、Escape、Tab、ArrowDown、Ctrl+A）。"
+        "按 Enter 触发提交确认或涉及敏感元素时，会先截图并走人工审批。"
+    )
+    inputs = {
+        "key": {"type": "string", "description": "按键或组合键名称（如 Enter、Escape、Tab、PageDown）"},
+        "ref": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：先聚焦到该元素引用 ID 再按键",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager, approval_requester: Any | None = None) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session, approval_requester=approval_requester)
+
+    def forward(self, key: str, ref: str | None = None) -> dict[str, Any]:
+        if is_read_only_mode():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "当前会话处于「只读安全模式」，仅允许打开页面、快照、滚动与截图，已拦截按键交互。",
+            }
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        if not session.policy.allow_interactions:
+            return {"ok": False, "error": "当前浏览器策略未开启页面交互（allow_interactions=false）"}
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return {"ok": False, "error": "按键名称不能为空"}
+        clean_ref = str(ref or "").strip() if ref else ""
+        target: dict[str, Any] = {}
+        if clean_ref:
+            target = session.inspect_element(clean_ref)
+        denied = _check_browser_approval(
+            self,
+            action="press",
+            session=session,
+            ref=clean_ref,
+            target_info=target,
+            submit=(clean_key.lower() in {"enter", "return"}),
+            key=clean_key,
+        )
+        if denied is not None:
+            return denied
+        return {"ok": True, **session.press_key(clean_key, ref=clean_ref or None)}
+
+
+class BrowserScrollTool(Tool):
+    name = "browser_scroll"
+    concurrent_safe = False
+    mutates_state = False
+    description = (
+        "滚动当前浏览器页面或指定可滚动容器，用于查看长页面或触发懒加载内容（只读浏览操作）。"
+    )
+    inputs = {
+        "direction": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：滚动方向（down / up / left / right / top / bottom），默认 down",
+        },
+        "amount": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：滚动像素距离（50~5000），默认 600",
+        },
+        "ref": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：滚动指定元素容器（如侧边栏或表格容器）",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session)
+
+    def forward(
+        self,
+        direction: str | None = "down",
+        amount: int | None = 600,
+        ref: str | None = None,
+    ) -> dict[str, Any]:
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        clean_ref = str(ref or "").strip() if ref else None
+        return {
+            "ok": True,
+            **session.scroll(
+                direction=str(direction or "down"),
+                amount=int(amount if amount is not None else 600),
+                ref=clean_ref or None,
+            ),
+        }
+
+
 class BrowserDownloadTool(Tool):
     name = "browser_download"
     concurrent_safe = False
@@ -374,6 +477,7 @@ class BrowserRequestHelpTool(Tool):
                         "title": current_title,
                         "live_session_id": live_session_id,
                         "live_desktop_ready": bool(session.live_desktop_ready),
+                        "browser_backend": str(getattr(session, "backend_kind", "sandbox")),
                         "screenshot_file": shot_file,
                     },
                 }
@@ -564,6 +668,8 @@ def build_browser_tools(
         BrowserScreenshotTool(session),
         BrowserClickTool(session, approval_requester=approval_requester),
         BrowserTypeTool(session, approval_requester=approval_requester),
+        BrowserPressTool(session, approval_requester=approval_requester),
+        BrowserScrollTool(session),
         BrowserDownloadTool(session, approval_requester=approval_requester),
         BrowserRequestHelpTool(session, approval_requester=approval_requester),
         BrowserConsoleTool(session),
@@ -579,8 +685,10 @@ __all__ = [
     "BrowserDownloadTool",
     "BrowserNetworkTool",
     "BrowserOpenTool",
+    "BrowserPressTool",
     "BrowserRequestHelpTool",
     "BrowserScreenshotTool",
+    "BrowserScrollTool",
     "BrowserSnapshotTool",
     "BrowserTypeTool",
     "build_browser_tools",

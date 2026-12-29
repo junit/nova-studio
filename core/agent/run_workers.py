@@ -97,6 +97,7 @@ def execute_run_worker(manager: Any, run: AgentRun, engine: Any, bot_manager: An
                     steer_drainer=run.drain_steers,
                     follow_up_drainer=run.drain_follow_ups,
                     read_only_mode=bool(getattr(run, "read_only_mode", False)),
+                    browser_backend=str(getattr(run, "browser_backend", "auto") or "auto"),
                     pinned_mcp_ids=list(getattr(run, "pinned_mcp_ids", None) or []),
                     pinned_skill_ids=list(getattr(run, "pinned_skill_ids", None) or []),
                     selected_shared_kb_ids=getattr(run, "selected_shared_kb_ids", None),

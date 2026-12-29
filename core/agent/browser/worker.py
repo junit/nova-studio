@@ -683,6 +683,86 @@ class _BrowserWorkerSession:
                 raise ValueError(f"提交后页面跳转到未批准域名，已阻断: {final_url}")
         return {"url": page.url, "title": page.title() or "", "typed": clean_ref, "submitted": bool(submit)}
 
+    def press_key(self, key: str, *, ref: str | None = None) -> dict[str, Any]:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("按键名称不能为空")
+        page = self._require_page()
+        if ref and str(ref).strip():
+            clean_ref = _validate_ref(ref)
+            loc = page.locator(f'[data-nova-ref="{clean_ref}"]')
+            if loc.count() == 0:
+                raise ValueError(f"未找到元素引用 '{clean_ref}'，请先刷新 browser_snapshot")
+            loc.first.press(clean_key, timeout=15000)
+        else:
+            page.keyboard.press(clean_key)
+        with suppress(Exception):
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+        final_url = page.url
+        if final_url and not final_url.startswith("about:") and not self._host_allowed(final_url, is_navigation=True):
+            page.goto("about:blank")
+            raise ValueError(f"按键后页面跳转到未批准域名，已阻断: {final_url}")
+        return {"url": final_url, "title": page.title() or "", "pressed": clean_key, "ref": ref or ""}
+
+    def scroll(
+        self,
+        *,
+        direction: str = "down",
+        amount: int = 600,
+        ref: str | None = None,
+    ) -> dict[str, Any]:
+        dir_norm = str(direction or "down").strip().lower()
+        if dir_norm not in {"down", "up", "left", "right", "top", "bottom"}:
+            dir_norm = "down"
+        clamped = max(50, min(5000, int(amount if amount is not None else 600)))
+        page = self._require_page()
+        clean_ref = _validate_ref(ref) if (ref and str(ref).strip()) else None
+        if clean_ref:
+            info = page.evaluate(
+                """([ref, dir, amt]) => {
+                    const el = document.querySelector(`[data-nova-ref="${ref}"]`);
+                    if (!el) return null;
+                    if (dir === 'top') el.scrollTop = 0;
+                    else if (dir === 'bottom') el.scrollTop = el.scrollHeight;
+                    else if (dir === 'up') el.scrollBy(0, -amt);
+                    else if (dir === 'left') el.scrollBy(-amt, 0);
+                    else if (dir === 'right') el.scrollBy(amt, 0);
+                    else el.scrollBy(0, amt);
+                    return {
+                        scroll_y: Math.round(el.scrollTop || 0),
+                        scroll_height: Math.round(el.scrollHeight || 0),
+                        viewport_height: Math.round(el.clientHeight || 0),
+                    };
+                }""",
+                [clean_ref, dir_norm, clamped],
+            )
+            if info is None:
+                raise ValueError(f"未找到元素引用 '{clean_ref}'，请先刷新 browser_snapshot")
+        else:
+            info = page.evaluate(
+                """([dir, amt]) => {
+                    if (dir === 'top') window.scrollTo(0, 0);
+                    else if (dir === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight || 0);
+                    else if (dir === 'up') window.scrollBy(0, -amt);
+                    else if (dir === 'left') window.scrollBy(-amt, 0);
+                    else if (dir === 'right') window.scrollBy(amt, 0);
+                    else window.scrollBy(0, amt);
+                    return {
+                        scroll_y: Math.round(window.scrollY || 0),
+                        scroll_height: Math.round(document.documentElement.scrollHeight || document.body.scrollHeight || 0),
+                        viewport_height: Math.round(window.innerHeight || 0),
+                    };
+                }""",
+                [dir_norm, clamped],
+            )
+        return {
+            "url": page.url,
+            "title": page.title() or "",
+            "direction": dir_norm,
+            "amount": clamped,
+            **(info if isinstance(info, dict) else {}),
+        }
+
     def download(self, ref: str, *, max_bytes: int = 10 * 1024 * 1024) -> dict[str, Any]:
         clean_ref = _validate_ref(ref)
         page = self._require_page()
@@ -855,6 +935,19 @@ def main() -> None:
                         str(msg.get("ref") or ""),
                         str(msg.get("text") or ""),
                         submit=bool(msg.get("submit")),
+                    )
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "press":
+                    data = session.press_key(
+                        str(msg.get("key") or ""),
+                        ref=msg.get("ref"),
+                    )
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "scroll":
+                    data = session.scroll(
+                        direction=str(msg.get("direction") or "down"),
+                        amount=int(msg.get("amount") or 600),
+                        ref=msg.get("ref"),
                     )
                     channel.send({"kind": "result", "ok": True, "data": data})
                 elif kind == "download":

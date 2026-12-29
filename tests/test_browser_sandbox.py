@@ -301,6 +301,20 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
             return {"ok": True, "data": {"url": "https://console.example.com", "clicked": payload["ref"]}}
         if kind == "type":
             return {"ok": True, "data": {"url": "https://console.example.com", "typed": payload["ref"], "submitted": payload.get("submit", False)}}
+        if kind == "press":
+            return {"ok": True, "data": {"url": "https://console.example.com", "pressed": payload["key"], "ref": payload.get("ref") or ""}}
+        if kind == "scroll":
+            return {
+                "ok": True,
+                "data": {
+                    "url": "https://console.example.com",
+                    "direction": payload["direction"],
+                    "amount": payload["amount"],
+                    "scroll_y": payload["amount"],
+                    "scroll_height": 2000,
+                    "viewport_height": 800,
+                },
+            }
         if kind == "download":
             return {"ok": True, "data": {"filename": "export.csv", "source_url": "https://console.example.com/dl", "content_b64": fake_csv, "size": 8}}
         return {"ok": False, "error": f"unknown {kind}"}
@@ -335,6 +349,8 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
         "browser_screenshot",
         "browser_click",
         "browser_type",
+        "browser_press",
+        "browser_scroll",
         "browser_download",
         "browser_request_help",
         "browser_console",
@@ -372,6 +388,26 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
     assert tools_str_reject["browser_click"].forward("e1")["blocked"] is True
     tools_str_approve = {t.name: t for t in build_browser_tools(session, approval_requester=lambda _req: "approve")}
     assert tools_str_approve["browser_click"].forward("e1")["ok"] is True
+
+    # browser_scroll stays allowed in read-only mode; browser_press is blocked in read-only mode
+    # and Enter triggers high-risk approval when writable.
+    from core.runtime_context import read_only_mode_scope
+
+    with read_only_mode_scope(True):
+        scroll_ro = tools_ok["browser_scroll"].forward(direction="down", amount=400)
+        assert scroll_ro["ok"] is True
+        assert scroll_ro["direction"] == "down"
+        press_ro = tools_ok["browser_press"].forward("Enter")
+        assert press_ro["ok"] is False
+        assert press_ro["blocked"] is True
+
+    press_reject = tools_str_reject["browser_press"].forward("Enter")
+    assert press_reject["ok"] is False
+    assert press_reject["blocked"] is True
+    assert press_reject["risk_level"] == "high_risk"
+    press_ok = tools_str_approve["browser_press"].forward("Enter")
+    assert press_ok["ok"] is True
+    assert press_ok["pressed"] == "Enter"
 
     assert tools_ok["browser_close"].forward()["closed"] is True
 

@@ -447,6 +447,16 @@ class AuthenticationMiddleware:
             scope["query_string"] = b""
             await self.app(hook_scope, receive, send)
             return
+        if request.method == "POST" and request.url.path in {
+            "/api/agent/local-browser/pair/exchange",
+            "/api/agent/local-browser/_internal/forward",
+        }:
+            # Local browser extension pairing and peer-node forwarding authenticate in-route.
+            lb_scope = dict(scope)
+            lb_scope["query_string"] = b""
+            scope["query_string"] = b""
+            await self.app(lb_scope, receive, send)
+            return
         if request.method == "GET" and re.match(
             r"^/api/agent/bots/[^/]+/browser/live/[^/]+/novnc/",
             request.url.path,

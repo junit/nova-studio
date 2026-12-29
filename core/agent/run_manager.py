@@ -748,6 +748,7 @@ class AgentRunManager:
         command: Optional[Dict[str, Any]] = None,
         question_followup: Optional[Dict[str, Any]] = None,
         read_only_mode: bool = False,
+        browser_backend: str = "auto",
         pinned_mcp_ids: Optional[List[str]] = None,
         pinned_skill_ids: Optional[List[str]] = None,
         selected_shared_kb_ids: Optional[List[str]] = None,
@@ -789,6 +790,7 @@ class AgentRunManager:
                 question_followup=question_followup,
                 db_path=db_path,
                 read_only_mode=bool(read_only_mode),
+                browser_backend=str(browser_backend or "auto"),
                 pinned_mcp_ids=list(pinned_mcp_ids or []),
                 pinned_skill_ids=list(pinned_skill_ids or []),
                 selected_shared_kb_ids=(

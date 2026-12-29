@@ -519,6 +519,7 @@ class ChatPayload(BaseModel):
     command: Optional[CommandInvocation] = None
     question_followup: Optional[QuestionFollowupPayload] = None
     read_only_mode: bool = False
+    browser_backend: Literal["auto", "sandbox", "local"] = "auto"
     pinned_mcp_ids: List[str] = Field(default_factory=list, max_length=8, description="本轮 @ 钉选的 MCP 连接 ID")
     pinned_skill_ids: List[str] = Field(default_factory=list, max_length=8, description="本轮 @ 钉选的技能包 ID")
     selected_shared_kb_ids: Optional[List[str]] = Field(

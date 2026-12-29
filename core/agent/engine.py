@@ -25,6 +25,7 @@ from core.agent.questions import (
 
 from ..cloud_client import UniversalCloudClient
 from ..runtime_context import (
+    browser_backend_scope,
     capability_cancellation,
     citation_collector_scope,
     is_read_only_mode as _is_ctx_read_only,
@@ -519,6 +520,7 @@ class AgentEngine:
         follow_up_drainer: Any | None = None,
         llm_override: dict[str, Any] | None = None,
         read_only_mode: bool = False,
+        browser_backend: str = "auto",
         pinned_mcp_ids: list[str] | None = None,
         pinned_skill_ids: list[str] | None = None,
         selected_shared_kb_ids: list[str] | None = None,
@@ -545,6 +547,7 @@ class AgentEngine:
                 openapi_env_pins(pins_to_bind),
                 untrusted_web_taint_scope(inherit=False),
                 read_only_mode_scope(bool(read_only_mode)),
+                browser_backend_scope(browser_backend),
                 citation_collector_scope() as accumulated_citations,
                 rag_trace_collector_scope() as accumulated_rag_traces,
                 ExitStack() as resources,

@@ -1268,6 +1268,7 @@ def trigger_automation(
             is_operator=effective_is_operator,
             issuer=auto["issuer"],
             tenant_id=auto["tenant_id"],
+            browser_backend="sandbox",
         )
     except Exception as exc:
         if receipt_store is not None and clean_idem_key:

@@ -181,6 +181,33 @@ def is_read_only_mode() -> bool:
     return bool(runtime_read_only_mode.get())
 
 
+VALID_BROWSER_BACKENDS = frozenset({"auto", "sandbox", "local"})
+
+runtime_browser_backend: ContextVar[str] = ContextVar(
+    "runtime_browser_backend", default="auto",
+)
+
+
+def _normalize_browser_backend(backend: str | None) -> str:
+    clean = str(backend or "").strip().lower()
+    return clean if clean in VALID_BROWSER_BACKENDS else "auto"
+
+
+@contextmanager
+def browser_backend_scope(backend: str | None):
+    """Select effective browser backend ('auto' | 'sandbox' | 'local') for a run."""
+    token = runtime_browser_backend.set(_normalize_browser_backend(backend))
+    try:
+        yield
+    finally:
+        runtime_browser_backend.reset(token)
+
+
+def get_browser_backend() -> str:
+    """Return normalized browser backend preference for the active run."""
+    return _normalize_browser_backend(runtime_browser_backend.get())
+
+
 @contextmanager
 def openapi_env_pins(pins: dict[str, str] | None):
     """Pin specific OpenAPI service_id -> env_id mappings for the duration of a block."""

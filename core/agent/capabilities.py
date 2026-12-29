@@ -16,7 +16,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ..runtime_context import runtime_auth_scope, runtime_capability_cancelled, runtime_user_id
+from ..runtime_context import (
+    get_browser_backend,
+    runtime_auth_scope,
+    runtime_capability_cancelled,
+    runtime_user_id,
+)
 from .sandbox.protocol import SANDBOX_PREINSTALLED_PACKAGES, load_sandbox_config
 from .executor_transport import encode_message
 from .browser.policy import BrowserPolicy
@@ -346,6 +351,85 @@ def _ensure_context_allowed_services(context: CapabilityContext) -> None:
             context.allowed_services = bot_allowed_services(bot)
 
 
+def resolve_effective_browser_backend(
+    snapshot: CapabilitySnapshot,
+    *,
+    kind: str,
+    manager: Any,
+    issuer: str = "",
+    tenant_id: str = "",
+    subject: str = "",
+    requested_backend: str | None = None,
+) -> str:
+    """Resolve effective browser backend: 'local' | 'sandbox' | 'none'.
+
+    Allows a paired, online local Chrome extension to activate independently of
+    whether the Docker browser sandbox is enabled, while still honoring an
+    explicit admin kill-switch (``"browser" in snapshot.disabled_ids``) and
+    keeping automation runs (``requested_backend="sandbox"``) strictly isolated.
+    """
+    if "browser" in snapshot.disabled_ids:
+        return "none"
+    if kind not in ("agent", "delegate"):
+        return "none"
+    if not snapshot.enabled("files", kind):
+        return "none"
+
+    req = str(requested_backend if requested_backend is not None else get_browser_backend() or "auto").strip().lower()
+    if req not in ("auto", "sandbox", "local"):
+        req = "auto"
+
+    sandbox_ready = snapshot.enabled("browser", kind) and snapshot.browser.mode != "disabled"
+    if req == "sandbox":
+        return "sandbox" if sandbox_ready else "none"
+
+    scope = runtime_auth_scope.get()
+    eff_issuer = str(issuer if issuer else scope.issuer)
+    eff_tenant = str(tenant_id if tenant_id else scope.tenant_id)
+    eff_subject = str(subject if subject else runtime_user_id.get() or "")
+    db_path = str(getattr(manager, "database_path", "") or "") or None
+
+    local_ready = False
+    if eff_subject:
+        try:
+            from .browser.local_hub import local_browser_hub
+
+            local_ready = bool(
+                local_browser_hub.is_owner_connected(
+                    issuer=eff_issuer,
+                    tenant_id=eff_tenant,
+                    owner_subject=eff_subject,
+                    db_path=db_path,
+                )
+            )
+        except Exception:
+            local_ready = False
+
+    if req == "local":
+        return "local" if local_ready else "none"
+
+    pref = "auto"
+    if eff_subject:
+        try:
+            from .browser.local_store import LocalBrowserStore
+
+            pref = LocalBrowserStore(db_path).get_preference(
+                issuer=eff_issuer,
+                tenant_id=eff_tenant,
+                owner_subject=eff_subject,
+            )
+        except Exception:
+            pref = "auto"
+
+    if pref == "sandbox":
+        if sandbox_ready:
+            return "sandbox"
+        return "local" if local_ready else "none"
+    if local_ready:
+        return "local"
+    return "sandbox" if sandbox_ready else "none"
+
+
 def build_capability_tools(context: CapabilityContext) -> list[Any]:
     _ensure_context_allowed_services(context)
     snapshot = context.snapshot or load_capability_snapshot(context.manager)
@@ -353,7 +437,17 @@ def build_capability_tools(context: CapabilityContext) -> list[Any]:
     context.snapshot = snapshot
     tools = []
     for definition in snapshot.definitions:
-        if snapshot.enabled(definition.id, context.kind) and definition.tools:
+        cap_enabled = snapshot.enabled(definition.id, context.kind)
+        if not cap_enabled and definition.id == "browser":
+            cap_enabled = (
+                resolve_effective_browser_backend(
+                    snapshot,
+                    kind=context.kind,
+                    manager=context.manager,
+                )
+                == "local"
+            )
+        if cap_enabled and definition.tools:
             bound = definition.tools(context)
             if any(tool.name not in definition.tool_names for tool in bound):
                 raise ValueError(f"{definition.id} 工厂暴露了未声明工具")
@@ -408,12 +502,13 @@ class CapabilitySession:
             for run in runs.values():
                 self._resources.callback(run.close)
             self._extension_runs = {run.asset_kind: run for run in runs.values()}
+            from .browser.local_session import LocalExtensionBrowserSession
             from .browser.remote_client import RemoteBrowserSessionProxy
             from .browser.session import BrowserSessionManager
             browser_sessions: dict[int, Any] = {}
             for tool in context.tools:
                 bsess = _get_tool_dep(tool, "browser_session", None)
-                if isinstance(bsess, (BrowserSessionManager, RemoteBrowserSessionProxy)):
+                if isinstance(bsess, (BrowserSessionManager, RemoteBrowserSessionProxy, LocalExtensionBrowserSession)):
                     browser_sessions[id(bsess)] = bsess
             for bsess in browser_sessions.values():
                 if bsess.persist_across_turns:
@@ -499,7 +594,24 @@ class CapabilitySession:
                        "再配合 web_fetch 或 browser_open 深入查阅。"
                        if self.snapshot.enabled("web_search", self.context.kind) else "")
         browser_hint = ""
-        if self.snapshot.enabled("browser", self.context.kind):
+        effective_browser_backend = resolve_effective_browser_backend(
+            self.snapshot,
+            kind=self.context.kind,
+            manager=self.context.manager,
+        )
+        if effective_browser_backend == "local":
+            interaction_desc = "已开启"
+            browser_hint = (
+                "\n\n## 本机 Chrome 浏览器扩展\n"
+                "当前已连接用户本机 Chrome/Edge 扩展，运行在 AI 专属任务标签页中（共享用户已有登录态与内网访问能力；严禁访问 chrome://、file:// 等危险协议，且遵守管理员拒绝黑名单）。\n"
+                f"页面交互（点击/填表/按键）：{interaction_desc}；自动隔离下载：本机模式暂不支持（请引导用户在 Chrome 下载列表查看）。\n"
+                "静态公开文档仍可优先用 web_fetch；需要复用登录态、内网页面、JS 渲染、截图或交互时使用浏览器工具组："
+                "browser_open(url) → browser_snapshot() → 按需 browser_scroll() / browser_screenshot() / browser_click() / browser_type() / browser_press()；"
+                "遇到登录、扫码、验证码或需要用户亲自确认的步骤，调用 browser_request_help(reason, instructions) 暂停并提示用户去本机 Chrome 窗口操作，切勿在聊天中索要账号密码；"
+                "排查前端报错或页面接口失败时可调用 browser_console() 与 browser_network(status='failed')；"
+                "提交/删除/支付/回车确认等写操作会自动触发高亮截图审批。\n"
+            )
+        elif effective_browser_backend == "sandbox":
             bp = self.snapshot.browser
             scope_desc = "所有公网 HTTPS" if bp.mode == "all_public" else "仅管理员白名单 HTTPS 域名"
             interaction_desc = "已开启" if bp.allow_interactions else "已关闭"
@@ -525,13 +637,13 @@ class CapabilitySession:
                 f"当前访问范围：{scope_desc}；页面交互（点击/填表）：{interaction_desc}；文件下载：{download_desc}。\n"
                 "静态文档/文章精读优先用 web_fetch；动态 JS 渲染页、页面截图、表单交互与文件下载使用隔离浏览器工具组："
                 "browser_open(url) → browser_snapshot()（获取带 [e1]/[e2] 索引的可交互元素与文本）"
-                "→ 按需 browser_screenshot()（生成 PNG 产物供用户查看或用 inspect_image 读图）"
-                "→ 交互/下载（如需 browser_click / browser_type / browser_download，先经 search_tools 激活）"
+                "→ 按需 browser_scroll() / browser_screenshot()（生成 PNG 产物供用户查看或用 inspect_image 读图）"
+                "→ 交互/下载（如需 browser_click / browser_type / browser_press / browser_download，先经 search_tools 激活）"
                 "；遇到登录、扫码、短信/二次验证、滑块验证码或必须由用户亲自确认的步骤，立即调用 browser_request_help(reason, instructions) 暂停并唤起实时桌面请用户操作，切勿在聊天中索要账号密码；"
                 "排查前端报错或页面接口失败时，可调用 browser_console() 与 browser_network(status='failed')；"
                 "默认会短暂保活当前浏览器会话供用户查看「实时桌面」或后续继续操作，除非用户明确要求关闭浏览器，否则无需主动调用 browser_close()。\n"
                 + display_hint
-                + "提交/删除/支付等写操作会自动触发高亮截图审批；下载文件先进入隔离区待用户审校后再转入工作区。\n"
+                + "提交/删除/支付/回车确认等写操作会自动触发高亮截图审批；下载文件先进入隔离区待用户审校后再转入工作区。\n"
             )
         question_hint = ""
         if "ask_user" in names and self.context.question_requester:
@@ -988,9 +1100,39 @@ def _browser_tools(c):
                 metadata=summary,
             )
 
+    from .browser.local_session import LocalExtensionBrowserSession
     from .browser.remote_client import RemoteBrowserSessionProxy, is_remote_browser_enabled
     from .browser.session import BrowserSessionManager, persistent_browser_sessions
     from .sandbox.settings import effective_browser_container_config, resolve_effective_browser_idle_ttl
+
+    effective_backend = resolve_effective_browser_backend(
+        snapshot,
+        kind=c.kind,
+        manager=c.manager,
+        issuer=identity.issuer,
+        tenant_id=identity.tenant_id,
+        subject=subject,
+    )
+    if effective_backend == "local":
+        local_policy = BrowserPolicy(
+            mode="all_public",
+            allow_http=True,
+            allow_interactions=True,
+            require_approval_for_writes=snapshot.browser.require_approval_for_writes,
+            allow_downloads=False,
+            denied_domains=snapshot.browser.denied_domains,
+        )
+        local_db_path = str(getattr(c.manager, "database_path", "") or "") or None
+        local_session = LocalExtensionBrowserSession(
+            local_policy,
+            bot_id=bot_id,
+            owner_subject=subject,
+            issuer=identity.issuer,
+            tenant_id=identity.tenant_id,
+            generated_files=c.files,
+            db_path=local_db_path,
+        )
+        return build_browser_tools(local_session, approval_requester=c.approval_requester)
 
     bcfg, rt = effective_browser_container_config(getattr(c.manager, "settings_store", None))
     eff_idle_ttl = resolve_effective_browser_idle_ttl(rt)
@@ -1131,7 +1273,7 @@ def _builtin_catalog():
             "browser",
             "隔离浏览器沙箱",
             "在独立受控浏览器容器中访问批准 HTTPS 域名，支持无障碍树快照、截图与受审批交互（默认关闭；与无网 Python 沙箱完全隔离）。",
-            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
+            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_press", "browser_scroll", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
             contexts=("agent", "delegate"),
             requires=("files",),
             default_enabled=False,

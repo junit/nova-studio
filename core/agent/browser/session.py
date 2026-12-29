@@ -674,7 +674,7 @@ class BrowserSessionManager:
     def _call(self, kind: str, payload: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
         self.touch()
         stop_fn = runtime_capability_cancelled.get()
-        if kind in {"open", "snapshot", "click", "type", "download"} and self.live_desktop_ready:
+        if kind in {"open", "snapshot", "click", "type", "press", "scroll", "download"} and self.live_desktop_ready:
             self._live_registry.wait_if_taken_over(
                 self.session_id,
                 stop_checker=stop_fn if callable(stop_fn) else None,
@@ -804,6 +804,32 @@ class BrowserSessionManager:
             "type",
             {"ref": str(ref or "").strip(), "text": str(text or ""), "submit": bool(submit)},
         )
+        mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
+
+    def press_key(self, key: str, *, ref: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"key": str(key or "").strip()}
+        if ref and str(ref).strip():
+            params["ref"] = str(ref).strip()
+        data = self._call("press", params)
+        mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
+
+    def scroll(
+        self,
+        *,
+        direction: str = "down",
+        amount: int = 600,
+        ref: str | None = None,
+    ) -> dict[str, Any]:
+        dir_norm = str(direction or "down").strip().lower()
+        if dir_norm not in {"down", "up", "left", "right", "top", "bottom"}:
+            dir_norm = "down"
+        clamped = max(50, min(5000, int(amount if amount is not None else 600)))
+        params: dict[str, Any] = {"direction": dir_norm, "amount": clamped}
+        if ref and str(ref).strip():
+            params["ref"] = str(ref).strip()
+        data = self._call("scroll", params)
         mark_untrusted_web_tainted()
         return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
 

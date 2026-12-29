@@ -430,6 +430,7 @@ async def chat_with_bot_stream(
                 **({"command": command} if command else {}),
                 **({"question_followup": followup} if followup else {}),
                 read_only_mode=bool(payload.read_only_mode),
+                browser_backend=str(getattr(payload, "browser_backend", "auto") or "auto"),
                 pinned_mcp_ids=list(payload.pinned_mcp_ids or []),
                 pinned_skill_ids=list(payload.pinned_skill_ids or []),
                 selected_shared_kb_ids=(

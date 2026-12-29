@@ -302,6 +302,17 @@ def create_browser_gateway_router(
                     str(params.get("text") or ""),
                     submit=bool(params.get("submit", False)),
                 )
+            elif action == "press_key":
+                data = session.press_key(
+                    str(params.get("key") or ""),
+                    ref=params.get("ref"),
+                )
+            elif action == "scroll":
+                data = session.scroll(
+                    direction=str(params.get("direction") or "down"),
+                    amount=int(params.get("amount") or 600),
+                    ref=params.get("ref"),
+                )
             elif action == "download_raw":
                 raw = session._call(
                     "download",
