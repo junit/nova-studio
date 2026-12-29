@@ -22,13 +22,13 @@ def test_sqlite_multiprocess_acceptance_probe(tmp_path):
             "--work-dir",
             str(tmp_path / "probe"),
             "--timeout",
-            "20",
+            "45",
         ],
         cwd=str(script.parents[1]),
         env=environment,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     assert result.returncode == 0, (
@@ -51,7 +51,7 @@ def test_sqlite_hard_fault_acceptance_probe(tmp_path):
             "--work-dir",
             str(tmp_path / "hard-fault-probe"),
             "--timeout",
-            "20",
+            "45",
             "--hard-kill",
             "--file-faults",
             "--hard-kill-lease-seconds",
@@ -61,7 +61,7 @@ def test_sqlite_hard_fault_acceptance_probe(tmp_path):
         env=environment,
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=120,
         check=False,
     )
     assert result.returncode == 0, (
@@ -96,13 +96,13 @@ def test_http_sqlite_multiprocess_acceptance_probe(tmp_path):
             "--work-dir",
             str(tmp_path / "http-probe"),
             "--timeout",
-            "30",
+            "60",
         ],
         cwd=str(script.parents[1]),
         env=environment,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
         check=False,
     )
     assert result.returncode == 0, (

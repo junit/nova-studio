@@ -103,6 +103,25 @@ def _make_fake_pty_spawner(resize_log: list[tuple[str, int, int]] | None = None)
     return _spawner, pairs
 
 
+def _recv_pty_bytes_containing(ws: Any, needle: bytes, max_frames: int = 8) -> bytes:
+    buf = bytearray()
+    for _ in range(max_frames):
+        msg = ws.receive()
+        if msg.get("bytes") is not None:
+            buf.extend(msg["bytes"])
+            if needle in buf:
+                return bytes(buf)
+    raise AssertionError(f"Expected PTY bytes containing {needle!r}, got {bytes(buf)!r}")
+
+
+def _recv_pty_json(ws: Any, max_frames: int = 8) -> dict[str, Any]:
+    for _ in range(max_frames):
+        msg = ws.receive()
+        if msg.get("text") is not None:
+            return json.loads(str(msg["text"]))
+    raise AssertionError("Expected JSON text frame from PTY websocket")
+
+
 class _FakeExecutor:
     def __init__(self, container_name: str) -> None:
         self.container_name = container_name
@@ -402,12 +421,12 @@ def test_host_terminal_routes_ws_reattach_readonly_and_audit(tmp_path: Path, mon
                 # Write via PTY slave end and confirm binary delivery
                 _, slave_fd, _ = pairs[0]
                 os.write(slave_fd, b"HELLO_PTY\r\n")
-                out = ws.receive_bytes()
+                out = _recv_pty_bytes_containing(ws, b"HELLO_PTY")
                 assert b"HELLO_PTY" in out
 
                 ws.send_text(json.dumps({"type": "resize", "rows": 42, "cols": 132}))
                 ws.send_text(json.dumps({"type": "ping"}))
-                pong = json.loads(ws.receive_text())
+                pong = _recv_pty_json(ws)
                 assert pong["type"] == "pong"
                 assert ("fake-docker-c1", 42, 132) in resizes
 
@@ -530,10 +549,10 @@ def test_gateway_terminal_ensure_ws_auth_and_healthz(
             assert ready["container_name"] == "gw-c1"
             _, slave_fd, _ = pairs[0]
             os.write(slave_fd, b"GW_PTY_OK\r\n")
-            assert b"GW_PTY_OK" in ws.receive_bytes()
+            assert b"GW_PTY_OK" in _recv_pty_bytes_containing(ws, b"GW_PTY_OK")
             ws.send_text(json.dumps({"type": "resize", "rows": 50, "cols": 140}))
             ws.send_text(json.dumps({"type": "ping"}))
-            assert json.loads(ws.receive_text())["type"] == "pong"
+            assert _recv_pty_json(ws)["type"] == "pong"
             assert ("gw-c1", 50, 140) in resizes
 
             hz = client.get("/healthz").json()

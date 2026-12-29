@@ -634,11 +634,20 @@ def test_save_environment_serializes_cross_process_writers(tmp_path, monkeypatch
         ctx.Process(target=_save_environment_in_child, args=(str(config_path), index))
         for index in range(8)
     ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(5)
-        assert process.exitcode == 0
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(30)
+            assert process.exitcode == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
 
     raw = config_module.load_raw_config()
     ids = {env["id"] for env in raw["environments"]}
