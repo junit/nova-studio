@@ -287,13 +287,32 @@ def seed_demo_data(base_url: str) -> None:
                 "title": "沙箱镜像构建与健康检查",
                 "content": (
                     "# 沙箱镜像构建与健康检查\n\n"
-                    "- 代码沙箱镜像：`docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .`\n"
+                    "- 数据分析沙箱：`docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .`\n"
+                    "- 代码开发沙箱：`docker build -f Dockerfile.sandbox.coding -t nova-studio-sandbox-coding:latest .`\n"
                     "- 浏览器镜像：`docker build -f Dockerfile.browser -t nova-studio-browser:latest .`\n"
                     "- 探活接口：`GET /healthz`，正常返回 HTTP 200。\n"
                 ),
                 "tags": ["沙箱", "部署"],
             },
         )
+
+    # 5. Seed a sanitized published MCP endpoint so settings_mcp_gateway.png shows /mcp/{slug}
+    http_json(
+        "POST",
+        f"{base_url}/api/mcp-server/endpoints",
+        {
+            "slug": "ops-readonly",
+            "name": "运维只读网关",
+            "description": "面向值班团队的只读云接口多端点示例（脱敏演示配置）",
+            "enabled": True,
+            "policy": {
+                "enabled": True,
+                "mode": "readonly",
+                "allowed_services": ["im", "live"],
+            },
+            "require_api_key": False,
+        },
+    )
 
 
 def optimize_images(python_bin: str, specs: list[tuple[str, int, int]]) -> None:
@@ -410,17 +429,31 @@ def main() -> None:
                 desktop.wait_for_timeout(1200)
                 snap("settings_models.png")
 
-                # 7. knowledge_base.png (共享知识库)
+                # 7. settings_security.png (System Settings -> 安全策略)
+                sec_nav = desktop.locator('nav[aria-label="系统配置导航"] button:has-text("安全策略")').first
+                sec_nav.wait_for(state="visible", timeout=5000)
+                sec_nav.click()
+                desktop.wait_for_timeout(1500)
+                snap("settings_security.png")
+
+                # 8. settings_mcp_gateway.png (System Settings -> MCP 对外网关)
+                mcp_nav = desktop.locator('nav[aria-label="系统配置导航"] button:has-text("MCP 对外网关")').first
+                mcp_nav.wait_for(state="visible", timeout=5000)
+                mcp_nav.click()
+                desktop.wait_for_timeout(1500)
+                snap("settings_mcp_gateway.png")
+
+                # 9. knowledge_base.png (共享知识库)
                 desktop.click('header nav button:has-text("知识库")')
                 desktop.wait_for_timeout(1500)
                 snap("knowledge_base.png")
 
-                # 8. agent_workbench.png
+                # 10. agent_workbench.png
                 desktop.click('header nav button:has-text("智能助手")')
                 desktop.wait_for_timeout(1800)
                 snap("agent_workbench.png")
 
-                # 9. agent_topology.png
+                # 11. agent_topology.png
                 more_btn = desktop.locator('button[aria-label="更多操作"]').first
                 more_btn.wait_for(state="visible", timeout=5000)
                 more_btn.click()
@@ -434,7 +467,7 @@ def main() -> None:
                 desktop.wait_for_timeout(300)
                 desktop.close()
 
-                # 10. mobile.png (390x844 @2x)
+                # 12. mobile.png (390x844 @2x)
                 mobile = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
                 mobile.goto(base_url, wait_until="networkidle")
                 mobile.wait_for_timeout(1200)

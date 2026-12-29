@@ -18,13 +18,14 @@
 
 ## 2. 接口契约与接入指南
 
-- [智能体 Harness 架构参考](AGENT_HARNESS_ARCHITECTURE.md) —— 上下文/KV 缓存、模型注册表、断点续跑与限流自动恢复、隔离多 Agent 协同、记忆撤销/防复写、只读主动巡逻、可观测与每日保留清理
+- [智能体 Harness 架构参考](AGENT_HARNESS_ARCHITECTURE.md) —— 上下文/KV 缓存水位线、模型注册表、断点续跑与 `secure_form`、隔离多 Agent 协同、记忆撤销/防复写、主动巡逻、租户治理/审计、IM 附件与播报、RAG 内核
 - [批量调用与文档同步持久化契约](api/batch-task-persistence-contract.md) —— 多协议批量任务、预检、幂等键、SSE 回放、文档同步失败重试与单机边界
-- [MCP 网关说明](mcp-server.md) —— 独立 / 挂载 `Nova Studio Cloud MCP Server` 的策略、工具与配置
-- [MCP 使用指南](MCP_SETUP_GUIDE.md) —— 在「系统配置 → 扩展技能」全局管理外部 MCP 与在智能体按需启用、认证与排障
+- [MCP 网关说明](mcp-server.md) —— 独立 / 挂载 `Nova Studio Cloud MCP Server` 及按团队隔离的多端点 `/mcp/{slug}` 发布配置
+- [MCP 使用指南](MCP_SETUP_GUIDE.md) —— 在「系统配置 → MCP 与技能」管理外部 MCP、动态请求头、租户规则集治理与 Schema 钉选审批
 - [MCP 可试用示例](MCP_WORKING_EXAMPLES.md) —— HTTP 与 stdio 两个免密钥示例
 - [技能与 MCP 支持范围](SKILLS_AND_MCP_SUPPORT.md) —— 脚本技能、`SKILL.md` 技能包、浏览器能力与 MCP 的契约边界
-- [沙箱能力与扩展约定](SANDBOX_CAPABILITIES_AND_EXTENSION.md) —— 隔离容器/远程沙箱、可视化浏览器、`web_fetch`/`web_search` 与能力目录规范
+- [沙箱能力与扩展约定](SANDBOX_CAPABILITIES_AND_EXTENSION.md) —— 双模板隔离容器/远程沙箱、交互式 PTY、可视化浏览器、`web_fetch`/`web_search` 与能力目录规范
+- [本机浏览器扩展指南（Nova Browser Bridge）](LOCAL_BROWSER_BRIDGE.md) —— 本机 Chrome/Edge MV3 扩展安装配对、标签页借用、`browser_fill_secret` 与非阻塞 `page_action`
 - [网络策略参考](NETWORK_POLICY_REFERENCE.md) —— 双模出站策略、SSRF/Fake-IP 防护、浏览器代理与权威资料背景
 - [腾讯云 API 3.0 接入指南](TENCENTCLOUD_API3_INTEGRATION_GUIDE.md) —— 扩展内置腾讯云 API 3.0 服务目录与文档缓存
 - [PDF 报告生成说明](PDF_REPORT_GENERATION.md) —— 智能助手 PDF 报告生成与字体配置
@@ -34,8 +35,7 @@
 - [SQLite 单机运行与验收手册](operations/sqlite-single-host-runbook.md)
 - [PostgreSQL 部署与运行手册](operations/postgres-deployment-runbook.md)
 - [Linux 生产环境沙箱强隔离部署手册（gVisor / Kata）](operations/production-sandbox-isolation-runbook.md)
-- [Linux 单机多进程验收记录 (2026-11-07)](operations/linux-single-host-acceptance-2026-11-07.md)
 
 ## 4. 历史归档（`archive/`）
 
-[`archive/`](archive/) 保存了项目演进过程中的 41 份历史设计、评审、阶段收尾与调研文档（包含扩展平台设计稿、WeKnora 对照、2026-11-16/17 复核与验收记录等），用于溯源历史决策，不再作为日常开发入口维护。
+[`archive/`](archive/) 保存了项目演进过程中的 44 份历史设计、评审、验收记录与调研文档（包含扩展平台设计稿、WeKnora 对照、2026-11-07 Linux 单机验收、2026-11-12 沙箱基线验收及 2026-11-18～20 技能/MCP 复查记录等），用于溯源历史决策，不再作为日常开发入口维护。

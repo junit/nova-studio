@@ -254,7 +254,7 @@ PYTHONPATH=. python scripts/acceptance_http_multiprocess.py \
 任务，不代表 OIDC 或腾讯云真实副作用验收。
 
 最近一次 Linux 验收记录见
-[Linux 单机多进程验收记录](linux-single-host-acceptance-2026-11-07.md)。该记录包含
+[Linux 单机多进程验收记录](../archive/linux-single-host-acceptance-2026-11-07.md)。该记录包含
 容器版本、降权用户、Docker Compose 健康检查、启动检查、真实 `SIGKILL` 和双 HTTP
 实例的实测结果。
 

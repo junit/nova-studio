@@ -75,12 +75,13 @@
    - **高质量轻内核 RAG**：结构化切片（H1–H4 面包屑、代码围栏与表格保护）、SQLite FTS5 倒排索引 + Float32 LRU 向量矩阵缓存（PostgreSQL 自动回退）、归一化 RRF 混合融合、复合重排 + MMR 多样性去重、短块邻居扩展与顺序合并、`read_knowledge_doc` 分段精读，以及向量模型失配显性告警。
    - 聊天窗口实时展示已挂载知识库并支持会话内动态勾选切换。
    <img src="docs/images/knowledge_base.png" alt="共享知识库中心" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
-6. **系统配置（3 大分组 / 9 项治理页）**
-   - **服务与接入**：`服务配置`、`账号凭据`、`对外 MCP`
-   - **模型与工具**：`模型配置`（渠道 + 模型项分离、默认 Chat/Embedding/Rerank/VLM 角色、会话动态切模型）、`扩展技能`（全局管理外部 MCP 与技能包，智能体按需启用）、`沙箱环境`
+6. **系统配置（3 大分组 / 8 项治理页）**
+   - **服务与接入**：`服务配置`（含共享云账号凭据）、`MCP 对外网关`
+   - **模型与工具**：`模型配置`（渠道 + 模型项分离、默认 Chat/Embedding/Rerank/VLM 角色、会话动态切模型）、`MCP 与技能`（全局管理外部 MCP 与技能包，智能体按需启用）、`沙箱环境`（双模板容器、`Nova Browser Bridge` 本机扩展配对）
    - **安全与运维**：`网络访问`（允许名单 / 公网 + 拒绝名单双模策略）、`安全策略`（高危操作 LLM 风险预审、作用域 API Key、全站限流、租户硬配额与 Token 成本/缓存命中率看板、服务端持久化只读锁、租户审计日志筛选与防公式注入 CSV/JSONL 导出）、`评测追踪`（回放评测 + OTLP / Langfuse 独立导出与测试连接）
    <img src="docs/images/environments.png" alt="系统配置与多环境管理" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/settings_models.png" alt="模型配置与默认角色" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
+   <img src="docs/images/settings_security.png" alt="安全策略与租户治理看板" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 7. **响应式体验**
    - 桌面端顶部 6 项主导航与左右可拖拽分栏；移动端自动切换为底部导航栏与抽屉式目录。
    <img src="docs/images/mobile.png" alt="移动端适配" width="320" style="border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.12);" />
@@ -88,6 +89,8 @@
 ### 3. 独立 / 挂载 MCP 网关
 
 `core/mcp_server` 将平台已接入的多协议服务能力封装为脱离内置智能助手依赖的标准 MCP Server，支持 `stdio`、`streamable-http` 独立运行，也随主服务挂载在 `/mcp` 及按团队隔离的独立多端点 `/mcp/{slug}`（独立鉴权、白名单与接入文档），供 Claude Code、Cursor、Codex 等客户端在 `readonly` / `standard` / `full` 三档 Fail-Closed 策略下受控调用；同时支持外部 MCP 客户端透传白名单动态请求头。详见 [MCP 网关说明](docs/mcp-server.md)。
+
+<img src="docs/images/settings_mcp_gateway.png" alt="MCP 对外网关与多端点发布" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 
 ---
 
@@ -204,6 +207,7 @@ uv run --locked --no-dev uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 
 ```bash
 docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .
+docker build -f Dockerfile.sandbox.coding -t nova-studio-sandbox-coding:latest .
 docker build -f Dockerfile.browser -t nova-studio-browser:latest .
 ```
 
@@ -244,8 +248,8 @@ export NOVA_STUDIO_APP_ENV=production
 export NOVA_STUDIO_AUTH_ENABLED=true
 export NOVA_STUDIO_AUTH_PROVIDER=oidc
 export OIDC_ISSUER_URL=https://sso.example.com/realms/ops
-export OIDC_AUDIENCE=tim-studio
-export OIDC_CLIENT_ID=tim-studio
+export OIDC_AUDIENCE=nova-studio
+export OIDC_CLIENT_ID=nova-studio
 export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/certs
 ```
 
@@ -257,7 +261,7 @@ export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/
 
 ### 2. 执行隔离、出站防护与持久化
 
-- **代码与浏览器双隔离容器**：`run_python` / `sandbox_shell` / 脚本技能运行在无网只读的 `Dockerfile.sandbox` 容器（支持 `docker` 与远程 `nova_sandbox_gateway.py` 预热池）；隔离浏览器运行在独立 `Dockerfile.browser` 容器内并强制经过 `egress_proxy.py` 出站校验与下载扫描。
+- **双模板代码沙箱与双模浏览器**：`run_python` / `sandbox_shell` / 脚本技能默认运行在无网只读的 `analytics` 模板（`Dockerfile.sandbox`），软件工程任务可按模板切换至 `coding`（`Dockerfile.sandbox.coding`，含 `/work/repo` 仓库快照与受控白名单 HTTPS 出网代理）；均支持 `docker` 与远程 `nova_sandbox_gateway.py` 预热池。浏览器执行支持 `Dockerfile.browser` 隔离容器（`egress_proxy.py` + 下载扫描）及可选本机 `Nova Browser Bridge` v0.3.0 扩展（详见 [本机浏览器扩展指南](docs/LOCAL_BROWSER_BRIDGE.md)）。Linux 生产环境推荐使用 `gVisor` / `Kata` 并执行 `scripts/check_deployment.py --sandbox-only` 预检，详见 [Linux 生产环境沙箱强隔离部署手册](docs/operations/production-sandbox-isolation-runbook.md)。
 - **每日自动保留清理**：`app.py:_run_retention_sweep` 每日清理超期运行状态、幂等账本、终态检查点、已处理巡逻建议与超期记忆整合快照（默认 30 天，安全覆盖 14 天防复写窗口）。
 - **持久化存储**：单机默认 SQLite（`storage/nova_studio.sqlite3`），多主机部署可切换 PostgreSQL。详见 [SQLite 单机运维手册](docs/operations/sqlite-single-host-runbook.md) 与 [PostgreSQL 部署手册](docs/operations/postgres-deployment-runbook.md)。
 
@@ -267,12 +271,13 @@ export OIDC_JWKS_URL=https://sso.example.com/realms/ops/protocol/openid-connect/
 
 完整文档索引见 **[docs/README.md](docs/README.md)**，常用入口：
 
-- [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md)
+- [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md) · [本机浏览器扩展指南](docs/LOCAL_BROWSER_BRIDGE.md)
 - [架构决策记录 (ADR 0001–0006)](docs/adr/README.md)（含 [ADR-0005 多协议统一架构](docs/adr/0005-multi-protocol-platform-architecture.md) · [ADR-0006 命名空间收口](docs/adr/0006-nova-studio-namespace-cutover.md)）
 - [批量调用与文档同步持久化契约](docs/api/batch-task-persistence-contract.md)
 - [MCP 网关说明](docs/mcp-server.md) · [MCP 使用指南](docs/MCP_SETUP_GUIDE.md) · [MCP 示例](docs/MCP_WORKING_EXAMPLES.md)
 - [技能与 MCP 支持范围](docs/SKILLS_AND_MCP_SUPPORT.md) · [沙箱能力与扩展约定](docs/SANDBOX_CAPABILITIES_AND_EXTENSION.md)
 - [网络策略参考](docs/NETWORK_POLICY_REFERENCE.md) · [腾讯云 API 3.0 接入指南](docs/TENCENTCLOUD_API3_INTEGRATION_GUIDE.md)
+- [Linux 生产沙箱强隔离手册（gVisor / Kata）](docs/operations/production-sandbox-isolation-runbook.md)
 
 ---
 

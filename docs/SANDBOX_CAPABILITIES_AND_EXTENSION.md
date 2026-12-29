@@ -192,21 +192,7 @@ save_file("说明.docx", "# 使用说明\n正文内容", publish=True)
 同时验证标题没有齿轮及其预留间距、桌面/移动端点击名称仍打开详情。不会修改真实 BOT 或真实设置。
 其余隔离、侧栏状态、SSE 错误场景继续使用原有浏览器回归命令。
 
-以下为 2026-11-12 初期单机基线证据，不能替代 Linux/nsjail、真实 OIDC 或生产公网验收；PostgreSQL 多节点与真实容器网关验收见第 9.4 节。
-
-### 历史基线验收记录（2026-11-12）
-
-| 项目 | 结果与证据范围 |
-|---|---|
-| 完整 Python 套件 | **456 passed in 89.12s**，在独立源码/配置/数据副本中运行，包含新增能力目录回归 29 项 |
-| SSE 解码与终态单测 | **6 passed**，覆盖任意字节分片、错误、EOF、取消和 reader 释放 |
-| 前端生产构建 | TypeScript + Vite 通过；仍有既存的大 bundle 告警，不代表已完成拆包优化 |
-| 能力管理浏览器回放 | 保存、依赖、版本冲突、网络失败恢复、标题无齿轮/空隙、桌面/手机点击名称通过 |
-| 既有浏览器回归 | BOT 切换与身份刷新、侧栏五阶段状态、5 种 SSE 成功/错误/截断场景通过 |
-| 本地运行服务只读检查 | `/healthz`、`/api/agent/capabilities` 均返回 200；目录 11 项，主/技能导入集合分别 13/7 项；未写入真实策略 |
-| 静态检查 | 新增/修改 Python 模块 compile 检查及 `git diff --check` 通过 |
-
-没有把本地回归写成 Linux/nsjail 或真实 OIDC 验收通过，也没有修改线上能力开关。本轮改动未提交、未推送。
+以下为 2026-11-12 初期单机基线证据，不能替代 Linux 强隔离运行时、真实 OIDC 或生产公网验收；已归档至 [SANDBOX_BASELINE_ACCEPTANCE_2026-11-12.md](archive/SANDBOX_BASELINE_ACCEPTANCE_2026-11-12.md)。最新真实 PostgreSQL 16 + 双网关 + 双节点 13/13 验收见第 12.2 节。
 
 ## 7. 以网络访问为例：后续怎么扩展
 
@@ -318,23 +304,9 @@ HTTP GET 也可能触发业务副作用，是否需要审批取决于具体接�
 浏览器合成 API 回放另验证默认未勾选、空域名/超限参数拒绝、保存、版本冲突、失败恢复及桌面/移动端布局。
 测试结果见后续验收记录；以下为初期单机本地 TLS 夹具验证，不代表真实公网、Linux/nsjail 或生产 OIDC 已验收（多节点 PG + 容器网关验收见第 9.4 节）。
 
-### 7.6 历史基线：网页能力验收记录（2026-11-12）
+### 7.6 历史基线与后续演进
 
-| 项目 | 结果与证据范围 |
-|---|---|
-| 完整 Python 回归 | **553 passed in 91.78s**，在独立源码/配置/数据副本运行，未直接对真实工作目录数据执行 pytest |
-| 新增网页用例 | 完整套件内包含 **97 项**；真实本地 TLS、真实 spawn/RPC、真实 SQLite 多进程竞争，覆盖第 7.5 节边界 |
-| 停止链路证据 | 已实测“只观察 close 会漏掉 AgentRun 的 terminate”先失败，补齐进程代际取消后同一用例通过，不把仅取消 Future 当成停止网络工作 |
-| 分块元数据证据 | 超大元数据在读取时被拒绝；避免被 http.client 的 ValueError 包装吞掉明确限额原因，定向 3 项分块用例通过 |
-| SSE 单测 | **6 passed**；成功、错误、截断、取消及 reader 释放保持通过 |
-| 前端构建 | TypeScript + Vite 通过，静态入口引用的 JS/CSS 均存在；仍有既存约 3.66 MB bundle 告警 |
-| 配置浏览器回放 | 默认关闭、空域名/超限参数拦截、策略保存、依赖、409、网络失败恢复、桌面/手机表单通过；合成 API，不写真实设置 |
-| 本地服务只读检查 | `/healthz` 与 `/api/agent/capabilities` 均 200；目录 12 项，策略版本 0，网页能力在 3 个上下文均关闭，批准域名数 0 |
-| 静态检查 | 10 个涉及 Python 文件 AST/空白检查与 `git diff --check` 通过 |
-
-多主机 PostgreSQL + 远程沙箱/浏览器网关已于第 9 节实现并完成实机验收；运行中任务的一键全局撤权、真实公网出口、
-Linux/nsjail 与真实 OIDC IdP 仍属于按部署环境单独验收项。
-不把本地 TLS 夹具替换目的地的测试写成生产网络验收。
+2026-11-12 初期单机本地 TLS 基线验收表已归档至 [SANDBOX_BASELINE_ACCEPTANCE_2026-11-12.md](archive/SANDBOX_BASELINE_ACCEPTANCE_2026-11-12.md)。多主机 PostgreSQL + 远程沙箱/浏览器网关与双模板 Coding 沙箱已于第 9、12 节实现并完成实机 13/13 验收；Linux 生产强隔离（`gVisor` / `Kata`）预检与部署手册见第 12.3 节。
 
 如果扩展新的第三方计算库，仍需审查依赖、更新锁文件及 `Dockerfile.sandbox` 沙箱镜像；
 网络、数据库、原生文件库等外部资源能力则优先通过受控宿主 RPC 入口提供。
@@ -458,16 +430,19 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
   - `AgentExtensionsTab.tsx` 新增 `BotSecretsSection.tsx`，接入既有 `GET/DELETE /api/agent/bots/{bot_id}/secrets`（仅显示字段名与更新时间，不回显明文）。
 - **实机验收（2026-12-29）**：`scripts/acceptance_pg_docker_multinode.py` 在真实 PostgreSQL 16 + 双网关 + 双业务实例 + 真实 Docker 容器上 **10/10 检查全绿**（含扩展后的 `cross_node_pty_terminal_and_workspace_sync`：写入 `/work/scripts/pty_check.py` 与 `/work/root_scratch.txt`、断开前 `GET /workspace/status` 报出 `scripts/pty_check.py` 未同步、重放票据拒绝、断开后 `scripts/pty_check.py` 自动同步至 PG 工作区且 `node_b` 可读而 `drafts/root_scratch.txt` 未被自动拉回返回 `404`、手动 `pull` 拉回 `drafts/root_scratch.txt` 且 `unchanged_count=1` 并生成快照 `snap_5bce556961fb41c4`、`workspace/status` 归零、跨节点只读 PTY 拦截二进制输入并返回 `code="read_only"` 且放行 `ping→pong`、实时 API Key 作用域校验 `bots:read`→`403` / `chat` 对 `workspace/status`→`200` 对 `sandbox/status`→`403`、退出零残留容器）；Chrome DevTools 此前实机走查确认桌面深/浅色（xterm 主题实时切换、真实敲命令输出 `LIVE_PTY_UID=65534` / `18 107` / `/work`）与移动端（`390×844`）布局无溢出且零 Console Error。
 
-## 11. 本机 Chrome/Edge 扩展双模连接（`Nova Browser Bridge` v0.2.0）与可靠性加固
+## 11. 本机 Chrome/Edge 扩展双模连接（`Nova Browser Bridge` v0.3.0）与可靠性加固
 
-在隔离容器浏览器（Docker / 远程 Playwright 网关 + `noVNC`）之外，新增可选的**本机浏览器双模执行通道**，复用同一套 `browser_*` 工具面、策略审批与统一 HITL 挂起恢复机制：
+在隔离容器浏览器（Docker / 远程 Playwright 网关 + `noVNC`）之外，新增可选的**本机浏览器双模执行通道**，复用同一套 `browser_*` 工具面、策略审批与统一 HITL 挂起恢复机制。面向用户的安装、配对与排障说明见 [本机浏览器扩展指南](LOCAL_BROWSER_BRIDGE.md)。
 
 ### 11.1 扩展架构与多节点反向 WS 转发
 
-- **零构建 MV3 扩展**（`extensions/nova-browser-bridge/`，`v0.2.0`）：仅声明 `debugger`、`tabs`、`storage`、`alarms` 权限；通过反向 WebSocket `WS /api/agent/local-browser/ws`（`Sec-WebSocket-Protocol` 携带设备令牌）主动连回业务后端。
+- **零构建 MV3 扩展**（`extensions/nova-browser-bridge/`，`v0.3.0`）：仅声明 `debugger`、`tabs`、`storage`、`alarms` 权限；通过反向 WebSocket `WS /api/agent/local-browser/ws`（`Sec-WebSocket-Protocol` 携带设备令牌）主动连回业务后端。
 - **配对、租约与多节点转发**（`core/agent/browser/local_store.py`、`local_hub.py`、`apis/agent_local_browser.py`）：
-  - 设备配对信息与在线租约持久化在数据库（SQLite / PostgreSQL）；多节点部署下，未直连扩展的业务实例通过内部端点 `POST /api/agent/local-browser/_internal/forward` 将工具指令转发至持有该 WebSocket 的节点执行。
+  - 设备配对信息、在线租约与**暂停态**持久化在数据库（SQLite / PostgreSQL）；多节点部署下，未直连扩展的业务实例通过内部端点 `POST /api/agent/local-browser/_internal/forward` 将工具指令转发至持有该 WebSocket 的节点执行。
   - **重启与断线重连加固**：修复单节点下 `is_owner_connected()` 仅凭过期 DB 租约误判“在线”的问题；服务启动（`app.py`）调用 `LocalBrowserStore.mark_stale_devices_offline()` 清理残留离线态；优雅关闭时通过 `LocalBrowserHub.close_all()` 下发 WS 关闭码 `1012`（`server restart`），扩展端 `lib/ws-client.js` 收到 `1012` 触发 `500ms` 快速重连；后端对近期（120 秒内）活跃设备保留最长 4 秒重连宽限窗口 `_wait_for_reconnect()`。
+- **安全填密与非阻塞轻协同（v0.3.0）**：
+  - `browser_fill_secret`：结合统一 `secure_form` 加密收集凭据并直接注入本机页面输入框，明文不经模型上下文；
+  - `page_action`：针对读取/填充当前页与选择元素等轻协同直接询问本机扩展，20 秒超时、不挂起主运行。
 
 ### 11.2 核心工具直通、V2 多标签页与非破坏性借用边界
 

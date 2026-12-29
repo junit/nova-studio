@@ -8,7 +8,7 @@
 
 - **稳定前缀装配与自适应 Cache 保留**：`NativeToolCallingAgent` 按只追加方式排列系统指令、固定工具 Schema（含延迟展开工具冻结索引 `search_tools`）与历史消息，避免单步状态抖动打碎 KV Prompt Cache；支持自适应保留策略（`none`/`short`/`long` + 双级降级）。
 - **断链清洗与 CJK Token 统一估算**：发送前自动清洗悬空 `tool_call` / `tool_result` 配对，使用统一的 CJK 字符感知 Token 估算器。
-- **附加式观测保留与线级折叠**：总工具输出未超过 `MAX_INTRA_RUN_OBSERVATION_CHARS`（36,000 字符）时保持历史轮次原字节不变；超阈值后仅在 wire 序列化层折叠较早步骤的输出（保留最近 `RECENT_FULL_OBSERVATION_STEPS` = 3 步），原始审计与 UI 记录不变。
+- **单调批量折叠水位线与窗口缩放上限（`fold_watermark`）**：`compute_intra_run_fold_char_cap(context_window)` 对 `<= 64k` 模型保持 `36,000` 字符阈值，对更大窗口线性缩放并封顶 `120,000` 字符（`128k` 模型为 `72,000`）；`fold_native_tool_rounds_with_watermark()` 按单调批次推进并随 `agent_step_checkpoints` / HITL 恢复持久化，与 `tool_clear_watermark` 联动，未推进前保持历史字节级不变以稳定 KV Prompt Cache（保留最近 `RECENT_FULL_OBSERVATION_STEPS` = 3 步完整输出及 `data:image/` 媒体内容）。
 - **分层压缩管线（`compaction/`）与压缩前刷写**：
   - 压缩触发前自动执行幂等 pre-compaction memory flush，避免关键结论随上下文裁剪丢失；
   - `tool_clear.py` 清理陈旧工具输出，`cutpoint.py` 按预算选择安全切点（Level-2 超限时保底切出 `raw_history[:-2]` 触发语义压缩，异常时退化为 `build_degraded_archive`），`fileops.py` 保留文件操作台账，`gap_check.py` 校验摘要缺口。
@@ -27,7 +27,7 @@
 
 核心模块：`core/agent/checkpoint_store.py`、`core/agent/auto_resume_scheduler.py`、`core/agent/mutation_receipts.py`
 
-- **安全边界检查点与统一 HITL（`StepCheckpointStore`）**：高危审批、MCP OAuth 授权等待与 `ask_user` 主动提问全部统一挂起至 `agent_step_checkpoints`（`waiting_approval` / `waiting_oauth` / `waiting_human_help`），按精确 `BlockedIndex` 冻结与恢复，杜绝重放前置工具与两套状态机割裂；每步完成后持久化 `step_completed` 安全检查点，并将 `update_plan` 进度与 `SessionHandleRegistry` 句柄状态随检查点一并持久化恢复。
+- **安全边界检查点与统一 HITL（`StepCheckpointStore`）**：高危审批、MCP OAuth 授权等待、`ask_user` 主动提问与敏感凭据安全表单 **`secure_form`**（`sform_*`，AES-256-GCM / PG `BYTEA` 密文落盘，明文不经模型上下文）全部统一挂起至 `agent_step_checkpoints`（`waiting_approval` / `waiting_oauth` / `waiting_human_help`），按精确 `BlockedIndex` 冻结与恢复，杜绝重放前置工具与两套状态机割裂；每步完成后持久化 `step_completed` 安全检查点，并将 `update_plan` 进度与 `SessionHandleRegistry` 句柄状态随检查点一并持久化恢复。本机浏览器轻协同还支持非阻塞 `page_action`（20 秒超时、不挂起主运行）。
 - **句柄边界隔离与泄漏扫描（`core/agent/handle_registry.py`）**：文档、URL 与 MCP 资源统一映射为会话级不透明句柄（如 `res_N`），从源头阻止模型伪造外部 ID，并在最终回答输出前按服务端内部根路径扫描脱敏。
 - **双队列会话控制**：运行中同时支持即时纠偏（`steering`）与任务后排队（`follow_up`）双队列，前端输入框可直接向运行中任务排队追加指令。
 - **恢复策略**：
@@ -54,8 +54,8 @@
 
 ## 6. 隔离代码沙箱、可视化浏览器与网页能力
 
-- **代码与脚本沙箱（`core/agent/sandbox/` + `Dockerfile.sandbox`）**：`run_python`、脚本技能与 `sandbox_shell` 统一运行在 `--network=none`、`--read-only`、`--cap-drop=ALL` 容器内，支持 `docker` 与 `remote`（`nova_sandbox_gateway.py`）双后端、跨轮持久会话、异步后台 Shell 作业及预热池。
-- **可视化浏览器沙箱（`core/agent/browser/` + `Dockerfile.browser`）**：独立受控容器支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面模式（悬浮小窗观察 / 大窗接管交互），经 `egress_proxy.py` 强制 SSRF、DNS 固定、域名规则与流量配额校验，并配合浏览器技能与下载隔离扫描（`quarantine.py`）；多实例部署可通过 `nova_sandbox_gateway.py` 挂载的 `/v1/browser/*` 远程路由实现无粘性跨节点接管与 noVNC 代理。
+- **双模板隔离代码沙箱（`core/agent/sandbox/` + `Dockerfile.sandbox` / `Dockerfile.sandbox.coding`）**：`run_python`、脚本技能与 `sandbox_shell` 默认运行在 `--network=none`、`--read-only`、`--cap-drop=ALL` 容器内，支持 `docker` 与 `remote`（`nova_sandbox_gateway.py`）双后端、跨轮持久会话、异步后台 Shell 作业、交互式 PTY 终端（`pty_manager.py`）与 manifest 优先 `/work` 增量同步（`work_sync.py`）。默认 `analytics` 模板内置 DuckDB（同步打通 `query_table` 与沙箱分析）；`coding` 模板独立提供 Git / uv / pytest / Node.js / pnpm 工具链、隔离的 `/work/repo` 仓库快照（SQLite/PG 持久化、`diff` / `export-patch`）与受控白名单 HTTPS 出网代理。
+- **双模浏览器（容器 noVNC + `Nova Browser Bridge` v0.3.0）**：独立受控容器（`Dockerfile.browser`）支持无头模式与 `Xvfb + x11vnc + noVNC` 实时桌面接管（经 `egress_proxy.py` 与 `quarantine.py` 校验）；同时支持可选的本机 Chrome/Edge MV3 扩展反向 WS 连接、非破坏性标签页借用、`browser_fill_secret`、暂停态持久化与非阻塞 `page_action`（详见 [本机浏览器扩展指南](LOCAL_BROWSER_BRIDGE.md)）。多实例部署可通过 `nova_sandbox_gateway.py` 挂载的 `/v1/browser/*` 远程路由实现无粘性跨节点接管与 noVNC 代理。
 - **纯 PostgreSQL 网关自注册与按余量调度（`core/agent/sandbox/gateway_registry.py`）**：多节点下零新增 Redis/etcd，依托 `sandbox_gateway_nodes` 与 `sandbox_session_routes` 实现网关启动自注册、心跳保活、老会话 0 漂移路由、新会话按真实剩余容量调度、故障转移防横跳以及 `POST /v1/gateway/drain` 优雅排空（同时保留静态逗号分隔 URL 的 HRW 一致性哈希兜底）。
 - **联网搜索与网页抽取（`core/agent/web_search.py`、`core/agent/web_extract.py`、`core/agent/web_access.py`）**：`web_search` 支持 Tavily / 博查 / Brave / SearXNG；`web_fetch` 集成 WebXtract 正文抽取，输出干净 Markdown 并自动触发 `untrusted_web_taint` 污点标记。
 
@@ -65,11 +65,13 @@
 - **链路导出（`core/agent/tracing.py`）**：支持 **OTLP** 与 **Langfuse** 两条独立链路导出与单独测试连接。
 - **每日数据保留清理（`app.py:_run_retention_sweep`）**：后台每日定时分别隔离执行清理，覆盖 `agent_run_state_store`、`MutationReceiptStore`、`StepCheckpointStore`（仅清超期终态）、`ProactivePatrolStore`（仅清超期已处理）与 `MemoryConsolidationHistoryStore`（默认 30 天 > 14 天 ReaddGuard 窗口）。
 
-## 8. 声明式权限规则格、Guard Hooks 与死循环护栏
+## 8. 声明式权限规则格、Guard Hooks、平台治理与死循环护栏
 
-核心模块：`core/agent/permission_policy.py`、`core/agent/loop_hooks.py`、`core/runtime_context.py`
+核心模块：`core/agent/permission_policy.py`、`core/agent/loop_hooks.py`、`core/agent/risk_reviewer.py`、`core/agent/tenant_governance.py`、`core/api_keys.py`、`core/persistence_platform.py`、`core/runtime_context.py`
 
 - **声明式权限规则格（`deny > ask > allow`）**：跨工具统一规则匹配，支持前端编辑；持久化 `PermissionAlwaysAllowStore` 记录用户勾选的「始终允许」授权并支持列表查看与撤销。
+- **Fail-Closed LLM 风险预审（`risk_reviewer.py`）**：高危操作在规则快筛之外支持接入 LLM 风险预审（默认 fail-closed，异常或超限自动退回人工审批）。
+- **租户级治理与审计导出**：作用域 API Key（`core/api_keys.py`）配合统一数据库限流器；租户硬配额、Token 成本与缓存命中率看板、服务端持久化只读锁（`tenant_governance.py`）；租户隔离审计日志筛选与防公式注入 CSV / JSONL 导出（`GET /api/auth/audit-events`、`GET /api/auth/audit-events/export`）。
 - **可拦截 Guard Hooks**：支持在工具调用前后拦截、拒绝或改写参数，结合动态 `mutates_state` 判定与全链路 `untrusted_web_taint` 污点传播（例如不可信网页上下文中阻止写 `scripts/` 或直接发布沙箱文件）。
 - **3 层死循环守卫**：按连续重复调用、周期振荡与全局步数预算分级熔断与提示纠偏。
 
@@ -110,8 +112,10 @@
   - 企微 `WXBizMsgCrypt` 安全 XML 解析（防 XXE）与 AES-256-CBC 加解密（校验 `receive_id`）；飞书事件 AES-256-CBC 解密；
   - `agent_im_events` 原子去重；支持普通对话与审批回调（`/approve`、`/reject`、交互卡片按钮）；
   - 所有回调令牌、加密 Key 与 OpenAPI 密钥均经 `VaultKeyring` 加密存储，API 仅返回脱敏摘要。
-- **OpenAPI 精准回复与降级**：
+- **OpenAPI 精准回复、附件直入工作区与长任务播报**：
   - `ImAccessTokenCache` 线程安全缓存企微 `access_token` / 飞书 `tenant_access_token`（提前 120 秒过期刷新，遇过期错误码自动单次失效重试）；
+  - 三渠道统一支持附件入站解析（单条最多 5 个），经 `download_im_attachment`（SSRF 固定传输、禁重定向、20 MiB 流式上限；钉钉支持独立 AppKey/AppSecret 下载凭据）直接写入智能体工作区 `inputs/`；
+  - 支持可配置的 `progress_notify_seconds`（0–600 秒）长任务节流阶段播报（最多 6 次）与 `approval_required` / `question_required` / `secure_form_required` 即时提醒（含 `### 生成文件` 汇总）；
   - 企微支持 `message/send` 私聊（UTF-8 字节安全截断 ≤2000 字节）与 `appchat/send` 群聊（群失败自动回退私聊）；
   - 飞书支持 `im/v1/messages/{id}/reply` 交互式 Markdown 卡片精准回帖，无 `message_id` 时按 `open_id`/`user_id`/`chat_id` 发送私聊或群聊；
   - 若 OpenAPI 调用失败且已配置 `reply_webhook_url`，自动优雅降级至群机器人 Webhook；自定义 `api_base_url` 与告警 Webhook 统一复用部署级「内网例外与代理兼容」中的 `extension_private_origins`（仍死守云元数据地址），经 SSRF 校验并走 DNS 固定传输。

@@ -22,7 +22,15 @@
    - **全量调用审计**：每次 `invoke_cloud_api` 都会向 `SqliteAuditStore` 写入只含元数据的审计记录（`mcp_server.cloud.invoke`，区分 `SUCCESS` / `DRY_RUN` / `BLOCKED` / `ERROR`，不记录请求体与密钥）。
 4. **双运行形态**：
    - **独立进程**：`stdio`（适合本地 IDE/CLI 启动子进程）或 `streamable-http`（适合独立网关服务）。
-   - **FastAPI 挂载**：随主服务挂载在 `/mcp`，受同一套 `AuthenticationMiddleware` 鉴权保护，并支持通过 Web 设置页「系统配置 → MCP 网关」实时修改与热同步策略。
+   - **FastAPI 挂载**：随主服务挂载在 `/mcp` 及按团队隔离的多端点 `/mcp/{slug}`，受同一套 `AuthenticationMiddleware` 鉴权保护，并支持通过 Web 设置页「系统配置 → MCP 对外网关」实时修改与热同步策略。
+
+## 按团队隔离的多端点发布（`/mcp/{slug}`）
+
+除默认全局端点 `/mcp` 外，管理员还可在 **系统配置 → MCP 对外网关** 创建按 `(issuer, tenant_id, slug)` 隔离的独立对外端点（实现见 `core/mcp_server/endpoints.py` 与 `apis/mcp_server_routes.py`）：
+
+- **独立策略与最小权限**：每个端点拥有独立的 `CloudMcpPolicy`（`mode`、`allowed_services`、`allow_apis`、`deny_apis`、`dry_run_only`、`env_id` 等）；
+- **精细接入鉴权**：支持配置 `require_api_key`、`allowed_api_key_ids`（仅允许指定 API Key 调用）与 `allowed_subjects`（主体白名单）；
+- **动态热挂载**：创建、更新或删除端点后自动刷新主服务挂载表（`_MountedMcpEntry`），支持按团队生成独立接入地址与客户端配置片段。
 
 ## 暴露的 MCP 能力
 
@@ -68,16 +76,16 @@
 ```json
 {
   "mcpServers": {
-    "tc-cloud": {
-      "command": "/Users/wifibaby4u/IdeaProjects/tim/.venv/bin/python",
+    "nova-studio": {
+      "command": "/path/to/nova-studio/.venv/bin/python",
       "args": [
-        "/Users/wifibaby4u/IdeaProjects/tim/nova_mcp_server.py",
+        "/path/to/nova-studio/nova_mcp_server.py",
         "--mode",
         "readonly",
         "--services",
         "live,im"
       ],
-      "cwd": "/Users/wifibaby4u/IdeaProjects/tim"
+      "cwd": "/path/to/nova-studio"
     }
   }
 }
@@ -88,9 +96,25 @@
 ```json
 {
   "mcpServers": {
-    "tc-cloud-http": {
+    "nova-studio-http": {
       "type": "streamable-http",
       "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+**多端点独立发布模式（例如 `/mcp/ops-readonly`）**：
+
+```json
+{
+  "mcpServers": {
+    "nova-studio-ops": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8000/mcp/ops-readonly",
+      "headers": {
+        "Authorization": "Bearer <scoped-api-key>"
+      }
     }
   }
 }

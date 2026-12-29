@@ -204,7 +204,7 @@ API 3.0 中大量参数是结构体对象或结构体数组（如 `WatermarkInfo
 `${NOVA_STUDIO_STORAGE_DIR}/{service}_common_specs.json` 与
 `${NOVA_STUDIO_STORAGE_DIR}/{service}_data_types.json`。
 
-由 [`core/common_specs_syncer.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/common_specs_syncer.py) 生成，必须包含：
+由 [`core/common_specs_syncer.py`](../core/common_specs_syncer.py) 生成，必须包含：
 - `errors`：提取该业务专有错误码（如 `FailedOperation.StreamNotExist`）与 API 3.0 全局通用错误码；
 - `regions`：支持该业务的地域列表（`ap-guangzhou`, `ap-beijing` 等）；
 - `signature_rules`：TC3 HMAC-SHA256 规范；
@@ -220,7 +220,7 @@ API 3.0 中大量参数是结构体对象或结构体数组（如 `WatermarkInfo
 
 ## 5. 阶段三：核心通信与 TC3 签名驱动 (Signing & Dispatcher)
 
-### 5.1 统一多业务客户端：[`UniversalCloudClient`](file:///Users/wifibaby4u/IdeaProjects/tim/core/cloud_client.py)
+### 5.1 统一多业务客户端：[`UniversalCloudClient`](../core/cloud_client.py)
 系统采用 `UniversalCloudClient` 作为统一调用网关，内部根据 `service` 自动分发：
 - `service == "im"`：走 `TimClient`，采用 `usersig` 计算与 REST URL 路径拼接；
 - `service != "im"`（如 `live`、`trtc`）：走 `TencentCloudApi3Client`，进行 TC3 签名计算。
@@ -264,7 +264,7 @@ class TencentCloudApi3Client:
 ## 6. 阶段四：注册中心动态发现与 SSoT 自适应 (Registry & SSoT)
 
 ### 6.1 目录自动热插拔扫描机制
-在 [`core/registry.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/registry.py) 中：
+在 [`core/registry.py`](../core/registry.py) 中：
 ```python
 for fn in package_catalogs_and_runtime_overrides():
     if fn.endswith("_full_catalog.json"):
@@ -298,14 +298,14 @@ def get_services_summary(self) -> dict:
 ## 7. 阶段五：智能体、沙箱工具与安全门禁对接 (Agent & Consent Gate)
 
 ### 7.1 统一工具集暴露规范
-在 [`core/agent/tools.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/agent/tools.py) 中，向大模型暴露 3 项核心云能力工具：
+在 [`core/agent/tools.py`](../core/agent/tools.py) 中，向大模型暴露 3 项核心云能力工具：
 1. `cloud_call(action_or_path, payload, service=None)`：全能多业务调用工具；
 2. `cloud_search_apis(keyword, service="all")`：跨产品语义与 Action 检索；
 3. `cloud_get_doc(action_or_path)`：查看入参出参定义与结构体说明。
 
 ### 7.2 安全审批门禁与高危拦截 (Consent Gate)
 #### 7.2.1 高危操作定义表
-在 [`core/agent/tools.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/agent/tools.py#L42-L65) 的 `HIGH_RISK_ACTIONS` 中登记高危操作：
+在 [`core/agent/tools.py`](../core/agent/tools.py#L42-L65) 的 `HIGH_RISK_ACTIONS` 中登记高危操作：
 - **云直播 (CSS)**：`DropLiveStream`（强制断流）、`ForbidLiveStream`（禁推封禁）、`DeleteLiveWatermark` 等；
 - **即时通信 (IM)**：`forbid_send_msg`（全员禁言）、`destroy_group`（解散群组）、`delete_account` 等；
 - **新业务 (如 TRTC/VOD)**：必须将销毁房间、删除媒体、清空配置等 Action 加入此字典。
@@ -327,7 +327,7 @@ if self.approval_requester and not self.approval_requester(action, target, parse
 ```
 
 #### 7.2.3 Python 沙箱双重保障
-在 [`core/agent/engine.py`](file:///Users/wifibaby4u/IdeaProjects/tim/core/agent/engine.py) 中，沙箱内置的快捷方法：
+在 [`core/agent/engine.py`](../core/agent/engine.py) 中，沙箱内置的快捷方法：
 - `live_call(action, payload)`
 - `trtc_call(action, payload)`
 - `im_call(path, payload)`
@@ -338,7 +338,7 @@ if self.approval_requester and not self.approval_requester(action, target, parse
 
 ## 8. 阶段六：前端工作台与文档中心对接 (Frontend UX)
 
-### 8.1 全局服务切换上下文：[`apiStore.ts`](file:///Users/wifibaby4u/IdeaProjects/tim/web/src/stores/apiStore.ts)
+### 8.1 全局服务切换上下文：[`apiStore.ts`](../web/src/stores/apiStore.ts)
 ```typescript
 export interface CloudService {
   id: string
@@ -357,12 +357,12 @@ export const CLOUD_SERVICES: CloudService[] = [
 ]
 ```
 
-### 8.2 接口调试工作台 ([`ApiWorkbenchPanel.tsx`](file:///Users/wifibaby4u/IdeaProjects/tim/web/src/components/panels/ApiWorkbenchPanel.tsx))
+### 8.2 接口调试工作台 ([`ApiWorkbenchPanel.tsx`](../web/src/components/panels/ApiWorkbenchPanel.tsx))
 - **左侧分类树**：通过 `api.service_type === activeServiceId` 自动隔离显示当前产品的接口目录；
 - **参数构建表单**：自动读取 `api.fields`，根据 `type` 渲染为 Input（字符串）、NumberInput（整型/浮点型）、Switch（布尔）或 JSON CodeEditor（复杂对象/数组）；
 - **动态签名预览**：针对 API 3.0 接口，自动在面板中实时计算并展示 `Authorization: TC3-HMAC-SHA256 ...`，方便开发者复制到 Postman 或 cURL。
 
-### 8.3 官方规范中心 ([`CommonSpecsViewer.tsx`](file:///Users/wifibaby4u/IdeaProjects/tim/web/src/components/panels/CommonSpecsViewer.tsx))
+### 8.3 官方规范中心 ([`CommonSpecsViewer.tsx`](../web/src/components/panels/CommonSpecsViewer.tsx))
 - 支持按业务切换查阅官方规范；
 - 错误码面板提供输入过滤，自动高亮业务错误码（如 `ResourceNotFound`）与排查建议；
 - 地域列表支持复制地域代号（如 `ap-guangzhou`）。
