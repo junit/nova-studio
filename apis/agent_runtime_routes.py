@@ -364,6 +364,52 @@ def revoke_permission_always_allow(
     return {"success": True, "rule_id": rule_id}
 
 
+@router.get("/security/risk-reviewer")
+def get_risk_reviewer_policy(user: CurrentUser = Depends(current_user)):
+    """获取高危操作 LLM 智能预审策略配置。"""
+    from core.agent.risk_reviewer import load_risk_reviewer_policy, serialize_risk_reviewer_policy
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    policy = load_risk_reviewer_policy(
+        db_path, issuer=user.issuer, tenant_id=user.tenant_id
+    )
+    return {
+        "success": True,
+        "policy": serialize_risk_reviewer_policy(policy),
+    }
+
+
+@router.put("/security/risk-reviewer")
+def update_risk_reviewer_policy(
+    payload: dict[str, Any],
+    user: CurrentUser = Depends(require_admin),
+):
+    """更新高危操作 LLM 智能预审策略配置（仅管理员）。"""
+    from core.agent.risk_reviewer import save_risk_reviewer_policy
+
+    db_path = getattr(getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None)
+    saved = save_risk_reviewer_policy(
+        payload,
+        actor_subject=user.subject,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        db_path=db_path,
+    )
+    agent_dependencies._write_agent_audit(
+        user,
+        action="agent.risk_reviewer_policy.update",
+        bot_id="risk_reviewer",
+        metadata={
+            "enabled": saved["enabled"],
+            "auto_approve_low_risk": saved["auto_approve_low_risk"],
+            "auto_deny_critical": saved["auto_deny_critical"],
+            "timeout_seconds": saved["timeout_seconds"],
+            "review_actions_count": len(saved["review_actions"]),
+        },
+    )
+    return {"success": True, "policy": saved}
+
+
 @router.get("/runtime/lanes")
 def get_runtime_command_lanes(user: CurrentUser = Depends(current_user)):
     """查询双层并发车道实时占用与排队指标。"""

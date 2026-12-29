@@ -242,6 +242,8 @@ class PermissionRulesetHook(AgentLoopHook):
     on_always_allow: Callable[[PermissionRule], None] | None = None
     fail_closed: bool = True
     suspend_on_ask: bool = False
+    risk_reviewer: Any | None = None
+    user_intent: str = ""
 
     def _effective_fallback(self) -> PermissionRuleset | None:
         base = list(self.fallback_ruleset.rules) if self.fallback_ruleset is not None else []
@@ -324,6 +326,31 @@ class PermissionRulesetHook(AgentLoopHook):
             decision.reason
             or f"权限策略要求确认工具调用 '{action}'（目标：{', '.join(resources)}）"
         )
+        risk_assessment_dict: dict[str, Any] | None = None
+        risk_level_str: str | None = None
+        if self.risk_reviewer is not None and self.risk_reviewer.should_review(action):
+            from core.runtime_context import is_untrusted_web_tainted
+
+            assessment = self.risk_reviewer.review(
+                action,
+                resources,
+                arguments,
+                tool_name=tool_name,
+                user_intent=self.user_intent,
+                tainted=is_untrusted_web_tainted(),
+            )
+            if assessment.recommendation == "auto_approve":
+                return ToolHookDecision(
+                    action="allow",
+                    reason=f"低风险智能预审放行：{assessment.reason}",
+                )
+            if assessment.recommendation == "deny":
+                return ToolHookDecision(
+                    action="deny",
+                    reason=f"智能预审拦截极高风险操作：{assessment.reason}",
+                )
+            risk_assessment_dict = assessment.to_dict()
+            risk_level_str = assessment.risk_level
         req_payload = {
             "approval_id": f"appr_{uuid.uuid4().hex}",
             "kind": "permission_rule",
@@ -336,6 +363,10 @@ class PermissionRulesetHook(AgentLoopHook):
             "allow_always": True,
             "editable_args": True,
         }
+        if risk_assessment_dict is not None:
+            req_payload["risk_assessment"] = risk_assessment_dict
+        if risk_level_str:
+            req_payload["risk_level"] = risk_level_str
         if self.suspend_on_ask:
             return ToolHookDecision(
                 action="ask",

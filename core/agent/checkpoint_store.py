@@ -1617,6 +1617,7 @@ def checkpoint_to_approval_card(row: Mapping[str, Any]) -> dict[str, Any]:
         "connection_id": str(pending.get("connection_id") or req.get("connection_id") or ""),
         **({"screenshot_file": str(req.get("screenshot_file"))} if req.get("screenshot_file") else {}),
         **({"risk_level": str(req.get("risk_level"))} if req.get("risk_level") else {}),
+        **({"risk_assessment": dict(req.get("risk_assessment"))} if isinstance(req.get("risk_assessment"), Mapping) else {}),
         **({"tasks": list(req.get("tasks"))} if isinstance(req.get("tasks"), list) else {}),
         "status": card_status,
         "decision": card_decision,

@@ -48,10 +48,34 @@ type AlwaysAllowListResponse = {
   grants?: AlwaysAllowGrantItem[]
 }
 
+type RiskReviewerPolicyResponse = {
+  policy?: {
+    enabled?: boolean
+    auto_approve_low_risk?: boolean
+    auto_deny_critical?: boolean
+    timeout_seconds?: number
+    review_actions?: string[]
+    never_auto_approve_actions?: string[]
+  }
+}
+
+const DEFAULT_RISK_ACTIONS = [
+  'sandbox_shell',
+  'sandbox_diff:export_patch',
+  'cloud_call',
+  'mcp:call',
+  'browser_click',
+  'browser_type',
+]
+
 const PERMISSION_ACTION_SUGGESTIONS = [
   'cloud_call',
   'sandbox_shell',
   'sandbox_shell:publish',
+  'sandbox_edit',
+  'sandbox_write',
+  'sandbox_diff:export_patch',
+  'mcp:call',
   'run_python',
   'read_file',
   'browser_open',
@@ -127,6 +151,18 @@ export const PlatformSecuritySettings = forwardRef<
   const [permNotice, setPermNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [alwaysGrants, setAlwaysGrants] = useState<AlwaysAllowGrantItem[]>([])
   const [revokingRuleId, setRevokingRuleId] = useState<string | null>(null)
+  const [savedRiskEnabled, setSavedRiskEnabled] = useState(false)
+  const [riskEnabled, setRiskEnabled] = useState(false)
+  const [savedRiskAutoApprove, setSavedRiskAutoApprove] = useState(false)
+  const [riskAutoApprove, setRiskAutoApprove] = useState(false)
+  const [savedRiskAutoDeny, setSavedRiskAutoDeny] = useState(false)
+  const [riskAutoDeny, setRiskAutoDeny] = useState(false)
+  const [savedRiskTimeout, setSavedRiskTimeout] = useState(8)
+  const [riskTimeout, setRiskTimeout] = useState(8)
+  const [savedRiskActionsText, setSavedRiskActionsText] = useState(DEFAULT_RISK_ACTIONS.join(', '))
+  const [riskActionsText, setRiskActionsText] = useState(DEFAULT_RISK_ACTIONS.join(', '))
+  const [savingRisk, setSavingRisk] = useState(false)
+  const [riskNotice, setRiskNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [showKeywords, setShowKeywords] = useState(false)
   const [showPermRules, setShowPermRules] = useState(false)
   const initializedPermRulesRef = useRef(false)
@@ -140,6 +176,7 @@ export const PlatformSecuritySettings = forwardRef<
     setPolicyNotice(null)
     setKeywordsNotice(null)
     setPermNotice(null)
+    setRiskNotice(null)
     Promise.all([
       settingsRequest<ApprovalPolicyResponse>('/api/agent/security/approval-policy', { signal: controller.signal }),
       settingsRequest<HighRiskKeywordsResponse>('/api/agent/security/high-risk-keywords', { signal: controller.signal }),
@@ -149,8 +186,19 @@ export const PlatformSecuritySettings = forwardRef<
       settingsRequest<AlwaysAllowListResponse>('/api/agent/security/permission-always-allows', { signal: controller.signal }).catch(
         () => ({ grants: [] }),
       ),
+      settingsRequest<RiskReviewerPolicyResponse>('/api/agent/security/risk-reviewer', { signal: controller.signal }).catch(
+        () => ({
+          policy: {
+            enabled: false,
+            auto_approve_low_risk: false,
+            auto_deny_critical: false,
+            timeout_seconds: 8,
+            review_actions: DEFAULT_RISK_ACTIONS,
+          },
+        }),
+      ),
     ])
-      .then(([approvalRes, keywordsRes, permRes, alwaysRes]) => {
+      .then(([approvalRes, keywordsRes, permRes, alwaysRes, riskRes]) => {
         if (controller.signal.aborted) return
         const nextWait =
           typeof approvalRes?.policy?.inline_wait_seconds === 'number'
@@ -196,6 +244,27 @@ export const PlatformSecuritySettings = forwardRef<
             setShowPermRules(true)
           }
         }
+        const rp = riskRes?.policy
+        const nextRiskEnabled = Boolean(rp?.enabled)
+        const nextRiskAutoApprove = Boolean(rp?.auto_approve_low_risk)
+        const nextRiskAutoDeny = Boolean(rp?.auto_deny_critical)
+        const nextRiskTimeout =
+          typeof rp?.timeout_seconds === 'number' && Number.isFinite(rp.timeout_seconds)
+            ? Math.max(2, Math.min(20, rp.timeout_seconds))
+            : 8
+        const nextRiskActions = Array.isArray(rp?.review_actions)
+          ? rp.review_actions.map((s) => String(s || '').trim()).filter(Boolean).join(', ')
+          : DEFAULT_RISK_ACTIONS.join(', ')
+        setSavedRiskEnabled(nextRiskEnabled)
+        setRiskEnabled(nextRiskEnabled)
+        setSavedRiskAutoApprove(nextRiskAutoApprove)
+        setRiskAutoApprove(nextRiskAutoApprove)
+        setSavedRiskAutoDeny(nextRiskAutoDeny)
+        setRiskAutoDeny(nextRiskAutoDeny)
+        setSavedRiskTimeout(nextRiskTimeout)
+        setRiskTimeout(nextRiskTimeout)
+        setSavedRiskActionsText(nextRiskActions)
+        setRiskActionsText(nextRiskActions)
       })
       .catch((cause) => {
         if (!controller.signal.aborted) {
@@ -212,7 +281,13 @@ export const PlatformSecuritySettings = forwardRef<
   const keywordsDirty = JSON.stringify(keywords) !== JSON.stringify(savedKeywords)
   const permDirty =
     permDefault !== savedPermDefault || JSON.stringify(permRules) !== JSON.stringify(savedPermRules)
-  const anyDirty = policyDirty || keywordsDirty || permDirty
+  const riskDirty =
+    riskEnabled !== savedRiskEnabled ||
+    riskAutoApprove !== savedRiskAutoApprove ||
+    riskAutoDeny !== savedRiskAutoDeny ||
+    riskTimeout !== savedRiskTimeout ||
+    riskActionsText.trim() !== savedRiskActionsText.trim()
+  const anyDirty = policyDirty || keywordsDirty || permDirty || riskDirty
 
   useEffect(() => {
     onDirtyChange?.(anyDirty)
@@ -386,6 +461,55 @@ export const PlatformSecuritySettings = forwardRef<
     }
   }
 
+  async function saveRiskReviewerPolicy(): Promise<boolean> {
+    if (savingRisk) return false
+    setSavingRisk(true)
+    setRiskNotice(null)
+    try {
+      const clampedTimeout = Number.isFinite(riskTimeout) ? Math.max(2, Math.min(20, riskTimeout)) : 8
+      const parsedActions = riskActionsText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const saved = await settingsRequest<RiskReviewerPolicyResponse>('/api/agent/security/risk-reviewer', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: riskEnabled,
+          auto_approve_low_risk: riskAutoApprove,
+          auto_deny_critical: riskAutoDeny,
+          timeout_seconds: clampedTimeout,
+          review_actions: parsedActions,
+        }),
+      })
+      const sp = saved?.policy
+      const nextEnabled = Boolean(sp?.enabled ?? riskEnabled)
+      const nextAutoApprove = Boolean(sp?.auto_approve_low_risk ?? riskAutoApprove)
+      const nextAutoDeny = Boolean(sp?.auto_deny_critical ?? riskAutoDeny)
+      const nextTimeout = typeof sp?.timeout_seconds === 'number' ? sp.timeout_seconds : clampedTimeout
+      const nextActionsText = Array.isArray(sp?.review_actions)
+        ? sp.review_actions.join(', ')
+        : parsedActions.join(', ')
+      setSavedRiskEnabled(nextEnabled)
+      setRiskEnabled(nextEnabled)
+      setSavedRiskAutoApprove(nextAutoApprove)
+      setRiskAutoApprove(nextAutoApprove)
+      setSavedRiskAutoDeny(nextAutoDeny)
+      setRiskAutoDeny(nextAutoDeny)
+      setSavedRiskTimeout(nextTimeout)
+      setRiskTimeout(nextTimeout)
+      setSavedRiskActionsText(nextActionsText)
+      setRiskActionsText(nextActionsText)
+      setRiskNotice({ ok: true, text: '已保存高危操作智能预审策略' })
+      return true
+    } catch (err) {
+      setRiskNotice({ ok: false, text: `保存失败：${err instanceof Error ? err.message : '未知错误'}` })
+      return false
+    } finally {
+      setSavingRisk(false)
+    }
+  }
+
   useImperativeHandle(ref, () => ({
     async save() {
       let ok = true
@@ -397,6 +521,9 @@ export const PlatformSecuritySettings = forwardRef<
       }
       if (permDirty) {
         ok = (await savePermissionPolicy()) && ok
+      }
+      if (riskDirty) {
+        ok = (await saveRiskReviewerPolicy()) && ok
       }
       return ok
     },
@@ -430,7 +557,7 @@ export const PlatformSecuritySettings = forwardRef<
     )
   }
 
-  const controlsDisabled = disabled || savingPolicy || savingKeywords || savingPerm
+  const controlsDisabled = disabled || savingPolicy || savingKeywords || savingPerm || savingRisk
 
   return (
     <div className="space-y-4">
@@ -927,6 +1054,132 @@ export const PlatformSecuritySettings = forwardRef<
           )}
         </div>
         </>
+        )}
+      </section>
+
+      {/* 卡片 4: 高危操作智能预审（LLM Risk Reviewer） */}
+      <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div>
+              <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">高危操作智能预审（LLM Risk Reviewer）</h4>
+              <p className="mt-0.5 text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+                仅对命中 <code className="font-mono">ask</code> 的工具调用执行规则快筛与模型预审，超时或解析失败时一律兜底转人工审批；永远不会覆盖显式 <code className="font-mono">deny</code>。
+              </p>
+            </div>
+          </div>
+          {riskDirty && (
+            <span className="shrink-0 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+              未保存
+            </span>
+          )}
+        </div>
+
+        <fieldset disabled={controlsDisabled} className="space-y-3 text-xs">
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+            <div>
+              <div className="font-medium text-slate-800 dark:text-slate-200">启用智能风险预审</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">对敏感审批调用补充风险分级、依据与快筛结论（自动脱敏密钥参数）</div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="启用高危操作智能预审"
+              checked={riskEnabled}
+              onChange={(e) => setRiskEnabled(e.target.checked)}
+              className="h-4 w-4 accent-blue-600 shrink-0"
+            />
+          </label>
+
+          {riskEnabled && (
+            <div className="space-y-3 pl-0.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200/70 p-2.5 dark:border-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={riskAutoApprove}
+                    onChange={(e) => setRiskAutoApprove(e.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 accent-emerald-600"
+                  />
+                  <span className="text-[11px] leading-5 text-slate-700 dark:text-slate-300">
+                    <span className="font-medium block">低风险自动放行</span>
+                    仅非网页污染且非强显式保护动作（如导出补丁、发布文件、填密等始终人工确认）
+                  </span>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200/70 p-2.5 dark:border-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={riskAutoDeny}
+                    onChange={(e) => setRiskAutoDeny(e.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 accent-rose-600"
+                  />
+                  <span className="text-[11px] leading-5 text-slate-700 dark:text-slate-300">
+                    <span className="font-medium block">极高风险自动拦截</span>
+                    对明确反弹 Shell、rm -rf /、DROP TABLE 等 critical 动作直接拒绝
+                  </span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[180px_1fr]">
+                <label className="space-y-1 block">
+                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    预审超时（秒）
+                  </span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={20}
+                    step={0.5}
+                    aria-label="预审超时秒数"
+                    value={riskTimeout}
+                    onChange={(e) => setRiskTimeout(Number(e.target.value))}
+                    className={inputClass}
+                  />
+                  <span className="text-[10px] text-slate-400">范围 2–20 秒（超时转人工）</span>
+                </label>
+
+                <label className="space-y-1 block">
+                  <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    参与预审的动作列表（逗号或换行分隔）
+                  </span>
+                  <input
+                    type="text"
+                    aria-label="参与预审的动作列表"
+                    value={riskActionsText}
+                    onChange={(e) => setRiskActionsText(e.target.value)}
+                    placeholder={DEFAULT_RISK_ACTIONS.join(', ')}
+                    className={`${inputClass} font-mono`}
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </fieldset>
+
+        {(!managedByParent || riskNotice) && (
+          <div className="flex flex-wrap items-center gap-3">
+            {!managedByParent && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={controlsDisabled || !riskDirty}
+                onClick={() => void saveRiskReviewerPolicy()}
+              >
+                {savingRisk && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+                保存预审策略
+              </Button>
+            )}
+            {riskNotice && (
+              <span
+                role="status"
+                className={`text-xs ${riskNotice.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
+              >
+                {riskNotice.text}
+              </span>
+            )}
+          </div>
         )}
       </section>
     </div>

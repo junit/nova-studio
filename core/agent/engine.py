@@ -1301,6 +1301,36 @@ class AgentEngine:
                         created_by=ckpt_user,
                     )
 
+                risk_reviewer = None
+                with suppress(Exception):
+                    from .risk_reviewer import ToolRiskReviewer, load_risk_reviewer_policy
+
+                    risk_policy = load_risk_reviewer_policy(
+                        ckpt_db_path,
+                        issuer=ckpt_scope.issuer,
+                        tenant_id=ckpt_scope.tenant_id,
+                    )
+                    if risk_policy.enabled:
+                        def _audit_risk_review(meta: dict[str, Any]) -> None:
+                            from core.persistence import SqliteAuditStore
+
+                            SqliteAuditStore(ckpt_db_path).append(
+                                action="agent.risk_review",
+                                resource_type="tool_invocation",
+                                resource_id=str(meta.get("action") or ""),
+                                outcome="DENY" if meta.get("recommendation") == "deny" else "SUCCESS",
+                                actor_subject=ckpt_user,
+                                issuer=ckpt_scope.issuer,
+                                tenant_id=ckpt_scope.tenant_id,
+                                metadata=meta,
+                            )
+
+                        risk_reviewer = ToolRiskReviewer(
+                            risk_policy,
+                            model_factory=lambda: self.create_summary_model(llm_cfg),
+                            audit_fn=_audit_risk_review,
+                        )
+
                 agent_hooks.insert(
                     0,
                     PermissionRulesetHook(
@@ -1310,6 +1340,8 @@ class AgentEngine:
                         approval_requester=tool_approval_requester,
                         on_always_allow=_persist_always_allow,
                         suspend_on_ask=bool(use_hitl_suspend and approval_requester is not None),
+                        risk_reviewer=risk_reviewer,
+                        user_intent=str(user_message or "")[:400],
                     ),
                 )
         if ckpt_db_path and run_id:

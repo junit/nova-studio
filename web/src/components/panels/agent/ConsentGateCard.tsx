@@ -28,6 +28,15 @@ export interface ApprovalDecisionOptions {
   cancelRun?: boolean
 }
 
+export interface RiskAssessmentData {
+  risk_level: 'low' | 'medium' | 'high' | 'critical' | string
+  recommendation: 'auto_approve' | 'require_human' | 'deny' | string
+  reason: string
+  findings?: string[]
+  source?: 'heuristic' | 'llm' | 'fallback' | string
+  latency_ms?: number
+}
+
 export interface ApprovalData {
   approval_id: string
   checkpoint_id?: string
@@ -49,6 +58,7 @@ export interface ApprovalData {
   connection_id?: string
   screenshot_file?: string
   risk_level?: string
+  risk_assessment?: RiskAssessmentData
   tasks?: Array<{ agent_name?: string; target_bot_id?: string; task?: string }>
 }
 
@@ -789,6 +799,65 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               <span>{approval.warning}</span>
             </div>
           )}
+
+          {approval.risk_assessment && (() => {
+            const ra = approval.risk_assessment
+            const levelMeta: Record<string, { label: string; cls: string }> = {
+              low: {
+                label: '低风险',
+                cls: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300',
+              },
+              medium: {
+                label: '中风险',
+                cls: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300',
+              },
+              high: {
+                label: '高风险',
+                cls: 'border-orange-300 bg-orange-50 text-orange-800 dark:border-orange-800 dark:bg-orange-950/40 dark:text-orange-300',
+              },
+              critical: {
+                label: '极高风险',
+                cls: 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300',
+              },
+            }
+            const sourceLabel =
+              ra.source === 'heuristic'
+                ? '规则快筛'
+                : ra.source === 'llm'
+                ? '模型预审'
+                : '兜底转人工'
+            const meta = levelMeta[String(ra.risk_level || '').toLowerCase()] || levelMeta.medium
+            const findings = Array.isArray(ra.findings) ? ra.findings.filter(Boolean) : []
+            return (
+              <div
+                data-testid="approval-risk-assessment"
+                className="mt-1.5 rounded-lg border border-slate-200/80 bg-slate-50/80 p-2.5 space-y-1 text-[11px] dark:border-slate-800 dark:bg-slate-900/60"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">智能风险预审</span>
+                  <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${meta.cls}`}>
+                    {meta.label}
+                  </span>
+                  <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {sourceLabel}
+                  </span>
+                  {typeof ra.latency_ms === 'number' && ra.latency_ms > 0 && (
+                    <span className="text-[10px] text-slate-400 font-mono">{ra.latency_ms}ms</span>
+                  )}
+                </div>
+                {ra.reason && (
+                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed">{ra.reason}</p>
+                )}
+                {findings.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-400">
+                    {findings.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )
+          })()}
         </div>
 
         {/* 可折叠请求 Payload JSON 检视与改参区 */}
