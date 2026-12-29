@@ -2520,6 +2520,7 @@ def build_bot_tools(
     secure_form_requester: Any | None = None,
     interaction_recorder: Any | None = None,
     plan_recorder: Any | None = None,
+    sandbox_template: str | None = None,
 ) -> list[Tool]:
     """Compatibility entry point; registration and policy belong to the catalog."""
     from .capabilities import CapabilityContext, build_capability_tools
@@ -2534,4 +2535,5 @@ def build_bot_tools(
         secure_form_requester=secure_form_requester,
         interaction_recorder=interaction_recorder,
         plan_recorder=plan_recorder,
+        sandbox_template=sandbox_template,
     ))

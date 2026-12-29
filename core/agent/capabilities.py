@@ -12,7 +12,7 @@ import inspect
 import json
 import keyword
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -335,6 +335,7 @@ class CapabilityContext:
     snapshot: CapabilitySnapshot | None = None
     allowed_services: tuple[str, ...] | None = None
     include_sandbox_exports: bool = True
+    sandbox_template: str | None = None
     tools: list[Any] = field(default_factory=list)
     files: Any = None
     skill_package_run: Any = None
@@ -478,17 +479,31 @@ class CapabilitySession:
             context.snapshot = snapshot
             self.snapshot = snapshot
             if tools_builder:
+                builder_kwargs: dict[str, Any] = {
+                    "engine": context.engine,
+                    "call_chain": context.call_chain,
+                    "approval_requester": context.approval_requester,
+                    "cloud_client": context.cloud_client,
+                    "orchestration_recorder": context.orchestration_recorder,
+                    "include_knowledge_tool": context.include_knowledge_tool,
+                    "capability_snapshot": snapshot,
+                    "capability_context": context.kind,
+                    "question_requester": context.question_requester,
+                    "secure_form_requester": context.secure_form_requester,
+                    "interaction_recorder": context.interaction_recorder,
+                    "plan_recorder": context.plan_recorder,
+                }
+                if context.sandbox_template is not None:
+                    try:
+                        if "sandbox_template" in inspect.signature(tools_builder).parameters:
+                            builder_kwargs["sandbox_template"] = context.sandbox_template
+                    except (TypeError, ValueError):
+                        pass
                 context.tools = tools_builder(
-                    context.bot_id, context.manager, context.tim_client,
-                    engine=context.engine, call_chain=context.call_chain,
-                    approval_requester=context.approval_requester, cloud_client=context.cloud_client,
-                    orchestration_recorder=context.orchestration_recorder,
-                    include_knowledge_tool=context.include_knowledge_tool,
-                    capability_snapshot=snapshot, capability_context=context.kind,
-                    question_requester=context.question_requester,
-                    secure_form_requester=context.secure_form_requester,
-                    interaction_recorder=context.interaction_recorder,
-                    plan_recorder=context.plan_recorder,
+                    context.bot_id,
+                    context.manager,
+                    context.tim_client,
+                    **builder_kwargs,
                 )
             else:
                 context.tools = build_capability_tools(context)
@@ -545,6 +560,7 @@ class CapabilitySession:
             if context.kind in {"script_skill", "skill_package_script"}:
                 for tool in context.tools:
                     self.scope.setdefault(tool.name, tool.forward)
+            from .tool_coding import _BaseSandboxCodingTool
             from .tool_table import QueryTableTool
             from .tool_workspace import GrepFilesTool, ReadFileLinesTool, SandboxShellTool
             from .tools import CallAgentTool, ReadFileTool, RunScriptSkillTool, _register_tool_deps
@@ -558,7 +574,7 @@ class CapabilitySession:
                         generated_files=context.files,
                         skill_package_run=self._extension_runs.get("skill_package"),
                     )
-                elif isinstance(tool, (QueryTableTool, SandboxShellTool, GrepFilesTool, ReadFileLinesTool)):
+                elif isinstance(tool, (QueryTableTool, SandboxShellTool, GrepFilesTool, ReadFileLinesTool, _BaseSandboxCodingTool)):
                     _register_tool_deps(tool, generated_files=context.files)
             for bsess in browser_sessions.values():
                 bsess.generated_files = context.files
@@ -753,7 +769,7 @@ def _scope_capability_snapshot_for_bot(snapshot: CapabilitySnapshot, bot: Any) -
 
     if scope == "none":
         disabled.update(
-            {"cloud", "live_urls", "script_skills", "delegation", "pdf", "charts", "sandbox_shell", "browser"}
+            {"cloud", "live_urls", "script_skills", "delegation", "pdf", "charts", "sandbox_shell", "sandbox_coding", "browser"}
         )
     elif scope != "live" and scope != "all":
         disabled.add("live_urls")
@@ -964,6 +980,34 @@ def _read_tools(c):
 def _sandbox_shell_tools(c):
     from .tool_workspace import SandboxShellTool
     return [SandboxShellTool(c.bot_id, c.manager, generated_files=c.files)]
+
+
+def _sandbox_coding_tools(c):
+    from .tool_coding import (
+        SandboxDiffTool,
+        SandboxEditTool,
+        SandboxLsTool,
+        SandboxReadTool,
+        SandboxWriteTool,
+    )
+
+    bot = None
+    if c.manager is not None and hasattr(c.manager, "get_bot"):
+        with suppress(Exception):
+            bot = c.manager.get_bot(c.bot_id)
+    bot_caps = getattr(bot, "capabilities", None)
+    if getattr(bot_caps, "sandbox_coding", None) is False:
+        return []
+    bot_explicit_coding = getattr(bot_caps, "sandbox_coding", None) is True
+    if c.sandbox_template == "analytics" and not bot_explicit_coding:
+        return []
+    return [
+        SandboxLsTool(c.bot_id, c.manager, generated_files=c.files, approval_requester=c.approval_requester),
+        SandboxReadTool(c.bot_id, c.manager, generated_files=c.files, approval_requester=c.approval_requester),
+        SandboxEditTool(c.bot_id, c.manager, generated_files=c.files, approval_requester=c.approval_requester),
+        SandboxWriteTool(c.bot_id, c.manager, generated_files=c.files, approval_requester=c.approval_requester),
+        SandboxDiffTool(c.bot_id, c.manager, generated_files=c.files, approval_requester=c.approval_requester),
+    ]
 
 
 def _memory_tools(c):
@@ -1274,8 +1318,9 @@ def _builtin_catalog():
                              tools=_read_tools, scope=_file_scope),
         CapabilityDefinition("sandbox_shell", "沙箱工作区 Shell", "在隔离容器 /work 内执行受控非交互式 Shell 命令（无外网、只读根文件系统）。",
                              ("sandbox_shell",), contexts=("agent", "delegate"), requires=("files",), tools=_sandbox_shell_tools),
-        CapabilityDefinition("sandbox_coding", "代码开发沙箱（Coding）", "允许智能体按需切换到内置 Git / Python(uv/pytest) / Node.js(pnpm) 工具链的代码开发隔离沙箱模板，支持可执行工作区与高并发编译测试（默认关闭，需管理员按租户开通）。",
-                             (), contexts=("agent", "delegate"), requires=("files", "sandbox_shell"), default_enabled=False),
+        CapabilityDefinition("sandbox_coding", "代码开发沙箱（Coding）", "允许智能体按需切换到内置 Git / Python(uv/pytest) / Node.js(pnpm) 工具链的代码开发隔离沙箱模板，支持可执行工作区、容器原生代码工具与高并发编译测试（默认关闭，需管理员按租户开通）。",
+                             ("sandbox_ls", "sandbox_read", "sandbox_edit", "sandbox_write", "sandbox_diff"),
+                             contexts=("agent", "delegate"), requires=("files", "sandbox_shell"), default_enabled=False, tools=_sandbox_coding_tools),
         CapabilityDefinition("pdf", "PDF 报告", "使用受控字体和排版服务生成可下载的中文 PDF。",
                              exports=("create_pdf_report",), contexts=all_contexts, requires=("files",), scope=_pdf_scope),
         CapabilityDefinition("charts", "图表", "输出供客户端安全渲染的图表数据。", exports=("render_chart",),

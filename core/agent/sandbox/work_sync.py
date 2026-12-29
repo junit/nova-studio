@@ -59,7 +59,7 @@ def _clean_rel(raw):
     for p in parts:
         if p in (".", "..") or p.startswith(".shadow-git") or p == ".history.lock":
             return None
-    if parts[0].startswith("."):
+    if parts[0].startswith(".") or parts[0] == "repo":
         return None
     norm = posixpath.normpath("/".join(parts))
     if not norm or norm in (".", "..") or norm.startswith("/"):
@@ -162,7 +162,7 @@ def _clean_only(raw):
     for p in parts:
         if p in (".", "..") or p.startswith(".") or p == ".history.lock":
             return None
-    if parts[0] == "inputs":
+    if parts[0] in ("inputs", "repo"):
         return None
     norm = posixpath.normpath("/".join(parts))
     if not norm or norm in (".", "..") or norm.startswith("/"):
@@ -194,7 +194,7 @@ if os.path.isdir(real_work):
         for d in sorted(dirnames):
             if d.startswith(".") or d == "__pycache__":
                 continue
-            if not rel_dir and d == "inputs":
+            if not rel_dir and d in ("inputs", "repo"):
                 continue
             dpath = os.path.join(dirpath, d)
             if os.path.islink(dpath):
@@ -271,7 +271,7 @@ if os.path.isdir(real_work):
         for d in sorted(dirnames):
             if d.startswith(".") or d == "__pycache__":
                 continue
-            if not rel_dir and d == "inputs":
+            if not rel_dir and d in ("inputs", "repo"):
                 continue
             dpath = os.path.join(dirpath, d)
             if os.path.islink(dpath):
@@ -352,7 +352,7 @@ def map_container_rel_path_to_workspace(
         if part in {".", ".."} or part.startswith(".") or part == ".history.lock":
             return None
     first = parts[0]
-    if first == "inputs":
+    if first in {"inputs", "repo"}:
         return None
     if not include_top_level and first not in WRITABLE_WORKSPACE_AREAS:
         return None

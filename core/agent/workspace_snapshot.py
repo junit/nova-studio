@@ -42,6 +42,9 @@ WORKSPACE_MUTATING_TOOLS = frozenset(
         "delete_workspace_file",
         "run_python",
         "sandbox_shell",
+        "sandbox_edit",
+        "sandbox_write",
+        "sandbox_diff",
     }
 )
 
@@ -1011,7 +1014,7 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         mutates_state: bool = False,
     ) -> None:
         del call_id
-        if tool_name in {"run_python", "sandbox_shell"} and self._container_sync_fn is not None:
+        if tool_name in {"run_python", "sandbox_shell", "sandbox_edit", "sandbox_write", "sandbox_diff"} and self._container_sync_fn is not None:
             # SandboxShellTool.is_mutating_call() returns False when publish_files is omitted
             # (including normal run and poll_bg completion), so always track sandbox steps here.
             self._sandbox_step_used = True

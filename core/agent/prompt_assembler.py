@@ -443,6 +443,24 @@ def assemble_system_prompt(
             )
         prompt_parts.append("\n".join(file_lines) + "\n")
 
+    # 9b. 代码开发沙箱（Coding Sandbox）规范（仅对已启用 coding 模板的智能体注入）
+    if enabled("sandbox_coding"):
+        from .sandbox.templates import resolve_bot_sandbox_template
+
+        bot_caps = getattr(bot, "capabilities", None)
+        if (
+            resolve_bot_sandbox_template(bot, snapshot, kind=kind) == "coding"
+            or getattr(bot_caps, "sandbox_coding", None) is True
+        ):
+            prompt_parts.append(
+                "## 💻 代码开发沙箱规范 (Coding Sandbox)\n"
+                "1. 代码仓库固定隔离在容器内 `/work/repo`（不与宿主文档工作区同步，避免大量源码文件干扰 `notes/`/`drafts/`/`scripts/`/`outputs/`）。\n"
+                "2. 如用户上传了代码压缩包（`.zip`/`.tar.gz`/`.tgz`/`.tar`），先用 `sandbox_diff(action='extract_archive', archive_file=...)` 安全解压至 `/work/repo` 并自动建立 Git 基线。\n"
+                "3. 代码浏览与编辑优先使用原生容器工具：`sandbox_ls`（树浏览）→ `sandbox_read`（按行切片读取）→ `sandbox_edit`（唯一锚点精准替换） / `sandbox_write`（新建或覆写）；不要用 `cat`/`sed` 拼接大文件。\n"
+                "4. 编译、单测与后台服务验证使用 `sandbox_shell`（长任务用 `start_bg` + `poll_bg` + `stop_bg`）。\n"
+                "5. 修改完成后用 `sandbox_diff(action='status'|'diff')` 核查变更；需要交付补丁时调用 `sandbox_diff(action='export_patch', patch_name=...)` 发布 `.patch` 产物到文件中心。\n"
+            )
+
     # 10. 数据统计就地可视化图表输出 (Interactive ECharts)
     if enabled("charts"):
         prompt_parts.append(

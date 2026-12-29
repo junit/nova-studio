@@ -467,6 +467,7 @@ def execute_subtask(
         snapshot.validate_scope(engine.manager)
         use_sandbox = not is_lightweight_scope(target_bot)
         sandbox_cfg = None
+        eff_template = "analytics"
         code_timeout = _engine_mod._executor_runtime.DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS
         if use_sandbox:
             try:
@@ -541,6 +542,7 @@ def execute_subtask(
                 snapshot=snapshot,
                 allowed_services=bot_allowed_services(target_bot),
                 include_sandbox_exports=use_sandbox,
+                sandbox_template=eff_template,
             ),
             tools_builder=_engine_mod.build_bot_tools,
         )
@@ -647,11 +649,12 @@ def execute_subtask(
 
         if executor is not None:
             _engine_mod._executor_runtime._install_sandbox_scope(agent, capabilities.scope)
+            from .tool_coding import _BaseSandboxCodingTool
             from .tool_runtime import _register_tool_deps
             from .tool_workspace import SandboxShellTool
 
             for _t in tools:
-                if isinstance(_t, SandboxShellTool):
+                if isinstance(_t, (SandboxShellTool, _BaseSandboxCodingTool)):
                     _register_tool_deps(
                         _t,
                         executor_getter=lambda _ag=agent: getattr(_ag, "python_executor", None),

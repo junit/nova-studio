@@ -754,6 +754,7 @@ class AgentEngine:
         managed_sandbox = False
         is_remote_persistent = False
         executor: Any = None
+        eff_template = "analytics"
         if use_sandbox:
             from .sandbox import (
                 is_gateway_registry_enabled,
@@ -1143,6 +1144,7 @@ class AgentEngine:
             plan_recorder=_record_plan,
             allowed_services=bot_allowed_services(bot),
             include_sandbox_exports=use_sandbox,
+            sandbox_template=eff_template,
             selected_shared_kb_ids=(
                 list(selected_shared_kb_ids)
                 if selected_shared_kb_ids is not None
@@ -1512,10 +1514,11 @@ class AgentEngine:
         )
         agent_holder.append(agent)
         if executor is not None:
+            from .tool_coding import _BaseSandboxCodingTool
             from .tool_runtime import _register_tool_deps
             from .tool_workspace import SandboxShellTool
             for _t in tools:
-                if isinstance(_t, SandboxShellTool):
+                if isinstance(_t, (SandboxShellTool, _BaseSandboxCodingTool)):
                     _register_tool_deps(
                         _t,
                         executor_getter=lambda _ag=agent: getattr(_ag, "python_executor", None),

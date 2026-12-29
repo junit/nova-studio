@@ -12,20 +12,28 @@ import ast
 import asyncio
 import base64
 import builtins
+import difflib
+import fnmatch
+import hashlib
 import importlib
 import inspect
 import json
 import math
 import os
+import posixpath
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import traceback
 import uuid
+import zipfile
 from contextlib import suppress
 from types import ModuleType
 from typing import Any
@@ -51,8 +59,156 @@ MAX_CONCURRENT_BG_JOBS = 4
 MAX_RETAINED_BG_JOBS = 16
 MAX_SYNC_SINGLE_BYTES = 10 * 1024 * 1024
 MAX_SYNC_TOTAL_BYTES = 25 * 1024 * 1024
+DEFAULT_CODING_SUBDIR = "repo"
+MAX_CODING_READ_BYTES = 5 * 1024 * 1024
+MAX_CODING_WRITE_BYTES = 2 * 1024 * 1024
+MAX_CODING_DIFF_PATCH_BYTES = 2 * 1024 * 1024
+MAX_ARCHIVE_FILES = 5_000
+MAX_ARCHIVE_SINGLE_FILE_BYTES = 10 * 1024 * 1024
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+MAX_STAGED_UPLOAD_BYTES = 25 * 1024 * 1024
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_CODING_TOP_AREAS = frozenset({"repo", "notes", "drafts", "scripts", "outputs", "inputs"})
+_CODING_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".nova-shadow-git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".next",
+        "target",
+    }
+)
 _SENTINEL_LAST_EXPR = "__nova_sb_last_expr__"
 _LOCAL_FS_ROOTS = ("/work", "/tmp")
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    return b"\x00" in data[:8192]
+
+
+def _atomic_write_bytes(target: str, data: bytes) -> None:
+    parent = os.path.dirname(target) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".nova_tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _resolve_coding_path(
+    real_work: str,
+    raw_path: str | None,
+    *,
+    default_subdir: str = DEFAULT_CODING_SUBDIR,
+    for_write: bool = False,
+) -> tuple[str, str]:
+    text = str(raw_path if raw_path is not None else "").replace("\\", "/").strip()
+    if "\x00" in text:
+        raise ValueError("非法路径：包含空字节")
+
+    if not text or text == ".":
+        norm_rel = default_subdir
+    elif text.startswith("/"):
+        if text == "/work" or text == "/work/":
+            norm_rel = ""
+        elif text.startswith("/work/"):
+            inner = text[len("/work/") :]
+            parts = [p for p in inner.split("/") if p and p != "."]
+            if any(p == ".." for p in parts):
+                raise ValueError("非法路径：禁止目录穿越")
+            norm_rel = "/".join(parts)
+        else:
+            raise ValueError(f"非法绝对路径：仅允许访问 /work 内的文件（收到: {raw_path}）")
+    else:
+        parts = [p for p in text.split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            raise ValueError("非法路径：禁止目录穿越")
+        if not parts:
+            norm_rel = default_subdir
+        elif parts[0] in _CODING_TOP_AREAS or not default_subdir:
+            norm_rel = "/".join(parts)
+        else:
+            norm_rel = f"{default_subdir}/{'/'.join(parts)}"
+
+    rel_parts = [p for p in norm_rel.split("/") if p]
+    if for_write:
+        if not rel_parts:
+            raise ValueError("禁止直接覆写 /work 根目录")
+        if rel_parts[0] == "inputs":
+            raise ValueError("inputs/ 为只读输入目录，禁止修改")
+        if ".git" in rel_parts or ".nova-shadow-git" in rel_parts:
+            raise ValueError("禁止直接修改 .git 或影子仓库元数据目录")
+
+    candidate = os.path.normpath(os.path.join(real_work, norm_rel)) if norm_rel else real_work
+    if os.path.commonpath([real_work, candidate]) != real_work:
+        raise ValueError("非法路径：越出 /work 目录边界")
+
+    # Verify nearest existing ancestor does not escape /work via symlinks.
+    probe = candidate
+    while not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    real_ancestor = os.path.realpath(probe)
+    if os.path.commonpath([real_work, real_ancestor]) != real_work:
+        raise ValueError("非法路径：父目录符号链接越出 /work 边界")
+
+    if os.path.lexists(candidate):
+        if os.path.islink(candidate):
+            if for_write:
+                raise ValueError("禁止向符号链接写入")
+            real_target = os.path.realpath(candidate)
+            if os.path.commonpath([real_work, real_target]) != real_work:
+                raise ValueError("非法路径：符号链接指向 /work 之外")
+        else:
+            real_target = os.path.realpath(candidate)
+            if os.path.commonpath([real_work, real_target]) != real_work:
+                raise ValueError("非法路径：目标越出 /work 边界")
+
+    rel_to_work = "" if candidate == real_work else os.path.relpath(candidate, real_work).replace(os.sep, "/")
+    if rel_to_work == ".":
+        rel_to_work = ""
+    return candidate, rel_to_work
+
+
+def _safe_archive_rel_parts(member_name: str) -> list[str] | None:
+    raw = str(member_name or "").replace("\\", "/")
+    if not raw or "\x00" in raw:
+        raise ValueError(f"归档包含非法路径: {member_name!r}")
+    if raw.startswith("/"):
+        raise ValueError(f"归档包含绝对路径，已拒绝解压: {member_name!r}")
+    raw_parts = raw.split("/")
+    first_non_empty = next((p for p in raw_parts if p), "")
+    if ":" in first_non_empty:
+        raise ValueError(f"归档包含非法驱动器前缀，已拒绝解压: {member_name!r}")
+    parts: list[str] = []
+    for p in raw_parts:
+        if p in ("", "."):
+            continue
+        if p == "..":
+            raise ValueError(f"归档包含目录穿越路径，已拒绝解压: {member_name!r}")
+        if p == ".nova-shadow-git":
+            raise ValueError("归档包含保留目录 .nova-shadow-git，已拒绝解压")
+        parts.append(p)
+    if not parts:
+        return None
+    if parts[0] == "__MACOSX":
+        return None
+    return parts
 
 
 class _FinalAnswerSignal(BaseException):
@@ -604,6 +760,8 @@ class _SandboxSession:
         self._work_dir = os.environ.get("NOVA_STUDIO_SANDBOX_WORK_DIR") or "/work"
         self._bg_lock = threading.RLock()
         self._bg_jobs: dict[str, _BackgroundShellJob] = {}
+        self._staged_lock = threading.RLock()
+        self._staged_uploads: dict[str, tuple[str, int]] = {}
 
     def configure(self, message: dict[str, Any]) -> None:
         tool_names = [str(name) for name in message.get("tool_names", [])]
@@ -1204,6 +1362,997 @@ class _SandboxSession:
                 with suppress(Exception):
                     job.terminate_group(grace_seconds=0.8)
 
+    def cleanup_staged_uploads(self) -> None:
+        with self._staged_lock:
+            items = list(self._staged_uploads.values())
+            self._staged_uploads.clear()
+        for tmp_path, _ in items:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+
+    # ------------------------------------------------------------------
+    # Container-native Coding FS & Repository RPCs
+    # ------------------------------------------------------------------
+    def _git_env(self, work_dir: str) -> dict[str, str]:
+        env = self._shell_env(work_dir)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    def coding_fs_list(
+        self,
+        *,
+        path: str = "",
+        glob: str | None = None,
+        max_depth: int = 3,
+        limit: int = 200,
+        include_ignored: bool = False,
+    ) -> dict[str, Any]:
+        _work_dir, real_work = self._prepare_work_dir()
+        raw_path = str(path or "").strip()
+        is_default_repo = raw_path in {"", ".", "repo", "repo/", "/work/repo", "/work/repo/"}
+        try:
+            target, rel = _resolve_coding_path(real_work, raw_path, for_write=False)
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+
+        if not os.path.exists(target):
+            if is_default_repo:
+                return {
+                    "kind": "coding_fs_result",
+                    "ok": True,
+                    "exists": False,
+                    "base": "repo",
+                    "entries": [],
+                    "truncated": False,
+                    "total_seen": 0,
+                    "hint": "当前 /work/repo 尚未初始化，可使用 sandbox_write 创建文件或 sandbox_diff(action='extract_archive', archive_file=...) 解压代码压缩包。",
+                }
+            return {"kind": "coding_fs_result", "ok": False, "error": f"路径不存在: {rel or raw_path}"}
+
+        if os.path.isfile(target):
+            try:
+                size = os.path.getsize(target)
+            except OSError:
+                size = 0
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "exists": True,
+                "base": rel,
+                "entries": [
+                    {
+                        "path": rel,
+                        "rel": os.path.basename(target),
+                        "type": "file",
+                        "size": size,
+                    }
+                ],
+                "truncated": False,
+                "total_seen": 1,
+            }
+
+        eff_depth = max(1, min(int(max_depth or 3), 8))
+        eff_limit = max(1, min(int(limit or 200), 500))
+        pattern = str(glob or "").strip()
+        entries: list[dict[str, Any]] = []
+        total_seen = 0
+        truncated = False
+
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+            rel_from_base = os.path.relpath(dirpath, target).replace(os.sep, "/")
+            if rel_from_base == ".":
+                rel_from_base = ""
+            cur_depth = 0 if not rel_from_base else rel_from_base.count("/") + 1
+
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if not include_ignored and dname in _CODING_SKIP_DIRS:
+                    continue
+                dpath = os.path.join(dirpath, dname)
+                if os.path.islink(dpath):
+                    real_d = os.path.realpath(dpath)
+                    if os.path.commonpath([real_work, real_d]) != real_work:
+                        continue
+                d_rel_base = f"{rel_from_base}/{dname}" if rel_from_base else dname
+                d_rel_work = os.path.relpath(dpath, real_work).replace(os.sep, "/")
+                if not pattern:
+                    total_seen += 1
+                    if len(entries) < eff_limit:
+                        entries.append(
+                            {
+                                "path": d_rel_work,
+                                "rel": f"{d_rel_base}/",
+                                "type": "dir",
+                                "size": 0,
+                            }
+                        )
+                    else:
+                        truncated = True
+                if cur_depth + 1 < eff_depth:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                if not include_ignored and fname.endswith(".pyc"):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                if os.path.islink(fpath):
+                    real_f = os.path.realpath(fpath)
+                    if os.path.commonpath([real_work, real_f]) != real_work:
+                        continue
+                f_rel_base = f"{rel_from_base}/{fname}" if rel_from_base else fname
+                if pattern and not (
+                    fnmatch.fnmatch(fname, pattern)
+                    or fnmatch.fnmatch(f_rel_base, pattern)
+                ):
+                    continue
+                total_seen += 1
+                if len(entries) >= eff_limit:
+                    truncated = True
+                    continue
+                try:
+                    size = os.path.getsize(fpath)
+                except OSError:
+                    size = 0
+                f_rel_work = os.path.relpath(fpath, real_work).replace(os.sep, "/")
+                entries.append(
+                    {
+                        "path": f_rel_work,
+                        "rel": f_rel_base,
+                        "type": "file",
+                        "size": size,
+                    }
+                )
+
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "exists": True,
+            "base": rel,
+            "entries": entries,
+            "truncated": truncated,
+            "total_seen": total_seen,
+        }
+
+    def coding_fs_read(
+        self,
+        path: str,
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+        max_lines: int = 300,
+        max_chars: int = 24_000,
+    ) -> dict[str, Any]:
+        _work_dir, real_work = self._prepare_work_dir()
+        if not str(path or "").strip():
+            return {"kind": "coding_fs_result", "ok": False, "error": "文件路径不能为空"}
+        try:
+            target, rel = _resolve_coding_path(real_work, path, for_write=False)
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+        if not os.path.exists(target) or not os.path.isfile(target):
+            return {"kind": "coding_fs_result", "ok": False, "error": f"文件不存在: {rel}"}
+        try:
+            size = os.path.getsize(target)
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"无法读取文件信息: {exc}"}
+        if size > MAX_CODING_READ_BYTES:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"文件大小 ({size} 字节) 超过读取上限 ({MAX_CODING_READ_BYTES} 字节)",
+            }
+        try:
+            with open(target, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"读取文件失败: {exc}"}
+        if _is_binary_bytes(raw):
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": "文件为二进制内容，无法按文本读取",
+            }
+        sha = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        total = len(lines)
+        if total == 0:
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "path": rel,
+                "total_lines": 0,
+                "start_line": 0,
+                "end_line": 0,
+                "truncated": False,
+                "sha256": sha,
+                "content": "",
+            }
+        s = max(1, int(start_line or 1))
+        eff_max_lines = max(1, min(int(max_lines or 300), 1000))
+        eff_max_chars = max(1000, min(int(max_chars or 24_000), 40_000))
+        if s > total:
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "path": rel,
+                "total_lines": total,
+                "start_line": s,
+                "end_line": total,
+                "truncated": False,
+                "sha256": sha,
+                "content": "",
+            }
+        req_end = total if end_line is None else max(s, min(int(end_line), total))
+        cap_end = min(req_end, s + eff_max_lines - 1)
+        out_lines: list[str] = []
+        used_chars = 0
+        actual_end = s - 1
+        truncated = cap_end < req_end or cap_end < total
+        for lineno in range(s, cap_end + 1):
+            formatted = f"{lineno:4d} | {lines[lineno - 1]}"
+            add_len = len(formatted) + (1 if out_lines else 0)
+            if out_lines and used_chars + add_len > eff_max_chars:
+                truncated = True
+                break
+            out_lines.append(formatted)
+            used_chars += add_len
+            actual_end = lineno
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "path": rel,
+            "total_lines": total,
+            "start_line": s,
+            "end_line": max(s, actual_end),
+            "truncated": truncated,
+            "sha256": sha,
+            "content": "\n".join(out_lines),
+        }
+
+    def coding_fs_write(
+        self,
+        path: str,
+        content: str,
+        *,
+        create_dirs: bool = True,
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        _work_dir, real_work = self._prepare_work_dir()
+        if not str(path or "").strip():
+            return {"kind": "coding_fs_result", "ok": False, "error": "文件路径不能为空"}
+        try:
+            target, rel = _resolve_coding_path(real_work, path, for_write=True)
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+        text = str(content if content is not None else "")
+        data = text.encode("utf-8")
+        if len(data) > MAX_CODING_WRITE_BYTES:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"写入内容 ({len(data)} 字节) 超过上限 ({MAX_CODING_WRITE_BYTES} 字节)",
+            }
+        exists = os.path.exists(target)
+        if exists and os.path.isdir(target):
+            return {"kind": "coding_fs_result", "ok": False, "error": f"目标是目录而非文件: {rel}"}
+        if exists and not overwrite:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"文件已存在且 overwrite=False: {rel}",
+            }
+        parent = os.path.dirname(target)
+        if not os.path.isdir(parent):
+            if not create_dirs:
+                return {"kind": "coding_fs_result", "ok": False, "error": f"父目录不存在: {os.path.dirname(rel)}"}
+            os.makedirs(parent, exist_ok=True)
+            real_parent = os.path.realpath(parent)
+            if os.path.commonpath([real_work, real_parent]) != real_work:
+                return {"kind": "coding_fs_result", "ok": False, "error": "父目录越出 /work 边界"}
+
+        diff_text = ""
+        if exists and os.path.isfile(target):
+            try:
+                old_size = os.path.getsize(target)
+                if old_size <= MAX_CODING_WRITE_BYTES:
+                    with open(target, "rb") as fh:
+                        old_raw = fh.read()
+                    if not _is_binary_bytes(old_raw):
+                        old_lines = old_raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                        new_lines = text.splitlines(keepends=True)
+                        diff_lines = list(
+                            difflib.unified_diff(
+                                old_lines,
+                                new_lines,
+                                fromfile=f"a/{rel}",
+                                tofile=f"b/{rel}",
+                                n=3,
+                            )
+                        )
+                        diff_text = "".join(diff_lines)
+                        if len(diff_text) > 8000:
+                            diff_text = diff_text[:8000] + "\n... [diff 已截断]"
+            except OSError:
+                diff_text = ""
+
+        try:
+            _atomic_write_bytes(target, data)
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"写入文件失败: {exc}"}
+
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "path": rel,
+            "created": not exists,
+            "bytes_written": len(data),
+            "lines": len(text.splitlines()),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "diff": diff_text,
+        }
+
+    def coding_fs_edit(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        replace_all: bool = False,
+        expected_count: int | None = None,
+    ) -> dict[str, Any]:
+        _work_dir, real_work = self._prepare_work_dir()
+        if not str(path or "").strip():
+            return {"kind": "coding_fs_result", "ok": False, "error": "文件路径不能为空"}
+        if not isinstance(old_text, str) or not old_text:
+            return {"kind": "coding_fs_result", "ok": False, "error": "old_text 不能为空"}
+        if old_text == new_text:
+            return {"kind": "coding_fs_result", "ok": False, "error": "old_text 与 new_text 完全相同，无需修改"}
+        try:
+            target, rel = _resolve_coding_path(real_work, path, for_write=True)
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+        if not os.path.exists(target) or not os.path.isfile(target):
+            return {"kind": "coding_fs_result", "ok": False, "error": f"文件不存在: {rel}"}
+        try:
+            size = os.path.getsize(target)
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"无法读取文件信息: {exc}"}
+        if size > MAX_CODING_READ_BYTES:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"文件大小 ({size} 字节) 超过编辑上限 ({MAX_CODING_READ_BYTES} 字节)",
+            }
+        try:
+            with open(target, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"读取文件失败: {exc}"}
+        if _is_binary_bytes(raw):
+            return {"kind": "coding_fs_result", "ok": False, "error": "文件为二进制内容，禁止文本编辑"}
+
+        original = raw.decode("utf-8", errors="replace")
+        count = original.count(old_text)
+        if count == 0:
+            hint = ""
+            stripped_old = "\n".join(line.strip() for line in old_text.splitlines() if line.strip())
+            if stripped_old:
+                stripped_orig = "\n".join(line.strip() for line in original.splitlines())
+                if stripped_old in stripped_orig:
+                    hint = "（检测到忽略缩进/空白后内容存在，请核对缩进空格或换行符）"
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"在 {rel} 中未找到匹配的 old_text{hint}",
+            }
+        if expected_count is not None and count != int(expected_count):
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"old_text 实际匹配 {count} 处，与 expected_count={int(expected_count)} 不一致",
+            }
+        if not replace_all and count > 1:
+            line_nums: list[int] = []
+            pos = 0
+            while len(line_nums) < 10:
+                idx = original.find(old_text, pos)
+                if idx < 0:
+                    break
+                line_nums.append(original.count("\n", 0, idx) + 1)
+                pos = idx + max(1, len(old_text))
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"old_text 匹配了 {count} 处（不唯一，行号: {line_nums}）；请补充更多上下文行，或显式传 replace_all=true",
+            }
+
+        if replace_all:
+            updated = original.replace(old_text, new_text)
+            replaced_n = count
+        else:
+            updated = original.replace(old_text, new_text, 1)
+            replaced_n = 1
+
+        new_bytes = updated.encode("utf-8")
+        if len(new_bytes) > MAX_CODING_WRITE_BYTES:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"编辑后文件大小 ({len(new_bytes)} 字节) 超过写入上限 ({MAX_CODING_WRITE_BYTES} 字节)",
+            }
+        try:
+            _atomic_write_bytes(target, new_bytes)
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"写入修改失败: {exc}"}
+
+        diff_lines = list(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+                n=3,
+            )
+        )
+        diff_text = "".join(diff_lines)
+        diff_truncated = False
+        if len(diff_text) > 12_000:
+            diff_text = diff_text[:12_000] + "\n... [diff 已截断]"
+            diff_truncated = True
+
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "path": rel,
+            "replacements": replaced_n,
+            "total_lines": len(updated.splitlines()),
+            "sha256": hashlib.sha256(new_bytes).hexdigest(),
+            "diff": diff_text,
+            "diff_truncated": diff_truncated,
+        }
+
+    def _run_git(self, git_bin: str, repo_dir: str, args: list[str], env: dict[str, str], timeout: float = 15.0) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [git_bin, "-c", "safe.directory=*", "-C", repo_dir, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+
+    def coding_fs_diff(
+        self,
+        *,
+        path: str = "",
+        action: str = "diff",
+        stat_only: bool = False,
+        max_chars: int = 24_000,
+        include_untracked: bool = True,
+    ) -> dict[str, Any]:
+        work_dir, real_work = self._prepare_work_dir()
+        eff_action = str(action or "diff").strip().lower() or "diff"
+        if eff_action not in {"diff", "status", "export_patch"}:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"不支持的 diff action: {eff_action}"}
+        try:
+            target, rel = _resolve_coding_path(real_work, path, for_write=False)
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+
+        if not os.path.exists(target):
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "action": eff_action,
+                "is_git_repo": False,
+                "files_changed": [],
+                "diff": "",
+                "note": "目标目录尚未初始化",
+            }
+
+        repo_probe = target if os.path.isdir(target) else os.path.dirname(target)
+        git_bin = shutil.which("git")
+        env = self._git_env(work_dir)
+        toplevel = ""
+        if git_bin:
+            with suppress(Exception):
+                proc = self._run_git(git_bin, repo_probe, ["rev-parse", "--show-toplevel"], env, timeout=10.0)
+                if proc.returncode == 0:
+                    cand = os.path.realpath(proc.stdout.decode("utf-8", errors="replace").strip())
+                    if cand and os.path.commonpath([real_work, cand]) == real_work:
+                        toplevel = cand
+
+        if not git_bin or not toplevel:
+            files_preview: list[str] = []
+            if os.path.isdir(target):
+                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                    dirnames[:] = [d for d in sorted(dirnames) if d not in _CODING_SKIP_DIRS]
+                    for fname in sorted(filenames):
+                        if len(files_preview) >= 100:
+                            break
+                        files_preview.append(
+                            os.path.relpath(os.path.join(dirpath, fname), target).replace(os.sep, "/")
+                        )
+                    if len(files_preview) >= 100:
+                        break
+            else:
+                files_preview.append(os.path.basename(target))
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "action": eff_action,
+                "is_git_repo": False,
+                "files": files_preview,
+                "files_changed": [],
+                "diff": "",
+                "note": "当前目录未初始化 Git 仓库；可使用 extract_archive 自动建立基线或在 sandbox_shell 中执行 git init。",
+            }
+
+        pathspec: list[str] = []
+        if os.path.realpath(target) != toplevel:
+            sub = os.path.relpath(os.path.realpath(target), toplevel).replace(os.sep, "/")
+            if sub and sub != ".":
+                pathspec = ["--", sub]
+
+        status_proc = self._run_git(git_bin, toplevel, ["status", "--porcelain=v1", "-uall", *pathspec], env)
+        staged: list[str] = []
+        modified: list[str] = []
+        untracked: list[str] = []
+        deleted: list[str] = []
+        if status_proc.returncode == 0:
+            for raw_line in status_proc.stdout.decode("utf-8", errors="replace").splitlines():
+                if len(raw_line) < 4:
+                    continue
+                xy = raw_line[:2]
+                entry_path = raw_line[3:].strip()
+                if " -> " in entry_path:
+                    entry_path = entry_path.split(" -> ", 1)[1].strip()
+                if xy == "??":
+                    untracked.append(entry_path)
+                    continue
+                if "D" in xy:
+                    deleted.append(entry_path)
+                if xy[0] not in (" ", "?"):
+                    staged.append(entry_path)
+                if xy[1] not in (" ", "?") and "D" not in xy[1]:
+                    modified.append(entry_path)
+
+        files_changed = list(dict.fromkeys([*staged, *modified, *deleted, *untracked]))
+        head_proc = self._run_git(git_bin, toplevel, ["rev-parse", "--verify", "HEAD"], env)
+        has_head = head_proc.returncode == 0
+        head_short = ""
+        branch = ""
+        if eff_action == "status":
+            if has_head:
+                head_short = head_proc.stdout.decode("utf-8", errors="replace").strip()[:12]
+            br_proc = self._run_git(git_bin, toplevel, ["rev-parse", "--abbrev-ref", "HEAD"], env)
+            if br_proc.returncode == 0:
+                branch = br_proc.stdout.decode("utf-8", errors="replace").strip()
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "action": "status",
+                "is_git_repo": True,
+                "branch": branch,
+                "head_short": head_short,
+                "clean": len(files_changed) == 0,
+                "staged": staged,
+                "modified": modified,
+                "untracked": untracked,
+                "deleted": deleted,
+                "files_changed": files_changed,
+            }
+
+        diff_base = ["HEAD"] if has_head else []
+        stat_proc = self._run_git(git_bin, toplevel, ["diff", "--stat", *diff_base, *pathspec], env)
+        stats_text = stat_proc.stdout.decode("utf-8", errors="replace").strip() if stat_proc.returncode == 0 else ""
+
+        if stat_only and eff_action == "diff":
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "action": "diff",
+                "is_git_repo": True,
+                "files_changed": files_changed,
+                "stats": stats_text,
+                "diff": "",
+                "truncated": False,
+            }
+
+        diff_proc = self._run_git(git_bin, toplevel, ["diff", *diff_base, *pathspec], env, timeout=20.0)
+        parts: list[str] = []
+        tracked_diff = diff_proc.stdout.decode("utf-8", errors="replace") if diff_proc.returncode == 0 else ""
+        if tracked_diff:
+            parts.append(tracked_diff.rstrip("\n"))
+
+        if include_untracked and untracked:
+            for u_rel in untracked[:30]:
+                if ".." in u_rel.replace("\\", "/").split("/"):
+                    continue
+                u_abs = os.path.join(toplevel, u_rel)
+                if os.path.islink(u_abs) or not os.path.isfile(u_abs):
+                    continue
+                real_u = os.path.realpath(u_abs)
+                if os.path.commonpath([toplevel, real_u]) != toplevel:
+                    continue
+                try:
+                    if os.path.getsize(real_u) > 256 * 1024:
+                        continue
+                    with open(real_u, "rb") as fh:
+                        u_raw = fh.read()
+                except OSError:
+                    continue
+                if _is_binary_bytes(u_raw):
+                    continue
+                u_lines = u_raw.decode("utf-8", errors="replace").splitlines()
+                u_diff = "\n".join(
+                    difflib.unified_diff(
+                        [],
+                        u_lines,
+                        fromfile="/dev/null",
+                        tofile=f"b/{u_rel}",
+                        lineterm="",
+                    )
+                )
+                if u_diff:
+                    parts.append(u_diff)
+
+        full_diff = "\n".join(parts)
+        cap = (
+            MAX_CODING_DIFF_PATCH_BYTES
+            if eff_action == "export_patch"
+            else max(1000, min(int(max_chars or 24_000), 40_000))
+        )
+        truncated = False
+        if len(full_diff) > cap:
+            full_diff = full_diff[:cap]
+            truncated = True
+        out: dict[str, Any] = {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "action": eff_action,
+            "is_git_repo": True,
+            "files_changed": files_changed,
+            "stats": stats_text,
+            "diff": full_diff,
+            "truncated": truncated,
+        }
+        if eff_action == "export_patch":
+            out["patch_text"] = full_diff
+        return out
+
+    def coding_stage_chunk(
+        self,
+        *,
+        upload_id: str,
+        chunk_index: int = 0,
+        data_b64: str = "",
+        eof: bool = False,
+    ) -> dict[str, Any]:
+        uid = str(upload_id or "").strip()
+        if not _UPLOAD_ID_RE.fullmatch(uid):
+            return {"kind": "coding_fs_result", "ok": False, "error": "非法 upload_id"}
+        try:
+            chunk = base64.b64decode(str(data_b64 or "").encode("ascii"), validate=True) if data_b64 else b""
+        except Exception as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"分块 Base64 解码失败: {exc}"}
+
+        with self._staged_lock:
+            existing = self._staged_uploads.get(uid)
+            if existing is None:
+                if int(chunk_index or 0) != 0:
+                    return {"kind": "coding_fs_result", "ok": False, "error": "上传分块起始索引错误"}
+                fd, tmp_path = tempfile.mkstemp(prefix=f"nova_up_{uid}_", suffix=".bin")
+                os.close(fd)
+                cur_total = 0
+            else:
+                tmp_path, cur_total = existing
+            new_total = cur_total + len(chunk)
+            if new_total > MAX_STAGED_UPLOAD_BYTES:
+                self._staged_uploads.pop(uid, None)
+                with suppress(OSError):
+                    os.unlink(tmp_path)
+                return {
+                    "kind": "coding_fs_result",
+                    "ok": False,
+                    "error": f"归档总大小超过上限 ({MAX_STAGED_UPLOAD_BYTES} 字节)",
+                }
+            with open(tmp_path, "ab") as fh:
+                if chunk:
+                    fh.write(chunk)
+            self._staged_uploads[uid] = (tmp_path, new_total)
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "upload_id": uid,
+            "received_bytes": new_total,
+            "eof": bool(eof),
+        }
+
+    def coding_repo_extract(
+        self,
+        *,
+        archive_name: str,
+        archive_b64: str = "",
+        staged_upload_id: str = "",
+        target_subdir: str = DEFAULT_CODING_SUBDIR,
+        clean_target: bool = False,
+        strip_single_root: bool = True,
+        init_git_baseline: bool = True,
+    ) -> dict[str, Any]:
+        work_dir, real_work = self._prepare_work_dir()
+        safe_name = os.path.basename(str(archive_name or "").replace("\\", "/")).strip().lower()
+        if safe_name.endswith(".zip"):
+            kind = "zip"
+        elif safe_name.endswith((".tar.gz", ".tgz")):
+            kind = "tar.gz"
+        elif safe_name.endswith(".tar"):
+            kind = "tar"
+        else:
+            return {
+                "kind": "coding_fs_result",
+                "ok": False,
+                "error": f"不支持的归档格式: {archive_name}（仅支持 .zip / .tar.gz / .tgz / .tar）",
+            }
+
+        try:
+            target_dir, rel_target = _resolve_coding_path(
+                real_work,
+                target_subdir or DEFAULT_CODING_SUBDIR,
+                default_subdir=DEFAULT_CODING_SUBDIR,
+                for_write=True,
+            )
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+
+        if os.path.commonpath([real_work, target_dir]) != real_work or target_dir == real_work:
+            return {"kind": "coding_fs_result", "ok": False, "error": "解压目标目录非法"}
+
+        tmp_archive_path = ""
+        owns_tmp = False
+        if staged_upload_id:
+            uid = str(staged_upload_id).strip()
+            with self._staged_lock:
+                staged = self._staged_uploads.pop(uid, None)
+            if staged is None:
+                return {"kind": "coding_fs_result", "ok": False, "error": f"未找到已上传归档: {uid}"}
+            tmp_archive_path = staged[0]
+            owns_tmp = True
+        else:
+            try:
+                raw_bytes = base64.b64decode(str(archive_b64 or "").encode("ascii"), validate=True)
+            except Exception as exc:
+                return {"kind": "coding_fs_result", "ok": False, "error": f"归档 Base64 解码失败: {exc}"}
+            if not raw_bytes:
+                return {"kind": "coding_fs_result", "ok": False, "error": "归档内容为空"}
+            if len(raw_bytes) > MAX_STAGED_UPLOAD_BYTES:
+                return {"kind": "coding_fs_result", "ok": False, "error": "归档文件过大"}
+            fd, tmp_archive_path = tempfile.mkstemp(prefix="nova_arc_", suffix=".bin")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            owns_tmp = True
+
+        try:
+            # Pre-scan and validate all members before touching target_dir.
+            file_entries: list[tuple[list[str], Any, int]] = []
+            total_uncompressed = 0
+            if kind == "zip":
+                with zipfile.ZipFile(tmp_archive_path, "r") as zf:
+                    infos = zf.infolist()
+                    for info in infos:
+                        if info.is_dir():
+                            continue
+                        mode = (info.external_attr >> 16) & 0o170000
+                        if mode == 0o120000:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档包含符号链接，已拒绝解压: {info.filename}",
+                            }
+                        parts = _safe_archive_rel_parts(info.filename)
+                        if not parts:
+                            continue
+                        if len(file_entries) >= MAX_ARCHIVE_FILES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档文件数量超过上限 ({MAX_ARCHIVE_FILES})",
+                            }
+                        if info.file_size > MAX_ARCHIVE_SINGLE_FILE_BYTES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档内单文件过大: {info.filename}",
+                            }
+                        total_uncompressed += info.file_size
+                        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": "归档解压后总大小超过 100 MiB 上限",
+                            }
+                        file_entries.append((parts, info, int(info.file_size)))
+
+                    common_root = ""
+                    if strip_single_root and file_entries and all(len(p) >= 2 for p, _, _ in file_entries):
+                        roots = {p[0] for p, _, _ in file_entries}
+                        if len(roots) == 1:
+                            common_root = next(iter(roots))
+
+                    if clean_target and os.path.isdir(target_dir):
+                        for item in os.listdir(target_dir):
+                            item_path = os.path.join(target_dir, item)
+                            if os.path.islink(item_path) or os.path.isfile(item_path):
+                                os.unlink(item_path)
+                            elif os.path.isdir(item_path):
+                                shutil.rmtree(item_path)
+                    os.makedirs(target_dir, exist_ok=True)
+                    real_target = os.path.realpath(target_dir)
+
+                    extracted_count = 0
+                    extracted_bytes = 0
+                    for parts, info, _declared_sz in file_entries:
+                        out_parts = parts[1:] if common_root else parts
+                        if not out_parts:
+                            continue
+                        dest = os.path.normpath(os.path.join(real_target, *out_parts))
+                        if os.path.commonpath([real_target, dest]) != real_target:
+                            return {"kind": "coding_fs_result", "ok": False, "error": "解压路径越界"}
+                        parent = os.path.dirname(dest)
+                        os.makedirs(parent, exist_ok=True)
+                        if os.path.commonpath([real_target, os.path.realpath(parent)]) != real_target:
+                            return {"kind": "coding_fs_result", "ok": False, "error": "解压父目录越界"}
+                        if os.path.islink(dest):
+                            return {"kind": "coding_fs_result", "ok": False, "error": f"目标为符号链接: {'/'.join(out_parts)}"}
+                        with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                            written = 0
+                            while True:
+                                buf = src.read(65536)
+                                if not buf:
+                                    break
+                                written += len(buf)
+                                if written > MAX_ARCHIVE_SINGLE_FILE_BYTES or (extracted_bytes + written) > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                                    return {"kind": "coding_fs_result", "ok": False, "error": "解压字节数超出安全上限"}
+                                dst.write(buf)
+                        extracted_bytes += written
+                        extracted_count += 1
+            else:
+                mode = "r:gz" if kind == "tar.gz" else "r:"
+                with tarfile.open(tmp_archive_path, mode) as tf:
+                    members = tf.getmembers()
+                    for member in members:
+                        if member.isdir():
+                            continue
+                        if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo() or not member.isreg():
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档包含符号链接或特殊文件，已拒绝解压: {member.name}",
+                            }
+                        parts = _safe_archive_rel_parts(member.name)
+                        if not parts:
+                            continue
+                        if len(file_entries) >= MAX_ARCHIVE_FILES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档文件数量超过上限 ({MAX_ARCHIVE_FILES})",
+                            }
+                        if member.size > MAX_ARCHIVE_SINGLE_FILE_BYTES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": f"归档内单文件过大: {member.name}",
+                            }
+                        total_uncompressed += member.size
+                        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                            return {
+                                "kind": "coding_fs_result",
+                                "ok": False,
+                                "error": "归档解压后总大小超过 100 MiB 上限",
+                            }
+                        file_entries.append((parts, member, int(member.size)))
+
+                    common_root = ""
+                    if strip_single_root and file_entries and all(len(p) >= 2 for p, _, _ in file_entries):
+                        roots = {p[0] for p, _, _ in file_entries}
+                        if len(roots) == 1:
+                            common_root = next(iter(roots))
+
+                    if clean_target and os.path.isdir(target_dir):
+                        for item in os.listdir(target_dir):
+                            item_path = os.path.join(target_dir, item)
+                            if os.path.islink(item_path) or os.path.isfile(item_path):
+                                os.unlink(item_path)
+                            elif os.path.isdir(item_path):
+                                shutil.rmtree(item_path)
+                    os.makedirs(target_dir, exist_ok=True)
+                    real_target = os.path.realpath(target_dir)
+
+                    extracted_count = 0
+                    extracted_bytes = 0
+                    for parts, member, _declared_sz in file_entries:
+                        out_parts = parts[1:] if common_root else parts
+                        if not out_parts:
+                            continue
+                        dest = os.path.normpath(os.path.join(real_target, *out_parts))
+                        if os.path.commonpath([real_target, dest]) != real_target:
+                            return {"kind": "coding_fs_result", "ok": False, "error": "解压路径越界"}
+                        parent = os.path.dirname(dest)
+                        os.makedirs(parent, exist_ok=True)
+                        if os.path.commonpath([real_target, os.path.realpath(parent)]) != real_target:
+                            return {"kind": "coding_fs_result", "ok": False, "error": "解压父目录越界"}
+                        if os.path.islink(dest):
+                            return {"kind": "coding_fs_result", "ok": False, "error": f"目标为符号链接: {'/'.join(out_parts)}"}
+                        src_fh = tf.extractfile(member)
+                        if src_fh is None:
+                            continue
+                        with src_fh, open(dest, "wb") as dst:
+                            written = 0
+                            while True:
+                                buf = src_fh.read(65536)
+                                if not buf:
+                                    break
+                                written += len(buf)
+                                if written > MAX_ARCHIVE_SINGLE_FILE_BYTES or (extracted_bytes + written) > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                                    return {"kind": "coding_fs_result", "ok": False, "error": "解压字节数超出安全上限"}
+                                dst.write(buf)
+                        extracted_bytes += written
+                        extracted_count += 1
+
+            git_baseline_initialized = False
+            git_bin = shutil.which("git")
+            if (
+                init_git_baseline
+                and git_bin
+                and extracted_count > 0
+                and not os.path.exists(os.path.join(real_target, ".git"))
+            ):
+                env = self._git_env(work_dir)
+                with suppress(Exception):
+                    p_init = self._run_git(git_bin, real_target, ["init", "-q"], env, timeout=10.0)
+                    if p_init.returncode == 0:
+                        self._run_git(git_bin, real_target, ["add", "-A"], env, timeout=20.0)
+                        p_commit = self._run_git(
+                            git_bin,
+                            real_target,
+                            [
+                                "-c",
+                                "user.name=Nova Sandbox",
+                                "-c",
+                                "user.email=sandbox@local",
+                                "commit",
+                                "-q",
+                                "-m",
+                                "baseline: extracted archive",
+                            ],
+                            env,
+                            timeout=20.0,
+                        )
+                        git_baseline_initialized = p_commit.returncode == 0
+
+            top_entries = sorted(os.listdir(real_target))[:30]
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "target": rel_target,
+                "extracted_files_count": extracted_count,
+                "total_bytes": extracted_bytes,
+                "stripped_root": common_root,
+                "top_entries": top_entries,
+                "git_baseline_initialized": git_baseline_initialized,
+            }
+        except ValueError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": str(exc)}
+        except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"解压失败: {exc}"}
+        finally:
+            if owns_tmp and tmp_archive_path:
+                with suppress(OSError):
+                    os.unlink(tmp_archive_path)
+
 
 def _list_shallow_work_files(work_dir: str, *, limit: int = 50) -> list[str]:
     entries: list[str] = []
@@ -1333,11 +2482,91 @@ def main() -> None:
             if kind == "shell_bg_list":
                 channel.send(session.list_bg_shells())
                 continue
+            if kind == "coding_fs_list":
+                channel.send(
+                    session.coding_fs_list(
+                        path=str(message.get("path") or ""),
+                        glob=message.get("glob"),
+                        max_depth=int(message.get("max_depth") or 3),
+                        limit=int(message.get("limit") or 200),
+                        include_ignored=bool(message.get("include_ignored")),
+                    )
+                )
+                continue
+            if kind == "coding_fs_read":
+                channel.send(
+                    session.coding_fs_read(
+                        str(message.get("path") or ""),
+                        start_line=int(message.get("start_line") or 1),
+                        end_line=int(message["end_line"]) if message.get("end_line") is not None else None,
+                        max_lines=int(message.get("max_lines") or 300),
+                        max_chars=int(message.get("max_chars") or 24_000),
+                    )
+                )
+                continue
+            if kind == "coding_fs_write":
+                channel.send(
+                    session.coding_fs_write(
+                        str(message.get("path") or ""),
+                        str(message.get("content") if message.get("content") is not None else ""),
+                        create_dirs=bool(message.get("create_dirs", True)),
+                        overwrite=bool(message.get("overwrite", True)),
+                    )
+                )
+                continue
+            if kind == "coding_fs_edit":
+                channel.send(
+                    session.coding_fs_edit(
+                        str(message.get("path") or ""),
+                        str(message.get("old_text") if message.get("old_text") is not None else ""),
+                        str(message.get("new_text") if message.get("new_text") is not None else ""),
+                        replace_all=bool(message.get("replace_all")),
+                        expected_count=int(message["expected_count"]) if message.get("expected_count") is not None else None,
+                    )
+                )
+                continue
+            if kind == "coding_fs_diff":
+                channel.send(
+                    session.coding_fs_diff(
+                        path=str(message.get("path") or ""),
+                        action=str(message.get("action") or "diff"),
+                        stat_only=bool(message.get("stat_only")),
+                        max_chars=int(message.get("max_chars") or 24_000),
+                        include_untracked=bool(message.get("include_untracked", True)),
+                    )
+                )
+                continue
+            if kind == "coding_stage_chunk":
+                channel.send(
+                    session.coding_stage_chunk(
+                        upload_id=str(message.get("upload_id") or ""),
+                        chunk_index=int(message.get("chunk_index") or 0),
+                        data_b64=str(message.get("data_b64") or ""),
+                        eof=bool(message.get("eof")),
+                    )
+                )
+                continue
+            if kind == "coding_repo_extract":
+                channel.send(
+                    session.coding_repo_extract(
+                        archive_name=str(message.get("archive_name") or ""),
+                        archive_b64=str(message.get("archive_b64") or ""),
+                        staged_upload_id=str(message.get("staged_upload_id") or ""),
+                        target_subdir=str(message.get("target_subdir") or DEFAULT_CODING_SUBDIR),
+                        clean_target=bool(message.get("clean_target")),
+                        strip_single_root=bool(message.get("strip_single_root", True)),
+                        init_git_baseline=bool(message.get("init_git_baseline", True)),
+                    )
+                )
+                continue
+            channel.send({"kind": "error", "error": f"未知沙箱协议指令: {kind}"})
     except EOFError:
         return
     finally:
         with suppress(Exception):
             session.close_all_bg_shells()
+        with suppress(Exception):
+            session.cleanup_staged_uploads()
         with suppress(Exception):
             in_stream.close()
         with suppress(Exception):

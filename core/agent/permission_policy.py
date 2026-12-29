@@ -52,6 +52,7 @@ EXPLICIT_ACTIONS: frozenset[str] = frozenset(
     {
         "cloud_call",
         "sandbox_shell:publish",
+        "sandbox_diff:export_patch",
         "save_script_skill",
         "delete_script_skill",
         "create_bot",
@@ -196,6 +197,21 @@ def extract_tool_action_and_resources(
             return ("sandbox_shell:publish", publish_files)
         cmd = str(args.get("command") or "").strip()
         return ("sandbox_shell", [cmd or "*"])
+
+    if name == "sandbox_diff":
+        eff_action = str(args.get("action") or "diff").strip().lower()
+        if eff_action == "export_patch":
+            patch_name = str(args.get("patch_name") or "changes.patch").strip() or "changes.patch"
+            return ("sandbox_diff:export_patch", [patch_name])
+        if eff_action == "extract_archive":
+            arc = str(args.get("archive_file") or "*").strip() or "*"
+            return ("sandbox_diff:extract_archive", [arc])
+        target = str(args.get("path") or "*").strip() or "*"
+        return ("sandbox_diff", [target])
+
+    if name in {"sandbox_ls", "sandbox_read", "sandbox_edit", "sandbox_write"}:
+        target = str(args.get("path") or "*").strip() or "*"
+        return (name, [target])
 
     if name in {"read_file", "read_file_lines", "grep_files"}:
         target = str(

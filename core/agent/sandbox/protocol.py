@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import math
+import os
 import re
 import struct
 import threading
@@ -24,6 +26,8 @@ from ...runtime_context import capability_cancellation
 logger = logging.getLogger("tim.agent.sandbox")
 
 MAX_IPC_BYTES = 8 * 1024 * 1024
+_INLINE_ARCHIVE_LIMIT_BYTES = 3 * 1024 * 1024
+_ARCHIVE_CHUNK_BYTES = 2 * 1024 * 1024
 MAX_STATE_BYTES = 512 * 1024
 DEFAULT_MAX_LEN_OUTPUT = 50_000
 DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS = 30.0
@@ -640,7 +644,7 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                         "不要直接重试写操作，请先查询确认结果。"
                     ) from exc
                 continue
-            if kind == expect_kind or kind in {"result", "error", "skill_result", "shell_result", "shell_bg_result"}:
+            if kind == expect_kind or kind in {"result", "error", "skill_result", "shell_result", "shell_bg_result", "coding_fs_result"}:
                 return message
 
     def __call__(self, code_action: str) -> CodeOutput:
@@ -815,6 +819,208 @@ class BaseRpcSandboxExecutor(PythonExecutor):
             )
             self._sync_bg_jobs_from_reply(reply, action="list_bg")
             return reply
+
+    def _coding_fs_call(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: float = 20.0,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            self._send_message(payload)
+            reply = self._run_rpc_loop(
+                timeout_seconds=timeout_seconds,
+                expect_kind="coding_fs_result",
+                execution_guard=execution_guard,
+            )
+            if reply.get("kind") == "error":
+                return {
+                    "ok": False,
+                    "error": str(
+                        reply.get("error")
+                        or "沙箱代码文件操作失败（请确认沙箱镜像已更新至最新版本）"
+                    ),
+                }
+            return reply
+
+    def coding_fs_list(
+        self,
+        *,
+        path: str = "",
+        glob: str | None = None,
+        max_depth: int = 3,
+        limit: int = 200,
+        include_ignored: bool = False,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._coding_fs_call(
+            {
+                "kind": "coding_fs_list",
+                "path": str(path or ""),
+                "glob": glob,
+                "max_depth": int(max_depth or 3),
+                "limit": int(limit or 200),
+                "include_ignored": bool(include_ignored),
+            },
+            timeout_seconds=20.0,
+            execution_guard=execution_guard,
+        )
+
+    def coding_fs_read(
+        self,
+        path: str,
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+        max_lines: int = 300,
+        max_chars: int = 24_000,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "kind": "coding_fs_read",
+            "path": str(path or ""),
+            "start_line": max(1, int(start_line or 1)),
+            "max_lines": int(max_lines or 300),
+            "max_chars": int(max_chars or 24_000),
+        }
+        if end_line is not None:
+            payload["end_line"] = int(end_line)
+        return self._coding_fs_call(
+            payload,
+            timeout_seconds=20.0,
+            execution_guard=execution_guard,
+        )
+
+    def coding_fs_write(
+        self,
+        path: str,
+        content: str,
+        *,
+        create_dirs: bool = True,
+        overwrite: bool = True,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._coding_fs_call(
+            {
+                "kind": "coding_fs_write",
+                "path": str(path or ""),
+                "content": str(content if content is not None else ""),
+                "create_dirs": bool(create_dirs),
+                "overwrite": bool(overwrite),
+            },
+            timeout_seconds=20.0,
+            execution_guard=execution_guard,
+        )
+
+    def coding_fs_edit(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        replace_all: bool = False,
+        expected_count: int | None = None,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "kind": "coding_fs_edit",
+            "path": str(path or ""),
+            "old_text": str(old_text if old_text is not None else ""),
+            "new_text": str(new_text if new_text is not None else ""),
+            "replace_all": bool(replace_all),
+        }
+        if expected_count is not None:
+            payload["expected_count"] = int(expected_count)
+        return self._coding_fs_call(
+            payload,
+            timeout_seconds=20.0,
+            execution_guard=execution_guard,
+        )
+
+    def coding_fs_diff(
+        self,
+        *,
+        path: str = "",
+        action: str = "diff",
+        stat_only: bool = False,
+        max_chars: int = 24_000,
+        include_untracked: bool = True,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._coding_fs_call(
+            {
+                "kind": "coding_fs_diff",
+                "path": str(path or ""),
+                "action": str(action or "diff"),
+                "stat_only": bool(stat_only),
+                "max_chars": int(max_chars or 24_000),
+                "include_untracked": bool(include_untracked),
+            },
+            timeout_seconds=30.0,
+            execution_guard=execution_guard,
+        )
+
+    def coding_repo_extract(
+        self,
+        *,
+        archive_name: str,
+        archive_bytes: bytes,
+        target_subdir: str = "repo",
+        clean_target: bool = False,
+        strip_single_root: bool = True,
+        init_git_baseline: bool = True,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        raw = bytes(archive_bytes or b"")
+        if len(raw) <= _INLINE_ARCHIVE_LIMIT_BYTES:
+            return self._coding_fs_call(
+                {
+                    "kind": "coding_repo_extract",
+                    "archive_name": str(archive_name or ""),
+                    "archive_b64": base64.b64encode(raw).decode("ascii"),
+                    "target_subdir": str(target_subdir or "repo"),
+                    "clean_target": bool(clean_target),
+                    "strip_single_root": bool(strip_single_root),
+                    "init_git_baseline": bool(init_git_baseline),
+                },
+                timeout_seconds=60.0,
+                execution_guard=execution_guard,
+            )
+        upload_id = f"up_{os.urandom(8).hex()}"
+        chunk_size = _ARCHIVE_CHUNK_BYTES
+        total = len(raw)
+        with self._lifecycle_lock:
+            self._ensure_ready()
+            for idx, start in enumerate(range(0, total, chunk_size)):
+                end = min(total, start + chunk_size)
+                reply = self._coding_fs_call(
+                    {
+                        "kind": "coding_stage_chunk",
+                        "upload_id": upload_id,
+                        "chunk_index": idx,
+                        "data_b64": base64.b64encode(raw[start:end]).decode("ascii"),
+                        "eof": end >= total,
+                    },
+                    timeout_seconds=30.0,
+                    execution_guard=execution_guard,
+                )
+                if not reply.get("ok"):
+                    return reply
+            return self._coding_fs_call(
+                {
+                    "kind": "coding_repo_extract",
+                    "archive_name": str(archive_name or ""),
+                    "staged_upload_id": upload_id,
+                    "target_subdir": str(target_subdir or "repo"),
+                    "clean_target": bool(clean_target),
+                    "strip_single_root": bool(strip_single_root),
+                    "init_git_baseline": bool(init_git_baseline),
+                },
+                timeout_seconds=90.0,
+                execution_guard=execution_guard,
+            )
 
     def is_reusable(self) -> bool:
         with self._lifecycle_lock:
