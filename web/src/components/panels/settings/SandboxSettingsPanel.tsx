@@ -42,6 +42,23 @@ interface SandboxRuntimeSettings {
   browser_display_mode: 'auto' | 'desktop' | 'headless'
   browser_warm_pool_size: number
   browser_idle_ttl_seconds: number
+  coding_egress_domains: string[]
+  coding_egress_max_mb: number
+}
+
+interface CodingSandboxInfo {
+  image: string
+  image_ready: boolean
+  egress_enabled: boolean
+  egress_domains: string[]
+  egress_max_mb: number
+  egress_presets?: Record<string, { label: string; domains: string[] }>
+  docker_network?: string
+  require_internal_network?: boolean
+  internal_network_verified?: boolean | null
+  external_proxy_configured?: boolean
+  runtime_policy_ok: boolean
+  runtime_policy_error?: string | null
 }
 
 interface GatewayProbeEntry {
@@ -153,6 +170,7 @@ interface SandboxStatusResponse {
     active_sessions?: number
     fix_hint?: string | null
   } | null
+  coding_sandbox?: CodingSandboxInfo | null
   settings: SandboxRuntimeSettings
   limits: {
     min_timeout_seconds: number
@@ -169,6 +187,42 @@ const DEFAULT_SETTINGS: SandboxRuntimeSettings = {
   browser_display_mode: 'auto',
   browser_warm_pool_size: -1,
   browser_idle_ttl_seconds: -1,
+  coding_egress_domains: [],
+  coding_egress_max_mb: 512,
+}
+
+const FALLBACK_CODING_PRESETS: Record<string, { label: string; domains: string[] }> = {
+  pypi: { label: 'PyPI (Python)', domains: ['pypi.org', 'files.pythonhosted.org'] },
+  npm: { label: 'npm (Node.js)', domains: ['registry.npmjs.org'] },
+  github: {
+    label: 'GitHub (Git)',
+    domains: [
+      'github.com',
+      'api.github.com',
+      'codeload.github.com',
+      'objects.githubusercontent.com',
+      'raw.githubusercontent.com',
+    ],
+  },
+  cn_mirrors: {
+    label: '国内镜像（清华 PyPI / npmmirror）',
+    domains: ['pypi.tuna.tsinghua.edu.cn', 'registry.npmmirror.com'],
+  },
+}
+
+function normalizeDomainList(raw?: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw.map((item) => String(item || '').trim().toLowerCase())
+    : String(raw || '')
+        .split(/[\s,;]+/)
+        .map((item) => item.trim().toLowerCase())
+  return Array.from(new Set(list.filter(Boolean)))
+}
+
+function normalizeCodingMaxMb(raw?: unknown): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return 512
+  return Math.max(16, Math.min(4096, Math.trunc(n)))
 }
 
 function normalizeDisplayMode(raw?: string): 'auto' | 'desktop' | 'headless' {
@@ -233,6 +287,8 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
           browser_display_mode: normalizeDisplayMode(data.settings.browser_display_mode),
           browser_warm_pool_size: normalizeWarmPoolSize(data.settings.browser_warm_pool_size),
           browser_idle_ttl_seconds: normalizeIdleTtlSeconds(data.settings.browser_idle_ttl_seconds),
+          coding_egress_domains: normalizeDomainList(data.settings.coding_egress_domains),
+          coding_egress_max_mb: normalizeCodingMaxMb(data.settings.coding_egress_max_mb),
         }
         setForm(next)
         setSavedForm(next)
@@ -337,6 +393,8 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
           browser_display_mode: form.browser_display_mode,
           browser_warm_pool_size: Number(form.browser_warm_pool_size),
           browser_idle_ttl_seconds: Number(form.browser_idle_ttl_seconds),
+          coding_egress_domains: normalizeDomainList(form.coding_egress_domains),
+          coding_egress_max_mb: normalizeCodingMaxMb(form.coding_egress_max_mb),
         }),
       })
       if (!res.ok) {
@@ -351,6 +409,8 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
         browser_display_mode: normalizeDisplayMode(data.settings.browser_display_mode),
         browser_warm_pool_size: normalizeWarmPoolSize(data.settings.browser_warm_pool_size),
         browser_idle_ttl_seconds: normalizeIdleTtlSeconds(data.settings.browser_idle_ttl_seconds),
+        coding_egress_domains: normalizeDomainList(data.settings.coding_egress_domains),
+        coding_egress_max_mb: normalizeCodingMaxMb(data.settings.coding_egress_max_mb),
       }
       setForm(next)
       setSavedForm(next)
@@ -368,7 +428,11 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
     form.timezone !== savedForm.timezone ||
     form.browser_display_mode !== savedForm.browser_display_mode ||
     form.browser_warm_pool_size !== savedForm.browser_warm_pool_size ||
-    form.browser_idle_ttl_seconds !== savedForm.browser_idle_ttl_seconds
+    form.browser_idle_ttl_seconds !== savedForm.browser_idle_ttl_seconds ||
+    normalizeDomainList(form.coding_egress_domains).join('\n') !==
+      normalizeDomainList(savedForm.coding_egress_domains).join('\n') ||
+    normalizeCodingMaxMb(form.coding_egress_max_mb) !==
+      normalizeCodingMaxMb(savedForm.coding_egress_max_mb)
 
   useEffect(() => {
     onDirtyChange?.(isDirty)
@@ -1100,6 +1164,149 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
             </div>
           )}
         </section>
+        )
+      })()}
+
+      {/* 代码开发沙箱（Coding）与出网白名单 */}
+      {(() => {
+        const cs = statusData?.coding_sandbox
+        const presets = cs?.egress_presets && Object.keys(cs.egress_presets).length > 0
+          ? cs.egress_presets
+          : FALLBACK_CODING_PRESETS
+        const currentDomains = normalizeDomainList(form.coding_egress_domains)
+        const applyPreset = (presetDomains: string[]) => {
+          const allPresent = presetDomains.every((d) => currentDomains.includes(d.toLowerCase()))
+          const next = allPresent
+            ? currentDomains.filter((d) => !presetDomains.includes(d))
+            : Array.from(new Set([...currentDomains, ...presetDomains.map((d) => d.toLowerCase())]))
+          setForm((prev) => ({ ...prev, coding_egress_domains: next }))
+        }
+        return (
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xs space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Terminal className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  <span>代码开发沙箱（Coding）与出网白名单</span>
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  仅作用于切换到 Coding 模板的智能体；默认断网（--network=none），数据分析模板永远保持彻底断网。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge
+                  variant={currentDomains.length > 0 ? 'default' : 'secondary'}
+                  className="text-[10px]"
+                >
+                  {currentDomains.length > 0
+                    ? `白名单出网 · ${currentDomains.length} 域名`
+                    : '默认断网 (--network=none)'}
+                </Badge>
+                {cs?.image && (
+                  <Badge
+                    variant={cs.image_ready ? 'secondary' : 'outline'}
+                    className={`text-[10px] font-mono ${
+                      cs.image_ready
+                        ? 'text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : 'text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                    }`}
+                  >
+                    {cs.image_ready ? '镜像已就绪' : '镜像待构建'}
+                  </Badge>
+                )}
+              </div>
+            </div>
+
+            {cs && !cs.runtime_policy_ok && cs.runtime_policy_error && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{cs.runtime_policy_error}</span>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  常用生态预设
+                </span>
+                {currentDomains.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setForm((prev) => ({ ...prev, coding_egress_domains: [] }))}
+                    className="h-6 px-2 text-[11px] text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+                  >
+                    清空（恢复断网）
+                  </Button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(presets).map(([key, preset]) => {
+                  const active = preset.domains.every((d) => currentDomains.includes(d.toLowerCase()))
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => applyPreset(preset.domains)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span>{preset.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[1fr_220px] gap-4 text-xs">
+              <label className="space-y-1.5 block">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  允许访问的 HTTPS 443 域名（每行一个，禁止 * 与 IP）
+                </span>
+                <textarea
+                  rows={3}
+                  spellCheck={false}
+                  aria-label="Coding 沙箱允许域名"
+                  value={form.coding_egress_domains.join('\n')}
+                  placeholder={'pypi.org\nfiles.pythonhosted.org\nregistry.npmjs.org'}
+                  onChange={(e) => {
+                    const rawLines = e.target.value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+                    setForm((prev) => ({ ...prev, coding_egress_domains: rawLines }))
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </label>
+
+              <label className="space-y-1.5 block">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  单会话出网流量上限（MB）
+                </span>
+                <input
+                  type="number"
+                  min={16}
+                  max={4096}
+                  step={16}
+                  aria-label="Coding 沙箱单会话出网流量上限"
+                  value={form.coding_egress_max_mb}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      coding_egress_max_mb: normalizeCodingMaxMb(e.target.value),
+                    }))
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+                <span className="text-[11px] text-slate-400 block">
+                  范围 16–4096 MB（默认 512 MB）
+                </span>
+              </label>
+            </div>
+          </section>
         )
       })()}
 

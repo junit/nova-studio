@@ -666,6 +666,63 @@ def fetch_remote_sandbox_work_manifest(
     raise SandboxUnavailableError(f"无法读取远程沙箱工作区清单 ({tried}): {last_exc}") from last_exc
 
 
+def fetch_remote_sandbox_coding_diff(
+    config: SandboxConfig,
+    session_key: str,
+    *,
+    action: str = "diff",
+    path: str = "",
+    stat_only: bool = False,
+    include_untracked: bool = True,
+    timeout: float = 20.0,
+    registry_store: SandboxGatewayRegistryStore | None = None,
+) -> dict[str, Any]:
+    """Fetch /work/repo git status & unified diff from an active remote gateway session."""
+    clean_key = str(session_key or "").strip()
+    candidates, _store = _resolve_code_candidates(
+        config,
+        session_key=clean_key,
+        registry_store=registry_store,
+    )
+    if not candidates:
+        raise FileNotFoundError("未找到可用的远程沙箱网关")
+    headers = _auth_headers(config)
+    encoded_key = urllib.parse.quote(clean_key, safe="")
+    params = {
+        "action": str(action or "diff"),
+        "path": str(path or ""),
+        "stat_only": "true" if stat_only else "false",
+        "include_untracked": "true" if include_untracked else "false",
+    }
+    errors: list[tuple[str, Exception]] = []
+    saw_404 = False
+    with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+        for entry in candidates:
+            ws_url = str(entry["ws_url"])
+            base_url = str(entry.get("base_url") or _derive_remote_http_base(ws_url) or "").rstrip("/")
+            if not base_url:
+                continue
+            try:
+                resp = client.get(
+                    f"{base_url}/v1/sandbox/sessions/{encoded_key}/coding/diff",
+                    params=params,
+                    headers=headers,
+                )
+                if resp.status_code == 404:
+                    saw_404 = True
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                return dict(resp.json() or {})
+            except Exception as exc:
+                errors.append((base_url, exc))
+    if saw_404 and not errors:
+        raise FileNotFoundError("远程沙箱容器不存在或尚未启动")
+    tried = ", ".join(u for u, _ in errors) or "none"
+    last_exc = errors[-1][1] if errors else RuntimeError("unknown")
+    raise SandboxUnavailableError(f"无法读取远程沙箱代码变更 ({tried}): {last_exc}") from last_exc
+
+
 __all__ = [
     "RemoteSandboxExecutor",
     "_build_remote_ws_url",
@@ -674,6 +731,7 @@ __all__ = [
     "close_remote_sandbox_prefix",
     "close_remote_sandbox_session",
     "ensure_remote_terminal_session",
+    "fetch_remote_sandbox_coding_diff",
     "fetch_remote_sandbox_work_manifest",
     "parse_remote_sandbox_urls",
     "pull_remote_sandbox_work",

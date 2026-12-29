@@ -2664,6 +2664,7 @@ class BotManager:
             )
             workspace_restored = False
             restored_snapshot_id: str | None = None
+            repo_snapshot_restored_id: str | None = None
             backup_snapshot_id: str | None = None
             workspace_restore_error: str | None = None
             resolved_message_id: str | None = message_id
@@ -2731,6 +2732,18 @@ class BotManager:
                     backup_row = revert_res.get("backup_snapshot") if isinstance(revert_res, dict) else None
                     if isinstance(backup_row, dict) and backup_row.get("snapshot_id"):
                         backup_snapshot_id = str(backup_row["snapshot_id"])
+                    with suppress(Exception):
+                        from .sandbox.repo_snapshot import CodingRepoSnapshotStore
+
+                        repo_cand = CodingRepoSnapshotStore(db_path).find_latest_before(
+                            bot_id,
+                            cutoff_ts + 1.0,
+                            issuer=scope["issuer"],
+                            tenant_id=scope["tenant_id"],
+                            owner_subject=owner_subj,
+                        )
+                        if repo_cand is not None:
+                            repo_snapshot_restored_id = str(repo_cand["snapshot_id"])
                 except Exception as exc:
                     if strict_workspace:
                         if isinstance(exc, RewindWorkspaceError):
@@ -2795,12 +2808,25 @@ class BotManager:
                         issuer=scope["issuer"],
                         tenant_id=scope["tenant_id"],
                     )
+            if repo_snapshot_restored_id and isinstance(db_path, str) and db_path.strip():
+                with suppress(Exception):
+                    from .sandbox.repo_snapshot import CodingRepoSnapshotStore
+
+                    CodingRepoSnapshotStore(db_path).set_pending_restore(
+                        bot_id,
+                        repo_snapshot_restored_id,
+                        issuer=scope["issuer"],
+                        tenant_id=scope["tenant_id"],
+                        owner_subject=owner_subj,
+                    )
             result: dict[str, Any] = {
                 **res,
                 "workspace_restored": workspace_restored,
                 "restored_snapshot_id": restored_snapshot_id,
                 "strict_workspace": bool(strict_workspace),
             }
+            if repo_snapshot_restored_id:
+                result["repo_snapshot_restored_id"] = repo_snapshot_restored_id
             if workspace_restore_error:
                 result["workspace_restore_error"] = workspace_restore_error
             return result

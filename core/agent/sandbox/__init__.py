@@ -47,12 +47,17 @@ from .remote_backend import (
     close_remote_sandbox_prefix,
     close_remote_sandbox_session,
     ensure_remote_terminal_session,
+    fetch_remote_sandbox_coding_diff,
     fetch_remote_sandbox_work_manifest,
     parse_remote_sandbox_urls,
     pull_remote_sandbox_work,
     push_remote_sandbox_work,
     resolve_remote_terminal_ws_url,
     select_remote_gateway_urls,
+)
+from .repo_snapshot import (
+    CodingRepoSnapshotStore,
+    inspect_container_coding_diff,
 )
 from .terminal_tickets import SandboxTerminalTicketStore
 from .session_pool import (
@@ -120,6 +125,7 @@ __all__ = [
     "CODING_EGRESS_PRESETS",
     "COMMON_TIMEZONES",
     "CodeOutput",
+    "CodingRepoSnapshotStore",
     "DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS",
     "DEFAULT_CODING_SANDBOX_IMAGE",
     "DEFAULT_MAX_LEN_OUTPUT",
@@ -158,8 +164,10 @@ __all__ = [
     "create_sandbox_executor",
     "effective_sandbox_config",
     "ensure_remote_terminal_session",
+    "fetch_remote_sandbox_coding_diff",
     "fetch_remote_sandbox_work_manifest",
     "get_sandbox_template",
+    "inspect_container_coding_diff",
     "is_auto_gateway_url",
     "is_gateway_registry_enabled",
     "is_persistent_sandbox_enabled",

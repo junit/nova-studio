@@ -14,6 +14,7 @@ import base64
 import builtins
 import difflib
 import fnmatch
+import gzip
 import hashlib
 import importlib
 import inspect
@@ -67,6 +68,25 @@ MAX_ARCHIVE_FILES = 5_000
 MAX_ARCHIVE_SINGLE_FILE_BYTES = 10 * 1024 * 1024
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
 MAX_STAGED_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_REPO_SNAPSHOT_FILES = 5_000
+MAX_REPO_SNAPSHOT_RAW_BYTES = 50 * 1024 * 1024
+MAX_REPO_SNAPSHOT_ARCHIVE_BYTES = 15 * 1024 * 1024
+_REPO_SNAPSHOT_SKIP_DIRS = frozenset(
+    {
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".next",
+        "target",
+        ".nova-shadow-git",
+    }
+)
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _CODING_TOP_AREAS = frozenset({"repo", "notes", "drafts", "scripts", "outputs", "inputs"})
 _CODING_SKIP_DIRS = frozenset(
@@ -92,6 +112,23 @@ _LOCAL_FS_ROOTS = ("/work", "/tmp")
 
 def _is_binary_bytes(data: bytes) -> bool:
     return b"\x00" in data[:8192]
+
+
+class _BytesReader:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        if size is None or size < 0:
+            out = self._data[self._pos :]
+            self._pos = len(self._data)
+            return out
+        out = self._data[self._pos : self._pos + size]
+        self._pos += len(out)
+        return out
 
 
 def _atomic_write_bytes(target: str, data: bytes) -> None:
@@ -762,6 +799,7 @@ class _SandboxSession:
         self._bg_jobs: dict[str, _BackgroundShellJob] = {}
         self._staged_lock = threading.RLock()
         self._staged_uploads: dict[str, tuple[str, int]] = {}
+        self._staged_downloads: dict[str, tuple[str, int]] = {}
 
     def configure(self, message: dict[str, Any]) -> None:
         tool_names = [str(name) for name in message.get("tool_names", [])]
@@ -1369,11 +1407,198 @@ class _SandboxSession:
 
     def cleanup_staged_uploads(self) -> None:
         with self._staged_lock:
-            items = list(self._staged_uploads.values())
+            items = list(self._staged_uploads.values()) + list(self._staged_downloads.values())
             self._staged_uploads.clear()
+            self._staged_downloads.clear()
         for tmp_path, _ in items:
             with suppress(OSError):
                 os.unlink(tmp_path)
+
+    def coding_repo_snapshot(
+        self,
+        *,
+        inline_limit_bytes: int = 3 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        _work_dir, real_work = self._prepare_work_dir()
+        repo_dir = os.path.join(real_work, DEFAULT_CODING_SUBDIR)
+        if not os.path.isdir(repo_dir) or os.path.islink(repo_dir):
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "empty": True,
+                "sha256": "",
+                "size_bytes": 0,
+                "file_count": 0,
+                "bundle_b64": "",
+            }
+        real_repo = os.path.realpath(repo_dir)
+        if os.path.commonpath([real_work, real_repo]) != real_work:
+            return {"kind": "coding_fs_result", "ok": False, "error": "仓库路径越出 /work 边界"}
+
+        entries: list[tuple[str, str, int]] = []
+        total_raw = 0
+        for dirpath, dirnames, filenames in os.walk(real_repo, followlinks=False):
+            # Deliberately keep .git/ so snapshot restore preserves commit history & baseline diffs.
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d not in _REPO_SNAPSHOT_SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))
+            ]
+            for fname in sorted(filenames):
+                fpath = os.path.join(dirpath, fname)
+                if os.path.islink(fpath):
+                    continue
+                real_f = os.path.realpath(fpath)
+                if os.path.commonpath([real_repo, real_f]) != real_repo or not os.path.isfile(real_f):
+                    continue
+                try:
+                    size = os.path.getsize(real_f)
+                except OSError:
+                    continue
+                if len(entries) >= MAX_REPO_SNAPSHOT_FILES:
+                    return {
+                        "kind": "coding_fs_result",
+                        "ok": False,
+                        "error": f"/work/repo 文件数量超过快照上限 ({MAX_REPO_SNAPSHOT_FILES})",
+                    }
+                total_raw += size
+                if total_raw > MAX_REPO_SNAPSHOT_RAW_BYTES:
+                    return {
+                        "kind": "coding_fs_result",
+                        "ok": False,
+                        "error": f"/work/repo 原始体积超过快照上限 ({MAX_REPO_SNAPSHOT_RAW_BYTES} 字节)",
+                    }
+                rel = os.path.relpath(real_f, real_repo).replace(os.sep, "/")
+                entries.append((rel, real_f, size))
+
+        if not entries:
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "empty": True,
+                "sha256": "",
+                "size_bytes": 0,
+                "file_count": 0,
+                "bundle_b64": "",
+            }
+
+        fd, tmp_path = tempfile.mkstemp(prefix="nova_reposnap_", suffix=".tar.gz")
+        os.close(fd)
+        keep_tmp = False
+        try:
+            with open(tmp_path, "wb") as raw_fh:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                    with tarfile.open(fileobj=gz_fh, mode="w|") as tf:
+                        for rel, abs_path, _size in entries:
+                            try:
+                                with open(abs_path, "rb") as fh:
+                                    data = fh.read()
+                            except OSError:
+                                continue
+                            info = tarfile.TarInfo(name=rel)
+                            info.size = len(data)
+                            info.mtime = 0
+                            info.uid = 0
+                            info.gid = 0
+                            info.uname = ""
+                            info.gname = ""
+                            info.mode = 0o755 if os.access(abs_path, os.X_OK) else 0o644
+                            tf.addfile(info, _BytesReader(data))
+
+            archive_size = os.path.getsize(tmp_path)
+            if archive_size > MAX_REPO_SNAPSHOT_ARCHIVE_BYTES:
+                return {
+                    "kind": "coding_fs_result",
+                    "ok": False,
+                    "error": f"仓库快照压缩体积 ({archive_size} 字节) 超过上限 ({MAX_REPO_SNAPSHOT_ARCHIVE_BYTES} 字节)",
+                }
+
+            digest = hashlib.sha256()
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    buf = fh.read(65536)
+                    if not buf:
+                        break
+                    digest.update(buf)
+            sha = digest.hexdigest()
+
+            if archive_size <= max(1024, int(inline_limit_bytes or 3 * 1024 * 1024)):
+                with open(tmp_path, "rb") as fh:
+                    bundle = fh.read()
+                return {
+                    "kind": "coding_fs_result",
+                    "ok": True,
+                    "empty": False,
+                    "sha256": sha,
+                    "size_bytes": archive_size,
+                    "file_count": len(entries),
+                    "bundle_b64": base64.b64encode(bundle).decode("ascii"),
+                }
+
+            download_id = f"dl_{uuid.uuid4().hex[:16]}"
+            with self._staged_lock:
+                self._staged_downloads[download_id] = (tmp_path, archive_size)
+            keep_tmp = True
+            return {
+                "kind": "coding_fs_result",
+                "ok": True,
+                "empty": False,
+                "sha256": sha,
+                "size_bytes": archive_size,
+                "file_count": len(entries),
+                "download_id": download_id,
+            }
+        except OSError as exc:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"打包仓库快照失败: {exc}"}
+        finally:
+            if not keep_tmp:
+                with suppress(OSError):
+                    os.unlink(tmp_path)
+
+    def coding_fetch_chunk(
+        self,
+        *,
+        download_id: str,
+        offset: int = 0,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        did = str(download_id or "").strip()
+        if not _UPLOAD_ID_RE.fullmatch(did):
+            return {"kind": "coding_fs_result", "ok": False, "error": "非法 download_id"}
+        with self._staged_lock:
+            entry = self._staged_downloads.get(did)
+        if entry is None:
+            return {"kind": "coding_fs_result", "ok": False, "error": f"未找到暂存快照: {did}"}
+        tmp_path, total_size = entry
+        req_offset = max(0, int(offset or 0))
+        req_max = max(1, min(int(max_bytes or 2 * 1024 * 1024), 4 * 1024 * 1024))
+        try:
+            with open(tmp_path, "rb") as fh:
+                fh.seek(req_offset)
+                chunk = fh.read(req_max)
+        except OSError as exc:
+            with self._staged_lock:
+                self._staged_downloads.pop(did, None)
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            return {"kind": "coding_fs_result", "ok": False, "error": f"读取快照分块失败: {exc}"}
+
+        next_offset = req_offset + len(chunk)
+        eof = next_offset >= total_size or not chunk
+        if eof:
+            with self._staged_lock:
+                self._staged_downloads.pop(did, None)
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        return {
+            "kind": "coding_fs_result",
+            "ok": True,
+            "download_id": did,
+            "data_b64": base64.b64encode(chunk).decode("ascii"),
+            "next_offset": next_offset,
+            "total_bytes": total_size,
+            "eof": eof,
+        }
 
     # ------------------------------------------------------------------
     # Container-native Coding FS & Repository RPCs
@@ -2561,6 +2786,22 @@ def main() -> None:
                         clean_target=bool(message.get("clean_target")),
                         strip_single_root=bool(message.get("strip_single_root", True)),
                         init_git_baseline=bool(message.get("init_git_baseline", True)),
+                    )
+                )
+                continue
+            if kind == "coding_repo_snapshot":
+                channel.send(
+                    session.coding_repo_snapshot(
+                        inline_limit_bytes=int(message.get("inline_limit_bytes") or 3 * 1024 * 1024),
+                    )
+                )
+                continue
+            if kind == "coding_fetch_chunk":
+                channel.send(
+                    session.coding_fetch_chunk(
+                        download_id=str(message.get("download_id") or ""),
+                        offset=int(message.get("offset") or 0),
+                        max_bytes=int(message.get("max_bytes") or 2 * 1024 * 1024),
                     )
                 )
                 continue

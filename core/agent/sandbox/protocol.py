@@ -1031,6 +1031,80 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                 execution_guard=execution_guard,
             )
 
+    def coding_repo_snapshot(
+        self,
+        *,
+        inline_limit_bytes: int | None = None,
+        chunk_bytes: int | None = None,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        eff_inline = int(inline_limit_bytes if inline_limit_bytes is not None else _INLINE_ARCHIVE_LIMIT_BYTES)
+        eff_chunk = int(chunk_bytes if chunk_bytes is not None else _ARCHIVE_CHUNK_BYTES)
+        with self._lifecycle_lock:
+            reply = self._coding_fs_call(
+                {
+                    "kind": "coding_repo_snapshot",
+                    "inline_limit_bytes": max(1024, eff_inline),
+                },
+                timeout_seconds=60.0,
+                execution_guard=execution_guard,
+            )
+            if not reply.get("ok") or reply.get("empty"):
+                return reply
+            raw_b64 = str(reply.get("bundle_b64") or "")
+            download_id = str(reply.get("download_id") or "")
+            if raw_b64:
+                bundle_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            elif download_id:
+                chunks: list[bytes] = []
+                offset = 0
+                while True:
+                    chunk_reply = self._coding_fs_call(
+                        {
+                            "kind": "coding_fetch_chunk",
+                            "download_id": download_id,
+                            "offset": offset,
+                            "max_bytes": max(1024, eff_chunk),
+                        },
+                        timeout_seconds=30.0,
+                        execution_guard=execution_guard,
+                    )
+                    if not chunk_reply.get("ok"):
+                        return chunk_reply
+                    data_b64 = str(chunk_reply.get("data_b64") or "")
+                    if data_b64:
+                        chunks.append(base64.b64decode(data_b64.encode("ascii"), validate=True))
+                    offset = int(chunk_reply.get("next_offset") or offset)
+                    if chunk_reply.get("eof"):
+                        break
+                bundle_bytes = b"".join(chunks)
+            else:
+                return {"ok": False, "error": "仓库快照响应缺少 bundle 数据"}
+            return {
+                "ok": True,
+                "empty": False,
+                "sha256": str(reply.get("sha256") or ""),
+                "size_bytes": len(bundle_bytes),
+                "file_count": int(reply.get("file_count") or 0),
+                "bundle_bytes": bundle_bytes,
+            }
+
+    def coding_repo_restore(
+        self,
+        bundle_bytes: bytes,
+        *,
+        execution_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        return self.coding_repo_extract(
+            archive_name="repo_snapshot.tar.gz",
+            archive_bytes=bytes(bundle_bytes or b""),
+            target_subdir="repo",
+            clean_target=True,
+            strip_single_root=False,
+            init_git_baseline=False,
+            execution_guard=execution_guard,
+        )
+
     def is_reusable(self) -> bool:
         with self._lifecycle_lock:
             return not self._closed and self._is_backend_alive()

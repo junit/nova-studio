@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import time
+from contextlib import suppress
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -905,6 +906,7 @@ def fork_bot_branch(
     from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
 
     snap = None
+    repo_snap = None
     workspace_tree_id = ""
     with agent_dependencies.bot_manager._history_storage_lock(bot_id, user.subject):
         agent_dependencies.agent_run_manager.stop_run(
@@ -929,6 +931,33 @@ def fork_bot_branch(
             )
             if snap:
                 workspace_tree_id = str(snap["tree_id"])
+        if payload.capture_workspace and isinstance(db_path, str) and db_path.strip():
+            with suppress(Exception):
+                from core.agent.sandbox import CodingRepoSnapshotStore, persistent_sandbox_pool
+
+                engine = agent_dependencies.agent_engine
+                sb_key = (
+                    engine.get_sandbox_session_key(
+                        bot_id,
+                        user_id=user.subject,
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                    )
+                    if hasattr(engine, "get_sandbox_session_key")
+                    else f"{bot_id}:{user.subject}"
+                )
+                live_exec = persistent_sandbox_pool.get_executor(sb_key)
+                if live_exec is not None:
+                    repo_snap = CodingRepoSnapshotStore(db_path).capture_from_executor(
+                        live_exec,
+                        bot_id=bot_id,
+                        kind="branch_fork",
+                        label=f"分支分叉代码快照 ({payload.name or payload.from_message_id})",
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                        owner_subject=user.subject,
+                        deduplicate=False,
+                    )
         try:
             branch = agent_dependencies.bot_manager.fork_session_branch(
                 bot_id,
@@ -940,7 +969,26 @@ def fork_bot_branch(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-    return {"success": True, "branch": branch, "workspace_snapshot": snap}
+        if repo_snap is not None and isinstance(db_path, str) and db_path.strip():
+            with suppress(Exception):
+                from core.agent.sandbox import CodingRepoSnapshotStore
+
+                repo_store = CodingRepoSnapshotStore(db_path)
+                repo_store.attach_branch(
+                    repo_snap["snapshot_id"],
+                    str(branch["branch_id"]),
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                    owner_subject=user.subject,
+                )
+                repo_store.set_pending_restore(
+                    bot_id,
+                    repo_snap["snapshot_id"],
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                    owner_subject=user.subject,
+                )
+    return {"success": True, "branch": branch, "workspace_snapshot": snap, "repo_snapshot": repo_snap}
 
 
 def _workspace_service_for_route(bot_id: str, user: CurrentUser):
@@ -1101,6 +1149,38 @@ def switch_bot_branch(
                     )
             except Exception:
                 current_tree_id = ""
+        if isinstance(db_path, str) and db_path.strip():
+            with suppress(Exception):
+                from core.agent.sandbox import CodingRepoSnapshotStore, persistent_sandbox_pool
+
+                engine = agent_dependencies.agent_engine
+                sb_key = (
+                    engine.get_sandbox_session_key(
+                        bot_id,
+                        user_id=user.subject,
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                    )
+                    if hasattr(engine, "get_sandbox_session_key")
+                    else f"{bot_id}:{user.subject}"
+                )
+                live_exec = persistent_sandbox_pool.get_executor(sb_key)
+                if live_exec is not None:
+                    cur_branches = agent_dependencies.bot_manager.list_session_branches(
+                        bot_id, user_id=user.subject
+                    )
+                    cur_active = next((b for b in cur_branches if b.get("is_active")), None)
+                    CodingRepoSnapshotStore(db_path).capture_from_executor(
+                        live_exec,
+                        bot_id=bot_id,
+                        branch_id=str(cur_active["branch_id"]) if cur_active else "",
+                        kind="pre_switch_backup",
+                        label="切分支前代码快照",
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                        owner_subject=user.subject,
+                        deduplicate=True,
+                    )
         try:
             branch = agent_dependencies.bot_manager.switch_session_branch(
                 bot_id,
@@ -1110,6 +1190,29 @@ def switch_bot_branch(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+
+        repo_snapshot_restored_id = None
+        if restore_ws and isinstance(db_path, str) and db_path.strip():
+            with suppress(Exception):
+                from core.agent.sandbox import CodingRepoSnapshotStore
+
+                rstore = CodingRepoSnapshotStore(db_path)
+                target_repo_snap = rstore.find_latest_for_branch(
+                    bot_id,
+                    str(branch["branch_id"]),
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                    owner_subject=user.subject,
+                )
+                if target_repo_snap is not None:
+                    repo_snapshot_restored_id = str(target_repo_snap["snapshot_id"])
+                    rstore.set_pending_restore(
+                        bot_id,
+                        repo_snapshot_restored_id,
+                        issuer=user.issuer,
+                        tenant_id=user.tenant_id,
+                        owner_subject=user.subject,
+                    )
 
         target_tree_id = str(branch.get("workspace_tree_id") or "")
         if restore_ws and target_tree_id and ShadowGitRepo.is_available():
@@ -1129,7 +1232,10 @@ def switch_bot_branch(
                 repo = ShadowGitRepo(work_tree, git_dir)
                 restore_res = repo.restore_tree(target_tree_id)
                 restored_info = {"backup_snapshot": None, "diff": restore_res["diff"]}
-    return {"success": True, "branch": branch, "workspace_restored": restored_info}
+    resp_payload: dict[str, Any] = {"success": True, "branch": branch, "workspace_restored": restored_info}
+    if repo_snapshot_restored_id:
+        resp_payload["repo_snapshot_restored_id"] = repo_snapshot_restored_id
+    return resp_payload
 
 
 @router.delete(

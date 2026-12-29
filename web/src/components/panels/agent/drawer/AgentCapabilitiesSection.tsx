@@ -5,6 +5,8 @@ import { useApiStore } from '@/stores/apiStore'
 export interface BotCapabilitiesData {
   cloud?: boolean | null
   sandbox_shell?: boolean | null
+  sandbox_coding?: boolean | null
+  sandbox_template?: 'analytics' | 'coding' | null
   web_search?: boolean | null
   web_fetch?: boolean | null
   browser?: boolean | null
@@ -18,7 +20,7 @@ export interface BotCapabilitiesData {
 }
 
 interface CapabilityItemMeta {
-  key: keyof Omit<BotCapabilitiesData, 'default_read_only'>
+  key: keyof Omit<BotCapabilitiesData, 'default_read_only' | 'sandbox_template'>
   label: string
   hint: string
   lightweightOff?: boolean
@@ -27,6 +29,7 @@ interface CapabilityItemMeta {
 const CAPABILITY_ITEMS: CapabilityItemMeta[] = [
   { key: 'cloud', label: '云业务接口', hint: 'cloud_call / 搜索与文档检索', lightweightOff: true },
   { key: 'sandbox_shell', label: '工作区 Shell', hint: '隔离容器 /work 命令执行', lightweightOff: true },
+  { key: 'sandbox_coding', label: '代码开发沙箱', hint: 'Git/Python/Node 代码容器与原生编辑工具', lightweightOff: true },
   { key: 'web_search', label: '联网搜索', hint: 'web_search 公开网页检索' },
   { key: 'web_fetch', label: '网页抓取', hint: 'web_fetch 正文 / JSON / PDF' },
   { key: 'browser', label: '隔离浏览器', hint: 'Chromium 动态页面与实时桌面', lightweightOff: true },
@@ -120,6 +123,39 @@ export const AgentCapabilitiesSection: React.FC<Props> = ({
             </option>
           ))}
         </select>
+      </label>
+
+      <label className="block space-y-1 text-[11px]">
+        <span className="font-medium text-slate-600 dark:text-slate-300">沙箱执行模板</span>
+        <select
+          aria-label="沙箱执行模板"
+          value={capabilities.sandbox_template === 'coding' ? 'coding' : 'analytics'}
+          disabled={!canEdit || isSaving || globalCapabilities.sandbox_coding === false}
+          onChange={(e) => {
+            const nextTpl = e.target.value === 'coding' ? 'coding' : 'analytics'
+            if (nextTpl === 'coding') {
+              onChangeCapabilities({
+                ...capabilities,
+                sandbox_template: 'coding',
+                sandbox_coding: true,
+              })
+            } else {
+              onChangeCapabilities({
+                ...capabilities,
+                sandbox_template: 'analytics',
+              })
+            }
+          }}
+          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+        >
+          <option value="analytics">数据分析模板（默认 · 轻量断网）</option>
+          <option value="coding">代码开发模板（Coding · Git / Python / Node.js）</option>
+        </select>
+        {globalCapabilities.sandbox_coding === false && (
+          <span className="block text-[10px] text-slate-400">
+            全局未开启「代码开发沙箱」，需管理员先在系统策略中启用
+          </span>
+        )}
       </label>
 
       <div className="rounded-lg border border-slate-200/80 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/30">

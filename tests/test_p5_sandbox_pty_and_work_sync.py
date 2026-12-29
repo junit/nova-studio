@@ -371,7 +371,7 @@ def test_host_terminal_routes_ws_reattach_readonly_and_audit(tmp_path: Path, mon
     monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
     monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
     monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
-    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda *_a, **_kw: fake_cfg)
     monkeypatch.setattr(
         agent_sandbox_terminal,
         "create_sandbox_executor",
@@ -609,7 +609,7 @@ def test_compute_unsynced_work_files_and_host_status_endpoint(
     monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
     monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
     monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
-    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda *_a, **_kw: fake_cfg)
 
     app = FastAPI()
     app.dependency_overrides[current_user] = lambda: user
@@ -691,7 +691,7 @@ def test_read_only_pty_enforced_server_side_local_remote_and_gateway(
     monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
     monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
     monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
-    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda *_a, **_kw: fake_cfg)
     monkeypatch.setattr(
         agent_sandbox_terminal,
         "create_sandbox_executor",
@@ -764,7 +764,7 @@ def test_read_only_pty_enforced_server_side_local_remote_and_gateway(
             monkeypatch.setattr(
                 agent_sandbox_terminal,
                 "_resolve_sandbox_cfg",
-                lambda: SandboxConfig(
+                lambda *_a, **_kw: SandboxConfig(
                     backend="remote",
                     image="nova-studio-sandbox:latest",
                     remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions",
@@ -865,7 +865,7 @@ def test_non_operator_forced_read_only_boundary(
     monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
     monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
     monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
-    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda *_a, **_kw: fake_cfg)
     monkeypatch.setattr(
         agent_sandbox_terminal,
         "create_sandbox_executor",
@@ -1084,7 +1084,7 @@ def test_ws_disconnect_auto_sync_and_snapshot_hook_container_sync(
     monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
     monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
     monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
-    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda *_a, **_kw: fake_cfg)
     monkeypatch.setattr(
         agent_sandbox_terminal,
         "create_sandbox_executor",

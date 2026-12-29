@@ -18,12 +18,15 @@ from pydantic import BaseModel
 from core.agent.agent_workspace import AgentWorkspaceService
 from core.agent.capabilities import _scope_capability_snapshot_for_bot, load_capability_snapshot
 from core.agent.sandbox import (
+    CodingRepoSnapshotStore,
     SandboxTerminalTicketStore,
     SandboxUnavailableError,
     create_sandbox_executor,
     effective_sandbox_config,
     ensure_remote_terminal_session,
+    fetch_remote_sandbox_coding_diff,
     fetch_remote_sandbox_work_manifest,
+    inspect_container_coding_diff,
     persistent_sandbox_pool,
     pull_remote_sandbox_work,
     push_remote_sandbox_work,
@@ -72,6 +75,11 @@ class WorkspacePushPayload(BaseModel):
 
 class WorkspacePullPayload(BaseModel):
     read_only: bool = False
+
+
+class CodingExportPatchPayload(BaseModel):
+    patch_name: str = "changes.patch"
+    include_untracked: bool = True
 
 
 def _request_origin_parts(ws: WebSocket) -> tuple[str, str]:
@@ -429,9 +437,14 @@ def issue_sandbox_terminal_ticket(
     files_enabled = _is_files_capability_enabled(bot_id)
 
     created = False
+    _executor: Any = None
     try:
         if cfg.backend == "remote":
-            ensured = ensure_remote_terminal_session(cfg, sandbox_key)
+            ensured = ensure_remote_terminal_session(
+                cfg,
+                sandbox_key,
+                template=getattr(cfg, "template", "analytics"),
+            )
             created = bool(ensured.get("created"))
         elif cfg.backend == "docker":
             _cname, created, _executor = _ensure_local_container(sandbox_key, cfg)
@@ -479,6 +492,16 @@ def issue_sandbox_terminal_ticket(
             workspace_synced_count = int(sync_res.get("pushed_count") or 0)
         except Exception as exc:
             logger.debug("Initial workspace push for PTY skipped (%s): %s", sandbox_key, exc)
+
+    if created and cfg.backend == "docker" and _executor is not None and db_path:
+        with suppress(Exception):
+            CodingRepoSnapshotStore(db_path).restore_pending_to_executor(
+                _executor,
+                bot_id=bot_id,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                owner_subject=user.subject,
+            )
 
     ticket, expires_at = SandboxTerminalTicketStore(db_path).issue_ticket(
         bot_id=bot_id,
@@ -909,6 +932,166 @@ def pull_workspace_from_sandbox(
         },
     )
     return {"success": True, **applied}
+
+
+def _fetch_coding_diff_for_bot(
+    bot_id: str,
+    user: CurrentUser,
+    *,
+    action: str = "diff",
+    path: str = "",
+    stat_only: bool = False,
+    include_untracked: bool = True,
+) -> tuple[bool, dict[str, Any]]:
+    cfg = _resolve_sandbox_cfg(bot_id)
+    sandbox_key = _sandbox_session_key(bot_id, user)
+    if cfg.backend == "remote":
+        try:
+            data = fetch_remote_sandbox_coding_diff(
+                cfg,
+                sandbox_key,
+                action=action,
+                path=path,
+                stat_only=stat_only,
+                include_untracked=include_untracked,
+            )
+            return True, data
+        except FileNotFoundError:
+            return False, {}
+    executor = persistent_sandbox_pool.get_executor(sandbox_key)
+    container_name = str(getattr(executor, "container_name", "") or "") if executor else ""
+    if not container_name:
+        return False, {}
+    docker_bin = getattr(executor, "docker_bin", None) or shutil.which("docker")
+    if not docker_bin:
+        return False, {}
+    data = inspect_container_coding_diff(
+        docker_bin,
+        container_name,
+        env=getattr(executor, "docker_env", None),
+        action=action,
+        path=path,
+        stat_only=stat_only,
+        include_untracked=include_untracked,
+    )
+    return True, data
+
+
+@router.get(
+    "/bots/{bot_id}/sandbox/coding/diff",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_sandbox_coding_diff(
+    bot_id: str,
+    path: str = Query(default=""),
+    stat_only: bool = Query(default=False),
+    include_untracked: bool = Query(default=True),
+    user: CurrentUser = Depends(current_user),
+):
+    """Non-blocking inspection of /work/repo git status & unified diff without spawning a container."""
+    empty: dict[str, Any] = {
+        "success": True,
+        "container_active": False,
+        "is_git_repo": False,
+        "branch": "",
+        "head_short": "",
+        "clean": True,
+        "staged": [],
+        "modified": [],
+        "untracked": [],
+        "deleted": [],
+        "files_changed": [],
+        "stats": "",
+        "diff": "",
+        "truncated": False,
+    }
+    try:
+        active, data = _fetch_coding_diff_for_bot(
+            bot_id,
+            user,
+            action="diff",
+            path=path,
+            stat_only=stat_only,
+            include_untracked=include_untracked,
+        )
+    except Exception as exc:
+        logger.debug("Sandbox coding diff skipped (%s): %s", bot_id, exc)
+        return empty
+    if not active:
+        return empty
+    return {
+        "success": True,
+        "container_active": True,
+        "is_git_repo": bool(data.get("is_git_repo")),
+        "branch": str(data.get("branch") or ""),
+        "head_short": str(data.get("head_short") or ""),
+        "clean": bool(data.get("clean", not data.get("files_changed"))),
+        "staged": list(data.get("staged") or []),
+        "modified": list(data.get("modified") or []),
+        "untracked": list(data.get("untracked") or []),
+        "deleted": list(data.get("deleted") or []),
+        "files_changed": list(data.get("files_changed") or []),
+        "stats": str(data.get("stats") or ""),
+        "diff": str(data.get("diff") or ""),
+        "truncated": bool(data.get("truncated")),
+        "note": str(data.get("note") or ""),
+    }
+
+
+@router.post(
+    "/bots/{bot_id}/sandbox/coding/export-patch",
+    dependencies=[Depends(require_bot_access)],
+)
+def export_sandbox_coding_patch(
+    bot_id: str,
+    payload: CodingExportPatchPayload | None = None,
+    user: CurrentUser = Depends(current_user),
+):
+    """Export unified .patch text from active container /work/repo (operator-only)."""
+    if _is_forced_read_only(user):
+        raise HTTPException(status_code=403, detail="当前账号处于只读权限，禁止导出代码补丁")
+    body = payload or CodingExportPatchPayload()
+    try:
+        active, data = _fetch_coding_diff_for_bot(
+            bot_id,
+            user,
+            action="export_patch",
+            include_untracked=bool(body.include_untracked),
+        )
+    except SandboxUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"导出代码补丁失败: {exc}") from exc
+    if not active:
+        raise HTTPException(status_code=404, detail="沙箱容器尚未启动或已回收")
+    patch_text = str(data.get("patch_text") or data.get("diff") or "")
+    if not patch_text.strip():
+        raise HTTPException(status_code=400, detail="当前 /work/repo 没有可导出的代码变更")
+    raw_name = os.path.basename(str(body.patch_name or "").replace("\\", "/")).strip()
+    if not raw_name:
+        raw_name = f"{bot_id}-changes.patch"
+    if not raw_name.lower().endswith(".patch"):
+        raw_name = f"{raw_name}.patch"
+    size_bytes = len(patch_text.encode("utf-8"))
+    _append_audit(
+        action="agent.sandbox.coding_export_patch",
+        bot_id=bot_id,
+        user=user,
+        metadata={
+            "filename": raw_name,
+            "size_bytes": size_bytes,
+            "files_count": len(data.get("files_changed") or []),
+        },
+    )
+    return {
+        "success": True,
+        "filename": raw_name,
+        "patch_text": patch_text,
+        "files_changed": list(data.get("files_changed") or []),
+        "stats": str(data.get("stats") or ""),
+        "size_bytes": size_bytes,
+        "truncated": bool(data.get("truncated")),
+    }
 
 
 __all__ = ["router"]

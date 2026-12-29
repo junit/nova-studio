@@ -812,50 +812,59 @@ class AgentEngine:
 
             def _hydrate_host_workspace_to_sandbox(ready_exec: Any) -> None:
                 with suppress(Exception):
-                    if not hasattr(self.manager, "get_workspace_dir") or not _files_enabled:
-                        return
-                    from .agent_workspace import AgentWorkspaceService as _WS
-                    from .sandbox.work_sync import (
-                        collect_host_workspace_payloads as _collect_ws,
-                        push_files_to_container as _push_ws,
-                    )
-
                     _db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
-                    _ws_svc = _WS(
-                        self.manager.get_workspace_dir(bot_id, user_id=_eff_user),
-                        db_path=_db if isinstance(_db, str) and _db.strip() else None,
-                        bot_id=bot_id,
-                        issuer=_eff_issuer,
-                        tenant_id=_eff_tenant,
-                        owner_subject=_eff_user,
-                    )
-                    _payloads, _skipped = _collect_ws(_ws_svc)
-                    if is_remote_persistent and sandbox_cfg is not None:
-                        from .sandbox.remote_backend import push_remote_sandbox_work as _push_remote_ws
-
-                        _push_remote_ws(
-                            sandbox_cfg,
-                            sandbox_key,
-                            _payloads,
-                            prune_writable_areas=False,
-                            ensure=False,
-                            ensure_standard_dirs=True,
+                    _db_str = _db if isinstance(_db, str) and _db.strip() else ""
+                    if _files_enabled and hasattr(self.manager, "get_workspace_dir"):
+                        from .agent_workspace import AgentWorkspaceService as _WS
+                        from .sandbox.work_sync import (
+                            collect_host_workspace_payloads as _collect_ws,
+                            push_files_to_container as _push_ws,
                         )
-                        return
-                    import shutil as _shutil
 
-                    _c_name = getattr(ready_exec, "container_name", None)
-                    _d_bin = getattr(ready_exec, "docker_bin", None) or _shutil.which("docker")
-                    if not _c_name or not _d_bin:
-                        return
-                    _push_ws(
-                        _d_bin,
-                        _c_name,
-                        _payloads,
-                        env=getattr(ready_exec, "docker_env", None),
-                        prune_writable_areas=False,
-                        ensure_standard_dirs=True,
-                    )
+                        _ws_svc = _WS(
+                            self.manager.get_workspace_dir(bot_id, user_id=_eff_user),
+                            db_path=_db_str or None,
+                            bot_id=bot_id,
+                            issuer=_eff_issuer,
+                            tenant_id=_eff_tenant,
+                            owner_subject=_eff_user,
+                        )
+                        _payloads, _skipped = _collect_ws(_ws_svc)
+                        if is_remote_persistent and sandbox_cfg is not None:
+                            from .sandbox.remote_backend import push_remote_sandbox_work as _push_remote_ws
+
+                            _push_remote_ws(
+                                sandbox_cfg,
+                                sandbox_key,
+                                _payloads,
+                                prune_writable_areas=False,
+                                ensure=False,
+                                ensure_standard_dirs=True,
+                            )
+                        else:
+                            import shutil as _shutil
+
+                            _c_name = getattr(ready_exec, "container_name", None)
+                            _d_bin = getattr(ready_exec, "docker_bin", None) or _shutil.which("docker")
+                            if _c_name and _d_bin:
+                                _push_ws(
+                                    _d_bin,
+                                    _c_name,
+                                    _payloads,
+                                    env=getattr(ready_exec, "docker_env", None),
+                                    prune_writable_areas=False,
+                                    ensure_standard_dirs=True,
+                                )
+                    if _db_str:
+                        from .sandbox.repo_snapshot import CodingRepoSnapshotStore as _RepoSnapStore
+
+                        _RepoSnapStore(_db_str).restore_pending_to_executor(
+                            ready_exec,
+                            bot_id=bot_id,
+                            issuer=_eff_issuer,
+                            tenant_id=_eff_tenant,
+                            owner_subject=_eff_user,
+                        )
 
             if is_remote_persistent:
                 # Stateless multi-instance mode: let the remote gateway own container lifetime.
@@ -1427,6 +1436,21 @@ class AgentEngine:
                         else user_message
                     ),
                 )
+                if eff_template == "coding" and ckpt_db_path:
+                    with suppress(Exception):
+                        from .sandbox.repo_snapshot import CodingRepoSnapshotStore as _RepoSnapStore
+
+                        _RepoSnapStore(ckpt_db_path).capture_from_executor(
+                            executor,
+                            bot_id=bot_id,
+                            run_id=run_id,
+                            kind="post_step",
+                            label="Coding 步骤自动快照",
+                            issuer=ckpt_scope.issuer,
+                            tenant_id=ckpt_scope.tenant_id,
+                            owner_subject=ckpt_user,
+                            deduplicate=True,
+                        )
                 return len(res.get("synced_files") or [])
 
             agent_hooks.append(

@@ -28,7 +28,7 @@ const WEBSITE_MODE_OPTIONS: ReadonlyArray<{ value: WebsiteMode; label: string }>
 
 const groups = [
   { title: '数据与内容', hint: '文档解析、知识检索、长期记忆与提示词编排', ids: ['files', 'pdf', 'charts', 'knowledge', 'memory', 'prompt'] },
-  { title: '执行与协作', hint: '外部服务调用、脚本技能、工作区 Shell、MCP 工具与多智能体委派', ids: ['cloud', 'live_urls', 'script_skills', 'sandbox_shell', 'skill_packages', 'skill_package_scripts', 'mcp', 'delegation', 'bot_creation'] },
+  { title: '执行与协作', hint: '外部服务调用、脚本技能、工作区 Shell、代码开发沙箱、MCP 工具与多智能体委派', ids: ['cloud', 'live_urls', 'script_skills', 'sandbox_shell', 'sandbox_coding', 'skill_packages', 'skill_package_scripts', 'mcp', 'delegation', 'bot_creation'] },
 ]
 const NETWORK_MANAGED_CAP_IDS = new Set(['web_fetch', 'web_search', 'browser'])
 

@@ -5,6 +5,8 @@ import '@xterm/xterm/css/xterm.css'
 import {
   Download,
   Eraser,
+  FileCode2,
+  GitBranch,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -36,6 +38,65 @@ export interface SandboxTerminalDrawerProps {
 }
 
 type ConnStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+type DrawerTab = 'terminal' | 'diff'
+
+interface CodingDiffState {
+  container_active: boolean
+  is_git_repo: boolean
+  branch: string
+  head_short: string
+  clean: boolean
+  staged: string[]
+  modified: string[]
+  untracked: string[]
+  deleted: string[]
+  files_changed: string[]
+  stats: string
+  diff: string
+  truncated: boolean
+  note?: string
+}
+
+const EMPTY_DIFF: CodingDiffState = {
+  container_active: false,
+  is_git_repo: false,
+  branch: '',
+  head_short: '',
+  clean: true,
+  staged: [],
+  modified: [],
+  untracked: [],
+  deleted: [],
+  files_changed: [],
+  stats: '',
+  diff: '',
+  truncated: false,
+}
+
+function splitDiffByFile(fullDiff: string): Array<{ file: string; lines: string[] }> {
+  const rawLines = (fullDiff || '').split('\n')
+  const sections: Array<{ file: string; lines: string[] }> = []
+  let current: { file: string; lines: string[] } | null = null
+  for (const line of rawLines) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/ b\/(.+)$/)
+      current = { file: m ? m[1] : line.slice(11), lines: [line] }
+      sections.push(current)
+    } else if (line.startsWith('--- /dev/null')) {
+      current = { file: 'new file', lines: [line] }
+      sections.push(current)
+    } else if (current) {
+      if (current.file === 'new file' && line.startsWith('+++ b/')) {
+        current.file = line.slice(6)
+      }
+      current.lines.push(line)
+    } else if (line.trim()) {
+      current = { file: 'patch', lines: [line] }
+      sections.push(current)
+    }
+  }
+  return sections
+}
 
 function isDocumentDark(): boolean {
   if (typeof document === 'undefined') return false
@@ -65,6 +126,12 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const [manualOnlyFiles, setManualOnlyFiles] = useState<string[]>([])
   const [hostOnlyFiles, setHostOnlyFiles] = useState<string[]>([])
   const [serverReadOnly, setServerReadOnly] = useState(false)
+  const [activeTab, setActiveTab] = useState<DrawerTab>('terminal')
+  const [diffData, setDiffData] = useState<CodingDiffState>(EMPTY_DIFF)
+  const [diffLoading, setDiffLoading] = useState(false)
+  const [diffError, setDiffError] = useState('')
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null)
+  const [exportingPatch, setExportingPatch] = useState(false)
   const effectiveReadOnly = readOnly || serverReadOnly
 
   const mountRef = useRef<HTMLDivElement | null>(null)
@@ -105,6 +172,82 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       // Best-effort status check; ignore transient errors.
     }
   }, [authHeaders, botId])
+
+  const refreshCodingDiff = useCallback(async () => {
+    if (!botId) return
+    setDiffLoading(true)
+    setDiffError('')
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/sandbox/coding/diff`, {
+        headers: authHeaders(),
+        cache: 'no-store',
+      })
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, '获取代码变更失败'))
+      }
+      const data = await res.json()
+      const toStrList = (val: unknown): string[] =>
+        Array.isArray(val) ? val.map((v: unknown) => String(v)) : []
+      setDiffData({
+        container_active: Boolean(data?.container_active),
+        is_git_repo: Boolean(data?.is_git_repo),
+        branch: String(data?.branch || ''),
+        head_short: String(data?.head_short || ''),
+        clean: Boolean(data?.clean ?? true),
+        staged: toStrList(data?.staged),
+        modified: toStrList(data?.modified),
+        untracked: toStrList(data?.untracked),
+        deleted: toStrList(data?.deleted),
+        files_changed: toStrList(data?.files_changed),
+        stats: String(data?.stats || ''),
+        diff: String(data?.diff || ''),
+        truncated: Boolean(data?.truncated),
+        note: data?.note ? String(data.note) : undefined,
+      })
+    } catch (err: any) {
+      setDiffError(String(err?.message || err))
+    } finally {
+      setDiffLoading(false)
+    }
+  }, [authHeaders, botId])
+
+  const handleExportPatch = useCallback(async () => {
+    if (!botId || exportingPatch || effectiveReadOnly) return
+    setExportingPatch(true)
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/sandbox/coding/export-patch`, {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ include_untracked: true }),
+      })
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, '导出 .patch 补丁失败'))
+      }
+      const data = await res.json()
+      const text = String(data?.patch_text || '')
+      const filename = String(data?.filename || `${botId}-changes.patch`)
+      const blob = new Blob([text], { type: 'text/x-diff;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      showToast?.({ type: 'success', message: `已导出补丁文件：${filename}` })
+    } catch (err: any) {
+      showToast?.({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setExportingPatch(false)
+    }
+  }, [authHeaders, botId, effectiveReadOnly, exportingPatch, showToast])
+
+  useEffect(() => {
+    if (open && activeTab === 'diff') {
+      void refreshCodingDiff()
+    }
+  }, [activeTab, open, refreshCodingDiff])
 
   const scheduleWorkspaceStatusCheck = useCallback((delayMs = 1200) => {
     if (statusCheckTimerRef.current !== null) {
@@ -153,6 +296,16 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       }
     }
   }, [])
+
+  useEffect(() => {
+    if (open && activeTab === 'terminal') {
+      const timer = window.setTimeout(() => {
+        sendResize()
+        termRef.current?.focus()
+      }, 40)
+      return () => window.clearTimeout(timer)
+    }
+  }, [activeTab, open, sendResize])
 
   const connect = useCallback(async () => {
     if (!open || !botId) return
@@ -551,6 +704,43 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
               只读
             </span>
           )}
+          <div
+            role="tablist"
+            aria-label="沙箱视图切换"
+            className="ml-1 inline-flex items-center rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800/80"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'terminal'}
+              onClick={() => setActiveTab('terminal')}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                activeTab === 'terminal'
+                  ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-950 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              终端
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'diff'}
+              onClick={() => setActiveTab('diff')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                activeTab === 'diff'
+                  ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-950 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <span>代码变更</span>
+              {diffData.files_changed.length > 0 && (
+                <span className="rounded-full bg-blue-100 px-1.5 text-[9px] font-semibold text-blue-700 dark:bg-blue-950 dark:text-blue-300">
+                  {diffData.files_changed.length}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
@@ -689,8 +879,166 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
 
       <div
         ref={mountRef}
-        className="min-h-0 flex-1 overflow-hidden bg-slate-50 p-1.5 dark:bg-[#090d16]"
+        className={`min-h-0 flex-1 overflow-hidden bg-slate-50 p-1.5 dark:bg-[#090d16] ${
+          activeTab === 'terminal' ? '' : 'hidden'
+        }`}
       />
+
+      {activeTab === 'diff' && (() => {
+        const sections = splitDiffByFile(diffData.diff)
+        const visibleSections = selectedDiffFile
+          ? sections.filter((s) => s.file === selectedDiffFile)
+          : sections
+        return (
+          <div className="flex min-h-0 flex-1 flex-col bg-white dark:bg-slate-950">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/60">
+              <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
+                {diffData.branch && (
+                  <span className="inline-flex items-center gap-1 rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] dark:bg-slate-800">
+                    <GitBranch className="h-3 w-3" />
+                    {diffData.branch}
+                    {diffData.head_short ? ` · ${diffData.head_short.slice(0, 7)}` : ''}
+                  </span>
+                )}
+                {diffData.modified.length > 0 && (
+                  <span className="text-amber-700 dark:text-amber-300">修改 {diffData.modified.length}</span>
+                )}
+                {diffData.untracked.length > 0 && (
+                  <span className="text-emerald-700 dark:text-emerald-300">新增 {diffData.untracked.length}</span>
+                )}
+                {diffData.deleted.length > 0 && (
+                  <span className="text-rose-700 dark:text-rose-300">删除 {diffData.deleted.length}</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={diffLoading}
+                  onClick={() => void refreshCodingDiff()}
+                  className="h-6 px-2 text-[11px] cursor-pointer"
+                >
+                  <RefreshCw className={`mr-1 h-3 w-3 ${diffLoading ? 'animate-spin' : ''}`} />
+                  刷新
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={effectiveReadOnly || exportingPatch || !diffData.diff.trim()}
+                  onClick={() => void handleExportPatch()}
+                  className="h-6 px-2 text-[11px] cursor-pointer"
+                  title={effectiveReadOnly ? '只读模式下禁止导出补丁' : '导出 unified .patch 文件'}
+                >
+                  <Download className="mr-1 h-3 w-3" />
+                  {exportingPatch ? '导出中' : '导出 .patch'}
+                </Button>
+              </div>
+            </div>
+
+            {diffError ? (
+              <div className="m-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                {diffError}
+              </div>
+            ) : !diffData.container_active ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                <FileCode2 className="h-6 w-6 opacity-40" />
+                <span>当前没有活跃的沙箱容器</span>
+                <span className="text-[11px] text-slate-400">切回「终端」连接或在对话中执行代码任务后再查看 /work/repo 变更</span>
+              </div>
+            ) : !diffData.is_git_repo ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                <FileCode2 className="h-6 w-6 opacity-40" />
+                <span>{diffData.note || '/work/repo 尚未初始化 Git 仓库'}</span>
+                <span className="text-[11px] text-slate-400">可通过上传代码压缩包自动建立基线，或在终端中运行 git init</span>
+              </div>
+            ) : diffData.files_changed.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                <FileCode2 className="h-6 w-6 text-emerald-500/60" />
+                <span>工作树干净，当前无未提交变更</span>
+              </div>
+            ) : (
+              <div className="grid min-h-0 flex-1 grid-cols-1 sm:grid-cols-[200px_1fr]">
+                <nav
+                  aria-label="变更文件列表"
+                  className="overflow-y-auto border-b border-slate-200 bg-slate-50/40 p-1.5 sm:border-r sm:border-b-0 dark:border-slate-800 dark:bg-slate-900/30"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDiffFile(null)}
+                    className={`mb-1 flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] cursor-pointer ${
+                      selectedDiffFile === null
+                        ? 'bg-blue-50 font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span>全部文件</span>
+                    <span className="font-mono text-[10px] opacity-70">{diffData.files_changed.length}</span>
+                  </button>
+                  {diffData.files_changed.map((file) => {
+                    const badge = diffData.untracked.includes(file)
+                      ? { label: 'A', cls: 'text-emerald-600 dark:text-emerald-400' }
+                      : diffData.deleted.includes(file)
+                      ? { label: 'D', cls: 'text-rose-600 dark:text-rose-400' }
+                      : { label: 'M', cls: 'text-amber-600 dark:text-amber-400' }
+                    return (
+                      <button
+                        key={file}
+                        type="button"
+                        onClick={() => setSelectedDiffFile(file)}
+                        className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left font-mono text-[10px] cursor-pointer ${
+                          selectedDiffFile === file
+                            ? 'bg-blue-50 font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                        title={file}
+                      >
+                        <span className="truncate">{file}</span>
+                        <span className={`shrink-0 font-semibold ${badge.cls}`}>{badge.label}</span>
+                      </button>
+                    )
+                  })}
+                </nav>
+                <div className="min-h-0 overflow-auto p-2 font-mono text-[11px] leading-5">
+                  {visibleSections.length === 0 ? (
+                    <div className="p-3 text-slate-400">暂无可展示的文本 diff</div>
+                  ) : (
+                    visibleSections.map((sec) => (
+                      <div key={sec.file} className="mb-3 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+                        <div className="border-b border-slate-200 bg-slate-50 px-2.5 py-1 text-[10px] font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                          {sec.file}
+                        </div>
+                        <pre className="overflow-x-auto p-0">
+                          {sec.lines.map((line, idx) => {
+                            const lineCls = line.startsWith('+') && !line.startsWith('+++')
+                              ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200'
+                              : line.startsWith('-') && !line.startsWith('---')
+                              ? 'bg-rose-50 text-rose-900 dark:bg-rose-950/40 dark:text-rose-200'
+                              : line.startsWith('@@')
+                              ? 'bg-blue-50/70 text-blue-700 dark:bg-blue-950/30 dark:text-blue-300'
+                              : 'text-slate-700 dark:text-slate-300'
+                            return (
+                              <div key={idx} className={`whitespace-pre px-2.5 ${lineCls}`}>
+                                {line || ' '}
+                              </div>
+                            )
+                          })}
+                        </pre>
+                      </div>
+                    ))
+                  )}
+                  {diffData.truncated && (
+                    <div className="px-2 pb-2 text-[10px] text-amber-600 dark:text-amber-400">
+                      Diff 内容较长，已截断显示；可点击「导出 .patch」获取完整补丁。
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      })()}
     </aside>
   )
 }

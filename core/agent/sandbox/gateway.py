@@ -1057,6 +1057,40 @@ def create_sandbox_gateway_app(
         )
         return {**result, "container_name": entry.container_name}
 
+    @app.get("/v1/sandbox/sessions/{session_key}/coding/diff")
+    async def get_session_coding_diff(
+        session_key: str,
+        request: Request,
+        action: str = Query(default="diff"),
+        path: str = Query(default=""),
+        stat_only: bool = Query(default=False),
+        include_untracked: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        if not _is_header_authorized(request.headers, auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_key = _sanitize_session_key(session_key)
+        if not clean_key:
+            raise HTTPException(status_code=400, detail="Invalid session_key")
+        entry = await session_registry.get_entry(clean_key)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Sandbox session not found")
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker unavailable")
+        from .repo_snapshot import inspect_container_coding_diff
+
+        result = await asyncio.to_thread(
+            inspect_container_coding_diff,
+            docker_bin,
+            entry.container_name,
+            env=env,
+            action=action,
+            path=path,
+            stat_only=stat_only,
+            include_untracked=include_untracked,
+        )
+        return {**result, "container_name": entry.container_name}
+
     @app.post("/v1/sandbox/sessions/{session_key}/work/pull")
     async def pull_session_work(session_key: str, request: Request) -> dict[str, Any]:
         if not _is_header_authorized(request.headers, auth_token):
