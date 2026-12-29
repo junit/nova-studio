@@ -1,10 +1,14 @@
-/** Visibility-aware, non-overlapping live browser status polling & manual launch hook (ARCH-1 + P2-1). */
+/** Visibility-aware, non-overlapping live browser status polling & manual launch hook (sandbox + local MV3 extension). */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { SetStateAction } from 'react'
 import { getAccessToken } from '@/lib/auth'
 import { extractApiError } from '@/lib/http'
-import type { BrowserOpenMode, BrowserViewMode } from '@/lib/browser-live-layout'
+import type {
+  BrowserBackendPreference,
+  BrowserOpenMode,
+  BrowserViewMode,
+} from '@/lib/browser-live-layout'
 
 export interface ActiveLiveBrowserState {
   session_id: string
@@ -12,6 +16,41 @@ export interface ActiveLiveBrowserState {
   title: string
   takeover_active: boolean
   idle_remaining_seconds?: number | null
+}
+
+export interface LocalBrowserConnectionInfo {
+  paired: boolean
+  connected: boolean
+  preferredBackend: BrowserBackendPreference
+  deviceLabel: string
+  extensionVersion: string
+  browserName: string
+}
+
+export interface LocalBrowserTaskStatus {
+  connected: boolean
+  active: boolean
+  session_id: string
+  backend: 'local'
+  url: string
+  title: string
+  paused: boolean
+  takeover_active: boolean
+  waiting_for_help: boolean
+  action: string
+  action_elapsed_ms: number
+  last_error: string
+  extension_version: string
+  browser_name: string
+}
+
+const DEFAULT_LOCAL_INFO: LocalBrowserConnectionInfo = {
+  paired: false,
+  connected: false,
+  preferredBackend: 'auto',
+  deviceLabel: '',
+  extensionVersion: '',
+  browserName: '',
 }
 
 function buildAuthHeaders(): Record<string, string> | undefined {
@@ -34,7 +73,13 @@ export function useAgentLiveBrowser({
   const lastOpenModeRef = useRef<BrowserOpenMode>('pip')
   const [startingLiveBrowser, setStartingLiveBrowser] = useState(false)
   const autoOpenedBrowserSessionRef = useRef<string | null>(null)
+  const autoOpenedLocalSessionRef = useRef<string | null>(null)
+  const [localBrowserInfo, setLocalBrowserInfo] = useState<LocalBrowserConnectionInfo>(DEFAULT_LOCAL_INFO)
+  const [localTaskStatus, setLocalTaskStatus] = useState<LocalBrowserTaskStatus | null>(null)
+  const localConnectedRef = useRef(false)
+  localConnectedRef.current = localBrowserInfo.connected
   const hasActiveLiveBrowser = Boolean(activeLiveBrowser?.session_id)
+  const hasActiveLocalTask = Boolean(localTaskStatus?.active)
 
   const rememberOpenMode = useCallback((mode: BrowserOpenMode) => {
     lastOpenModeRef.current = mode
@@ -61,11 +106,13 @@ export function useAgentLiveBrowser({
   useEffect(() => {
     setActiveLiveBrowser(null)
     setLiveBrowserSessionId(null)
+    setLocalTaskStatus(null)
     browserViewModeRef.current = 'minimized'
     setBrowserViewModeState('minimized')
     resetLastOpenBrowserMode()
     setStartingLiveBrowser(false)
     autoOpenedBrowserSessionRef.current = null
+    autoOpenedLocalSessionRef.current = null
   }, [activeBotId, resetLastOpenBrowserMode])
 
   useEffect(() => {
@@ -74,7 +121,8 @@ export function useAgentLiveBrowser({
     let timer: ReturnType<typeof setTimeout> | null = null
     let inFlight: AbortController | null = null
 
-    const getIntervalMs = () => (isGenerating || hasActiveLiveBrowser ? 4000 : 12000)
+    const getIntervalMs = () =>
+      isGenerating || hasActiveLiveBrowser || hasActiveLocalTask ? 4000 : 12000
 
     const clearTimer = () => {
       if (timer !== null) {
@@ -97,41 +145,99 @@ export function useAgentLiveBrowser({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const controller = new AbortController()
       inFlight = controller
+      const headers = buildAuthHeaders()
       try {
-        const res = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/browser/live`, {
-          cache: 'no-store',
-          headers: buildAuthHeaders(),
-          signal: controller.signal,
-        })
-        if (!res.ok || cancelled) return
-        const data = await res.json()
+        const [sandboxRes, localMeRes] = await Promise.all([
+          fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/browser/live`, {
+            cache: 'no-store',
+            headers,
+            signal: controller.signal,
+          }).catch(() => null),
+          fetch('/api/agent/me/local-browser', {
+            cache: 'no-store',
+            headers,
+            signal: controller.signal,
+          }).catch(() => null),
+        ])
         if (cancelled) return
-        if (data?.active && data?.session_id) {
-          const sid = String(data.session_id)
-          const idleSec =
-            typeof data.idle_remaining_seconds === 'number' && Number.isFinite(data.idle_remaining_seconds)
-              ? Math.max(0, Math.round(data.idle_remaining_seconds))
-              : null
-          setActiveLiveBrowser({
-            session_id: sid,
-            url: String(data.url || ''),
-            title: String(data.title || ''),
-            takeover_active: Boolean(data.takeover_active),
-            idle_remaining_seconds: idleSec,
+
+        if (sandboxRes?.ok) {
+          const data = await sandboxRes.json()
+          if (cancelled) return
+          if (data?.active && data?.session_id) {
+            const sid = String(data.session_id)
+            const idleSec =
+              typeof data.idle_remaining_seconds === 'number' && Number.isFinite(data.idle_remaining_seconds)
+                ? Math.max(0, Math.round(data.idle_remaining_seconds))
+                : null
+            setActiveLiveBrowser({
+              session_id: sid,
+              url: String(data.url || ''),
+              title: String(data.title || ''),
+              takeover_active: Boolean(data.takeover_active),
+              idle_remaining_seconds: idleSec,
+            })
+            if (autoOpenedBrowserSessionRef.current !== sid) {
+              autoOpenedBrowserSessionRef.current = sid
+              setLiveBrowserSessionId(sid)
+              browserViewModeRef.current = 'pip'
+              setBrowserViewModeState('pip')
+              rememberOpenMode('pip')
+            }
+          } else {
+            setActiveLiveBrowser(null)
+            setLiveBrowserSessionId(null)
+            if (!localConnectedRef.current && browserViewModeRef.current !== 'minimized') {
+              browserViewModeRef.current = 'minimized'
+              setBrowserViewModeState('minimized')
+              resetLastOpenBrowserMode()
+            }
+          }
+        }
+
+        let isLocalOnline = localConnectedRef.current
+        if (localMeRes?.ok) {
+          const meData = await localMeRes.json()
+          if (cancelled) return
+          const prefRaw = String(meData?.preferred_backend || 'auto')
+          const pref: BrowserBackendPreference =
+            prefRaw === 'local' || prefRaw === 'sandbox' ? prefRaw : 'auto'
+          isLocalOnline = Boolean(meData?.connected)
+          setLocalBrowserInfo({
+            paired: Boolean(meData?.paired),
+            connected: isLocalOnline,
+            preferredBackend: pref,
+            deviceLabel: String(meData?.device?.label || ''),
+            extensionVersion: String(meData?.device?.extension_version || ''),
+            browserName: String(meData?.device?.browser_name || ''),
           })
-          if (autoOpenedBrowserSessionRef.current !== sid) {
-            autoOpenedBrowserSessionRef.current = sid
-            setLiveBrowserSessionId(sid)
-            browserViewModeRef.current = 'pip'
-            setBrowserViewModeState('pip')
-            rememberOpenMode('pip')
+        }
+
+        if (isLocalOnline) {
+          const localStatusRes = await fetch(
+            `/api/agent/bots/${encodeURIComponent(activeBotId)}/local-browser/status`,
+            {
+              cache: 'no-store',
+              headers,
+              signal: controller.signal,
+            },
+          ).catch(() => null)
+          if (cancelled) return
+          if (localStatusRes?.ok) {
+            const st = (await localStatusRes.json()) as LocalBrowserTaskStatus
+            if (cancelled) return
+            setLocalTaskStatus(st)
+            if (st?.active && st.session_id) {
+              if (autoOpenedLocalSessionRef.current !== st.session_id) {
+                autoOpenedLocalSessionRef.current = st.session_id
+                browserViewModeRef.current = 'pip'
+                setBrowserViewModeState('pip')
+                rememberOpenMode('pip')
+              }
+            }
           }
         } else {
-          setActiveLiveBrowser(null)
-          setLiveBrowserSessionId(null)
-          browserViewModeRef.current = 'minimized'
-          setBrowserViewModeState('minimized')
-          resetLastOpenBrowserMode()
+          setLocalTaskStatus((prev) => (prev ? { ...prev, connected: false } : prev))
         }
       } catch {
         // Ignore transient network errors or aborts when checking live browser session.
@@ -166,7 +272,14 @@ export function useAgentLiveBrowser({
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [activeBotId, isGenerating, hasActiveLiveBrowser, rememberOpenMode, resetLastOpenBrowserMode])
+  }, [
+    activeBotId,
+    isGenerating,
+    hasActiveLiveBrowser,
+    hasActiveLocalTask,
+    rememberOpenMode,
+    resetLastOpenBrowserMode,
+  ])
 
   const startLiveBrowser = useCallback(
     async (opts?: {
@@ -224,6 +337,51 @@ export function useAgentLiveBrowser({
     [activeBotId, rememberOpenMode, startingLiveBrowser],
   )
 
+  const startLocalBrowserTask = useCallback(
+    async (opts?: {
+      url?: string
+      openMode?: BrowserOpenMode
+    }): Promise<{ ok: boolean; error?: string }> => {
+      if (!activeBotId) return { ok: false, error: '当前未选择智能体' }
+      if (startingLiveBrowser) return { ok: false, error: '正在启动浏览器，请稍候' }
+      setStartingLiveBrowser(true)
+      try {
+        const res = await fetch(
+          `/api/agent/bots/${encodeURIComponent(activeBotId)}/local-browser/action`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(buildAuthHeaders() || {}),
+            },
+            body: JSON.stringify({
+              action: 'start',
+              url: opts?.url || '',
+            }),
+          },
+        )
+        if (!res.ok) {
+          return { ok: false, error: await extractApiError(res, '启动本机浏览器失败') }
+        }
+        const data = (await res.json()) as LocalBrowserTaskStatus
+        setLocalTaskStatus(data)
+        if (data?.session_id) {
+          autoOpenedLocalSessionRef.current = data.session_id
+        }
+        const targetMode: BrowserOpenMode = opts?.openMode ?? lastOpenModeRef.current
+        browserViewModeRef.current = targetMode
+        rememberOpenMode(targetMode)
+        setBrowserViewModeState(targetMode)
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : '启动本机浏览器异常' }
+      } finally {
+        setStartingLiveBrowser(false)
+      }
+    },
+    [activeBotId, rememberOpenMode, startingLiveBrowser],
+  )
+
   const syncLiveBrowserStatus = useCallback(
     (patch: Partial<Pick<ActiveLiveBrowserState, 'url' | 'title' | 'takeover_active' | 'idle_remaining_seconds'>>) => {
       setActiveLiveBrowser((prev) => {
@@ -241,6 +399,34 @@ export function useAgentLiveBrowser({
     },
     [],
   )
+
+  const syncLocalTaskStatus = useCallback((next: Partial<LocalBrowserTaskStatus> | null) => {
+    if (next === null) {
+      setLocalTaskStatus(null)
+      return
+    }
+    setLocalTaskStatus((prev) => {
+      if (!prev) {
+        return {
+          connected: Boolean(next.connected),
+          active: Boolean(next.active),
+          session_id: String(next.session_id || ''),
+          backend: 'local',
+          url: String(next.url || ''),
+          title: String(next.title || ''),
+          paused: Boolean(next.paused),
+          takeover_active: Boolean(next.takeover_active ?? next.paused),
+          waiting_for_help: Boolean(next.waiting_for_help),
+          action: String(next.action || ''),
+          action_elapsed_ms: Number(next.action_elapsed_ms || 0),
+          last_error: String(next.last_error || ''),
+          extension_version: String(next.extension_version || ''),
+          browser_name: String(next.browser_name || ''),
+        }
+      }
+      return { ...prev, ...next }
+    })
+  }, [])
 
   const handleCloseLiveBrowserBar = useCallback(async () => {
     if (!activeBotId || !activeLiveBrowser?.session_id) return
@@ -278,5 +464,9 @@ export function useAgentLiveBrowser({
     startLiveBrowser,
     syncLiveBrowserStatus,
     handleCloseLiveBrowserBar,
+    localBrowserInfo,
+    localTaskStatus,
+    startLocalBrowserTask,
+    syncLocalTaskStatus,
   }
 }

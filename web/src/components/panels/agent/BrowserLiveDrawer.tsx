@@ -2,18 +2,21 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowDownLeft,
+  ExternalLink,
   Globe,
   Hand,
   Loader2,
   Maximize2,
   Minimize2,
   Monitor,
+  Pause,
   PictureInPicture2,
   Play,
   Power,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Square,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,9 +26,11 @@ import {
   computeBrowserPipWidth,
   computeBrowserResizedWidth,
   extractDisplayHost,
+  formatLocalBrowserActionLabel,
 } from '@/lib/browser-live-layout'
 import { useDocumentPictureInPicture } from '@/lib/document-pip'
 import { extractApiError } from '@/lib/http'
+import type { LocalBrowserTaskStatus } from './useAgentLiveBrowser'
 
 export interface BrowserLiveStatusSync {
   url?: string
@@ -44,6 +49,13 @@ export interface BrowserLiveDrawerProps {
   isGenerating?: boolean
   onStatusSync?: (status: BrowserLiveStatusSync) => void
   onSessionClosed?: () => void
+  backend?: 'sandbox' | 'local'
+  localConnected?: boolean
+  localTask?: LocalBrowserTaskStatus | null
+  onLocalTaskSync?: (patch: Partial<LocalBrowserTaskStatus> | null) => void
+  onOpenBrowserSettings?: () => void
+  canSwitchBackend?: boolean
+  onSwitchBackend?: (next: 'sandbox' | 'local') => void
 }
 
 function isSafeLiveViewerUrl(url: string): boolean {
@@ -66,7 +78,15 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   isGenerating = false,
   onStatusSync,
   onSessionClosed,
+  backend = 'sandbox',
+  localConnected = true,
+  localTask = null,
+  onLocalTaskSync,
+  onOpenBrowserSettings,
+  canSwitchBackend = false,
+  onSwitchBackend,
 }) => {
+  const isLocal = backend === 'local'
   const [viewerUrl, setViewerUrl] = useState('')
   const [currentUrl, setCurrentUrl] = useState('')
   const [currentTitle, setCurrentTitle] = useState('')
@@ -78,6 +98,8 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   const [confirmDestroy, setConfirmDestroy] = useState(false)
   const [error, setError] = useState('')
   const [iframeKey, setIframeKey] = useState(0)
+  const [previewSrc, setPreviewSrc] = useState('')
+  const [previewLoading, setPreviewLoading] = useState(false)
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const [preferredWidth, setPreferredWidth] = useState<number | null>(null)
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(readViewportSize)
@@ -92,13 +114,24 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   const lastTicketSessionRef = useRef<string>('')
   const onStatusSyncRef = useRef(onStatusSync)
   onStatusSyncRef.current = onStatusSync
+  const onLocalTaskSyncRef = useRef(onLocalTaskSync)
+  onLocalTaskSyncRef.current = onLocalTaskSync
 
   const isPip = mode === 'pip'
   const isInteracting = isDragging || isResizing
 
-  const displayHost = extractDisplayHost(currentUrl)
-  const displayHeading = displayHost || currentTitle || '实时浏览器'
+  const effectiveUrl = isLocal ? String(localTask?.url || currentUrl || '') : currentUrl
+  const effectiveTitle = isLocal ? String(localTask?.title || currentTitle || '') : currentTitle
+  const localActive = Boolean(localTask?.active)
+  const localPaused = Boolean(localTask?.paused)
+  const localWaitingForHelp = Boolean(localTask?.waiting_for_help)
+  const localAction = String(localTask?.action || '')
+  const localActionElapsedMs = Number(localTask?.action_elapsed_ms || 0)
 
+  const displayHost = extractDisplayHost(effectiveUrl)
+  const displayHeading = displayHost || effectiveTitle || (isLocal ? '本机 Chrome' : '实时浏览器')
+
+  const pipActive = open && (isLocal ? true : sessionActive)
   const {
     supported: pipSupported,
     target: pipTarget,
@@ -107,7 +140,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     open: openDocPip,
     close: closeDocPip,
   } = useDocumentPictureInPicture({
-    active: open && sessionActive,
+    active: pipActive,
     title: displayHeading,
     width: 480,
     height: 380,
@@ -120,7 +153,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   }, [])
 
   const loadTicket = useCallback(async () => {
-    if (!open || !botId || !sessionId) return
+    if (isLocal || !open || !botId || !sessionId) return
     setLoading(true)
     setError('')
     try {
@@ -160,28 +193,75 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     } finally {
       setLoading(false)
     }
-  }, [authHeaders, botId, open, sessionId])
+  }, [authHeaders, botId, isLocal, open, sessionId])
+
+  const fetchLocalPreview = useCallback(async () => {
+    if (!isLocal || !open || !botId || !localConnected || !localActive) return
+    setPreviewLoading(true)
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/local-browser/action`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authHeaders() || {}),
+          },
+          body: JSON.stringify({ action: 'preview' }),
+        },
+      )
+      if (!res.ok) return
+      const data = await res.json()
+      const b64 = String(data?.image_base64 || '')
+      const fmt = String(data?.format || 'jpeg').toLowerCase()
+      if (b64 && (fmt === 'png' || fmt === 'jpeg')) {
+        setPreviewSrc(`data:image/${fmt};base64,${b64}`)
+      }
+      const nextUrl = data?.url ? String(data.url) : ''
+      const nextTitle = data?.title ? String(data.title) : ''
+      if (nextUrl) setCurrentUrl(nextUrl)
+      if (nextTitle) setCurrentTitle(nextTitle)
+      if (nextUrl || nextTitle) {
+        onLocalTaskSyncRef.current?.({
+          ...(nextUrl ? { url: nextUrl } : {}),
+          ...(nextTitle ? { title: nextTitle } : {}),
+        })
+      }
+    } catch {
+      // Transient preview polling failures do not replace explicit action errors.
+    } finally {
+      setPreviewLoading(false)
+    }
+  }, [authHeaders, botId, isLocal, localActive, localConnected, open])
 
   useEffect(() => {
-    if (!open || !botId || !sessionId) return
+    if (isLocal || !open || !botId || !sessionId) return
     const key = `${botId}:${sessionId}`
     if (lastTicketSessionRef.current !== key) {
       void loadTicket()
     }
-  }, [open, botId, sessionId, loadTicket])
+  }, [isLocal, open, botId, sessionId, loadTicket])
 
   useEffect(() => {
     if (!open) {
       lastTicketSessionRef.current = ''
       setDragOffset({ x: 0, y: 0 })
       setConfirmDestroy(false)
+      setPreviewSrc('')
     }
   }, [open])
 
   useEffect(() => {
+    if (!localActive) {
+      setPreviewSrc('')
+    }
+  }, [localActive])
+
+  useEffect(() => {
     setDragOffset({ x: 0, y: 0 })
     setConfirmDestroy(false)
-  }, [mode, inDocPip])
+    setError('')
+  }, [mode, inDocPip, backend])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -206,10 +286,23 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     if (topEl) observer.observe(topEl)
     if (botEl) observer.observe(botEl)
     return () => observer.disconnect()
-  }, [open, inDocPip, isPip, takeoverActive, isGenerating, error, pipFailed, confirmDestroy])
+  }, [
+    open,
+    inDocPip,
+    isPip,
+    isLocal,
+    takeoverActive,
+    localPaused,
+    localWaitingForHelp,
+    isGenerating,
+    error,
+    pipFailed,
+    confirmDestroy,
+  ])
 
+  // Sandbox status polling
   useEffect(() => {
-    if (!open || !botId || !sessionId) return
+    if (isLocal || !open || !botId || !sessionId) return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -289,7 +382,69 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [authHeaders, botId, inDocPip, open, sessionId])
+  }, [authHeaders, botId, inDocPip, isLocal, open, sessionId])
+
+  // Local extension status + JPEG preview polling
+  useEffect(() => {
+    if (!isLocal || !open || !botId || !localConnected) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    const pollLocal = async () => {
+      if (cancelled) return
+      if (!inDocPip && typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      try {
+        const res = await fetch(
+          `/api/agent/bots/${encodeURIComponent(botId)}/local-browser/status`,
+          { cache: 'no-store', headers: authHeaders() },
+        )
+        if (res.ok && !cancelled) {
+          const st = (await res.json()) as LocalBrowserTaskStatus
+          if (cancelled) return
+          onLocalTaskSyncRef.current?.(st)
+          if (st.url) setCurrentUrl(st.url)
+          if (st.title) setCurrentTitle(st.title)
+          if (st.active && st.connected) {
+            await fetchLocalPreview()
+          }
+        }
+      } catch {
+        // Ignore transient polling failures.
+      } finally {
+        if (!cancelled) {
+          timer = setTimeout(() => void pollLocal(), 1200)
+        }
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (cancelled) return
+      if (!inDocPip && document.visibilityState === 'hidden') {
+        clearTimer()
+      } else {
+        void pollLocal()
+      }
+    }
+
+    void pollLocal()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    return () => {
+      cancelled = true
+      clearTimer()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
+  }, [authHeaders, botId, fetchLocalPreview, inDocPip, isLocal, localConnected, open])
 
   useEffect(() => {
     if (!open || inDocPip || mode !== 'expanded' || !onModeChange) return
@@ -412,6 +567,41 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     onClose()
   }
 
+  const runLocalAction = async (action: 'focus' | 'pause' | 'resume' | 'stop') => {
+    if (!botId || toggling) return
+    setToggling(true)
+    setError('')
+    try {
+      const res = await fetch(
+        `/api/agent/bots/${encodeURIComponent(botId)}/local-browser/action`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authHeaders() || {}),
+          },
+          body: JSON.stringify({ action }),
+        },
+      )
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, '本机浏览器操作失败'))
+      }
+      const data = await res.json()
+      if (action === 'pause' || action === 'resume' || action === 'stop') {
+        onLocalTaskSyncRef.current?.(data)
+      }
+      if (action === 'stop') {
+        setPreviewSrc('')
+        closeDocPip()
+        onSessionClosed?.()
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '本机浏览器操作失败')
+    } finally {
+      setToggling(false)
+    }
+  }
+
   const handleToggleTakeover = async () => {
     if (!botId || !sessionId || !sessionActive || toggling) return
     setToggling(true)
@@ -468,6 +658,15 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   }
 
   const handleDestroySession = async () => {
+    if (isLocal) {
+      if (!confirmDestroy) {
+        setConfirmDestroy(true)
+        return
+      }
+      setConfirmDestroy(false)
+      await runLocalAction('stop')
+      return
+    }
     if (!botId || !sessionId || toggling) return
     if (!confirmDestroy) {
       setConfirmDestroy(true)
@@ -524,7 +723,26 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   const idleMinutes =
     idleRemainingSeconds !== null ? Math.max(0, Math.ceil(idleRemainingSeconds / 60)) : null
 
-  const statusMeta = !sessionActive
+  const localActionLabel = formatLocalBrowserActionLabel(localAction)
+  const localElapsedSec = localActionElapsedMs >= 2000 ? Math.floor(localActionElapsedMs / 1000) : 0
+
+  const statusMeta = isLocal
+    ? !localConnected
+      ? { label: '扩展离线', dot: 'bg-slate-400', text: 'text-slate-500 dark:text-slate-400' }
+      : localWaitingForHelp || (isGenerating && localPaused)
+      ? { label: '等待你操作', dot: 'bg-amber-500 animate-pulse', text: 'text-amber-700 dark:text-amber-300' }
+      : localPaused
+      ? { label: '已暂停', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-300' }
+      : localActionLabel
+      ? {
+          label: localElapsedSec > 0 ? `${localActionLabel} · ${localElapsedSec}s` : localActionLabel,
+          dot: 'bg-emerald-500 animate-pulse',
+          text: 'text-emerald-700 dark:text-emerald-300',
+        }
+      : localActive
+      ? { label: '本机同步中', dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-300' }
+      : { label: '已就绪', dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-300' }
+    : !sessionActive
     ? { label: '已结束', dot: 'bg-slate-400', text: 'text-slate-500 dark:text-slate-400' }
     : isGenerating && takeoverActive
     ? { label: '等待你操作', dot: 'bg-amber-500 animate-pulse', text: 'text-amber-700 dark:text-amber-300' }
@@ -532,18 +750,21 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     ? { label: '人工操控中', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-300' }
     : { label: '实时同步中', dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-300' }
 
-  const showNeedsHelpBanner = sessionActive && takeoverActive && isGenerating
+  const showNeedsHelpBanner = isLocal
+    ? localConnected && (localWaitingForHelp || (isGenerating && localPaused))
+    : sessionActive && takeoverActive && isGenerating
   const compactToolbar = isPip || inDocPip
 
   const cardContent = (
     <aside
       ref={asideRef}
       data-testid="browser-live-drawer"
-      aria-label="隔离浏览器实时桌面"
+      data-browser-backend={backend}
+      aria-label={isLocal ? '本机 Chrome 扩展实时预览' : '隔离浏览器实时桌面'}
       className={containerClass}
       style={floatingStyle}
     >
-      {/* 1. 极简顶栏：仅放图标 + 域名/标题 + 窗口形态按钮 */}
+      {/* 1. 极简顶栏 */}
       <div ref={topChromeRef} className="shrink-0">
         <div
           onMouseDown={handleHeaderMouseDown}
@@ -551,31 +772,60 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
             inDocPip ? 'cursor-default' : isDragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <Globe className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
             <span
               className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100"
-              title={currentUrl || currentTitle || '隔离浏览器实时桌面'}
+              title={effectiveUrl || effectiveTitle || (isLocal ? '本机 Chrome 扩展' : '隔离浏览器实时桌面')}
             >
               {displayHeading}
             </span>
-            {!compactToolbar && currentTitle && displayHost && currentTitle !== displayHost && (
-              <span
-                className="hidden max-w-[260px] truncate text-[11px] text-slate-400 md:inline dark:text-slate-500"
-                title={currentTitle}
+            {isLocal && (
+              <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                本机
+              </span>
+            )}
+            {canSwitchBackend && onSwitchBackend && !compactToolbar && (
+              <button
+                type="button"
+                onClick={() => onSwitchBackend(isLocal ? 'sandbox' : 'local')}
+                className="ml-1 shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 cursor-pointer"
+                title={isLocal ? '切换为云端隔离浏览器沙箱' : '切换为本机 Chrome 扩展'}
               >
-                {currentTitle}
+                {isLocal ? '切到云端' : '切到本机'}
+              </button>
+            )}
+            {!isLocal && !compactToolbar && effectiveTitle && displayHost && effectiveTitle !== displayHost && (
+              <span
+                className="hidden max-w-[220px] truncate text-[11px] text-slate-400 md:inline dark:text-slate-500"
+                title={effectiveTitle}
+              >
+                {effectiveTitle}
               </span>
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
+            {isLocal && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={!localConnected || !localActive || toggling}
+                onClick={() => void runLocalAction('focus')}
+                className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                title="切到本机 Chrome 任务窗口"
+                aria-label="聚焦本机 Chrome 窗口"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </Button>
+            )}
             {pipSupported && (
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={pipOpening || (!inDocPip && !sessionActive)}
+                disabled={pipOpening || (!inDocPip && !pipActive)}
                 onClick={handleToggleDocPip}
                 className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
                 title={inDocPip ? '返回页面内窗口' : '弹出系统置顶悬浮窗'}
@@ -607,7 +857,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
               size="sm"
               onClick={handleCollapse}
               className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-              title="收起面板（容器保持运行）"
+              title={isLocal ? '收起预览（扩展保持连接）' : '收起面板（容器保持运行）'}
               aria-label="收起实时桌面"
             >
               <X className="h-3.5 w-3.5" />
@@ -615,19 +865,20 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
           </div>
         </div>
 
-        {/* 仅当 AI 真正阻塞等待人工完成操作时显示柔和交接提示 */}
         {showNeedsHelpBanner && (
           <div className="flex items-center gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 animate-pulse" />
             <span className="truncate">
-              等待你操作 — 在下方浏览器完成后，点击底部「{compactToolbar ? '交还' : '交还 AI'}」继续执行
+              {isLocal
+                ? '等待你操作 — 点击画面切到本机 Chrome 完成后，点底部「继续」恢复执行'
+                : `等待你操作 — 在下方浏览器完成后，点击底部「${compactToolbar ? '交还' : '交还 AI'}」继续执行`}
             </span>
           </div>
         )}
 
-        {(error || pipFailed) && (
+        {(error || pipFailed || (isLocal && localTask?.last_error)) && (
           <div className="border-b border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300">
-            {error || '无法打开系统悬浮窗，请检查浏览器权限或重试'}
+            {error || localTask?.last_error || '无法打开系统悬浮窗，请检查浏览器权限或重试'}
           </div>
         )}
       </div>
@@ -647,7 +898,55 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
               : 'relative flex h-full w-full items-center justify-center overflow-hidden'
           }
         >
-          {!sessionActive ? (
+          {isLocal ? (
+            !localConnected ? (
+              <div className="space-y-2 p-4 text-center">
+                <Globe className="mx-auto h-7 w-7 text-slate-400 dark:text-slate-600" />
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  本机 Chrome 扩展当前已离线
+                </p>
+                {onOpenBrowserSettings && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={onOpenBrowserSettings}
+                    className="h-7 px-2.5 text-[11px] cursor-pointer"
+                  >
+                    前往配置配对
+                  </Button>
+                )}
+              </div>
+            ) : previewSrc ? (
+              <button
+                type="button"
+                onClick={() => void runLocalAction('focus')}
+                className="group relative block h-full w-full cursor-pointer border-0 bg-transparent p-0"
+                title="点击切到本机 Chrome 窗口"
+              >
+                <img
+                  src={previewSrc}
+                  alt="本机 Chrome 实时预览"
+                  className="block h-full w-full object-contain"
+                />
+                <span className="pointer-events-none absolute right-2 bottom-2 rounded-md bg-slate-900/75 px-2 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                  点击切到本机 Chrome
+                </span>
+              </button>
+            ) : (
+              <div className="space-y-1.5 p-4 text-center">
+                <Globe className="mx-auto h-7 w-7 text-sky-400/70 dark:text-sky-500/60" />
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {localActive ? '正在获取本机标签页画面…' : '本机 Chrome 已就绪，等待页面打开'}
+                </p>
+                {!compactToolbar && (
+                  <p className="text-[11px] text-slate-500">
+                    发消息让 AI 浏览网页时，会自动在专属任务标签页中打开并同步预览。
+                  </p>
+                )}
+              </div>
+            )
+          ) : !sessionActive ? (
             <div className="space-y-1.5 p-4 text-center">
               <Monitor className="mx-auto h-7 w-7 text-slate-400 dark:text-slate-600" />
               <p className="text-xs font-medium text-slate-700 dark:text-slate-300">浏览器会话已结束并销毁</p>
@@ -683,7 +982,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         )}
       </div>
 
-      {/* 3. 安静底栏：左侧状态灯 + 文字，右侧主操作与维护按钮 */}
+      {/* 3. 安静底栏 */}
       <div
         ref={bottomChromeRef}
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/90 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-900"
@@ -691,7 +990,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         <div
           className="flex min-w-0 items-center gap-1.5 text-[11px]"
           title={
-            sessionActive && idleRemainingSeconds !== null
+            !isLocal && sessionActive && idleRemainingSeconds !== null
               ? `${statusMeta.label} · 空闲剩余约 ${idleRemainingSeconds} 秒后自动销毁`
               : statusMeta.label
           }
@@ -699,7 +998,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         >
           <span className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dot}`} />
           <span className={`truncate font-medium ${statusMeta.text}`}>{statusMeta.label}</span>
-          {!compactToolbar && sessionActive && idleMinutes !== null && (
+          {!isLocal && !compactToolbar && sessionActive && idleMinutes !== null && (
             <span className="hidden shrink-0 font-mono text-[11px] text-slate-400 sm:inline">
               · 保活 {idleMinutes}m
             </span>
@@ -707,85 +1006,160 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={loading || toggling || !sessionActive}
-            onClick={() => void handleRestartBrowser()}
-            className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-            title="重启浏览器窗口（保留容器）"
-            aria-label="重启浏览器窗口"
-          >
-            <RotateCcw className={`h-3.5 w-3.5 ${toggling ? 'animate-spin' : ''}`} />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={loading || !sessionActive}
-            onClick={() => void loadTicket()}
-            className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-            title="重新连接实时桌面画面"
-            aria-label="重新连接实时桌面"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={takeoverActive ? 'default' : 'outline'}
-            disabled={!sessionActive || toggling}
-            onClick={() => void handleToggleTakeover()}
-            className={`h-7 px-2 text-[11px] cursor-pointer ${
-              takeoverActive
-                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                : 'border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-950/40'
-            }`}
-            title={takeoverActive ? '交还 AI 继续操控' : '接管浏览器操控'}
-          >
-            {toggling ? (
-              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-            ) : takeoverActive ? (
-              <Play className="mr-1 h-3 w-3" />
-            ) : (
-              <Hand className="mr-1 h-3 w-3" />
-            )}
-            <span>{compactToolbar ? (takeoverActive ? '交还' : '接管') : takeoverActive ? '交还 AI' : '接管操控'}</span>
-          </Button>
-          {confirmDestroy ? (
-            <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-1.5 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
-              <span className="text-[10px] text-rose-700 dark:text-rose-300">确认结束？</span>
-              <button
+          {isLocal ? (
+            <>
+              <Button
                 type="button"
-                disabled={toggling}
-                onClick={() => void handleDestroySession()}
-                className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                variant="ghost"
+                size="sm"
+                disabled={!localConnected || !localActive || previewLoading}
+                onClick={() => void fetchLocalPreview()}
+                className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                title="立即刷新本机标签页预览"
+                aria-label="刷新本机预览"
               >
-                结束
-              </button>
-              <button
+                <RefreshCw className={`h-3.5 w-3.5 ${previewLoading ? 'animate-spin' : ''}`} />
+              </Button>
+              <Button
                 type="button"
-                onClick={() => setConfirmDestroy(false)}
-                className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer"
+                size="sm"
+                variant={localPaused ? 'default' : 'outline'}
+                disabled={!localConnected || toggling}
+                onClick={() => void runLocalAction(localPaused ? 'resume' : 'pause')}
+                className={`h-7 px-2 text-[11px] cursor-pointer ${
+                  localPaused
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-950/40'
+                }`}
+                title={localPaused ? '继续执行 AI 任务' : '暂停 AI 操作以便你接手'}
               >
-                取消
-              </button>
-            </div>
+                {toggling ? (
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                ) : localPaused ? (
+                  <Play className="mr-1 h-3 w-3" />
+                ) : (
+                  <Pause className="mr-1 h-3 w-3" />
+                )}
+                <span>{localPaused ? '继续' : '暂停'}</span>
+              </Button>
+              {confirmDestroy ? (
+                <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-1.5 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
+                  <span className="text-[10px] text-rose-700 dark:text-rose-300">确认停止？</span>
+                  <button
+                    type="button"
+                    disabled={toggling}
+                    onClick={() => void handleDestroySession()}
+                    className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                  >
+                    停止
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDestroy(false)}
+                    className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={toggling || (!localActive && !localPaused)}
+                  onClick={() => void handleDestroySession()}
+                  className="h-7 border-rose-200 px-2 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-900/70 dark:text-rose-400 dark:hover:bg-rose-950/40 cursor-pointer"
+                  title="停止任务并关闭 AI 专属标签页"
+                  aria-label="停止本机浏览器任务"
+                >
+                  <Square className="mr-1 h-3 w-3" />
+                  <span>停止</span>
+                </Button>
+              )}
+            </>
           ) : (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!sessionId || toggling}
-              onClick={() => void handleDestroySession()}
-              className="h-7 border-rose-200 px-2 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-900/70 dark:text-rose-400 dark:hover:bg-rose-950/40 cursor-pointer"
-              title="结束并销毁浏览器容器"
-              aria-label="销毁浏览器容器"
-            >
-              <Power className="mr-1 h-3 w-3" />
-              <span>结束</span>
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={loading || toggling || !sessionActive}
+                onClick={() => void handleRestartBrowser()}
+                className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                title="重启浏览器窗口（保留容器）"
+                aria-label="重启浏览器窗口"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 ${toggling ? 'animate-spin' : ''}`} />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={loading || !sessionActive}
+                onClick={() => void loadTicket()}
+                className="h-7 px-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                title="重新连接实时桌面画面"
+                aria-label="重新连接实时桌面"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={takeoverActive ? 'default' : 'outline'}
+                disabled={!sessionActive || toggling}
+                onClick={() => void handleToggleTakeover()}
+                className={`h-7 px-2 text-[11px] cursor-pointer ${
+                  takeoverActive
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-950/40'
+                }`}
+                title={takeoverActive ? '交还 AI 继续操控' : '接管浏览器操控'}
+              >
+                {toggling ? (
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                ) : takeoverActive ? (
+                  <Play className="mr-1 h-3 w-3" />
+                ) : (
+                  <Hand className="mr-1 h-3 w-3" />
+                )}
+                <span>{compactToolbar ? (takeoverActive ? '交还' : '接管') : takeoverActive ? '交还 AI' : '接管操控'}</span>
+              </Button>
+              {confirmDestroy ? (
+                <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-1.5 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
+                  <span className="text-[10px] text-rose-700 dark:text-rose-300">确认结束？</span>
+                  <button
+                    type="button"
+                    disabled={toggling}
+                    onClick={() => void handleDestroySession()}
+                    className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                  >
+                    结束
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDestroy(false)}
+                    className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!sessionId || toggling}
+                  onClick={() => void handleDestroySession()}
+                  className="h-7 border-rose-200 px-2 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-900/70 dark:text-rose-400 dark:hover:bg-rose-950/40 cursor-pointer"
+                  title="结束并销毁浏览器容器"
+                  aria-label="销毁浏览器容器"
+                >
+                  <Power className="mr-1 h-3 w-3" />
+                  <span>结束</span>
+                </Button>
+              )}
+            </>
           )}
         </div>
       </div>

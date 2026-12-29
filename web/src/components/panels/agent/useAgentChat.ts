@@ -41,6 +41,7 @@ interface UseAgentChatOptions {
   isClearingHistory: boolean
   isStartingNewTopic: boolean
   readOnlyMode?: boolean
+  browserBackend?: 'auto' | 'local' | 'sandbox'
   pinnedMcpIds?: string[]
   pinnedSkillIds?: string[]
   onClearPinnedExtensions?: () => void
@@ -111,6 +112,7 @@ export function useAgentChat({
   isClearingHistory,
   isStartingNewTopic,
   readOnlyMode = false,
+  browserBackend = 'auto',
   pinnedMcpIds,
   pinnedSkillIds,
   onClearPinnedExtensions,
@@ -369,6 +371,7 @@ export function useAgentChat({
           command,
           question_followup: questionFollowup,
           ...(readOnlyMode ? { read_only_mode: true } : {}),
+          ...(browserBackend && browserBackend !== 'auto' ? { browser_backend: browserBackend } : {}),
           ...(pinnedMcpIds && pinnedMcpIds.length > 0 ? { pinned_mcp_ids: pinnedMcpIds } : {}),
           ...(pinnedSkillIds && pinnedSkillIds.length > 0 ? { pinned_skill_ids: pinnedSkillIds } : {}),
           ...(selectedSharedKbIds !== undefined ? { selected_shared_kb_ids: selectedSharedKbIds } : {}),

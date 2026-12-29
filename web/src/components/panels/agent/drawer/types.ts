@@ -154,6 +154,10 @@ export interface RuntimeProfileData {
   browser_allow_interactions?: boolean
   browser_allow_downloads?: boolean
   browser_live_desktop?: boolean
+  local_browser_paired?: boolean
+  local_browser_connected?: boolean
+  local_browser_preferred_backend?: 'auto' | 'local' | 'sandbox'
+  effective_browser_backend?: 'local' | 'sandbox' | 'none'
   visible_services: RuntimeVisibleService[]
   visible_apis_count: number
 }

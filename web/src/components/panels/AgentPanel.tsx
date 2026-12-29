@@ -78,7 +78,11 @@ import { KbDocDetailDrawer } from './knowledge/KbDocDetailDrawer'
 import { BrowserLiveDrawer } from './agent/BrowserLiveDrawer'
 import { SandboxTerminalDrawer } from './agent/SandboxTerminalDrawer'
 import { useAgentLiveBrowser } from './agent/useAgentLiveBrowser'
-import { resolveNextBrowserViewMode } from '@/lib/browser-live-layout'
+import {
+  resolveFrontendBrowserBackend,
+  resolveNextBrowserViewMode,
+  type BrowserBackendPreference,
+} from '@/lib/browser-live-layout'
 import { ChatQuestionOutline } from './agent/ChatQuestionOutline'
 import { ConsentGateCard, type ApprovalData } from './agent/ConsentGateCard'
 import { AgentSecureFormCard } from './agent/AgentSecureFormCard'
@@ -749,9 +753,72 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     startLiveBrowser,
     syncLiveBrowserStatus,
     handleCloseLiveBrowserBar,
+    localBrowserInfo = {
+      paired: false,
+      connected: false,
+      preferredBackend: 'auto' as BrowserBackendPreference,
+      deviceLabel: '',
+      extensionVersion: '',
+      browserName: '',
+    },
+    localTaskStatus = null,
+    startLocalBrowserTask,
+    syncLocalTaskStatus,
   } = useAgentLiveBrowser({ activeBotId, isGenerating })
 
+  const [sessionBrowserBackendOverride, setSessionBrowserBackendOverride] =
+    useState<BrowserBackendPreference>('auto')
+  useEffect(() => {
+    setSessionBrowserBackendOverride('auto')
+  }, [activeBotId])
+
+  const rpBrowserMode = activeBot?.runtime_profile?.browser_mode
+  const sandboxBrowserEnabled = Boolean(
+    rpBrowserMode
+      ? rpBrowserMode !== 'disabled'
+      : activeBot?.runtime_profile?.browser_enabled
+        && activeBot?.runtime_profile?.effective_browser_backend !== 'local',
+  )
+  const effectiveBrowserBackend = resolveFrontendBrowserBackend({
+    requested: sessionBrowserBackendOverride,
+    preferred: localBrowserInfo.preferredBackend,
+    localConnected: localBrowserInfo.connected,
+    sandboxEnabled: sandboxBrowserEnabled,
+  })
+  const activeDrawerBackend: 'local' | 'sandbox' =
+    activeLiveBrowser?.session_id && !localTaskStatus?.active && effectiveBrowserBackend === 'sandbox'
+      ? 'sandbox'
+      : effectiveBrowserBackend === 'local' || Boolean(localTaskStatus?.active)
+      ? 'local'
+      : 'sandbox'
+  const isLocalDrawerMode = activeDrawerBackend === 'local'
+  const browserCapabilityAvailable =
+    effectiveBrowserBackend !== 'none' || Boolean(activeLiveBrowser?.session_id)
+  const browserSessionActive = isLocalDrawerMode
+    ? Boolean(localTaskStatus?.active)
+    : hasActiveLiveBrowser
+  const browserTakeoverActive = isLocalDrawerMode
+    ? Boolean(localTaskStatus?.paused)
+    : Boolean(activeLiveBrowser?.takeover_active)
+  const browserDrawerOpen = isLocalDrawerMode
+    ? browserViewMode !== 'minimized'
+    : Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')
+
   const handleToggleOrStartLiveBrowser = () => {
+    if (isLocalDrawerMode) {
+      if (browserViewMode !== 'minimized') {
+        setBrowserViewMode('minimized')
+      } else if (localTaskStatus?.active) {
+        setBrowserViewMode(lastOpenBrowserMode)
+      } else if (startLocalBrowserTask) {
+        void startLocalBrowserTask({ openMode: lastOpenBrowserMode }).then((res) => {
+          if (!res.ok) {
+            showToast({ type: 'error', message: res.error || '启动本机浏览器失败' })
+          }
+        })
+      }
+      return
+    }
     if (activeLiveBrowser?.session_id) {
       const currentMode = liveBrowserSessionId ? browserViewMode : 'minimized'
       const nextMode = resolveNextBrowserViewMode(currentMode, lastOpenBrowserMode)
@@ -781,8 +848,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     if (!helpApproval || !liveSid) return
     if (autoOpenedHelpApprovalRef.current === helpApproval.approval_id) return
     autoOpenedHelpApprovalRef.current = helpApproval.approval_id
-    setLiveBrowserSessionId(liveSid)
-    setBrowserViewMode('expanded')
+    const helpBackend = String(helpApproval?.payload?.browser_backend || 'sandbox')
+    if (helpBackend === 'local') {
+      setBrowserViewMode('pip')
+    } else {
+      setLiveBrowserSessionId(liveSid)
+      setBrowserViewMode('expanded')
+    }
   }, [messages, setLiveBrowserSessionId, setBrowserViewMode])
 
   useEffect(() => {
@@ -1890,6 +1962,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     isClearingHistory,
     isStartingNewTopic,
     readOnlyMode: isReadOnlyMode,
+    browserBackend: sessionBrowserBackendOverride,
     pinnedMcpIds,
     pinnedSkillIds,
     onClearPinnedExtensions: handleClearPinnedExtensions,
@@ -3696,10 +3769,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           moreMenuRef={moreMenuRef}
           isExporting={isExporting}
           isLightweightMode={isLightweightMode}
-          showBrowserButton={!isLightweightMode && Boolean(activeBotId) && Boolean(activeBot?.runtime_profile?.browser_enabled)}
-          hasActiveLiveBrowser={hasActiveLiveBrowser}
-          liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
-          browserDrawerOpen={Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')}
+          showBrowserButton={!isLightweightMode && Boolean(activeBotId) && browserCapabilityAvailable}
+          hasActiveLiveBrowser={browserSessionActive}
+          liveBrowserTakeover={browserTakeoverActive}
+          browserDrawerOpen={browserDrawerOpen}
+          isLocalBrowser={isLocalDrawerMode}
           startingLiveBrowser={startingLiveBrowser}
           onOpenOrStartBrowser={handleToggleOrStartLiveBrowser}
           showTerminalButton={!isLightweightMode && Boolean(activeBotId)}
@@ -4261,10 +4335,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           isReadOnlyMode={isReadOnlyMode}
           onToggleReadOnlyMode={() => setIsReadOnlyMode((prev) => !prev)}
           showBrowserQuickButton={!isLightweightMode && Boolean(activeBotId)}
-          browserEnabled={Boolean(activeBot?.runtime_profile?.browser_enabled)}
-          hasActiveLiveBrowser={hasActiveLiveBrowser}
-          liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
-          browserDrawerOpen={Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')}
+          browserEnabled={browserCapabilityAvailable}
+          hasActiveLiveBrowser={browserSessionActive}
+          liveBrowserTakeover={browserTakeoverActive}
+          browserDrawerOpen={browserDrawerOpen}
+          isLocalBrowser={isLocalDrawerMode}
           startingLiveBrowser={startingLiveBrowser}
           onToggleOrStartBrowser={handleToggleOrStartLiveBrowser}
           onOpenBrowserSettings={openSandboxSettings}
@@ -4295,21 +4370,41 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       </section>
 
       <BrowserLiveDrawer
-        open={Boolean(liveBrowserSessionId && activeBotId && browserViewMode !== 'minimized')}
+        open={
+          Boolean(activeBotId)
+          && browserViewMode !== 'minimized'
+          && (isLocalDrawerMode || Boolean(liveBrowserSessionId))
+        }
         mode={browserViewMode === 'expanded' ? 'expanded' : 'pip'}
         onModeChange={(nextMode) => {
           setBrowserViewMode(nextMode)
         }}
         botId={activeBotId}
-        sessionId={liveBrowserSessionId || ''}
+        sessionId={isLocalDrawerMode ? (localTaskStatus?.session_id || '') : (liveBrowserSessionId || '')}
+        backend={activeDrawerBackend}
+        localConnected={localBrowserInfo.connected}
+        localTask={localTaskStatus}
+        onLocalTaskSync={syncLocalTaskStatus}
+        onOpenBrowserSettings={openSandboxSettings}
+        canSwitchBackend={localBrowserInfo.connected && sandboxBrowserEnabled}
+        onSwitchBackend={(next) => {
+          setSessionBrowserBackendOverride(next)
+          setBrowserViewMode('pip')
+        }}
         isGenerating={isGenerating}
         onStatusSync={syncLiveBrowserStatus}
         onClose={() => setBrowserViewMode('minimized')}
         onSessionClosed={() => {
-          setActiveLiveBrowser(null)
-          setLiveBrowserSessionId(null)
-          setBrowserViewMode('minimized')
-          resetLastOpenBrowserMode?.()
+          if (isLocalDrawerMode) {
+            syncLocalTaskStatus?.(null)
+            setBrowserViewMode('minimized')
+            resetLastOpenBrowserMode?.()
+          } else {
+            setActiveLiveBrowser(null)
+            setLiveBrowserSessionId(null)
+            setBrowserViewMode('minimized')
+            resetLastOpenBrowserMode?.()
+          }
         }}
       />
 

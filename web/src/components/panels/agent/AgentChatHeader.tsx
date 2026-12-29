@@ -65,6 +65,7 @@ export interface AgentChatHeaderProps {
   hasActiveLiveBrowser?: boolean
   liveBrowserTakeover?: boolean
   browserDrawerOpen?: boolean
+  isLocalBrowser?: boolean
   startingLiveBrowser?: boolean
   onOpenOrStartBrowser?: () => void
   showTerminalButton?: boolean
@@ -112,6 +113,7 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
   hasActiveLiveBrowser = false,
   liveBrowserTakeover = false,
   browserDrawerOpen = false,
+  isLocalBrowser = false,
   startingLiveBrowser = false,
   onOpenOrStartBrowser,
   showTerminalButton = false,
@@ -388,18 +390,32 @@ export const AgentChatHeader: React.FC<AgentChatHeaderProps> = ({
             }`}
             aria-label={
               browserDrawerOpen
-                ? '收起实时浏览器'
+                ? isLocalBrowser
+                  ? '收起本机浏览器预览'
+                  : '收起实时浏览器'
                 : hasActiveLiveBrowser
-                ? '打开实时浏览器'
+                ? isLocalBrowser
+                  ? '打开本机浏览器预览'
+                  : '打开实时浏览器'
+                : isLocalBrowser
+                ? '打开本机 Chrome 扩展'
                 : '启动隔离浏览器'
             }
             title={
               browserDrawerOpen
-                ? '收起实时浏览器（容器保持运行）'
+                ? isLocalBrowser
+                  ? '收起本机 Chrome 预览（扩展保持连接）'
+                  : '收起实时浏览器（容器保持运行）'
                 : hasActiveLiveBrowser
                 ? liveBrowserTakeover
-                  ? '隔离浏览器运行中（人工操控中）— 点击打开'
+                  ? isLocalBrowser
+                    ? '本机 Chrome 已暂停等待你操作 — 点击打开'
+                    : '隔离浏览器运行中（人工操控中）— 点击打开'
+                  : isLocalBrowser
+                  ? '本机 Chrome 专属任务运行中 — 点击打开'
                   : '隔离浏览器运行中 — 点击打开'
+                : isLocalBrowser
+                ? '已连接本机 Chrome 扩展 — 点击打开预览（默认右下角小窗）'
                 : '无需发消息，直接启动隔离浏览器（默认右下角小窗）'
             }
           >

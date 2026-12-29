@@ -31,6 +31,7 @@ import { useApiStore } from '@/stores/apiStore'
 import { getAccessToken } from '@/lib/auth'
 import { extractApiError } from '@/lib/http'
 import { BrowserLiveDrawer } from '../agent/BrowserLiveDrawer'
+import { LocalBrowserBridgeCard } from './LocalBrowserBridgeCard'
 import { SettingsPageShell, SettingsStickyFooter } from './SettingsPageShell'
 import { SETTINGS_SECTION_META } from './settingsNavMeta'
 
@@ -768,6 +769,8 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
           </div>
         </section>
       )}
+
+      <LocalBrowserBridgeCard showToast={showToast} />
 
       {statusData?.browser_sandbox && (() => {
         const bs = statusData.browser_sandbox

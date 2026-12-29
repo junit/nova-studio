@@ -8,6 +8,8 @@ import {
   computeBrowserPipWidth,
   computeBrowserResizedWidth,
   extractDisplayHost,
+  formatLocalBrowserActionLabel,
+  resolveFrontendBrowserBackend,
   resolveNextBrowserViewMode,
 } from '../src/lib/browser-live-layout.ts'
 import { isDocumentPipSupported } from '../src/lib/document-pip.ts'
@@ -101,4 +103,43 @@ test('resolveNextBrowserViewMode defaults to pip and remembers last open mode', 
   assert.equal(resolveNextBrowserViewMode('pip', 'pip'), 'minimized')
   assert.equal(resolveNextBrowserViewMode('expanded', 'expanded'), 'minimized')
   assert.equal(resolveNextBrowserViewMode('minimized', 'expanded'), 'expanded')
+})
+
+test('resolveFrontendBrowserBackend mirrors backend precedence and fallbacks', () => {
+  assert.equal(
+    resolveFrontendBrowserBackend({ localConnected: true, sandboxEnabled: true }),
+    'local',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ preferred: 'sandbox', localConnected: true, sandboxEnabled: true }),
+    'sandbox',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ preferred: 'sandbox', localConnected: true, sandboxEnabled: false }),
+    'local',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ requested: 'sandbox', localConnected: true, sandboxEnabled: false }),
+    'none',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ requested: 'local', localConnected: false, sandboxEnabled: true }),
+    'none',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ localConnected: false, sandboxEnabled: true }),
+    'sandbox',
+  )
+  assert.equal(
+    resolveFrontendBrowserBackend({ localConnected: false, sandboxEnabled: false }),
+    'none',
+  )
+})
+
+test('formatLocalBrowserActionLabel maps known actions and hides unknown values', () => {
+  assert.equal(formatLocalBrowserActionLabel('open'), '打开网页')
+  assert.equal(formatLocalBrowserActionLabel('press'), '按键操作')
+  assert.equal(formatLocalBrowserActionLabel('scroll'), '滚动页面')
+  assert.equal(formatLocalBrowserActionLabel('network_logs'), '读取网络日志')
+  assert.equal(formatLocalBrowserActionLabel('unknown_xyz'), '')
 })

@@ -1,5 +1,7 @@
 export type BrowserOpenMode = 'pip' | 'expanded'
 export type BrowserViewMode = 'minimized' | BrowserOpenMode
+export type BrowserBackendPreference = 'auto' | 'local' | 'sandbox'
+export type EffectiveBrowserBackend = 'local' | 'sandbox' | 'none'
 
 export const BROWSER_DESKTOP_WIDTH = 1280
 export const BROWSER_DESKTOP_HEIGHT = 800
@@ -18,6 +20,46 @@ export function resolveNextBrowserViewMode(
     return 'minimized'
   }
   return lastOpenMode === 'expanded' ? 'expanded' : 'pip'
+}
+
+export function resolveFrontendBrowserBackend(opts: {
+  requested?: BrowserBackendPreference
+  preferred?: BrowserBackendPreference
+  localConnected: boolean
+  sandboxEnabled: boolean
+}): EffectiveBrowserBackend {
+  const requested = opts.requested || 'auto'
+  const preferred = opts.preferred || 'auto'
+  if (requested === 'sandbox') {
+    return opts.sandboxEnabled ? 'sandbox' : 'none'
+  }
+  if (requested === 'local') {
+    return opts.localConnected ? 'local' : 'none'
+  }
+  if (preferred === 'sandbox') {
+    if (opts.sandboxEnabled) return 'sandbox'
+    return opts.localConnected ? 'local' : 'none'
+  }
+  if (opts.localConnected) return 'local'
+  return opts.sandboxEnabled ? 'sandbox' : 'none'
+}
+
+const LOCAL_ACTION_LABELS: Record<string, string> = {
+  open: '打开网页',
+  snapshot: '读取页面',
+  click: '点击交互',
+  type: '填写表单',
+  press: '按键操作',
+  scroll: '滚动页面',
+  screenshot: '截取画面',
+  focus: '聚焦窗口',
+  console_logs: '读取控制台',
+  network_logs: '读取网络日志',
+}
+
+export function formatLocalBrowserActionLabel(action: string): string {
+  const clean = String(action || '').trim().toLowerCase()
+  return LOCAL_ACTION_LABELS[clean] || ''
 }
 
 export function extractDisplayHost(rawUrl: string): string {

@@ -11,6 +11,7 @@ import * as sse from '../src/lib/sse.ts'
 import * as sessionKnowledge from '../src/lib/session-knowledge.ts'
 import * as secureForms from '../src/lib/agent-secure-forms.ts'
 import * as rewindTimeline from '../src/lib/rewind-timeline.ts'
+import * as browserLiveLayout from '../src/lib/browser-live-layout.ts'
 import { providerProfileChanged } from '../src/lib/agent-settings.ts'
 import { compileComponent } from './test-mcp-observation.mjs'
 
@@ -73,7 +74,7 @@ async function mount(t, history = [original], network = {}) {
     ['@/stores/apiStore', { CLOUD_SERVICES: [], DEFAULT_CLOUD_SERVICES: [], useApiStore: select => select({ apis: [], cloudServices: [], activeServiceId: 'im', showToast: toast => toasts.push(toast) }) }],
     ['@/lib/auth', { getAccessToken: () => identity }],
     ['@/lib/model-registry', { MODELS_UPDATED_EVENT: 'nova:models-updated', formatContextWindow: () => '' }],
-    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/agent-secure-forms', secureForms], ['@/lib/rewind-timeline', rewindTimeline], ['@/lib/threadLedger', threadLedger], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse], ['@/lib/session-knowledge', sessionKnowledge],
+    ['@/lib/defaults', defaults], ['@/lib/agent-questions', questions], ['@/lib/agent-secure-forms', secureForms], ['@/lib/rewind-timeline', rewindTimeline], ['@/lib/browser-live-layout', browserLiveLayout], ['@/lib/threadLedger', threadLedger], ['@/lib/agent-diagnostics', diagnostics], ['@/lib/slash-commands', commands], ['@/lib/sse', sse], ['@/lib/session-knowledge', sessionKnowledge],
     ['../knowledge/useReparseJob', { useReparseJob: () => ({ activeJob: null, startJobFromResponse: () => {}, cancelJob: async () => {} }) }],
     ['./knowledge/useReparseJob', { useReparseJob: () => ({ activeJob: null, startJobFromResponse: () => {}, cancelJob: async () => {} }) }],
     ['@/lib/http', { extractApiError: async (_res, fallback) => fallback || 'error' }],
@@ -98,6 +99,17 @@ async function mount(t, history = [original], network = {}) {
         startLiveBrowser: async () => ({ ok: true }),
         syncLiveBrowserStatus: () => {},
         handleCloseLiveBrowserBar: async () => {},
+        localBrowserInfo: {
+          paired: false,
+          connected: false,
+          preferredBackend: 'auto',
+          deviceLabel: '',
+          extensionVersion: '',
+          browserName: '',
+        },
+        localTaskStatus: null,
+        startLocalBrowserTask: async () => ({ ok: true }),
+        syncLocalTaskStatus: () => {},
       }),
     }],
   ])

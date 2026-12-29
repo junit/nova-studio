@@ -147,6 +147,7 @@ export interface AgentChatComposerProps {
   hasActiveLiveBrowser?: boolean
   liveBrowserTakeover?: boolean
   browserDrawerOpen?: boolean
+  isLocalBrowser?: boolean
   startingLiveBrowser?: boolean
   onToggleOrStartBrowser?: () => void
   onOpenBrowserSettings?: () => void
@@ -252,6 +253,7 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
   hasActiveLiveBrowser = false,
   liveBrowserTakeover = false,
   browserDrawerOpen = false,
+  isLocalBrowser = false,
   startingLiveBrowser = false,
   onToggleOrStartBrowser,
   onOpenBrowserSettings,
@@ -669,24 +671,40 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                   aria-pressed={browserEnabled ? (browserDrawerOpen || hasActiveLiveBrowser) : undefined}
                   aria-label={
                     !browserEnabled
-                      ? '隔离浏览器未开启，点击前往配置'
+                      ? '浏览器未开启，点击前往配置'
                       : browserDrawerOpen
-                      ? '收起实时浏览器窗口'
+                      ? isLocalBrowser
+                        ? '收起本机浏览器预览'
+                        : '收起实时浏览器窗口'
                       : hasActiveLiveBrowser
-                      ? '打开实时浏览器'
+                      ? isLocalBrowser
+                        ? '打开本机浏览器预览'
+                        : '打开实时浏览器'
+                      : isLocalBrowser
+                      ? '打开本机 Chrome 扩展'
                       : '启动隔离浏览器'
                   }
                   title={
                     !browserEnabled
-                      ? '隔离浏览器未开启 — 点击前往配置'
+                      ? '尚未连接本机扩展或开启隔离浏览器 — 点击前往配置'
                       : startingLiveBrowser
-                      ? '正在启动隔离浏览器…'
+                      ? isLocalBrowser
+                        ? '正在连接本机 Chrome…'
+                        : '正在启动隔离浏览器…'
                       : browserDrawerOpen
-                      ? '收起实时浏览器（容器保持运行）'
+                      ? isLocalBrowser
+                        ? '收起本机 Chrome 预览（扩展保持连接）'
+                        : '收起实时浏览器（容器保持运行）'
                       : hasActiveLiveBrowser
                       ? liveBrowserTakeover
-                        ? '隔离浏览器人工操控中 — 点击打开'
+                        ? isLocalBrowser
+                          ? '本机 Chrome 已暂停等待你操作 — 点击打开'
+                          : '隔离浏览器人工操控中 — 点击打开'
+                        : isLocalBrowser
+                        ? '本机 Chrome 任务运行中 — 点击打开'
                         : '隔离浏览器运行中 — 点击打开'
+                      : isLocalBrowser
+                      ? '已连接本机 Chrome 扩展 — 点击打开预览'
                       : '启动隔离浏览器'
                   }
                   onClick={() => {
