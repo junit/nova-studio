@@ -3,14 +3,20 @@ import {
   Activity,
   AlertTriangle,
   Box,
+  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   Cpu,
+  FileSearch,
+  Globe,
+  Hand,
   HardDrive,
   Loader2,
   Monitor,
+  MousePointerClick,
+  PenLine,
   RefreshCw,
   RotateCcw,
   Save,
@@ -779,41 +785,54 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
         const browserDiscoveryLabel =
           bs.discovery_mode === 'registry' ? '数据库自注册发现' : '静态地址'
         return (
-        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xs space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Activity className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                隔离浏览器
-              </h4>
-              <Badge
-                variant="outline"
-                className={
-                  browserBadgeOk
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                }
-              >
-                {browserBadgeText}
-              </Badge>
-              {isRemoteBrowser && (
-                <Badge
-                  variant="outline"
-                  className="border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
-                >
-                  {browserDiscoveryLabel}
-                </Badge>
-              )}
-              {browserBadgeOk &&
-                (bs.capability_enabled === false ||
-                  bs.policy_mode === 'disabled') && (
-                  <Badge
-                    variant="outline"
-                    className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xs space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600 ring-1 ring-sky-200/70 dark:bg-sky-950/60 dark:text-sky-400 dark:ring-sky-800/70">
+                <Globe className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    隔离浏览器（实时桌面）
+                  </h4>
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                      browserBadgeOk
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
                   >
-                    能力未启用
-                  </Badge>
-                )}
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        browserBadgeOk ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                    />
+                    {browserBadgeText}
+                  </span>
+                  {isRemoteBrowser && (
+                    <Badge
+                      variant="outline"
+                      className="border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300"
+                    >
+                      {browserDiscoveryLabel}
+                    </Badge>
+                  )}
+                  {browserBadgeOk &&
+                    (bs.capability_enabled === false ||
+                      bs.policy_mode === 'disabled') && (
+                      <Badge
+                        variant="outline"
+                        className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                      >
+                        能力未启用
+                      </Badge>
+                    )}
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  容器隔离 Chromium 桌面，支持对话内自动操作、画中画预览与随时人工接管
+                </p>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {(() => {
@@ -885,6 +904,25 @@ export const SandboxSettingsPanel: React.FC<SandboxSettingsPanelProps> = ({
               )}
             </div>
           </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+            {[
+              { icon: Globe, label: '打开网页' },
+              { icon: FileSearch, label: '读取页面' },
+              { icon: MousePointerClick, label: '点击交互' },
+              { icon: PenLine, label: '填写表单' },
+              { icon: Camera, label: '网页截图' },
+              { icon: Hand, label: '人工接管' },
+            ].map(({ icon: Icon, label }) => (
+              <div
+                key={label}
+                className="flex items-center gap-2 rounded-lg border border-slate-200/70 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-200"
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                <span className="truncate">{label}</span>
+              </div>
+            ))}
+          </div>
+
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
             <span>
               {statusData.browser_sandbox.live_desktop_enabled

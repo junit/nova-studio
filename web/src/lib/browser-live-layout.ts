@@ -2,10 +2,24 @@ export const BROWSER_DESKTOP_WIDTH = 1280
 export const BROWSER_DESKTOP_HEIGHT = 800
 export const BROWSER_DESKTOP_ASPECT = BROWSER_DESKTOP_WIDTH / BROWSER_DESKTOP_HEIGHT
 
-export const DEFAULT_PIP_WIDTH = 480
+export const DEFAULT_PIP_WIDTH = 380
 export const MIN_PIP_WIDTH = 300
 export const DEFAULT_EXPANDED_MAX_WIDTH = 1280
 export const MIN_EXPANDED_WIDTH = 520
+
+export function extractDisplayHost(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return ''
+    }
+    return parsed.hostname
+  } catch {
+    return ''
+  }
+}
 
 export function computeBrowserMaxWidth(
   viewportWidth: number,

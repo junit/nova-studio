@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Database,
+  Globe,
   Loader2,
   Package,
   Paperclip,
@@ -141,6 +142,14 @@ export interface AgentChatComposerProps {
   onOpenModelSettings: () => void
   isReadOnlyMode: boolean
   onToggleReadOnlyMode: () => void
+  showBrowserQuickButton?: boolean
+  browserEnabled?: boolean
+  hasActiveLiveBrowser?: boolean
+  liveBrowserTakeover?: boolean
+  browserDrawerOpen?: boolean
+  startingLiveBrowser?: boolean
+  onToggleOrStartBrowser?: () => void
+  onOpenBrowserSettings?: () => void
   submittingQuestionId: string | null
   onSubmit: () => void | Promise<void>
   onSteerSubmit: () => void
@@ -238,6 +247,14 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
   onOpenModelSettings,
   isReadOnlyMode,
   onToggleReadOnlyMode,
+  showBrowserQuickButton = false,
+  browserEnabled = false,
+  hasActiveLiveBrowser = false,
+  liveBrowserTakeover = false,
+  browserDrawerOpen = false,
+  startingLiveBrowser = false,
+  onToggleOrStartBrowser,
+  onOpenBrowserSettings,
   submittingQuestionId,
   onSubmit,
   onSteerSubmit,
@@ -640,6 +657,65 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                   className="h-7 px-2 rounded-lg text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 text-xs cursor-pointer shrink-0"
                 >
                   <AtSign className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              {/* 实时浏览器极简图标开关（对齐 WeKnora BrowserSkill 输入栏体验） */}
+              {showBrowserQuickButton && (
+                <button
+                  type="button"
+                  data-composer-browser-toggle="true"
+                  disabled={browserEnabled && startingLiveBrowser}
+                  aria-pressed={browserEnabled ? (browserDrawerOpen || hasActiveLiveBrowser) : undefined}
+                  aria-label={
+                    !browserEnabled
+                      ? '隔离浏览器未开启，点击前往配置'
+                      : browserDrawerOpen
+                      ? '收起实时浏览器窗口'
+                      : hasActiveLiveBrowser
+                      ? '打开实时浏览器小窗'
+                      : '启动隔离浏览器小窗'
+                  }
+                  title={
+                    !browserEnabled
+                      ? '隔离浏览器未开启 — 点击前往配置'
+                      : startingLiveBrowser
+                      ? '正在启动隔离浏览器…'
+                      : browserDrawerOpen
+                      ? '收起实时浏览器（容器保持运行）'
+                      : hasActiveLiveBrowser
+                      ? liveBrowserTakeover
+                        ? '隔离浏览器人工操控中 — 点击打开小窗'
+                        : '隔离浏览器运行中 — 点击打开小窗'
+                      : '启动隔离浏览器实时小窗'
+                  }
+                  onClick={() => {
+                    if (!browserEnabled) {
+                      onOpenBrowserSettings?.()
+                    } else {
+                      onToggleOrStartBrowser?.()
+                    }
+                  }}
+                  className={`relative h-7 px-2 rounded-lg transition-colors flex items-center justify-center cursor-pointer disabled:opacity-50 shrink-0 ${
+                    !browserEnabled
+                      ? 'text-slate-400 opacity-65 hover:opacity-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      : browserDrawerOpen || hasActiveLiveBrowser
+                      ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 hover:bg-sky-100/80 dark:hover:bg-sky-900/60'
+                      : 'text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {browserEnabled && startingLiveBrowser ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Globe className="h-3.5 w-3.5" />
+                  )}
+                  {browserEnabled && hasActiveLiveBrowser && !startingLiveBrowser && (
+                    <span
+                      className={`absolute top-1 right-1 h-1.5 w-1.5 rounded-full ${
+                        liveBrowserTakeover ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
+                      }`}
+                    />
+                  )}
                 </button>
               )}
             </div>

@@ -7,7 +7,9 @@ import {
   computeBrowserExpandedWidth,
   computeBrowserPipWidth,
   computeBrowserResizedWidth,
+  extractDisplayHost,
 } from '../src/lib/browser-live-layout.ts'
+import { isDocumentPipSupported } from '../src/lib/document-pip.ts'
 
 const VIEWPORTS: Array<{ name: string; w: number; h: number; chrome: number }> = [
   { name: '1920x1080 desktop', w: 1920, h: 1080, chrome: 46 },
@@ -39,6 +41,7 @@ test('computeBrowserExpandedWidth caps wide monitors at 1280px native desktop wi
 })
 
 test('computeBrowserPipWidth stays compact on desktop and fits mobile cleanly', () => {
+  assert.equal(DEFAULT_PIP_WIDTH, 380)
   assert.equal(computeBrowserPipWidth(1440, 900, 46), DEFAULT_PIP_WIDTH)
   const mobileW = computeBrowserPipWidth(390, 844, 46)
   assert.equal(mobileW, 374)
@@ -57,4 +60,37 @@ test('computeBrowserResizedWidth projects horizontal and vertical drags and clam
 
   const clampedMax = computeBrowserResizedWidth(800, 2000, 0, 1280, 720, 46)
   assert.equal(clampedMax, computeBrowserExpandedWidth(1280, 720, 46))
+})
+
+test('extractDisplayHost returns hostname only for http(s) URLs', () => {
+  assert.equal(extractDisplayHost('https://github.com/org/repo?tab=readme'), 'github.com')
+  assert.equal(extractDisplayHost('http://127.0.0.1:8000/test'), '127.0.0.1')
+  assert.equal(extractDisplayHost('about:blank'), '')
+  assert.equal(extractDisplayHost(''), '')
+  assert.equal(extractDisplayHost('not a url'), '')
+})
+
+test('isDocumentPipSupported checks secure top-level documentPictureInPicture API', () => {
+  const okWin = {
+    isSecureContext: true,
+    documentPictureInPicture: { requestWindow: async () => ({}) },
+  } as unknown as Window
+  ;(okWin as any).top = okWin
+  assert.equal(isDocumentPipSupported(okWin), true)
+
+  const iframeWin = {
+    isSecureContext: true,
+    documentPictureInPicture: { requestWindow: async () => ({}) },
+    top: {},
+  } as unknown as Window
+  assert.equal(isDocumentPipSupported(iframeWin), false)
+
+  const insecureWin = {
+    isSecureContext: false,
+    documentPictureInPicture: { requestWindow: async () => ({}) },
+  } as unknown as Window
+  ;(insecureWin as any).top = insecureWin
+  assert.equal(isDocumentPipSupported(insecureWin), false)
+
+  assert.equal(isDocumentPipSupported(null), false)
 })

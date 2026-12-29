@@ -230,6 +230,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     setSettingsTarget({ section: 'model' })
     onNavigateToSettings?.()
   }, [setSettingsTarget, onNavigateToSettings])
+  const openSandboxSettings = useCallback(() => {
+    setSettingsTarget({ section: 'sandbox' })
+    onNavigateToSettings?.()
+  }, [setSettingsTarget, onNavigateToSettings])
   const openServiceSettings = useCallback(() => {
     setSettingsTarget({ section: 'services' })
     onNavigateToSettings?.()
@@ -3678,8 +3682,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           startingLiveBrowser={startingLiveBrowser}
           onOpenOrStartBrowser={() => {
             if (activeLiveBrowser?.session_id) {
-              setLiveBrowserSessionId(activeLiveBrowser.session_id)
-              setBrowserViewMode('expanded')
+              if (liveBrowserSessionId && browserViewMode !== 'minimized') {
+                setBrowserViewMode('minimized')
+              } else {
+                setLiveBrowserSessionId(activeLiveBrowser.session_id)
+                setBrowserViewMode('expanded')
+              }
             } else {
               void startLiveBrowser({ takeover: true, openMode: 'expanded' }).then((res) => {
                 if (!res.ok) {
@@ -4070,34 +4078,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         </div>
         </div>
 
-        {/* 常驻可视浏览器会话状态条（小窗或放大面板最小化后显示，可随时恢复或主动销毁） */}
-        {activeLiveBrowser && browserViewMode === 'minimized' && (
+        {/* 仅在「弹窗收起 + AI 正在等待人工交还操控」时展示极轻提醒，平时不再常驻占位置 */}
+        {activeLiveBrowser && browserViewMode === 'minimized' && isGenerating && activeLiveBrowser.takeover_active && (
           <div className="px-4 pt-1 shrink-0 relative z-10">
             <div className={`${chatContainerWidthClass} mx-auto px-2 sm:px-4`}>
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-sky-200/80 dark:border-sky-900/70 bg-sky-50/90 dark:bg-sky-950/50 text-xs shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-amber-200/80 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/50 text-xs shadow-2xs">
                 <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <span
-                    className={`h-2 w-2 rounded-full shrink-0 ${
-                      activeLiveBrowser.takeover_active ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500 animate-pulse'
-                    }`}
-                  />
-                  <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
-                  <span className="font-semibold text-sky-900 dark:text-sky-200 shrink-0">
-                    {isGenerating && activeLiveBrowser.takeover_active
-                      ? 'AI 等待你交还操控'
-                      : activeLiveBrowser.takeover_active
-                      ? '浏览器人工操控中'
-                      : '隔离浏览器运行中'}
+                  <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                  <Globe className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="font-medium text-amber-900 dark:text-amber-200 truncate">
+                    AI 等待你完成浏览器操作并交还操控
                   </span>
-                  {(activeLiveBrowser.title || activeLiveBrowser.url) && (
-                    <span
-                      className="text-[11px] font-mono text-sky-700/80 dark:text-sky-300/80 truncate"
-                      title={activeLiveBrowser.url}
-                    >
-                      {activeLiveBrowser.title ? `${activeLiveBrowser.title} · ` : ''}
-                      {activeLiveBrowser.url}
-                    </span>
-                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -4106,27 +4097,38 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
                       setLiveBrowserSessionId(activeLiveBrowser.session_id)
                       setBrowserViewMode('pip')
                     }}
-                    className="px-2 py-0.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white/80 dark:bg-slate-900/70 text-sky-700 dark:text-sky-300 hover:bg-sky-100/80 dark:hover:bg-sky-900/50 text-[11px] font-medium cursor-pointer transition-colors"
+                    className="px-2 py-0.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900/70 text-amber-800 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 text-[11px] font-medium cursor-pointer transition-colors"
                   >
-                    悬浮小窗
+                    打开浏览器
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setLiveBrowserSessionId(activeLiveBrowser.session_id)
-                      setBrowserViewMode('expanded')
+                      const sid = activeLiveBrowser.session_id
+                      const token = getAccessToken()
+                      void fetch(
+                        `/api/agent/bots/${encodeURIComponent(activeBotId)}/browser/live/${encodeURIComponent(sid)}/takeover`,
+                        {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                          },
+                          body: JSON.stringify({ active: false }),
+                        },
+                      ).then((res) => {
+                        if (res.ok) {
+                          syncLiveBrowserStatus({ takeover_active: false })
+                        } else {
+                          showToast({ type: 'error', message: '交还浏览器操控失败，请打开窗口重试' })
+                        }
+                      }).catch(() => {
+                        showToast({ type: 'error', message: '交还浏览器操控失败，请打开窗口重试' })
+                      })
                     }}
-                    className="px-2 py-0.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                    className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer transition-colors"
                   >
-                    悬浮大窗 / 接管
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCloseLiveBrowserBar()}
-                    className="px-2 py-0.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-white/80 dark:bg-slate-900/70 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-medium cursor-pointer transition-colors"
-                    title="关闭并销毁当前浏览器容器"
-                  >
-                    关闭销毁
+                    交还 AI
                   </button>
                 </div>
               </div>
@@ -4252,6 +4254,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           onOpenModelSettings={openModelSettings}
           isReadOnlyMode={isReadOnlyMode}
           onToggleReadOnlyMode={() => setIsReadOnlyMode((prev) => !prev)}
+          showBrowserQuickButton={!isLightweightMode && Boolean(activeBotId)}
+          browserEnabled={Boolean(activeBot?.runtime_profile?.browser_enabled)}
+          hasActiveLiveBrowser={hasActiveLiveBrowser}
+          liveBrowserTakeover={Boolean(activeLiveBrowser?.takeover_active)}
+          browserDrawerOpen={Boolean(liveBrowserSessionId && browserViewMode !== 'minimized')}
+          startingLiveBrowser={startingLiveBrowser}
+          onToggleOrStartBrowser={() => {
+            if (activeLiveBrowser?.session_id) {
+              if (liveBrowserSessionId && browserViewMode !== 'minimized') {
+                setBrowserViewMode('minimized')
+              } else {
+                setLiveBrowserSessionId(activeLiveBrowser.session_id)
+                setBrowserViewMode('pip')
+              }
+            } else {
+              void startLiveBrowser({ takeover: true, openMode: 'pip' }).then((res) => {
+                if (!res.ok) {
+                  showToast({ type: 'error', message: res.error || '启动隔离浏览器失败' })
+                }
+              })
+            }
+          }}
+          onOpenBrowserSettings={openSandboxSettings}
           submittingQuestionId={submittingQuestionId}
           onSubmit={handleComposerSubmit}
           onSteerSubmit={() => {
