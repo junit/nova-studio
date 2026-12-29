@@ -735,3 +735,73 @@ def test_rag_provider_reuse_and_model_discovery_sorting(tmp_path, monkeypatch):
     )
     assert res_rerank_models.status_code == 200
     assert res_rerank_models.json()["models"][0] == "BAAI/bge-reranker-v2-m3"
+
+
+def test_query_table_uses_duckdb_for_csv_window_functions_and_parquet(tmp_path):
+    import duckdb
+
+    from core.agent.bot_manager import BotManager
+    from core.agent.tool_table import QueryTableTool
+
+    mgr = BotManager(data_dir=str(tmp_path / "bots"))
+    bot = mgr.create_bot("b_duck", name="DuckBot", service_scope="none")
+    uploads_dir = Path(mgr._uploads_dir(bot.id))
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    def _register(name: str, path: Path) -> None:
+        mgr.register_bot_file(
+            bot.id,
+            file_id=f"f_{name}",
+            original_name=name,
+            stored_name=name,
+            content_type="application/octet-stream",
+            size_bytes=path.stat().st_size,
+            sha256=None,
+        )
+
+    csv_path = uploads_dir / "metrics.csv"
+    csv_path.write_text(
+        "team,day,cost\nalpha,1,10\nalpha,2,25\nbeta,1,5\nbeta,2,15\n",
+        encoding="utf-8",
+    )
+    _register("metrics.csv", csv_path)
+
+    parquet_path = uploads_dir / "events.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.sql(
+            """
+            SELECT * FROM (VALUES
+                ('alpha', 'ok', 100),
+                ('alpha', 'err', 12),
+                ('beta', 'ok', 80)
+            ) AS t(team, status, latency_ms)
+            """
+        ).write_parquet(str(parquet_path))
+    finally:
+        con.close()
+    _register("events.parquet", parquet_path)
+
+    tool = QueryTableTool(bot_id=bot.id, bot_manager=mgr)
+    csv_res = tool.forward(
+        file_path="metrics.csv",
+        sql=(
+            "SELECT team, day, cost, "
+            "SUM(cost) OVER (PARTITION BY team ORDER BY day) AS running_cost "
+            "FROM data ORDER BY team, day"
+        ),
+    )
+    assert "引擎: `duckdb`" in csv_res
+    for expected in ("| alpha | 1 | 10 | 10 |", "| alpha | 2 | 25 | 35 |", "| beta | 1 | 5 | 5 |", "| beta | 2 | 15 | 20 |"):
+        assert expected in csv_res, f"missing {expected!r} in:\n{csv_res}"
+
+    schema_res = tool.forward(file_path="events.parquet", action="schema")
+    assert "events.parquet" in schema_res
+    assert "latency_ms" in schema_res
+
+    pq_res = tool.forward(
+        file_path="events.parquet",
+        sql="SELECT team, COUNT(*) AS cnt, MAX(latency_ms) AS pmax FROM data GROUP BY team ORDER BY team",
+    )
+    assert "引擎: `duckdb`" in pq_res
+    assert "| alpha | 2 | 100 |" in pq_res
+    assert "| beta | 1 | 80 |" in pq_res

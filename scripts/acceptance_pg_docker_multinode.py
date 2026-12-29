@@ -1363,6 +1363,54 @@ def _run_acceptance(
                 "snapshot_id": pull_body.get("snapshot_id"),
             }
 
+            # Check 11: Cross-node local browser persistent pause state & recommended extension version.
+            st_lb_me, lb_me_body = _request_json(client, node_a_url, "/api/agent/me/local-browser")
+            assert st_lb_me == 200 and lb_me_body.get("recommended_extension_version") == "0.2.0", (
+                f"unexpected me/local-browser response: {st_lb_me} {lb_me_body}"
+            )
+            st_pause_a, pause_a_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/local-browser/action",
+                method="POST",
+                payload={"action": "pause"},
+            )
+            assert st_pause_a == 200 and pause_a_body.get("paused") is True, (
+                f"node-a pause failed: {st_pause_a} {pause_a_body}"
+            )
+            st_status_b, status_b_body = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/local-browser/status",
+            )
+            assert st_status_b == 200 and status_b_body.get("paused") is True, (
+                f"node-b did not observe persistent pause: {st_status_b} {status_b_body}"
+            )
+            st_resume_b, resume_b_body = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/local-browser/action",
+                method="POST",
+                payload={"action": "resume"},
+            )
+            assert st_resume_b == 200 and resume_b_body.get("paused") is False, (
+                f"node-b resume failed: {st_resume_b} {resume_b_body}"
+            )
+            st_status_a, status_a_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/local-browser/status",
+            )
+            assert st_status_a == 200 and status_a_body.get("paused") is False, (
+                f"node-a did not observe cleared pause: {st_status_a} {status_a_body}"
+            )
+            checks["cross_node_local_browser_pause_and_version"] = True
+            details["cross_node_local_browser_pause_and_version"] = {
+                "recommended_extension_version": lb_me_body.get("recommended_extension_version"),
+                "node_b_observed_pause": True,
+                "node_a_observed_resume": True,
+            }
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -1382,7 +1430,7 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
-        expected_checks = 9 if skip_browser else 10
+        expected_checks = 10 if skip_browser else 11
         return {
             "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),
