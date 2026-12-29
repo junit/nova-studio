@@ -45,6 +45,7 @@ class CreateImBindingPayload(BaseModel):
     allowed_senders: list[str] = Field(default_factory=list, max_length=100)
     allow_approvals: bool = True
     read_only_mode: bool = False
+    progress_notify_seconds: int = Field(default=25, ge=0, le=600)
 
 
 class UpdateImBindingPayload(BaseModel):
@@ -62,6 +63,7 @@ class UpdateImBindingPayload(BaseModel):
     allowed_senders: list[str] | None = Field(default=None, max_length=100)
     allow_approvals: bool | None = None
     read_only_mode: bool | None = None
+    progress_notify_seconds: int | None = Field(default=None, ge=0, le=600)
 
 
 def _im_store() -> ImGatewayStore:
@@ -114,6 +116,7 @@ def create_bot_im_binding(
             allowed_senders=payload.allowed_senders,
             allow_approvals=payload.allow_approvals,
             read_only_mode=payload.read_only_mode,
+            progress_notify_seconds=payload.progress_notify_seconds,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
             owner_subject=user.subject,
@@ -166,6 +169,7 @@ def update_bot_im_binding(
             allowed_senders=payload.allowed_senders,
             allow_approvals=payload.allow_approvals,
             read_only_mode=payload.read_only_mode,
+            progress_notify_seconds=payload.progress_notify_seconds,
             issuer=user.issuer,
             tenant_id=user.tenant_id,
             owner_subject=owner_filter,

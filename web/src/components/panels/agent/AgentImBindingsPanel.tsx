@@ -13,6 +13,13 @@ import {
 import { Button } from '@/components/ui/button'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
+import {
+  DEFAULT_PROGRESS_NOTIFY_SECONDS,
+  formatImEventStatus,
+  formatProgressNotifyBadge,
+  normalizeProgressNotifySeconds,
+  type ImEventStatusTone,
+} from '@/lib/im-bindings'
 
 export interface ImBindingItem {
   binding_id: string
@@ -29,6 +36,7 @@ export interface ImBindingItem {
   allowed_senders: string[]
   allow_approvals: boolean
   read_only_mode: boolean
+  progress_notify_seconds?: number
   created_at: number
   updated_at: number
 }
@@ -65,6 +73,21 @@ function formatEpoch(ts: number | null | undefined): string {
   }
 }
 
+function eventStatusBadgeClass(tone: ImEventStatusTone): string {
+  switch (tone) {
+    case 'emerald':
+      return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+    case 'amber':
+      return 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+    case 'blue':
+      return 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+    case 'rose':
+      return 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+    default:
+      return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+  }
+}
+
 export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
   const [bindings, setBindings] = useState<ImBindingItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -89,6 +112,9 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
   const [allowedSenders, setAllowedSenders] = useState('')
   const [allowApprovals, setAllowApprovals] = useState(true)
   const [readOnlyMode, setReadOnlyMode] = useState(false)
+  const [progressNotifySeconds, setProgressNotifySeconds] = useState<string>(
+    String(DEFAULT_PROGRESS_NOTIFY_SECONDS),
+  )
 
   const loadBindings = useCallback(async () => {
     if (!botId) return
@@ -125,6 +151,7 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
     setAllowedSenders('')
     setAllowApprovals(true)
     setReadOnlyMode(false)
+    setProgressNotifySeconds(String(DEFAULT_PROGRESS_NOTIFY_SECONDS))
   }
 
   const handleCreate = async () => {
@@ -154,6 +181,7 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
           allowed_senders: senders,
           allow_approvals: allowApprovals,
           read_only_mode: readOnlyMode,
+          progress_notify_seconds: normalizeProgressNotifySeconds(progressNotifySeconds),
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -370,63 +398,83 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                 />
               </label>
             )}
-            {(channel === 'wecom' || channel === 'feishu') && (
-              <div className="sm:col-span-2 rounded-lg border border-emerald-200/80 bg-emerald-50/40 p-3 space-y-2.5 dark:border-emerald-900/60 dark:bg-emerald-950/20">
-                <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
-                  应用 OpenAPI 精准回复（推荐，支持私聊与精准回帖）
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <label className="space-y-1">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
-                      {channel === 'wecom' ? 'CorpID（留空复用上方 ReceiveId）' : 'App ID (cli_xxx)'}
-                    </span>
-                    <input
-                      type="text"
-                      value={appId}
-                      onChange={(e) => setAppId(e.target.value)}
-                      placeholder={channel === 'wecom' ? 'ww...' : 'cli_...'}
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
-                      {channel === 'wecom' ? '应用 Secret (corpsecret)' : 'App Secret'}
-                    </span>
-                    <input
-                      type="password"
-                      value={appSecret}
-                      onChange={(e) => setAppSecret(e.target.value)}
-                      placeholder="密文存储于密钥库"
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                    />
-                  </label>
-                  {channel === 'wecom' && (
-                    <label className="space-y-1">
-                      <span className="text-slate-600 dark:text-slate-300 font-medium">应用 AgentId</span>
-                      <input
-                        type="text"
-                        value={agentId}
-                        onChange={(e) => setAgentId(e.target.value)}
-                        placeholder="如 1000002"
-                        className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                  )}
-                  <label className="space-y-1">
-                    <span className="text-slate-600 dark:text-slate-300 font-medium">
-                      {channel === 'wecom' ? '私有部署 API 地址（可选，默认企微官方）' : '国际版/私有 API 地址（可选，默认飞书官方）'}
-                    </span>
-                    <input
-                      type="text"
-                      value={apiBaseUrl}
-                      onChange={(e) => setApiBaseUrl(e.target.value)}
-                      placeholder={channel === 'wecom' ? 'https://qyapi.weixin.qq.com' : 'https://open.feishu.cn'}
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                    />
-                  </label>
-                </div>
+            <div className="sm:col-span-2 rounded-lg border border-emerald-200/80 bg-emerald-50/40 p-3 space-y-2.5 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+              <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                {channel === 'dingtalk'
+                  ? '钉钉应用 OpenAPI 凭据（可选，用于安全拉取入站图片与文件附件）'
+                  : '应用 OpenAPI 精准回复与附件入库（推荐，支持私聊、精准回帖与附件自动下载）'}
               </div>
-            )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium">
+                    {channel === 'wecom'
+                      ? 'CorpID（留空复用上方 ReceiveId）'
+                      : channel === 'dingtalk'
+                        ? 'AppKey (ClientID)'
+                        : 'App ID (cli_xxx)'}
+                  </span>
+                  <input
+                    type="text"
+                    value={appId}
+                    onChange={(e) => setAppId(e.target.value)}
+                    placeholder={
+                      channel === 'wecom' ? 'ww...' : channel === 'dingtalk' ? 'ding...' : 'cli_...'
+                    }
+                    className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium">
+                    {channel === 'wecom'
+                      ? '应用 Secret (corpsecret)'
+                      : channel === 'dingtalk'
+                        ? 'AppSecret (ClientSecret)'
+                        : 'App Secret'}
+                  </span>
+                  <input
+                    type="password"
+                    value={appSecret}
+                    onChange={(e) => setAppSecret(e.target.value)}
+                    placeholder="密文存储于密钥库"
+                    className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+                {channel === 'wecom' && (
+                  <label className="space-y-1">
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">应用 AgentId</span>
+                    <input
+                      type="text"
+                      value={agentId}
+                      onChange={(e) => setAgentId(e.target.value)}
+                      placeholder="如 1000002"
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                )}
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium">
+                    {channel === 'wecom'
+                      ? '私有部署 API 地址（可选，默认企微官方）'
+                      : channel === 'dingtalk'
+                        ? '钉钉 API 地址（可选，默认官方）'
+                        : '国际版/私有 API 地址（可选，默认飞书官方）'}
+                  </span>
+                  <input
+                    type="text"
+                    value={apiBaseUrl}
+                    onChange={(e) => setApiBaseUrl(e.target.value)}
+                    placeholder={
+                      channel === 'wecom'
+                        ? 'https://qyapi.weixin.qq.com'
+                        : channel === 'dingtalk'
+                          ? 'https://api.dingtalk.com'
+                          : 'https://open.feishu.cn'
+                    }
+                    className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+              </div>
+            </div>
             <label className="space-y-1 sm:col-span-2">
               <span className="text-slate-600 dark:text-slate-300 font-medium">出站群机器人 Webhook URL（可选 / OpenAPI 失败降级通道）</span>
               <input
@@ -445,6 +493,20 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                 onChange={(e) => setAllowedSenders(e.target.value)}
                 placeholder="zhangsan, ou_xxx"
                 className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+              />
+            </label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-600 dark:text-slate-300 font-medium">
+                长任务进度播报间隔（秒，0 关闭，最大 600）
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={600}
+                value={progressNotifySeconds}
+                onChange={(e) => setProgressNotifySeconds(e.target.value)}
+                aria-label="长任务进度播报间隔（秒）"
+                className="h-9 w-full sm:w-48 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-900"
               />
             </label>
           </div>
@@ -542,6 +604,12 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                         审批回调
                       </span>
                     )}
+                    <span className="rounded-md bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                      附件入库
+                    </span>
+                    <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      {formatProgressNotifyBadge(item.progress_notify_seconds)}
+                    </span>
                     {item.has_openapi_reply ? (
                       <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
                         精准回复 · {item.openapi_summary}
@@ -618,25 +686,37 @@ export const AgentImBindingsPanel: React.FC<Props> = ({ botId, showToast }) => {
                     ) : events.length === 0 ? (
                       <p className="py-2 text-[11px] text-slate-400">暂无入站事件记录。</p>
                     ) : (
-                      events.map((ev) => (
-                        <div
-                          key={ev.event_key}
-                          className="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] space-y-0.5 dark:border-slate-800 dark:bg-slate-900"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-slate-500">
-                            <span>
-                              {ev.kind} · {ev.status} · {ev.sender_id || 'unknown'}
-                            </span>
-                            <span className="font-mono">{formatEpoch(ev.created_at)}</span>
+                      events.map((ev) => {
+                        const statusMeta = formatImEventStatus(ev.status)
+                        return (
+                          <div
+                            key={ev.event_key}
+                            className="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] space-y-0.5 dark:border-slate-800 dark:bg-slate-900"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-slate-500">
+                              <span className="flex flex-wrap items-center gap-1.5">
+                                <span>{ev.kind}</span>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${eventStatusBadgeClass(statusMeta.tone)}`}
+                                >
+                                  {statusMeta.label}
+                                </span>
+                                <span>{ev.sender_id || 'unknown'}</span>
+                              </span>
+                              <span className="font-mono">{formatEpoch(ev.created_at)}</span>
+                            </div>
+                            {ev.inbound_preview && (
+                              <p className="text-slate-700 dark:text-slate-300 truncate">入: {ev.inbound_preview}</p>
+                            )}
+                            {ev.reply_preview && (
+                              <p className="text-slate-500 dark:text-slate-400 truncate">出: {ev.reply_preview}</p>
+                            )}
+                            {ev.error_message && (
+                              <p className="text-rose-600 dark:text-rose-400 truncate">错: {ev.error_message}</p>
+                            )}
                           </div>
-                          {ev.inbound_preview && (
-                            <p className="text-slate-700 dark:text-slate-300 truncate">入: {ev.inbound_preview}</p>
-                          )}
-                          {ev.error_message && (
-                            <p className="text-rose-600 dark:text-rose-400 truncate">错: {ev.error_message}</p>
-                          )}
-                        </div>
-                      ))
+                        )
+                      })
                     )}
                   </div>
                 )}

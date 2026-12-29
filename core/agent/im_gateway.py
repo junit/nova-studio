@@ -26,6 +26,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import unquote_plus
@@ -42,6 +43,9 @@ from .im_notifier import (
     validate_notify_webhook_url,
 )
 from .im_openapi import (
+    MAX_IM_ATTACHMENT_BYTES,
+    download_im_attachment,
+    has_attachment_download_credentials,
     has_openapi_credentials,
     send_im_openapi_reply,
     summarize_openapi_credentials,
@@ -53,6 +57,11 @@ logger = logging.getLogger("tim.agent.im_gateway")
 SUPPORTED_IM_GATEWAY_CHANNELS: tuple[str, ...] = ("wecom", "feishu", "dingtalk")
 MAX_IM_WEBHOOK_BODY_BYTES = 128 * 1024
 REPLAY_WINDOW_SECONDS = 300.0
+MAX_IM_INBOUND_ATTACHMENTS = 5
+DEFAULT_PROGRESS_NOTIFY_SECONDS = 25
+MAX_PROGRESS_NOTIFY_SECONDS = 600
+MAX_IM_PROGRESS_UPDATES = 6
+MAX_AGENT_FILES_PER_BOT = 1000
 
 _APPROVAL_CMD_RE = re.compile(
     r"^\s*(?:/(?P<cmd>approve|reject)|(?P<zh>批准|拒绝))\s+(?P<id>[A-Za-z0-9_\-]{3,128})\s*$",
@@ -75,6 +84,7 @@ CREATE TABLE IF NOT EXISTS agent_im_bindings (
     allowed_senders_json TEXT NOT NULL DEFAULT '[]',
     allow_approvals INTEGER NOT NULL DEFAULT 1,
     read_only_mode INTEGER NOT NULL DEFAULT 0,
+    progress_notify_seconds INTEGER NOT NULL DEFAULT 25,
     issuer TEXT NOT NULL DEFAULT '',
     tenant_id TEXT NOT NULL DEFAULT '',
     owner_subject TEXT NOT NULL DEFAULT 'local',
@@ -138,6 +148,13 @@ def _ensure_im_gateway_schema(db_path: str) -> Any:
                     commit_if_needed(connection)
                 except Exception:
                     rollback_if_needed(connection)
+                try:
+                    connection.execute(
+                        "ALTER TABLE agent_im_bindings ADD COLUMN progress_notify_seconds INTEGER NOT NULL DEFAULT 25"
+                    )
+                    commit_if_needed(connection)
+                except Exception:
+                    rollback_if_needed(connection)
                 _INITIALIZED_SCHEMAS.add(stamp)
         return connection
     except BaseException:
@@ -155,6 +172,20 @@ def normalize_gateway_channel(channel: str) -> str:
 
 
 @dataclass(frozen=True)
+class ImInboundAttachment:
+    channel: str
+    kind: str
+    file_name: str = ""
+    mime_type: str = ""
+    media_id: str = ""
+    file_key: str = ""
+    download_code: str = ""
+    robot_code: str = ""
+    source_url: str = ""
+    message_id: str = ""
+
+
+@dataclass(frozen=True)
 class ImInboundEvent:
     event_id: str
     channel: str
@@ -168,6 +199,107 @@ class ImInboundEvent:
     challenge: str = ""
     chat_type: str = ""
     message_id: str = ""
+    attachments: tuple[ImInboundAttachment, ...] = ()
+
+
+def _normalize_progress_notify_seconds(value: int | None) -> int:
+    if value is None:
+        return DEFAULT_PROGRESS_NOTIFY_SECONDS
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("进度播报间隔必须是整数秒") from exc
+    if parsed < 0 or parsed > MAX_PROGRESS_NOTIFY_SECONDS:
+        raise ValueError(f"进度播报间隔必须在 0 到 {MAX_PROGRESS_NOTIFY_SECONDS} 秒之间（0 表示关闭）")
+    return parsed
+
+
+def _parse_generic_attachments(
+    raw_items: Any,
+    *,
+    channel: str,
+    message_id: str = "",
+    robot_code: str = "",
+) -> list[ImInboundAttachment]:
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        return []
+    out: list[ImInboundAttachment] = []
+    for item in raw_items:
+        if len(out) >= MAX_IM_INBOUND_ATTACHMENTS:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("kind") or item.get("type") or "file").strip().lower() or "file"
+        if kind == "picture":
+            kind = "image"
+        att = ImInboundAttachment(
+            channel=channel,
+            kind=kind,
+            file_name=str(item.get("file_name") or item.get("fileName") or item.get("name") or "").strip(),
+            mime_type=str(item.get("mime_type") or item.get("content_type") or "").strip(),
+            media_id=str(item.get("media_id") or item.get("mediaId") or "").strip(),
+            file_key=str(item.get("file_key") or item.get("image_key") or "").strip(),
+            download_code=str(item.get("download_code") or item.get("downloadCode") or "").strip(),
+            robot_code=str(item.get("robot_code") or item.get("robotCode") or robot_code or "").strip(),
+            source_url=str(item.get("source_url") or item.get("url") or item.get("pic_url") or "").strip(),
+            message_id=str(item.get("message_id") or message_id or "").strip(),
+        )
+        if att.media_id or att.file_key or att.download_code or att.source_url:
+            out.append(att)
+    return out
+
+
+def _extract_feishu_post_text_and_images(
+    content_obj: Mapping[str, Any],
+    *,
+    message_id: str,
+) -> tuple[str, list[ImInboundAttachment]]:
+    post_body: Mapping[str, Any] | None = None
+    if isinstance(content_obj.get("content"), list):
+        post_body = content_obj
+    else:
+        for lang_key in ("zh_cn", "en_us", "ja_jp"):
+            candidate = content_obj.get(lang_key)
+            if isinstance(candidate, Mapping):
+                post_body = candidate
+                break
+        if post_body is None:
+            for val in content_obj.values():
+                if isinstance(val, Mapping) and isinstance(val.get("content"), list):
+                    post_body = val
+                    break
+    if post_body is None:
+        return "", []
+    text_parts: list[str] = []
+    title = str(post_body.get("title") or "").strip()
+    if title:
+        text_parts.append(title)
+    images: list[ImInboundAttachment] = []
+    rows = post_body.get("content")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, list):
+                continue
+            line_chunks: list[str] = []
+            for elem in row:
+                if not isinstance(elem, Mapping):
+                    continue
+                tag = str(elem.get("tag") or "").strip().lower()
+                if tag in {"text", "a"} and elem.get("text"):
+                    line_chunks.append(str(elem["text"]))
+                elif tag == "img" and elem.get("image_key") and len(images) < MAX_IM_INBOUND_ATTACHMENTS:
+                    images.append(
+                        ImInboundAttachment(
+                            channel="feishu",
+                            kind="image",
+                            file_key=str(elem["image_key"]).strip(),
+                            message_id=message_id,
+                        )
+                    )
+            line = "".join(line_chunks).strip()
+            if line:
+                text_parts.append(line)
+    return "\n".join(text_parts).strip(), images
 
 
 def _parse_timestamp_seconds(raw: str) -> float | None:
@@ -550,24 +682,80 @@ def parse_im_inbound_event(
         sender_id = str(sender_id_obj.get("open_id") or sender_id_obj.get("user_id") or sender.get("open_id") or "")
         chat_id = str(msg.get("chat_id") or "")
         raw_content = msg.get("content")
+        msg_type = str(msg.get("message_type") or msg.get("msg_type") or "text").strip().lower()
+        message_id = str(msg.get("message_id") or "")
         text = ""
+        attachments: list[ImInboundAttachment] = []
+        content_obj: Mapping[str, Any] = {}
         if isinstance(raw_content, str) and raw_content.strip():
             try:
-                content_obj = json.loads(raw_content)
-                text = str(content_obj.get("text") or "") if isinstance(content_obj, Mapping) else raw_content
+                parsed_content = json.loads(raw_content)
+                if isinstance(parsed_content, Mapping):
+                    content_obj = parsed_content
+                else:
+                    text = raw_content
             except ValueError:
                 text = raw_content
         elif isinstance(raw_content, Mapping):
-            text = str(raw_content.get("text") or "")
+            content_obj = raw_content
+
+        if msg_type == "image":
+            img_key = str(content_obj.get("image_key") or "").strip()
+            if img_key:
+                attachments.append(
+                    ImInboundAttachment(
+                        channel=norm_channel,
+                        kind="image",
+                        file_key=img_key,
+                        file_name=str(content_obj.get("file_name") or "").strip(),
+                        message_id=message_id,
+                    )
+                )
+        elif msg_type in {"file", "media", "audio"}:
+            f_key = str(content_obj.get("file_key") or content_obj.get("image_key") or "").strip()
+            if f_key:
+                attachments.append(
+                    ImInboundAttachment(
+                        channel=norm_channel,
+                        kind="file" if msg_type == "file" else msg_type,
+                        file_key=f_key,
+                        file_name=str(content_obj.get("file_name") or "").strip(),
+                        message_id=message_id,
+                    )
+                )
+        elif msg_type == "post" and content_obj:
+            post_text, post_images = _extract_feishu_post_text_and_images(
+                content_obj,
+                message_id=message_id,
+            )
+            text = post_text
+            attachments.extend(post_images)
+        elif content_obj:
+            text = str(content_obj.get("text") or "")
+
+        if len(attachments) < MAX_IM_INBOUND_ATTACHMENTS and body.get("attachments"):
+            attachments.extend(
+                _parse_generic_attachments(
+                    body.get("attachments"),
+                    channel=norm_channel,
+                    message_id=message_id,
+                )
+            )
+        attachments = attachments[:MAX_IM_INBOUND_ATTACHMENTS]
+
         text = _strip_mentions(text)
         event_id = str(
             header.get("event_id")
-            or msg.get("message_id")
-            or _synth_event_id(norm_channel, chat_id, sender_id, text)
+            or message_id
+            or _synth_event_id(
+                norm_channel,
+                chat_id,
+                sender_id,
+                text or ",".join(a.file_key or a.file_name for a in attachments),
+            )
         )
         chat_type = str(msg.get("chat_type") or "")
-        message_id = str(msg.get("message_id") or "")
-        appr_cmd = _parse_approval_command(text)
+        appr_cmd = _parse_approval_command(text) if not attachments else None
         if appr_cmd:
             return ImInboundEvent(
                 event_id=event_id,
@@ -592,6 +780,7 @@ def parse_im_inbound_event(
             text=text,
             chat_type=chat_type,
             message_id=message_id,
+            attachments=tuple(attachments),
         )
 
     if norm_channel == "dingtalk":
@@ -612,13 +801,95 @@ def parse_im_inbound_event(
                 approval_decision=decision,
             )
 
+        msg_type = str(body.get("msgtype") or "text").strip().lower()
+        content_obj = body.get("content") if isinstance(body.get("content"), Mapping) else {}
         text_obj = body.get("text") if isinstance(body.get("text"), Mapping) else {}
-        text = _strip_mentions(str(text_obj.get("content") or body.get("content") or ""))
+        robot_code = str(body.get("robotCode") or content_obj.get("robotCode") or "").strip()
+        msg_id = str(body.get("msgId") or "")
+        text = ""
+        attachments = []
+
+        if msg_type in {"picture", "image"}:
+            dl_code = str(content_obj.get("downloadCode") or body.get("downloadCode") or "").strip()
+            if dl_code:
+                attachments.append(
+                    ImInboundAttachment(
+                        channel=norm_channel,
+                        kind="image",
+                        file_name=str(content_obj.get("fileName") or "").strip(),
+                        download_code=dl_code,
+                        robot_code=robot_code,
+                        message_id=msg_id,
+                    )
+                )
+        elif msg_type == "file":
+            dl_code = str(content_obj.get("downloadCode") or body.get("downloadCode") or "").strip()
+            if dl_code:
+                attachments.append(
+                    ImInboundAttachment(
+                        channel=norm_channel,
+                        kind="file",
+                        file_name=str(content_obj.get("fileName") or "").strip(),
+                        download_code=dl_code,
+                        robot_code=robot_code,
+                        message_id=msg_id,
+                    )
+                )
+        elif msg_type == "richtext":
+            rich_items = content_obj.get("richText")
+            rich_texts: list[str] = []
+            if isinstance(rich_items, list):
+                for item in rich_items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    if item.get("text"):
+                        rich_texts.append(str(item["text"]))
+                    dl_code = str(item.get("downloadCode") or "").strip()
+                    if dl_code and len(attachments) < MAX_IM_INBOUND_ATTACHMENTS:
+                        attachments.append(
+                            ImInboundAttachment(
+                                channel=norm_channel,
+                                kind="image",
+                                file_name=str(item.get("fileName") or "").strip(),
+                                download_code=dl_code,
+                                robot_code=robot_code,
+                                message_id=msg_id,
+                            )
+                        )
+            text = "\n".join(t.strip() for t in rich_texts if t.strip())
+        else:
+            raw_content = body.get("content")
+            text = str(
+                text_obj.get("content")
+                or (raw_content if isinstance(raw_content, str) else "")
+                or ""
+            )
+
+        if len(attachments) < MAX_IM_INBOUND_ATTACHMENTS and body.get("attachments"):
+            attachments.extend(
+                _parse_generic_attachments(
+                    body.get("attachments"),
+                    channel=norm_channel,
+                    message_id=msg_id,
+                    robot_code=robot_code,
+                )
+            )
+        attachments = attachments[:MAX_IM_INBOUND_ATTACHMENTS]
+
+        text = _strip_mentions(text)
         sender_id = str(body.get("senderStaffId") or body.get("senderId") or "")
         sender_name = str(body.get("senderNick") or sender_id)
         chat_id = str(body.get("conversationId") or "")
-        event_id = str(body.get("msgId") or _synth_event_id(norm_channel, chat_id, sender_id, text))
-        appr_cmd = _parse_approval_command(text)
+        event_id = str(
+            msg_id
+            or _synth_event_id(
+                norm_channel,
+                chat_id,
+                sender_id,
+                text or ",".join(a.download_code or a.file_name for a in attachments),
+            )
+        )
+        appr_cmd = _parse_approval_command(text) if not attachments else None
         if appr_cmd:
             return ImInboundEvent(
                 event_id=event_id,
@@ -630,6 +901,7 @@ def parse_im_inbound_event(
                 text=text,
                 approval_id=appr_cmd[0],
                 approval_decision=appr_cmd[1],
+                message_id=msg_id,
             )
         return ImInboundEvent(
             event_id=event_id,
@@ -639,6 +911,8 @@ def parse_im_inbound_event(
             sender_name=sender_name,
             kind="chat",
             text=text,
+            message_id=msg_id,
+            attachments=tuple(attachments),
         )
 
     # wecom
@@ -700,6 +974,52 @@ def parse_im_inbound_event(
             message_id=wecom_msg_id,
         )
 
+    wecom_msg_type = str(body.get("MsgType") or body.get("msgtype") or "").strip().lower()
+    wecom_attachments: list[ImInboundAttachment] = []
+    if wecom_msg_type == "image":
+        media_id = str(body.get("MediaId") or body.get("media_id") or "").strip()
+        pic_url = str(body.get("PicUrl") or body.get("pic_url") or "").strip()
+        if media_id or pic_url:
+            wecom_attachments.append(
+                ImInboundAttachment(
+                    channel=norm_channel,
+                    kind="image",
+                    file_name=str(body.get("FileName") or body.get("file_name") or "").strip(),
+                    media_id=media_id,
+                    source_url=pic_url,
+                    message_id=wecom_msg_id,
+                )
+            )
+    elif wecom_msg_type == "file":
+        media_id = str(body.get("MediaId") or body.get("media_id") or "").strip()
+        file_url = str(body.get("FileUrl") or body.get("file_url") or "").strip()
+        if media_id or file_url:
+            wecom_attachments.append(
+                ImInboundAttachment(
+                    channel=norm_channel,
+                    kind="file",
+                    file_name=str(
+                        body.get("FileName")
+                        or body.get("file_name")
+                        or body.get("Title")
+                        or body.get("title")
+                        or ""
+                    ).strip(),
+                    media_id=media_id,
+                    source_url=file_url,
+                    message_id=wecom_msg_id,
+                )
+            )
+    if len(wecom_attachments) < MAX_IM_INBOUND_ATTACHMENTS and body.get("attachments"):
+        wecom_attachments.extend(
+            _parse_generic_attachments(
+                body.get("attachments"),
+                channel=norm_channel,
+                message_id=wecom_msg_id,
+            )
+        )
+    wecom_attachments = wecom_attachments[:MAX_IM_INBOUND_ATTACHMENTS]
+
     text_obj = body.get("text") if isinstance(body.get("text"), Mapping) else {}
     text = _strip_mentions(
         str(text_obj.get("content") or body.get("content") or body.get("Content") or "")
@@ -708,9 +1028,14 @@ def parse_im_inbound_event(
         body.get("msgid")
         or body.get("MsgId")
         or body.get("event_id")
-        or _synth_event_id(norm_channel, chat_id, sender_id, text)
+        or _synth_event_id(
+            norm_channel,
+            chat_id,
+            sender_id,
+            text or ",".join(a.media_id or a.file_name or a.source_url for a in wecom_attachments),
+        )
     )
-    appr_cmd = _parse_approval_command(text)
+    appr_cmd = _parse_approval_command(text) if not wecom_attachments else None
     if appr_cmd:
         return ImInboundEvent(
             event_id=event_id,
@@ -735,6 +1060,7 @@ def parse_im_inbound_event(
         text=text,
         chat_type=wecom_chat_type,
         message_id=wecom_msg_id,
+        attachments=tuple(wecom_attachments),
     )
 
 
@@ -751,6 +1077,13 @@ def _decode_binding_row(row: Any) -> dict[str, Any]:
         openapi_summary = str(row["openapi_summary"] or "")
     except (KeyError, IndexError):
         openapi_summary = ""
+    try:
+        raw_progress = row["progress_notify_seconds"]
+        progress_notify_seconds = (
+            DEFAULT_PROGRESS_NOTIFY_SECONDS if raw_progress is None else max(0, int(raw_progress))
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        progress_notify_seconds = DEFAULT_PROGRESS_NOTIFY_SECONDS
     reply_mode = "openapi" if openapi_summary else ("webhook" if masked else "none")
     return {
         "binding_id": binding_id,
@@ -767,6 +1100,7 @@ def _decode_binding_row(row: Any) -> dict[str, Any]:
         "allowed_senders": [str(s) for s in senders if str(s).strip()],
         "allow_approvals": bool(int(row["allow_approvals"] or 0)),
         "read_only_mode": bool(int(row["read_only_mode"] or 0)),
+        "progress_notify_seconds": progress_notify_seconds,
         "issuer": str(row["issuer"] or ""),
         "tenant_id": str(row["tenant_id"] or ""),
         "owner_subject": str(row["owner_subject"] or "local"),
@@ -830,12 +1164,14 @@ class ImGatewayStore:
         allowed_senders: Sequence[str] = (),
         allow_approvals: bool = True,
         read_only_mode: bool = False,
+        progress_notify_seconds: int | None = None,
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "local",
         allow_http_for_tests: bool = False,
     ) -> tuple[dict[str, Any], str]:
         norm_channel = normalize_gateway_channel(channel)
+        eff_progress_seconds = _normalize_progress_notify_seconds(progress_notify_seconds)
         clean_reply_url = ""
         masked_reply = ""
         if str(reply_webhook_url or "").strip():
@@ -891,8 +1227,9 @@ class ImGatewayStore:
                     binding_id, bot_id, channel, name, enabled,
                     reply_webhook_masked, openapi_summary, secrets_key_id, secrets_ciphertext,
                     allowed_senders_json, allow_approvals, read_only_mode,
+                    progress_notify_seconds,
                     issuer, tenant_id, owner_subject, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     binding_id,
@@ -906,6 +1243,7 @@ class ImGatewayStore:
                     json.dumps(clean_senders, ensure_ascii=False),
                     1 if allow_approvals else 0,
                     1 if read_only_mode else 0,
+                    eff_progress_seconds,
                     str(issuer or ""),
                     str(tenant_id or ""),
                     str(owner_subject or "local"),
@@ -1049,6 +1387,7 @@ class ImGatewayStore:
         allowed_senders: Sequence[str] | None = None,
         allow_approvals: bool | None = None,
         read_only_mode: bool | None = None,
+        progress_notify_seconds: int | None = None,
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str | None = None,
@@ -1130,6 +1469,9 @@ class ImGatewayStore:
         if read_only_mode is not None:
             updates.append("read_only_mode = ?")
             params.append(1 if read_only_mode else 0)
+        if progress_notify_seconds is not None:
+            updates.append("progress_notify_seconds = ?")
+            params.append(_normalize_progress_notify_seconds(progress_notify_seconds))
         if reseal:
             openapi_summary = summarize_openapi_credentials(existing["channel"], secrets_cfg)
             key_id, ciphertext = self._keyring().seal_json(
@@ -1328,6 +1670,227 @@ class ImGatewayStore:
             conn.close()
 
 
+def _safe_attachment_filename(raw_name: str, *, fallback_kind: str = "file") -> str:
+    base = os.path.basename(str(raw_name or "").strip())
+    if not base:
+        base = "attachment.png" if fallback_kind == "image" else "attachment.bin"
+    cleaned = re.sub(r"[^\w\.\-\u4e00-\u9fa5]", "_", base)
+    return cleaned[:120] or "attachment.bin"
+
+
+def ingest_im_attachments_to_workspace(
+    *,
+    bot_id: str,
+    attachments: Sequence[ImInboundAttachment],
+    secrets_cfg: Mapping[str, str],
+    bot_manager: Any,
+    issuer: str = "",
+    tenant_id: str = "",
+    owner_subject: str = "local",
+    download_fn: Callable[..., dict[str, Any]] | None = None,
+    allow_http_for_tests: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Download inbound IM attachments safely and persist them into bot uploads + workspace/inputs."""
+    from .file_parser import parse_file_summary
+
+    items = list(attachments or ())[:MAX_IM_INBOUND_ATTACHMENTS]
+    if not items:
+        return [], []
+
+    downloader = download_fn or download_im_attachment
+    ingested: list[dict[str, Any]] = []
+    failed_notices: list[str] = []
+
+    bot = None
+    with suppress(Exception):
+        bot = bot_manager.get_bot(bot_id)
+
+    for idx, att in enumerate(items, start=1):
+        label = att.file_name or att.file_key or att.media_id or att.download_code or f"附件{idx}"
+        try:
+            if download_fn is None and att.channel in {"feishu", "dingtalk"} and not has_attachment_download_credentials(att.channel, secrets_cfg):
+                raise ValueError("绑定未配置应用 AppID/AppSecret，无法拉取入站附件")
+            downloaded = downloader(
+                att.channel,
+                secrets_cfg,
+                kind=att.kind,
+                file_name=att.file_name,
+                media_id=att.media_id,
+                file_key=att.file_key,
+                download_code=att.download_code,
+                robot_code=att.robot_code,
+                message_id=att.message_id,
+                source_url=att.source_url,
+                max_bytes=MAX_IM_ATTACHMENT_BYTES,
+                allow_http_for_tests=allow_http_for_tests,
+            )
+            content = downloaded.get("content")
+            if not isinstance(content, (bytes, bytearray)) or len(content) == 0:
+                raise ValueError("附件内容为空")
+            raw_bytes = bytes(content)
+            if len(raw_bytes) > MAX_IM_ATTACHMENT_BYTES:
+                raise ValueError("IM 附件超过 20 MiB 限制")
+            safe_name = _safe_attachment_filename(
+                str(downloaded.get("file_name") or att.file_name or ""),
+                fallback_kind=att.kind,
+            )
+            content_type = str(downloaded.get("content_type") or att.mime_type or "").strip() or None
+        except Exception as exc:
+            reason = redact_secrets(str(exc))[:180]
+            logger.warning("IM attachment download failed for bot=%s label=%s: %s", bot_id, label, reason)
+            failed_notices.append(f"{label}（{reason}）")
+            continue
+
+        file_id = f"f_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"
+        saved_name = f"{file_id}_{safe_name}"
+        runtime_dir = bot_manager._runtime_dir(bot_id)
+        uploads_dir = os.path.join(runtime_dir, "uploads")
+        os.makedirs(uploads_dir, exist_ok=True)
+        saved_path = os.path.abspath(os.path.join(uploads_dir, saved_name))
+
+        metadata_store = getattr(bot_manager, "metadata_store", None)
+        bot_scope: dict[str, Any] = {}
+        reserved = False
+        if metadata_store is not None and hasattr(bot_manager, "_metadata_scope"):
+            with suppress(Exception):
+                bot_scope = bot_manager._metadata_scope(bot_id, user_id=owner_subject, bot=bot)
+            if hasattr(metadata_store, "reserve_file_slot"):
+                reserved = bool(
+                    metadata_store.reserve_file_slot(
+                        reservation_id=file_id,
+                        bot_id=bot_id,
+                        max_files=MAX_AGENT_FILES_PER_BOT,
+                        **bot_scope,
+                    )
+                )
+                if not reserved:
+                    failed_notices.append(f"{safe_name}（智能体文件数量已达上限）")
+                    continue
+
+        try:
+            with open(saved_path, "wb") as output:
+                output.write(raw_bytes)
+            parsed = parse_file_summary(saved_path, safe_name)
+            if parsed.get("error") == "pdf_page_limit":
+                raise ValueError(str(parsed.get("error_detail") or "PDF 页数超过安全上限"))
+            content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if hasattr(bot_manager, "register_bot_file"):
+                bot_manager.register_bot_file(
+                    bot_id,
+                    file_id=file_id,
+                    original_name=safe_name,
+                    stored_name=saved_name,
+                    content_type=content_type,
+                    size_bytes=len(raw_bytes),
+                    sha256=content_sha256,
+                    user_id=owner_subject,
+                )
+        except Exception as exc:
+            with suppress(OSError):
+                os.remove(saved_path)
+            if reserved and metadata_store is not None and hasattr(metadata_store, "release_file_slot"):
+                with suppress(Exception):
+                    metadata_store.release_file_slot(file_id, **bot_scope)
+            reason = redact_secrets(str(exc))[:180]
+            logger.warning("IM attachment ingest failed for bot=%s file=%s: %s", bot_id, safe_name, reason)
+            failed_notices.append(f"{safe_name}（{reason}）")
+            continue
+
+        ws_meta: dict[str, Any] | None = None
+        if hasattr(bot_manager, "get_workspace_dir"):
+            try:
+                from pathlib import PurePath
+                from .agent_workspace import AgentWorkspaceService
+
+                raw_db = getattr(metadata_store, "path", None)
+                safe_db = str(raw_db) if isinstance(raw_db, (str, PurePath)) else None
+                ws_svc = AgentWorkspaceService(
+                    bot_manager.get_workspace_dir(bot_id, user_id=owner_subject),
+                    db_path=safe_db,
+                    bot_id=bot_id,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                )
+                ws_meta = ws_svc.mirror_input_file(safe_name, raw_bytes, file_id=file_id)
+            except Exception as exc:
+                logger.warning("IM attachment workspace mirror failed for bot=%s file=%s: %s", bot_id, safe_name, exc)
+
+        data_url = None
+        if parsed.get("category") == "image" and len(raw_bytes) <= 3 * 1024 * 1024:
+            mime = content_type or f"image/{parsed.get('type') or 'png'}"
+            b64 = base64.b64encode(raw_bytes).decode("utf-8")
+            data_url = f"data:{mime};base64,{b64}"
+
+        file_payload: dict[str, Any] = {
+            "id": file_id,
+            "name": safe_name,
+            "saved_name": saved_name,
+            "size": len(raw_bytes),
+            "size_formatted": parsed.get("size_formatted", ""),
+            "type": parsed.get("type", ""),
+            "category": parsed.get("category", "file"),
+            "path": saved_path,
+            "url": f"/api/agent/bots/{bot_id}/files/{saved_name}",
+            "data_url": data_url,
+            "summary": parsed.get("summary", ""),
+            "preview": parsed.get("preview", ""),
+            "meta": parsed.get("meta", {}),
+        }
+        if ws_meta:
+            file_payload["workspace_path"] = ws_meta.get("path")
+            file_payload["workspace_uri"] = ws_meta.get("uri")
+        ingested.append(file_payload)
+
+    return ingested, failed_notices
+
+
+def _format_output_files_summary(files: Sequence[Mapping[str, Any]]) -> str:
+    lines: list[str] = []
+    for item in list(files)[:10]:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or item.get("filename") or item.get("path") or "").strip()
+        if not name:
+            continue
+        size_fmt = str(item.get("size_formatted") or "").strip()
+        ws_path = str(item.get("workspace_path") or "").strip()
+        meta_parts = [p for p in (size_fmt, ws_path) if p]
+        suffix = f"（{' · '.join(meta_parts)}）" if meta_parts else ""
+        lines.append(f"- `{name}`{suffix}")
+    if not lines:
+        return ""
+    return "### 生成文件\n" + "\n".join(lines)
+
+
+def _resolve_effective_im_read_only(
+    binding: Mapping[str, Any],
+    *,
+    db_path: str,
+    bot_id: str,
+    issuer: str,
+    tenant_id: str,
+    owner_subject: str,
+) -> bool:
+    requested = bool(binding.get("read_only_mode"))
+    if requested:
+        return True
+    try:
+        from .tenant_governance import resolve_effective_read_only
+
+        lock_state = resolve_effective_read_only(
+            db_path=db_path,
+            bot_id=bot_id,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            requested_read_only=requested,
+        )
+        return bool(lock_state.get("effective_read_only"))
+    except Exception:
+        return requested
+
+
 def dispatch_im_inbound_event(
     *,
     binding: Mapping[str, Any],
@@ -1339,6 +1902,8 @@ def dispatch_im_inbound_event(
     run_manager: Any,
     send_fn: Callable[..., dict[str, Any]] | None = None,
     openapi_send_fn: Callable[..., dict[str, Any]] | None = None,
+    attachment_download_fn: Callable[..., dict[str, Any]] | None = None,
+    clock: Callable[[], float] = time.monotonic,
     run_sync: bool = False,
 ) -> dict[str, Any]:
     """Handle one verified inbound IM event (challenge, approval callback, or chat turn)."""
@@ -1356,6 +1921,15 @@ def dispatch_im_inbound_event(
     tenant_id = str(binding.get("tenant_id") or "")
     owner_subject = str(binding.get("owner_subject") or "local")
 
+    attachment_labels = [
+        a.file_name or ("图片" if a.kind == "image" else "文件")
+        for a in (event.attachments or ())
+    ]
+    inbound_preview = event.text or f"{event.approval_decision}:{event.approval_id}"
+    if event.kind == "chat" and attachment_labels:
+        att_tag = f"[附件: {', '.join(attachment_labels[:3])}]"
+        inbound_preview = f"{att_tag} {event.text}".strip() if event.text else att_tag
+
     claimed = store.claim_event(
         binding_id=binding_id,
         bot_id=bot_id,
@@ -1364,7 +1938,7 @@ def dispatch_im_inbound_event(
         chat_id=event.chat_id,
         sender_id=event.sender_id,
         kind=event.kind,
-        inbound_preview=event.text or f"{event.approval_decision}:{event.approval_id}",
+        inbound_preview=inbound_preview,
         issuer=issuer,
         tenant_id=tenant_id,
         owner_subject=owner_subject,
@@ -1497,7 +2071,8 @@ def dispatch_im_inbound_event(
         }
 
     prompt = str(event.text or "").strip()
-    if not prompt:
+    has_attachments = bool(event.attachments)
+    if not prompt and not has_attachments:
         store.finish_event(binding_id, event.event_id, status="skipped", reply_preview="")
         return {"ok": True, "accepted": True, "kind": "chat", "status": "skipped"}
 
@@ -1513,24 +2088,201 @@ def dispatch_im_inbound_event(
                 session_key=session_key,
                 timeout_seconds=120.0,
             ):
+                ingested_attachments: list[dict[str, Any]] = []
+                failed_attachments: list[str] = []
+                if has_attachments:
+                    ingested_attachments, failed_attachments = ingest_im_attachments_to_workspace(
+                        bot_id=bot_id,
+                        attachments=event.attachments,
+                        secrets_cfg=secrets_cfg,
+                        bot_manager=bot_manager,
+                        issuer=issuer,
+                        tenant_id=tenant_id,
+                        owner_subject=owner_subject,
+                        download_fn=attachment_download_fn,
+                    )
+                    if not prompt and not ingested_attachments:
+                        fail_msg = "未能下载或解析你发送的附件：" + "；".join(failed_attachments or ["未知错误"])
+                        _send_reply("附件处理失败", fail_msg)
+                        store.finish_event(
+                            binding_id,
+                            event.event_id,
+                            status="failed",
+                            reply_preview=fail_msg,
+                            error_message=fail_msg,
+                        )
+                        return fail_msg
+
+                effective_prompt = prompt or "请查看并分析我发送的附件。"
+                effective_read_only = _resolve_effective_im_read_only(
+                    binding,
+                    db_path=store.db_path,
+                    bot_id=bot_id,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                )
+                stream_kwargs: dict[str, Any] = {"read_only_mode": effective_read_only}
+                if ingested_attachments:
+                    stream_kwargs["attachments"] = ingested_attachments
+
+                raw_interval = binding.get("progress_notify_seconds", DEFAULT_PROGRESS_NOTIFY_SECONDS)
+                try:
+                    progress_interval = max(0, int(DEFAULT_PROGRESS_NOTIFY_SECONDS if raw_interval is None else raw_interval))
+                except (TypeError, ValueError):
+                    progress_interval = DEFAULT_PROGRESS_NOTIFY_SECONDS
+                start_ts = clock()
+                last_progress_ts = start_ts
+                progress_count = 0
+                latest_stage = "正在执行任务…"
+                steps_seen = 0
+
                 chunks: list[str] = []
                 final_msg = ""
+                output_files: list[Mapping[str, Any]] = []
+                error_texts: list[str] = []
+                notified_approval_ids: set[str] = set()
+                waiting_status = ""
+                waiting_preview = ""
+
                 for ev in engine.run_agent_stream(
                     bot_id,
-                    prompt,
-                    read_only_mode=bool(binding.get("read_only_mode")),
+                    effective_prompt,
+                    **stream_kwargs,
                 ):
                     if not isinstance(ev, Mapping):
                         continue
                     etype = str(ev.get("event") or "")
                     data = ev.get("data") if isinstance(ev.get("data"), Mapping) else {}
+
                     if etype == "chunk" and data.get("delta"):
                         chunks.append(str(data["delta"]))
                     elif etype == "message" and data.get("content"):
                         final_msg = str(data["content"])
-                    elif etype == "done" and data.get("final_answer") and not final_msg:
-                        final_msg = str(data["final_answer"])
-                reply_text = redact_secrets((final_msg or "".join(chunks)).strip() or "任务已处理。")
+                    elif etype == "error" and data.get("error"):
+                        error_texts.append(redact_secrets(str(data["error"]))[:300])
+                    elif etype == "status":
+                        msg_val = str(data.get("message") or data.get("stage") or data.get("status") or "").strip()
+                        if msg_val:
+                            latest_stage = msg_val[:120]
+                    elif etype == "code_start":
+                        steps_seen += 1
+                        latest_stage = f"正在执行第 {steps_seen} 步脚本/工具操作…"
+                    elif etype == "execution_result":
+                        if steps_seen == 0:
+                            steps_seen += 1
+                        latest_stage = f"已完成第 {steps_seen} 步操作，正在继续分析…"
+                    elif etype == "orchestration":
+                        target_name = str(data.get("target_bot_name") or data.get("target_bot_id") or "").strip()
+                        if target_name:
+                            latest_stage = f"正在协同「{target_name}」处理子任务…"
+                    elif etype == "plan_updated":
+                        todos = data.get("todos")
+                        if isinstance(todos, list) and todos:
+                            done_cnt = sum(
+                                1 for t in todos
+                                if isinstance(t, Mapping) and str(t.get("status") or "").lower() in {"completed", "done"}
+                            )
+                            latest_stage = f"任务计划进度：{done_cnt}/{len(todos)}"
+                    elif etype == "approval_required":
+                        appr_id = str(data.get("approval_id") or data.get("id") or "").strip()
+                        if appr_id and appr_id not in notified_approval_ids:
+                            notified_approval_ids.add(appr_id)
+                            tool_label = str(
+                                data.get("tool_name")
+                                or data.get("action")
+                                or data.get("title")
+                                or "敏感操作"
+                            ).strip()
+                            risk_label = str(data.get("risk_level") or "").strip()
+                            risk_line = f"风险等级：{risk_label}\n" if risk_label else ""
+                            summary = redact_secrets(str(data.get("description") or data.get("summary") or "")).strip()[:240]
+                            summary_line = f"摘要：{summary}\n" if summary else ""
+                            appr_body = (
+                                f"任务暂停等待审批：**{tool_label}**\n"
+                                f"{risk_line}{summary_line}"
+                                f"审批单号：`{appr_id}`\n"
+                                f"请回复 `/approve {appr_id}`（或 `批准 {appr_id}`）放行，回复 `/reject {appr_id}`（或 `拒绝 {appr_id}`）拒绝。"
+                            )
+                            _send_reply("等待人工审批", appr_body)
+                            waiting_status = "waiting_approval"
+                            waiting_preview = appr_body
+                    elif etype in {"question_required", "secure_form_required"}:
+                        kind_hint = "安全凭据表单" if etype == "secure_form_required" else "补充信息确认"
+                        prompt_hint = redact_secrets(str(data.get("title") or data.get("prompt") or "")).strip()[:200]
+                        hint_line = f"\n内容：{prompt_hint}" if prompt_hint else ""
+                        wait_body = f"任务暂停，等待你在 Web 端完成**{kind_hint}**后继续执行。{hint_line}"
+                        _send_reply("等待补充信息", wait_body)
+                        if waiting_status != "waiting_approval":
+                            waiting_status = "waiting_input"
+                            waiting_preview = wait_body
+                    elif etype == "suspended":
+                        b_kind = str(data.get("boundary_kind") or "").lower()
+                        if "approval" in b_kind or data.get("approval_id"):
+                            waiting_status = "waiting_approval"
+                        elif not waiting_status:
+                            waiting_status = "waiting_input"
+                    elif etype == "done":
+                        if data.get("final_answer") and not final_msg:
+                            final_msg = str(data["final_answer"])
+                        raw_status = str(data.get("status") or "").lower()
+                        if raw_status == "waiting_approval":
+                            waiting_status = "waiting_approval"
+                        elif raw_status in {"waiting_question", "waiting_input", "waiting_secure_form"} and not waiting_status:
+                            waiting_status = "waiting_input"
+                        raw_files = data.get("files") or data.get("attachments")
+                        if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes)):
+                            output_files = [f for f in raw_files if isinstance(f, Mapping)]
+
+                    if (
+                        progress_interval > 0
+                        and not waiting_status
+                        and progress_count < MAX_IM_PROGRESS_UPDATES
+                        and etype in {"status", "code_start", "execution_result", "orchestration", "plan_updated"}
+                    ):
+                        now_mono = clock()
+                        if now_mono - last_progress_ts >= progress_interval:
+                            elapsed = max(1, int(now_mono - start_ts))
+                            progress_count += 1
+                            last_progress_ts = now_mono
+                            _send_reply(
+                                "任务执行进度",
+                                f"任务仍在执行中（已耗时约 {elapsed}s）：{latest_stage}",
+                            )
+
+                if waiting_status:
+                    store.finish_event(
+                        binding_id,
+                        event.event_id,
+                        status=waiting_status,
+                        reply_preview=waiting_preview or f"任务已挂起（{waiting_status}）",
+                    )
+                    return waiting_preview or waiting_status
+
+                if error_texts and not (final_msg or "".join(chunks)).strip():
+                    err_reply = "处理消息时发生异常：" + "；".join(error_texts)
+                    _send_reply("处理异常", err_reply)
+                    store.finish_event(
+                        binding_id,
+                        event.event_id,
+                        status="failed",
+                        reply_preview=err_reply,
+                        error_message="；".join(error_texts),
+                    )
+                    return err_reply
+
+                reply_parts: list[str] = []
+                if failed_attachments:
+                    reply_parts.append(
+                        f"> 注意：有 {len(failed_attachments)} 个附件未能处理：{'；'.join(failed_attachments)}"
+                    )
+                main_body = (final_msg or "".join(chunks)).strip() or "任务已处理。"
+                reply_parts.append(main_body)
+                files_summary = _format_output_files_summary(output_files)
+                if files_summary:
+                    reply_parts.append(files_summary)
+
+                reply_text = redact_secrets("\n\n".join(reply_parts))
                 _send_reply(f"{binding.get('name') or channel} 回复", reply_text)
                 store.finish_event(
                     binding_id,
@@ -1580,11 +2332,16 @@ def dispatch_im_inbound_event(
 
 
 __all__ = [
+    "DEFAULT_PROGRESS_NOTIFY_SECONDS",
     "IM_GATEWAY_SCHEMA_SQL",
     "ImGatewayStore",
+    "ImInboundAttachment",
     "ImInboundEvent",
     "ImWebhookRateLimiter",
+    "MAX_IM_INBOUND_ATTACHMENTS",
+    "MAX_IM_PROGRESS_UPDATES",
     "MAX_IM_WEBHOOK_BODY_BYTES",
+    "MAX_PROGRESS_NOTIFY_SECONDS",
     "REPLAY_WINDOW_SECONDS",
     "SUPPORTED_IM_GATEWAY_CHANNELS",
     "decrypt_feishu_payload",
@@ -1593,6 +2350,7 @@ __all__ = [
     "encrypt_feishu_payload",
     "encrypt_wecom_payload",
     "im_webhook_rate_limiter",
+    "ingest_im_attachments_to_workspace",
     "normalize_gateway_channel",
     "parse_im_inbound_event",
     "parse_wecom_xml",
