@@ -279,7 +279,7 @@ def test_mounted_mcp_entry_defers_close_until_inflight_zero():
     from unittest.mock import AsyncMock
     import app as app_module
 
-    entry = app_module._MountedMcpEntry(("", ""))
+    entry = app_module._MountedMcpEntry(("", "", ""))
     entry.aclose = AsyncMock()
 
     async def _run():

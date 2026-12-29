@@ -52,13 +52,13 @@
 
 1. **接口调试**
    - 根据后端下发的协议能力动态切换表单 / 分区参数（Path / Query / Header / Cookie / Body）编辑。
-   - 支持**临时自由请求（Quick HTTP）**、**预览模式**（模拟执行不发真实网络请求）、响应断言、cURL 导入、多语言代码生成（cURL / Python / JS / Go / Java）与业务变量 `{{var}}`。
+   - 支持**临时自由请求（Quick HTTP）**、**预览模式**（模拟执行不发真实网络请求）、响应断言、cURL 导入、多语言代码生成（cURL / Python / JS / Go / Java）、业务变量 `{{var}}` 与**站内只读 Copilot（`AI 填参`）**（基于 Schema 与报错上下文生成参数/断言草稿，绝不自动发包）。
 2. **文档中心**
    - 左右全高分栏浏览多协议接口文档与公共规范，支持按协议能力动态展示同步动作（同步规范 / 同步目录 / 批量同步）。
    - 官方文档批量同步内置错误分类、AIMD 自适应退避与全局冷却限速、失败原因诊断与单条/批量重试（`POST /api/docs/sync/retry-failed`）。
    <img src="docs/images/docs_center.png" alt="文档中心" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 3. **批量调用**
-   - 统一的多协议批量执行引擎（`core/batch_protocol.py` + `TaskRunner`），支持 CSV / Excel 导入、字段映射、前 200 行预检、串行或有界并发（1–5）、响应字段提取与失败项重试。
+   - 统一的多协议批量执行引擎（`core/batch_protocol.py` + `TaskRunner`），支持 CSV / Excel 导入、字段映射、**站内只读 Copilot（`AI 配映射`）**（自动对齐列与常量、推荐提取规则与样例行，绝不自动执行）、前 200 行预检、串行或有界并发（1–5）、响应字段提取与失败项重试。
    - 任务状态、事件流（SSE 回放）与幂等键持久化落盘；执行历史支持查看明细回执、重跑「载入到批量调用」与 CSV 导出。
    <img src="docs/images/batch_runner.png" alt="批量调用" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/history.png" alt="执行历史" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
@@ -66,7 +66,7 @@
    - **稳定上下文与多协议模型层**：KV Prompt Cache 稳定前缀、分层上下文压缩（`tool_clear` 水位线、安全切点、文件台账、语义摘要缺口修补），原生适配 OpenAI Chat/Responses、Anthropic Messages 与 Google GenAI。
    - **可靠性与长任务容错**：步骤级安全边界检查点（`HANDOFF`「从第 N 步继续」）、429/限流自动延后恢复（`AUTO_AT`）、外部写审批与 Webhook `Idempotency-Key` 幂等账本。
    - **记忆整合与主动巡逻**：睡眠记忆整合支持一键撤销与 14 天防复写（`ReaddGuard`）；只读主动巡逻（`Look Around`）周期生成去重待办建议横幅，绝不污染主会话历史或触发写操作。
-   - **隔离协同、沙箱与联网**：默认隔离会话的多智能体协同（并发扇出 + ≥3 任务批量审批）、`Dockerfile.sandbox` 无网代码/Shell 沙箱、`Dockerfile.browser` 可视化浏览器沙箱（noVNC 悬浮小窗观察与大窗接管）、`web_search` 与集成 WebXtract 正文抽取的 `web_fetch`、脚本技能、`SKILL.md` 技能包与 PDF 报告生成。详见 [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md)。
+   - **隔离协同、双模板沙箱、双模浏览器与双向 IM**：默认隔离会话的多智能体协同（并发扇出 + ≥3 任务批量审批）、双模板隔离容器沙箱（`analytics` / `Dockerfile.sandbox` + `coding` / `Dockerfile.sandbox.coding`、交互式 PTY 终端、`/work/repo` 快照回卷与 Diff 审阅、受控白名单出网代理）、双模浏览器（`Dockerfile.browser` 容器 noVNC + `Nova Browser Bridge` v0.3.0 本机扩展与非阻塞 `page_action`）、企微/飞书/钉钉双向 IM 网关（附件直入工作区、长任务阶段播报与审批口令推送）、`web_search` 与集成 WebXtract 正文抽取的 `web_fetch`、脚本技能、`SKILL.md` 技能包与 PDF 报告生成。详见 [智能体 Harness 架构参考](docs/AGENT_HARNESS_ARCHITECTURE.md) 与 [沙箱能力与扩展约定](docs/SANDBOX_CAPABILITIES_AND_EXTENSION.md)。
    <img src="docs/images/agent_workbench.png" alt="智能助手" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/agent_topology.png" alt="多智能体协同拓扑" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 5. **知识库**
@@ -78,7 +78,7 @@
 6. **系统配置（3 大分组 / 9 项治理页）**
    - **服务与接入**：`服务配置`、`账号凭据`、`对外 MCP`
    - **模型与工具**：`模型配置`（渠道 + 模型项分离、默认 Chat/Embedding/Rerank/VLM 角色、会话动态切模型）、`扩展技能`（全局管理外部 MCP 与技能包，智能体按需启用）、`沙箱环境`
-   - **安全与运维**：`网络访问`（允许名单 / 公网 + 拒绝名单双模策略）、`安全策略`、`评测追踪`（回放评测 + OTLP / Langfuse 独立导出与测试连接）
+   - **安全与运维**：`网络访问`（允许名单 / 公网 + 拒绝名单双模策略）、`安全策略`（高危操作 LLM 风险预审、作用域 API Key、全站限流、租户硬配额与 Token 成本/缓存命中率看板、服务端持久化只读锁、租户审计日志筛选与防公式注入 CSV/JSONL 导出）、`评测追踪`（回放评测 + OTLP / Langfuse 独立导出与测试连接）
    <img src="docs/images/environments.png" alt="系统配置与多环境管理" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
    <img src="docs/images/settings_models.png" alt="模型配置与默认角色" width="100%" style="border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08);" />
 7. **响应式体验**
@@ -87,7 +87,7 @@
 
 ### 3. 独立 / 挂载 MCP 网关
 
-`core/mcp_server` 将平台已接入的多协议服务能力封装为脱离内置智能助手依赖的标准 MCP Server，支持 `stdio`、`streamable-http` 独立运行，也随主服务挂载在 `/mcp`，供 Claude Code、Cursor、Codex 等客户端在 `readonly` / `standard` / `full` 三档 Fail-Closed 策略下受控调用。详见 [MCP 网关说明](docs/mcp-server.md)。
+`core/mcp_server` 将平台已接入的多协议服务能力封装为脱离内置智能助手依赖的标准 MCP Server，支持 `stdio`、`streamable-http` 独立运行，也随主服务挂载在 `/mcp` 及按团队隔离的独立多端点 `/mcp/{slug}`（独立鉴权、白名单与接入文档），供 Claude Code、Cursor、Codex 等客户端在 `readonly` / `standard` / `full` 三档 Fail-Closed 策略下受控调用；同时支持外部 MCP 客户端透传白名单动态请求头。详见 [MCP 网关说明](docs/mcp-server.md)。
 
 ---
 
@@ -99,8 +99,11 @@
 ├── nova_mcp_server.py            # 独立 MCP Server CLI 入口
 ├── nova_sandbox_gateway.py       # 远程代码沙箱 WebSocket 网关入口（含预热池）
 ├── Dockerfile                    # 主服务镜像
-├── Dockerfile.sandbox            # 无网隔离 Python / Shell 沙箱镜像
+├── Dockerfile.sandbox            # 无网隔离 Python / Shell 数据分析沙箱镜像
+├── Dockerfile.sandbox.coding     # 代码开发沙箱镜像（Git / uv / pytest / Node.js / pnpm）
 ├── Dockerfile.browser            # 隔离浏览器镜像（无头 + Xvfb/x11vnc/noVNC 实时桌面）
+├── extensions/nova-browser-bridge/ # 本机 Chrome/Edge MV3 双模桥接扩展（v0.3.0）
+├── deploy/production/            # 生产 gVisor/Kata Daemon、env 与多节点 Compose 模板
 ├── compose.yaml                  # 单机容器化部署配置
 ├── apis/                         # REST 路由层
 │   ├── unified_config_routes.py  # 统一服务 / 环境 / 风险配置 API (/api/config/*)
@@ -135,9 +138,12 @@
 │   │   ├── web_search.py         # 联网搜索适配器（Tavily / 博查 / Brave / SearXNG）
 │   │   ├── web_extract.py        # WebXtract 正文 Markdown 抽取
 │   │   ├── eval_store.py         # 评测用例与回放结果存储
+│   │   ├── risk_reviewer.py      # 高危操作规则快筛与 Fail-Closed LLM 风险预审
+│   │   ├── tenant_governance.py  # 租户硬配额、Token 成本/缓存账本与持久化只读锁
 │   │   └── tracing.py            # OTLP / Langfuse 独立链路导出
 │   ├── extensions/               # 技能包、外部 MCP 客户端、OAuth/撤销与受控构建器
-│   ├── mcp_server/               # 对外 MCP 网关实现
+│   ├── mcp_server/               # 对外 MCP 网关与多端点发布实现
+│   ├── workbench_copilot.py      # 工作台站内只读 Copilot 草稿引擎（LLM + Schema 兜底）
 │   ├── batch_protocol.py         # 通用多协议批量编译、预检与结果提取
 │   ├── task_runner.py            # 持久化批量任务执行器与 SSE 事件流
 │   ├── doc_syncer.py             # 文档同步引擎（错误分类、自适应退避、失败重试）

@@ -33,6 +33,7 @@
 
 - [SQLite 单机运行与验收手册](operations/sqlite-single-host-runbook.md)
 - [PostgreSQL 部署与运行手册](operations/postgres-deployment-runbook.md)
+- [Linux 生产环境沙箱强隔离部署手册（gVisor / Kata）](operations/production-sandbox-isolation-runbook.md)
 - [Linux 单机多进程验收记录 (2026-11-07)](operations/linux-single-host-acceptance-2026-11-07.md)
 
 ## 4. 历史归档（`archive/`）
