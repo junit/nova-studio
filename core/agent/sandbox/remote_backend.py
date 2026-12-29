@@ -498,6 +498,7 @@ def push_remote_sandbox_work(
     *,
     prune_writable_areas: bool = False,
     ensure: bool = True,
+    ensure_standard_dirs: bool = False,
     timeout: float = 35.0,
     registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> dict[str, Any]:
@@ -526,6 +527,7 @@ def push_remote_sandbox_work(
                         "files": list(files or []),
                         "prune_writable_areas": bool(prune_writable_areas),
                         "ensure": bool(ensure),
+                        "ensure_standard_dirs": bool(ensure_standard_dirs),
                     },
                     headers=headers,
                 )
@@ -556,10 +558,13 @@ def pull_remote_sandbox_work(
     config: SandboxConfig,
     session_key: str,
     *,
+    only_paths: list[str] | None = None,
     timeout: float = 35.0,
     registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> dict[str, Any]:
     """Pull eligible files from a remote gateway session container's /work directory."""
+    if only_paths is not None and len(only_paths) == 0:
+        return {"ok": True, "files": [], "skipped": []}
     clean_key = str(session_key or "").strip()
     candidates, _store = _resolve_code_candidates(
         config,
@@ -570,6 +575,9 @@ def pull_remote_sandbox_work(
         raise SandboxUnavailableError("未找到可用的远程沙箱网关")
     headers = _auth_headers(config)
     encoded_key = urllib.parse.quote(clean_key, safe="")
+    payload_body: dict[str, Any] = {}
+    if only_paths is not None:
+        payload_body["paths"] = list(only_paths)
     errors: list[tuple[str, Exception]] = []
     saw_404 = False
     with httpx2.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
@@ -581,7 +589,7 @@ def pull_remote_sandbox_work(
             try:
                 resp = client.post(
                     f"{base_url}/v1/sandbox/sessions/{encoded_key}/work/pull",
-                    json={},
+                    json=payload_body,
                     headers=headers,
                 )
                 if resp.status_code == 404:

@@ -32,11 +32,14 @@ from core.agent.sandbox.session_pool import PersistentSandboxPool
 from core.agent.sandbox.terminal_tickets import SandboxTerminalTicketStore
 from core.agent.sandbox.work_sync import (
     apply_container_files_to_host_workspace,
+    auto_sync_standard_areas_from_container,
     collect_host_workspace_payloads,
+    compute_changed_container_paths,
     compute_unsynced_work_files,
     map_container_rel_path_to_workspace,
 )
-from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotStore
+from core.agent.loop_hooks import LoopHookContext
+from core.agent.workspace_snapshot import ShadowGitRepo, WorkspaceSnapshotHook, WorkspaceSnapshotStore
 from core.auth import CurrentUser, current_user
 from core.persistence import SqliteAuditStore, open_database
 
@@ -452,11 +455,26 @@ def test_host_terminal_routes_ws_reattach_readonly_and_audit(tmp_path: Path, mon
         local_pool.close_all()
 
 
-def test_gateway_terminal_ensure_ws_auth_and_healthz(tmp_path: Path) -> None:
+def test_gateway_terminal_ensure_ws_auth_and_healthz(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     del tmp_path
     resizes: list[tuple[str, int, int]] = []
     pty_spawner, pairs = _make_fake_pty_spawner(resizes)
     disposed: list[str] = []
+    captured_pull_paths: list[Any] = []
+
+    from core.agent.sandbox import gateway as gw_mod
+
+    monkeypatch.setattr(gw_mod.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(
+        gw_mod,
+        "pull_files_from_container",
+        lambda _bin, _cname, *, only_paths=None, env=None, timeout=30.0: (
+            captured_pull_paths.append(only_paths) or {"ok": True, "files": [], "skipped": []}
+        ),
+    )
 
     class _FakeSubProc:
         def __init__(self) -> None:
@@ -521,6 +539,23 @@ def test_gateway_terminal_ensure_ws_auth_and_healthz(tmp_path: Path) -> None:
             hz = client.get("/healthz").json()
             assert hz["pty_sessions"]["total"] == 1
             assert hz["pty_sessions"]["attached"] == 1
+
+        # Selective /work/pull parses JSON paths and handles empty body cleanly.
+        p1 = client.post(
+            "/v1/sandbox/sessions/s1/work/pull",
+            json={"paths": ["scripts/pty_check.py"]},
+            headers=auth_hdr,
+        )
+        assert p1.status_code == 200
+        p2 = client.post("/v1/sandbox/sessions/s1/work/pull", headers=auth_hdr)
+        assert p2.status_code == 200
+        p_bad = client.post(
+            "/v1/sandbox/sessions/s1/work/pull",
+            json={"paths": "not-a-list"},
+            headers=auth_hdr,
+        )
+        assert p_bad.status_code == 400
+        assert captured_pull_paths == [["scripts/pty_check.py"], None]
 
         # Deleting session cleans both PTY and container
         d = client.delete("/v1/sandbox/sessions/s1", headers=auth_hdr)
@@ -793,3 +828,354 @@ def test_read_only_pty_enforced_server_side_local_remote_and_gateway(
             _, gw_slave, _ = gw_pairs[0]
             rlist, _, _ = select.select([gw_slave], [], [], 0.1)
             assert rlist == []
+
+
+def test_non_operator_forced_read_only_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = _make_bot_manager(tmp_path)
+    mgr.create_bot(bot_id="pty-public-bot", name="PTY Public Bot", base_prompt="hi", visibility="public")
+    bot_id = "pty-public-bot"
+    viewer = CurrentUser(subject="bob", roles=frozenset())
+
+    spawner, _pairs = _make_fake_pty_spawner()
+    local_pty_mgr = SandboxPtyManager(max_sessions=4, idle_ttl_seconds=60.0, spawner=spawner)
+    local_pool = PersistentSandboxPool(idle_ttl_seconds=60.0, max_sessions=4)
+    fake_cfg = SandboxConfig(backend="docker", image="nova-studio-sandbox:latest")
+
+    class _FakeEngine:
+        def get_sandbox_session_key(self, bid: str, user_id: str | None = None, **_kw: Any) -> str:
+            return f"{bid}:{user_id or 'bob'}"
+
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
+    monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
+    monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(
+        agent_sandbox_terminal,
+        "create_sandbox_executor",
+        lambda config=None: _FakeExecutor("fake-docker-viewer"),
+    )
+
+    pushed: list[Any] = []
+    monkeypatch.setattr(
+        agent_sandbox_terminal,
+        "push_files_to_container",
+        lambda *_a, **_kw: (pushed.append(True) or {"ok": True, "pushed_count": 0, "pushed": [], "pruned": [], "skipped": []}),
+    )
+
+    app = FastAPI()
+    app.dependency_overrides[current_user] = lambda: viewer
+    app.include_router(agent_sandbox_terminal.router, prefix="/api/agent")
+
+    try:
+        with TestClient(app) as client:
+            st = client.get(f"/api/agent/bots/{bot_id}/sandbox/terminal/status")
+            assert st.status_code == 200
+            assert st.json()["forced_read_only"] is True
+
+            # Even if client sends read_only=false, server forces read_only=true and skips push.
+            t_resp = client.post(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ticket",
+                json={"sync_workspace": True, "read_only": False},
+            )
+            assert t_resp.status_code == 200
+            t_body = t_resp.json()
+            assert t_body["read_only"] is True
+            assert t_body["forced_read_only"] is True
+            assert pushed == []
+
+            with client.websocket_connect(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ws?ticket={t_body['ticket']}"
+            ) as ws:
+                ready = json.loads(ws.receive_text())
+                assert ready["read_only"] is True
+                ws.send_bytes(b"echo BYPASS\n")
+                err = json.loads(ws.receive_text())
+                assert err["code"] == "read_only"
+
+            assert client.post(f"/api/agent/bots/{bot_id}/sandbox/terminal/reset").status_code == 403
+            assert client.post(f"/api/agent/bots/{bot_id}/sandbox/workspace/push", json={}).status_code == 403
+            assert (
+                client.post(
+                    f"/api/agent/bots/{bot_id}/sandbox/workspace/pull",
+                    json={"read_only": False},
+                ).status_code
+                == 403
+            )
+    finally:
+        local_pty_mgr.close_all()
+        local_pool.close_all()
+
+
+def test_manifest_first_auto_sync_and_passive_eviction_callbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    db_path = str(tmp_path / "auto.db")
+    work_tree = str(tmp_path / "workspace")
+    git_dir = str(tmp_path / "shadow.git")
+    ws_svc = AgentWorkspaceService(work_tree, db_path=db_path, bot_id="bot-auto", owner_subject="u1")
+    snap_store = WorkspaceSnapshotStore(db_path)
+
+    same_bytes = b"print('same')\n"
+    ws_svc.write_file("scripts/same.py", same_bytes)
+    same_sha = hashlib.sha256(same_bytes).hexdigest()
+    scratch_sha = hashlib.sha256(b"tmp scratch").hexdigest()
+    new_bytes = b"x,y\n1,2\n"
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+
+    # Auto-sync rejects top-level scratch files and returns empty list when only unchanged/scratch exist.
+    assert map_container_rel_path_to_workspace("scratch.tmp.txt", include_top_level=False) is None
+    assert map_container_rel_path_to_workspace("scripts/a.py", include_top_level=False) == "scripts/a.py"
+    changed_none = compute_changed_container_paths(
+        ws_svc,
+        [
+            {"rel_path": "scripts/same.py", "size_bytes": len(same_bytes), "sha256": same_sha},
+            {"rel_path": "root_scratch.txt", "size_bytes": 11, "sha256": scratch_sha},
+        ],
+        include_top_level=False,
+    )
+    assert changed_none == []
+
+    pull_calls: list[list[str]] = []
+    res_skip = auto_sync_standard_areas_from_container(
+        ws_svc,
+        snap_store,
+        bot_id="bot-auto",
+        work_tree=work_tree,
+        git_dir=git_dir,
+        fetch_manifest_fn=lambda: {
+            "files": [
+                {"rel_path": "scripts/same.py", "size_bytes": len(same_bytes), "sha256": same_sha},
+                {"rel_path": "root_scratch.txt", "size_bytes": 11, "sha256": scratch_sha},
+            ],
+            "skipped": [],
+        },
+        pull_paths_fn=lambda paths: (pull_calls.append(list(paths)) or {"files": [], "skipped": []}),
+        owner_subject="u1",
+    )
+    assert pull_calls == []
+    assert res_skip["synced_files"] == []
+
+    # When a standard area file differs, only that path is requested from pull_paths_fn.
+    res_sync = auto_sync_standard_areas_from_container(
+        ws_svc,
+        snap_store,
+        bot_id="bot-auto",
+        work_tree=work_tree,
+        git_dir=git_dir,
+        fetch_manifest_fn=lambda: {
+            "files": [
+                {"rel_path": "scripts/same.py", "size_bytes": len(same_bytes), "sha256": same_sha},
+                {"rel_path": "root_scratch.txt", "size_bytes": 11, "sha256": scratch_sha},
+                {"rel_path": "outputs/data.csv", "size_bytes": len(new_bytes), "sha256": new_sha},
+            ],
+            "skipped": [],
+        },
+        pull_paths_fn=lambda paths: (
+            pull_calls.append(list(paths))
+            or {
+                "files": [
+                    {
+                        "rel_path": "outputs/data.csv",
+                        "content_b64": base64.b64encode(new_bytes).decode("ascii"),
+                    },
+                    {
+                        "rel_path": "root_scratch.txt",
+                        "content_b64": base64.b64encode(b"tmp scratch").decode("ascii"),
+                    },
+                ],
+                "skipped": [],
+            }
+        ),
+        owner_subject="u1",
+    )
+    assert pull_calls == [["outputs/data.csv"]]
+    assert res_sync["synced_files"] == ["outputs/data.csv"]
+    assert not (Path(work_tree) / "drafts" / "root_scratch.txt").exists()
+
+    # Env flag disables auto-sync cleanly.
+    monkeypatch.setenv("NOVA_STUDIO_SANDBOX_AUTO_SYNC_WORK", "false")
+    res_off = auto_sync_standard_areas_from_container(
+        ws_svc,
+        snap_store,
+        bot_id="bot-auto",
+        work_tree=work_tree,
+        git_dir=git_dir,
+        fetch_manifest_fn=lambda: (_ for _ in ()).throw(AssertionError("should not fetch manifest")),
+        pull_paths_fn=lambda _p: (_ for _ in ()).throw(AssertionError("should not pull")),
+        owner_subject="u1",
+    )
+    assert res_off.get("disabled") is True
+    monkeypatch.delenv("NOVA_STUDIO_SANDBOX_AUTO_SYNC_WORK", raising=False)
+
+    # Passive eviction callbacks fire on prune_idle, LRU eviction, and close_all,
+    # never on active close_session / close_prefix.
+    now = [0.0]
+    pool = PersistentSandboxPool(idle_ttl_seconds=10.0, max_sessions=2, clock=lambda: now[0])
+    evicted: list[str] = []
+
+    pool.ensure_container("s1", fingerprint="fp", factory=lambda: _FakeExecutor("c1"))
+    pool.set_on_before_evict("s1", lambda k, _ex: evicted.append(f"evict:{k}"))
+    now[0] = 20.0
+    assert pool.prune_idle() == 1
+    assert evicted == ["evict:s1"]
+
+    evicted.clear()
+    pool.ensure_container("a", fingerprint="fp", factory=lambda: _FakeExecutor("ca"))
+    pool.set_on_before_evict("a", lambda k, _ex: evicted.append(f"evict:{k}"))
+    now[0] += 1.0
+    pool.ensure_container("b", fingerprint="fp", factory=lambda: _FakeExecutor("cb"))
+    pool.set_on_before_evict("b", lambda k, _ex: evicted.append(f"evict:{k}"))
+    now[0] += 1.0
+    pool.ensure_container("c", fingerprint="fp", factory=lambda: _FakeExecutor("cc"))
+    pool.set_on_before_evict("c", lambda k, _ex: evicted.append(f"evict:{k}"))
+    assert evicted == ["evict:a"]
+
+    evicted.clear()
+    assert pool.close_session("b") is True
+    assert evicted == []
+
+    pool.ensure_container("p:1", fingerprint="fp", factory=lambda: _FakeExecutor("cp1"))
+    pool.set_on_before_evict("p:1", lambda k, _ex: evicted.append(f"evict:{k}"))
+    assert pool.close_prefix("p:") == 1
+    assert evicted == []
+
+    pool.close_all()
+    assert evicted == ["evict:c"]
+
+
+def test_ws_disconnect_auto_sync_and_snapshot_hook_container_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = _make_bot_manager(tmp_path)
+    bot_id = "pty-test-bot"
+    user = CurrentUser(subject="alice", roles=frozenset({"admin"}))
+    spawner, _pairs = _make_fake_pty_spawner()
+    local_pty_mgr = SandboxPtyManager(max_sessions=4, idle_ttl_seconds=60.0, spawner=spawner)
+    local_pool = PersistentSandboxPool(idle_ttl_seconds=60.0, max_sessions=4)
+    fake_cfg = SandboxConfig(backend="docker", image="nova-studio-sandbox:latest")
+
+    class _FakeEngine:
+        def get_sandbox_session_key(self, bid: str, user_id: str | None = None, **_kw: Any) -> str:
+            return f"{bid}:{user_id or 'alice'}"
+
+    sync_calls: list[str] = []
+    monkeypatch.setattr(agent_dependencies, "bot_manager", mgr)
+    monkeypatch.setattr(agent_dependencies, "agent_engine", _FakeEngine())
+    monkeypatch.setattr(agent_sandbox_terminal, "sandbox_pty_manager", local_pty_mgr)
+    monkeypatch.setattr(agent_sandbox_terminal, "persistent_sandbox_pool", local_pool)
+    monkeypatch.setattr(agent_sandbox_terminal, "_resolve_sandbox_cfg", lambda: fake_cfg)
+    monkeypatch.setattr(
+        agent_sandbox_terminal,
+        "create_sandbox_executor",
+        lambda config=None: _FakeExecutor("fake-docker-sync"),
+    )
+    monkeypatch.setattr(
+        agent_sandbox_terminal,
+        "_auto_sync_standard_work_for_scope",
+        lambda **kw: (sync_calls.append(str(kw.get("snapshot_kind") or "")) or 0),
+    )
+
+    app = FastAPI()
+    app.dependency_overrides[current_user] = lambda: user
+    app.include_router(agent_sandbox_terminal.router, prefix="/api/agent")
+
+    try:
+        with TestClient(app) as client:
+            # Read-only PTY disconnect MUST NOT trigger auto-sync.
+            t_ro = client.post(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ticket",
+                json={"sync_workspace": False, "read_only": True},
+            ).json()["ticket"]
+            with client.websocket_connect(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ws?ticket={t_ro}"
+            ) as ws:
+                json.loads(ws.receive_text())
+            assert sync_calls == []
+
+            # Writable PTY disconnect triggers auto-sync once.
+            t_rw = client.post(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ticket",
+                json={"sync_workspace": False, "read_only": False},
+            ).json()["ticket"]
+            with client.websocket_connect(
+                f"/api/agent/bots/{bot_id}/sandbox/terminal/ws?ticket={t_rw}"
+            ) as ws:
+                json.loads(ws.receive_text())
+            assert sync_calls == ["sandbox_auto_sync"]
+    finally:
+        local_pty_mgr.close_all()
+        local_pool.close_all()
+
+    # WorkspaceSnapshotHook skips redundant post_step snapshot when container sync returns 0,
+    # and snapshots cleanly when container sync writes files.
+    work_tree = mgr.get_workspace_dir(bot_id, user_id="alice")
+    git_dir = mgr.get_shadow_git_dir(bot_id, user_id="alice")
+    Path(work_tree).mkdir(parents=True, exist_ok=True)
+    snap_store = WorkspaceSnapshotStore(mgr.metadata_store.path)
+    hook_calls = [0]
+
+    def _sync_noop() -> int:
+        hook_calls[0] += 1
+        return 0
+
+    hook_noop = WorkspaceSnapshotHook(
+        snap_store,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        run_id="r-noop",
+        bot_id=bot_id,
+        owner_subject="alice",
+        container_sync_fn=_sync_noop,
+    )
+    ctx1 = LoopHookContext(step_number=1, task="calc")
+    hook_noop.on_before_tool(ctx1, tool_name="run_python", call_id="c1", mutates_state=True)
+    hook_noop.on_step_completed(ctx1)
+    assert hook_calls[0] == 1
+    post_snaps = [
+        s
+        for s in snap_store.list_snapshots(bot_id, owner_subject="alice")
+        if s["kind"] == "post_step"
+    ]
+    assert post_snaps == []
+
+    def _sync_write() -> int:
+        out_file = Path(work_tree) / "outputs" / "hook_out.txt"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text("from container\n", encoding="utf-8")
+        return 1
+
+    hook_write = WorkspaceSnapshotHook(
+        snap_store,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        run_id="r-write",
+        bot_id=bot_id,
+        owner_subject="alice",
+        container_sync_fn=_sync_write,
+    )
+    ctx2 = LoopHookContext(step_number=2, task="write")
+    hook_write.on_before_tool(ctx2, tool_name="run_python", call_id="c2", mutates_state=True)
+    hook_write.on_step_completed(ctx2)
+    post_snaps2 = [
+        s
+        for s in snap_store.list_snapshots(bot_id, owner_subject="alice")
+        if s["kind"] == "post_step"
+    ]
+    if ShadowGitRepo.is_available():
+        assert len(post_snaps2) == 1
+        snap_store.revert_to_snapshot(
+            snap_store.list_snapshots(bot_id, owner_subject="alice")[-1]["snapshot_id"],
+            work_tree,
+            git_dir,
+            bot_id=bot_id,
+            owner_subject="alice",
+        )
+        assert not (Path(work_tree) / "outputs" / "hook_out.txt").exists()

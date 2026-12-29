@@ -61,6 +61,8 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const [resetting, setResetting] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [unsyncedFiles, setUnsyncedFiles] = useState<string[]>([])
+  const [serverReadOnly, setServerReadOnly] = useState(false)
+  const effectiveReadOnly = readOnly || serverReadOnly
 
   const mountRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -70,6 +72,8 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const statusCheckTimerRef = useRef<number | null>(null)
   const onConnectionChangeRef = useRef(onConnectionChange)
   onConnectionChangeRef.current = onConnectionChange
+  const effectiveReadOnlyRef = useRef(effectiveReadOnly)
+  effectiveReadOnlyRef.current = effectiveReadOnly
 
   const authHeaders = useCallback((jsonBody = false): Record<string, string> => {
     const token = getAccessToken()
@@ -166,6 +170,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
 
       const backend = String(ticketData.backend || '').trim().toLowerCase()
       setBackendLabel(backend === 'remote' ? 'Remote' : backend === 'docker' ? 'Docker' : '')
+      setServerReadOnly(Boolean(ticketData.read_only || ticketData.forced_read_only))
       if (ticketData.workspace_synced_count > 0 && showToast) {
         showToast({
           type: 'info',
@@ -222,6 +227,9 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             if (ctrl.backend) {
               setBackendLabel(ctrl.backend === 'remote' ? 'Remote' : 'Docker')
             }
+            if (ctrl.read_only === true) {
+              setServerReadOnly(true)
+            }
             if (ctrl.reattached) {
               currentTerm.writeln('\r\n\x1b[90m[已重连到现有沙箱终端会话]\x1b[0m')
             }
@@ -269,6 +277,13 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
     }
   }, [authHeaders, botId, closeActiveSocket, open, readOnly, sendResize, showToast])
 
+  // Reset server-imposed read-only latch when drawer closes or switches bot
+  useEffect(() => {
+    if (!open) {
+      setServerReadOnly(false)
+    }
+  }, [open, botId])
+
   // Initialize xterm instance whenever drawer opens
   useEffect(() => {
     if (!open || !mountRef.current) {
@@ -276,8 +291,8 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       return
     }
     const term = new Terminal({
-      cursorBlink: !readOnly,
-      disableStdin: readOnly,
+      cursorBlink: !effectiveReadOnlyRef.current,
+      disableStdin: effectiveReadOnlyRef.current,
       fontSize: 13,
       lineHeight: 1.35,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
@@ -292,7 +307,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
 
     const encoder = new TextEncoder()
     const dataDisposable = term.onData((data) => {
-      if (readOnly) return
+      if (effectiveReadOnlyRef.current) return
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(encoder.encode(data))
@@ -338,9 +353,9 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   useEffect(() => {
     const term = termRef.current
     if (!term) return
-    term.options.disableStdin = readOnly
-    term.options.cursorBlink = !readOnly
-  }, [readOnly])
+    term.options.disableStdin = effectiveReadOnly
+    term.options.cursorBlink = !effectiveReadOnly
+  }, [effectiveReadOnly])
 
   useEffect(() => {
     if (!open || status !== 'connected') return
@@ -363,7 +378,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       const res = await fetch(`/api/agent/bots/${encodeURIComponent(botId)}/sandbox/workspace/pull`, {
         method: 'POST',
         headers: authHeaders(true),
-        body: JSON.stringify({ read_only: readOnly }),
+        body: JSON.stringify({ read_only: effectiveReadOnly }),
       })
       if (!res.ok) {
         throw new Error(await extractApiError(res, '同步 /work 到工作区失败'))
@@ -483,7 +498,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
               {backendLabel}
             </span>
           )}
-          {readOnly && (
+          {effectiveReadOnly && (
             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
               只读
             </span>
@@ -495,15 +510,15 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             type="button"
             variant="outline"
             size="sm"
-            disabled={syncingPull || readOnly}
+            disabled={syncingPull || effectiveReadOnly}
             onClick={() => void handlePullWorkspace()}
             className={`h-7 px-2 text-[11px] cursor-pointer ${
-              unsyncedFiles.length > 0 && !readOnly
+              unsyncedFiles.length > 0 && !effectiveReadOnly
                 ? 'border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/60'
                 : ''
             }`}
             title={
-              readOnly
+              effectiveReadOnly
                 ? '只读安全模式下不可写回工作区'
                 : unsyncedFiles.length > 0
                 ? `未同步变更：${unsyncedFiles.slice(0, 5).join(', ')}${unsyncedFiles.length > 5 ? ' 等' : ''}`
@@ -523,10 +538,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             type="button"
             variant="outline"
             size="sm"
-            disabled={syncingPush}
+            disabled={syncingPush || effectiveReadOnly}
             onClick={() => void handlePushWorkspace()}
             className="h-7 px-2 text-[11px] cursor-pointer"
-            title="将宿主工作区文件推入容器 /work"
+            title={effectiveReadOnly ? '只读安全模式下禁止向沙箱推送工作区' : '将宿主工作区文件推入容器 /work'}
           >
             <Download className="mr-1 h-3 w-3" />
             <span>{syncingPush ? '拉入中' : '从工作区拉入'}</span>
@@ -582,10 +597,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={resetting || readOnly}
+              disabled={resetting || effectiveReadOnly}
               onClick={() => void handleResetContainer()}
               className="h-7 px-1.5 text-rose-600 hover:text-rose-700 dark:text-rose-400 cursor-pointer"
-              title={readOnly ? '只读安全模式下禁止重置容器' : '重置容器'}
+              title={effectiveReadOnly ? '只读安全模式下禁止重置容器' : '重置容器'}
               aria-label="重置容器"
             >
               <RotateCcw className="h-3.5 w-3.5" />

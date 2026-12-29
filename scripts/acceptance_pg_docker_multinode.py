@@ -1098,7 +1098,9 @@ def _run_acceptance(
                 "strict_rewind_status": st_rew,
             }
 
-            # Check 10: Cross-node interactive PTY terminal (single-use PG ticket + resize + /work sync + reset).
+            # Check 10: Cross-node interactive PTY terminal (single-use PG ticket, resize,
+            # manifest status, WS-disconnect standard-area auto-sync vs root scratch exclusion,
+            # manual pull, read-only PTY enforcement, API key scope isolation, and reset).
             from websockets.sync.client import connect as ws_connect
 
             st_t10, t10_body = _request_json(
@@ -1127,6 +1129,7 @@ def _run_acceptance(
                 cmd = (
                     "mkdir -p /work/scripts && "
                     "printf 'from_pty = 42\\n' > /work/scripts/pty_check.py && "
+                    "printf 'scratch\\n' > /work/root_scratch.txt && "
                     "printf 'PTY_OK_%s\\n' \"$(stty size)\"\n"
                 )
                 ws_pty.send(cmd.encode("utf-8"))
@@ -1140,6 +1143,21 @@ def _run_acceptance(
                         output_buf.extend(chunk)
                     elif isinstance(chunk, str):
                         output_buf.extend(chunk.encode("utf-8", errors="replace"))
+
+                # Before closing WS, node-a /workspace/status sees container_active and scripts/pty_check.py.
+                st_ws_stat, ws_stat_body = _request_json(
+                    client,
+                    node_a_url,
+                    f"/api/agent/bots/{gov_bot_id}/sandbox/workspace/status",
+                    timeout=15.0,
+                )
+                assert st_ws_stat == 200 and ws_stat_body.get("container_active") is True, (
+                    f"node-a workspace/status failed: {st_ws_stat} {ws_stat_body}"
+                )
+                assert "scripts/pty_check.py" in (ws_stat_body.get("unsynced_files") or []), (
+                    f"expected scripts/pty_check.py unsynced before WS close: {ws_stat_body}"
+                )
+
             assert b"PTY_OK_40 120" in output_buf, (
                 f"PTY output missing PTY_OK_40 120, got: {output_buf.decode('utf-8', errors='replace')[-500:]}"
             )
@@ -1153,7 +1171,32 @@ def _run_acceptance(
                 replay_rejected = True
             assert replay_rejected, "replayed terminal ticket was not rejected"
 
-            # Pull /work from node-a and confirm file synced + snapshot captured.
+            # Writable WS disconnect auto-syncs scripts/pty_check.py to PG workspace (readable from node-b)
+            # while root_scratch.txt is NOT auto-pulled.
+            def _assert_auto_synced() -> dict[str, Any]:
+                st_r, r_body = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{gov_bot_id}/workspace/file?path=scripts/pty_check.py",
+                    timeout=15.0,
+                )
+                assert st_r == 200 and (r_body.get("file") or {}).get("content") == "from_pty = 42\n", (
+                    f"waiting for auto-sync on node-b: {st_r} {r_body}"
+                )
+                return r_body
+
+            _poll_until("node-b sees auto-synced scripts/pty_check.py", 12.0, _assert_auto_synced)
+            st_scratch_before, _ = _request_json(
+                client,
+                node_b_url,
+                f"/api/agent/bots/{gov_bot_id}/workspace/file?path=drafts/root_scratch.txt",
+                timeout=15.0,
+            )
+            assert st_scratch_before == 404, (
+                f"root_scratch.txt must not be auto-pulled on WS close, got {st_scratch_before}"
+            )
+
+            # Manual pull picks up drafts/root_scratch.txt and leaves scripts/pty_check.py unchanged.
             st_pull, pull_body = _request_json(
                 client,
                 node_a_url,
@@ -1163,18 +1206,139 @@ def _run_acceptance(
                 timeout=30.0,
             )
             assert st_pull == 200, f"node-a workspace/pull failed: {st_pull} {pull_body}"
-            assert "scripts/pty_check.py" in (pull_body.get("synced_files") or []), f"missing synced file: {pull_body}"
-            assert pull_body.get("snapshot_id"), f"expected snapshot_id after pull: {pull_body}"
+            assert "drafts/root_scratch.txt" in (pull_body.get("synced_files") or []), (
+                f"expected drafts/root_scratch.txt synced by manual pull: {pull_body}"
+            )
+            assert int(pull_body.get("unchanged_count") or 0) >= 1, (
+                f"expected scripts/pty_check.py counted unchanged: {pull_body}"
+            )
+            assert pull_body.get("snapshot_id"), f"expected snapshot_id after manual pull: {pull_body}"
 
-            st_ws_read, ws_read_body = _request_json(
+            st_stat_after, stat_after_body = _request_json(
                 client,
-                node_b_url,
-                f"/api/agent/bots/{gov_bot_id}/workspace/file?path=scripts/pty_check.py",
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/sandbox/workspace/status",
                 timeout=15.0,
             )
-            assert st_ws_read == 200 and (ws_read_body.get("file") or {}).get("content") == "from_pty = 42\n", (
-                f"node-b read synced file mismatch: {st_ws_read} {ws_read_body}"
+            assert st_stat_after == 200 and int(stat_after_body.get("unsynced_count") or 0) == 0, (
+                f"expected 0 unsynced files after manual pull: {st_stat_after} {stat_after_body}"
             )
+
+            # Cross-node read-only PTY rejects binary input with code="read_only" and allows ping -> pong.
+            st_t_ro, t_ro_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{gov_bot_id}/sandbox/terminal/ticket",
+                method="POST",
+                payload={"sync_workspace": False, "read_only": True},
+                timeout=20.0,
+            )
+            assert st_t_ro == 200 and t_ro_body.get("read_only") is True, (
+                f"node-a read-only ticket failed: {st_t_ro} {t_ro_body}"
+            )
+            ws_ro_url_b = (
+                f"{ws_base_b}/api/agent/bots/{gov_bot_id}/sandbox/terminal/ws"
+                f"?ticket={t_ro_body['ticket']}&rows=24&cols=80"
+            )
+            with ws_connect(ws_ro_url_b, open_timeout=15.0) as ws_ro:
+                ro_ready = json.loads(ws_ro.recv(timeout=10.0))
+                assert ro_ready.get("read_only") is True, f"expected read_only ready frame: {ro_ready}"
+                ws_ro.send(b"echo BLOCKED\n")
+                ro_err = None
+                ro_deadline = time.monotonic() + 8.0
+                while time.monotonic() < ro_deadline:
+                    msg = ws_ro.recv(timeout=2.0)
+                    if isinstance(msg, str):
+                        parsed = json.loads(msg)
+                        if parsed.get("type") == "error":
+                            ro_err = parsed
+                            break
+                assert ro_err is not None and ro_err.get("code") == "read_only", (
+                    f"expected read_only error frame: {ro_err}"
+                )
+                ws_ro.send(json.dumps({"type": "ping"}))
+                ro_pong = None
+                pong_deadline = time.monotonic() + 8.0
+                while time.monotonic() < pong_deadline:
+                    msg = ws_ro.recv(timeout=2.0)
+                    if isinstance(msg, str):
+                        parsed = json.loads(msg)
+                        if parsed.get("type") == "pong":
+                            ro_pong = parsed
+                            break
+                assert ro_pong is not None, "expected pong on read-only PTY"
+
+            # Live API key scope isolation checks for sandbox routes (roles=["admin"] isolates
+            # pure scope enforcement from private bot ownership checks).
+            st_k1, k1_body = _request_json(
+                client,
+                node_a_url,
+                "/api/auth/api-keys",
+                method="POST",
+                payload={
+                    "name": f"sb-read-{uuid.uuid4().hex[:6]}",
+                    "scopes": ["bots:read"],
+                    "roles": ["admin"],
+                    "rate_limit_rpm": 20,
+                },
+            )
+            assert st_k1 == 200 and k1_body.get("api_key"), f"create bots:read key failed: {st_k1} {k1_body}"
+            k1_hdr = {"X-API-Key": str(k1_body["api_key"])}
+            k1_id = str((k1_body.get("key") or {}).get("key_id") or "")
+
+            st_k2, k2_body = _request_json(
+                client,
+                node_a_url,
+                "/api/auth/api-keys",
+                method="POST",
+                payload={
+                    "name": f"sb-chat-{uuid.uuid4().hex[:6]}",
+                    "scopes": ["chat"],
+                    "roles": ["admin"],
+                    "rate_limit_rpm": 20,
+                },
+            )
+            assert st_k2 == 200 and k2_body.get("api_key"), f"create chat key failed: {st_k2} {k2_body}"
+            k2_hdr = {"X-API-Key": str(k2_body["api_key"])}
+            k2_id = str((k2_body.get("key") or {}).get("key_id") or "")
+            try:
+                st_br_ticket, br_ticket_body = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{gov_bot_id}/sandbox/terminal/ticket",
+                    method="POST",
+                    payload={"sync_workspace": False},
+                    headers=k1_hdr,
+                )
+                assert st_br_ticket == 403 and br_ticket_body.get("required_scope") == "chat", (
+                    f"expected 403 chat scope for bots:read on terminal/ticket, got {st_br_ticket} {br_ticket_body}"
+                )
+                st_br_sys, br_sys_body = _request_json(
+                    client, node_b_url, "/api/agent/sandbox/status", headers=k1_hdr
+                )
+                assert st_br_sys == 403 and br_sys_body.get("required_scope") == "admin:system", (
+                    f"expected 403 admin:system scope for bots:read on sandbox/status, got {st_br_sys} {br_sys_body}"
+                )
+                st_chat_stat, chat_stat_body = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{gov_bot_id}/sandbox/workspace/status",
+                    headers=k2_hdr,
+                )
+                assert st_chat_stat == 200, (
+                    f"expected 200 for chat on workspace/status, got {st_chat_stat} {chat_stat_body}"
+                )
+                st_chat_sys, chat_sys_body = _request_json(
+                    client, node_b_url, "/api/agent/sandbox/status", headers=k2_hdr
+                )
+                assert st_chat_sys == 403 and chat_sys_body.get("required_scope") == "admin:system", (
+                    f"expected 403 admin:system scope for chat on sandbox/status, got {st_chat_sys} {chat_sys_body}"
+                )
+            finally:
+                with suppress(Exception):
+                    _request_json(client, node_a_url, f"/api/auth/api-keys/{k1_id}", method="DELETE")
+                with suppress(Exception):
+                    _request_json(client, node_a_url, f"/api/auth/api-keys/{k2_id}", method="DELETE")
 
             # Reset via node-b so no leftover container remains.
             st_rst, _ = _request_json(
@@ -1190,7 +1354,12 @@ def _run_acceptance(
             details["cross_node_pty_terminal_and_workspace_sync"] = {
                 "container_name": container_name_seen,
                 "replay_rejected": replay_rejected,
-                "synced_files": pull_body.get("synced_files"),
+                "auto_synced": ["scripts/pty_check.py"],
+                "root_scratch_excluded_from_auto_sync": True,
+                "manual_pull_synced": pull_body.get("synced_files"),
+                "manual_pull_unchanged_count": pull_body.get("unchanged_count"),
+                "read_only_enforced": True,
+                "api_key_scopes_verified": True,
                 "snapshot_id": pull_body.get("snapshot_id"),
             }
 

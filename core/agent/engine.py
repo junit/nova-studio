@@ -27,11 +27,13 @@ from ..cloud_client import UniversalCloudClient
 from ..runtime_context import (
     capability_cancellation,
     citation_collector_scope,
+    is_read_only_mode as _is_ctx_read_only,
     openapi_env_pins,
     rag_trace_collector_scope,
     read_only_mode_scope,
     runtime_agent_invocation,
     runtime_auth_scope,
+    runtime_is_operator,
     runtime_openapi_env_pins,
     runtime_user_id,
     untrusted_web_taint_scope,
@@ -751,6 +753,7 @@ class AgentEngine:
         executor: Any = None
         if use_sandbox:
             from .sandbox import (
+                is_gateway_registry_enabled,
                 is_persistent_sandbox_enabled,
                 persistent_sandbox_pool,
                 sandbox_config_fingerprint,
@@ -771,7 +774,7 @@ class AgentEngine:
                 persistent_enabled
                 and sandbox_cfg is not None
                 and sandbox_cfg.backend == "remote"
-                and (sandbox_cfg.remote_url or "").strip()
+                and ((sandbox_cfg.remote_url or "").strip() or is_gateway_registry_enabled())
             )
 
             def _make_executor() -> Any:
@@ -788,10 +791,81 @@ class AgentEngine:
                     **extra_kwargs,
                 )
 
+            _active_scope = runtime_auth_scope.get()
+            _eff_user = _active_scope.subject or runtime_user_id.get()
+            _eff_issuer = _active_scope.issuer
+            _eff_tenant = _active_scope.tenant_id
+            _files_enabled = bool(snapshot.enabled("files", "agent"))
+            _run_can_sync_work = bool(
+                not read_only_mode
+                and not _is_ctx_read_only()
+                and runtime_is_operator.get()
+                and _files_enabled
+                and not skip_history_persist
+            )
+
+            def _hydrate_host_workspace_to_sandbox(ready_exec: Any) -> None:
+                with suppress(Exception):
+                    if not hasattr(self.manager, "get_workspace_dir") or not _files_enabled:
+                        return
+                    from .agent_workspace import AgentWorkspaceService as _WS
+                    from .sandbox.work_sync import (
+                        collect_host_workspace_payloads as _collect_ws,
+                        push_files_to_container as _push_ws,
+                    )
+
+                    _db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+                    _ws_svc = _WS(
+                        self.manager.get_workspace_dir(bot_id, user_id=_eff_user),
+                        db_path=_db if isinstance(_db, str) and _db.strip() else None,
+                        bot_id=bot_id,
+                        issuer=_eff_issuer,
+                        tenant_id=_eff_tenant,
+                        owner_subject=_eff_user,
+                    )
+                    _payloads, _skipped = _collect_ws(_ws_svc)
+                    if is_remote_persistent and sandbox_cfg is not None:
+                        from .sandbox.remote_backend import push_remote_sandbox_work as _push_remote_ws
+
+                        _push_remote_ws(
+                            sandbox_cfg,
+                            sandbox_key,
+                            _payloads,
+                            prune_writable_areas=False,
+                            ensure=False,
+                            ensure_standard_dirs=True,
+                        )
+                        return
+                    import shutil as _shutil
+
+                    _c_name = getattr(ready_exec, "container_name", None)
+                    _d_bin = getattr(ready_exec, "docker_bin", None) or _shutil.which("docker")
+                    if not _c_name or not _d_bin:
+                        return
+                    _push_ws(
+                        _d_bin,
+                        _c_name,
+                        _payloads,
+                        env=getattr(ready_exec, "docker_env", None),
+                        prune_writable_areas=False,
+                        ensure_standard_dirs=True,
+                    )
+
             if is_remote_persistent:
                 # Stateless multi-instance mode: let the remote gateway own container lifetime.
+                _can_hydrate_remote = False
+                if _files_enabled:
+                    with suppress(Exception):
+                        from .sandbox import SandboxGatewayRegistryStore, is_gateway_registry_enabled
+
+                        if is_gateway_registry_enabled():
+                            _can_hydrate_remote = (
+                                SandboxGatewayRegistryStore().get_route("code", sandbox_key) is None
+                            )
                 executor = _make_executor()
                 managed_sandbox = False
+                if _can_hydrate_remote and callable(getattr(executor, "set_on_first_ready", None)):
+                    executor.set_on_first_ready(_hydrate_host_workspace_to_sandbox)
             elif persistent_enabled:
                 existed_before = persistent_sandbox_pool.get_executor(sandbox_key) is not None
                 executor, managed_sandbox = persistent_sandbox_pool.acquire(
@@ -808,52 +882,69 @@ class AgentEngine:
                 if not existed_before and managed_sandbox and callable(getattr(executor, "set_on_first_ready", None)):
                     # Lazy best-effort hydration: push host workspace files only if/when
                     # a tool actually boots this fresh persistent container.
-                    _active_scope = runtime_auth_scope.get()
-                    _eff_user = _active_scope.subject or runtime_user_id.get()
-                    _eff_issuer = _active_scope.issuer
-                    _eff_tenant = _active_scope.tenant_id
-
-                    def _hydrate_workspace_on_ready(ready_exec: Any) -> None:
+                    executor.set_on_first_ready(_hydrate_host_workspace_to_sandbox)
+                if managed_sandbox and _run_can_sync_work and hasattr(self.manager, "get_workspace_dir"):
+                    def _evict_sync_cb(evicted_key: str, evicted_exec: Any) -> None:
+                        del evicted_key
                         with suppress(Exception):
-                            if not hasattr(self.manager, "get_workspace_dir"):
-                                return
                             import shutil as _shutil
+                            from ..runtime_context import is_untrusted_web_tainted as _ev_tainted
                             from .agent_workspace import AgentWorkspaceService as _WS
                             from .sandbox.work_sync import (
-                                collect_host_workspace_payloads as _collect_ws,
-                                push_files_to_container as _push_ws,
+                                auto_sync_standard_areas_from_container as _auto_sync_ws,
+                                list_container_work_manifest as _list_manifest,
+                                pull_files_from_container as _pull_ws,
                             )
+                            from .workspace_snapshot import WorkspaceSnapshotStore as _SnapStore
 
-                            _c_name = getattr(ready_exec, "container_name", None)
-                            _d_bin = getattr(ready_exec, "docker_bin", None) or _shutil.which("docker")
+                            if _ev_tainted():
+                                return
+                            _c_name = str(getattr(evicted_exec, "container_name", "") or "")
+                            _d_bin = getattr(evicted_exec, "docker_bin", None) or _shutil.which("docker")
                             if not _c_name or not _d_bin:
                                 return
                             _db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+                            _db_str = _db if isinstance(_db, str) and _db.strip() else None
+                            _w_tree = self.manager.get_workspace_dir(bot_id, user_id=_eff_user)
+                            _g_dir = (
+                                self.manager.get_shadow_git_dir(bot_id, user_id=_eff_user)
+                                if hasattr(self.manager, "get_shadow_git_dir")
+                                else ""
+                            )
                             _ws_svc = _WS(
-                                self.manager.get_workspace_dir(bot_id, user_id=_eff_user),
-                                db_path=_db if isinstance(_db, str) and _db.strip() else None,
+                                _w_tree,
+                                db_path=_db_str,
                                 bot_id=bot_id,
                                 issuer=_eff_issuer,
                                 tenant_id=_eff_tenant,
                                 owner_subject=_eff_user,
                             )
-                            _payloads, _skipped = _collect_ws(_ws_svc)
-                            if _payloads:
-                                _push_ws(
-                                    _d_bin,
-                                    _c_name,
-                                    _payloads,
-                                    env=getattr(ready_exec, "docker_env", None),
-                                    prune_writable_areas=False,
-                                )
+                            _snap_store = _SnapStore(_db_str) if (_db_str and _g_dir) else None
+                            _d_env = getattr(evicted_exec, "docker_env", None)
+                            _auto_sync_ws(
+                                _ws_svc,
+                                _snap_store,
+                                bot_id=bot_id,
+                                work_tree=_w_tree,
+                                git_dir=_g_dir,
+                                fetch_manifest_fn=lambda: _list_manifest(_d_bin, _c_name, env=_d_env),
+                                pull_paths_fn=lambda paths: _pull_ws(_d_bin, _c_name, only_paths=paths, env=_d_env),
+                                issuer=_eff_issuer,
+                                tenant_id=_eff_tenant,
+                                owner_subject=_eff_user,
+                                snapshot_kind="sandbox_evict_sync",
+                                label="沙箱回收前自动保底同步",
+                            )
 
-                    executor.set_on_first_ready(_hydrate_workspace_on_ready)
+                    persistent_sandbox_pool.set_on_before_evict(sandbox_key, _evict_sync_cb)
             else:
                 executor = _make_executor()
                 managed_sandbox = False
 
         if executor is not None:
             def _release_sandbox() -> None:
+                from ..runtime_context import is_untrusted_web_tainted as _rel_tainted
+
                 if is_remote_persistent:
                     reusable = False
                     if keep_sandbox_alive["ok"] and callable(getattr(executor, "is_reusable", None)):
@@ -866,6 +957,8 @@ class AgentEngine:
                 elif managed_sandbox:
                     from .sandbox import persistent_sandbox_pool as _pool
 
+                    if read_only_mode or _is_ctx_read_only() or _rel_tainted():
+                        _pool.set_on_before_evict(sandbox_key, None)
                     _pool.release(
                         sandbox_key,
                         executor,
@@ -1218,6 +1311,9 @@ class AgentEngine:
                     owner_subject=ckpt_user,
                 )
             )
+        from ..runtime_context import is_untrusted_web_tainted as _is_web_tainted
+        from .compaction import PreCompactionMemoryFlusher
+
         if (
             ckpt_db_path
             and run_id
@@ -1231,21 +1327,99 @@ class AgentEngine:
                 if hasattr(self.manager, "get_workspace_dir")
                 else capabilities.uploads_dir
             )
-            agent_hooks.append(
-                WorkspaceSnapshotHook(
-                    WorkspaceSnapshotStore(ckpt_db_path),
-                    work_tree=ws_tree,
-                    git_dir=self.manager.get_shadow_git_dir(bot_id),
-                    run_id=str(run_id),
+            ws_git_dir = self.manager.get_shadow_git_dir(bot_id)
+
+            def _auto_sync_sandbox_work_to_host() -> int:
+                if (
+                    executor is None
+                    or read_only_mode
+                    or _is_ctx_read_only()
+                    or _is_web_tainted()
+                    or not runtime_is_operator.get()
+                    or not snapshot.enabled("files", "agent")
+                    or not hasattr(self.manager, "get_workspace_dir")
+                ):
+                    return 0
+                from .agent_workspace import AgentWorkspaceService as _WS
+                from .sandbox.remote_backend import (
+                    fetch_remote_sandbox_work_manifest as _fetch_remote_manifest,
+                    pull_remote_sandbox_work as _pull_remote_ws,
+                )
+                from .sandbox.work_sync import (
+                    auto_sync_standard_areas_from_container as _auto_sync_ws,
+                    is_sandbox_auto_sync_work_enabled as _auto_sync_enabled,
+                    list_container_work_manifest as _list_manifest,
+                    pull_files_from_container as _pull_ws,
+                )
+
+                if not _auto_sync_enabled():
+                    return 0
+                _ws_svc = _WS(
+                    ws_tree,
+                    db_path=ckpt_db_path,
                     bot_id=bot_id,
                     issuer=ckpt_scope.issuer,
                     tenant_id=ckpt_scope.tenant_id,
                     owner_subject=ckpt_user,
                 )
-            )
+                if is_remote_persistent and sandbox_cfg is not None:
+                    res = _auto_sync_ws(
+                        _ws_svc,
+                        None,
+                        bot_id=bot_id,
+                        work_tree=ws_tree,
+                        git_dir=ws_git_dir,
+                        fetch_manifest_fn=lambda: _fetch_remote_manifest(sandbox_cfg, sandbox_key),
+                        pull_paths_fn=lambda paths: _pull_remote_ws(
+                            sandbox_cfg,
+                            sandbox_key,
+                            only_paths=paths,
+                        ),
+                        issuer=ckpt_scope.issuer,
+                        tenant_id=ckpt_scope.tenant_id,
+                        owner_subject=ckpt_user,
+                    )
+                    return len(res.get("synced_files") or [])
 
-        from ..runtime_context import is_untrusted_web_tainted as _is_web_tainted
-        from .compaction import PreCompactionMemoryFlusher
+                import shutil as _shutil
+
+                _c_name = str(getattr(executor, "container_name", "") or "")
+                _d_bin = getattr(executor, "docker_bin", None) or _shutil.which("docker")
+                if not _c_name or not _d_bin:
+                    return 0
+                _d_env = getattr(executor, "docker_env", None)
+                res = _auto_sync_ws(
+                    _ws_svc,
+                    None,
+                    bot_id=bot_id,
+                    work_tree=ws_tree,
+                    git_dir=ws_git_dir,
+                    fetch_manifest_fn=lambda: _list_manifest(_d_bin, _c_name, env=_d_env),
+                    pull_paths_fn=lambda paths: _pull_ws(
+                        _d_bin,
+                        _c_name,
+                        only_paths=paths,
+                        env=_d_env,
+                    ),
+                    issuer=ckpt_scope.issuer,
+                    tenant_id=ckpt_scope.tenant_id,
+                    owner_subject=ckpt_user,
+                )
+                return len(res.get("synced_files") or [])
+
+            agent_hooks.append(
+                WorkspaceSnapshotHook(
+                    WorkspaceSnapshotStore(ckpt_db_path),
+                    work_tree=ws_tree,
+                    git_dir=ws_git_dir,
+                    run_id=str(run_id),
+                    bot_id=bot_id,
+                    issuer=ckpt_scope.issuer,
+                    tenant_id=ckpt_scope.tenant_id,
+                    owner_subject=ckpt_user,
+                    container_sync_fn=_auto_sync_sandbox_work_to_host if executor is not None else None,
+                )
+            )
 
         _memory_flusher = PreCompactionMemoryFlusher(topic_id="")
         _memory_enabled_for_flush = bool(snapshot.enabled("memory", "agent"))

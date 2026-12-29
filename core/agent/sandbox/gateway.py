@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import shutil
@@ -886,6 +887,7 @@ def create_sandbox_gateway_app(
             raise HTTPException(status_code=400, detail="Invalid payload")
         want_ensure = bool(body.get("ensure", True))
         prune = bool(body.get("prune_writable_areas", False))
+        ensure_standard_dirs = bool(body.get("ensure_standard_dirs", False))
         files = list(body.get("files") or [])
         entry = await session_registry.get_entry(clean_key)
         created = False
@@ -908,6 +910,7 @@ def create_sandbox_gateway_app(
             files,
             env=env,
             prune_writable_areas=prune,
+            ensure_standard_dirs=ensure_standard_dirs,
         )
         return {**result, "container_name": entry.container_name, "created": created}
 
@@ -939,6 +942,20 @@ def create_sandbox_gateway_app(
         clean_key = _sanitize_session_key(session_key)
         if not clean_key:
             raise HTTPException(status_code=400, detail="Invalid session_key")
+        only_paths: list[str] | None = None
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Invalid payload")
+            raw_paths = parsed.get("paths")
+            if raw_paths is not None:
+                if not isinstance(raw_paths, list):
+                    raise HTTPException(status_code=400, detail="paths must be a list")
+                only_paths = [str(p) for p in raw_paths]
         entry = await session_registry.get_entry(clean_key)
         if entry is None:
             raise HTTPException(status_code=404, detail="Sandbox session not found")
@@ -949,6 +966,7 @@ def create_sandbox_gateway_app(
             pull_files_from_container,
             docker_bin,
             entry.container_name,
+            only_paths=only_paths,
             env=env,
         )
         return {**result, "container_name": entry.container_name}

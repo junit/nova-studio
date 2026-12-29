@@ -8,9 +8,11 @@ import json
 import os
 import posixpath
 import subprocess
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from ...namespace import get_env
 from ..agent_workspace import (
     WRITABLE_WORKSPACE_AREAS,
     AgentWorkspaceService,
@@ -22,12 +24,18 @@ MAX_WORK_SYNC_FILES = 200
 MAX_WORK_SYNC_SINGLE_BYTES = 10 * 1024 * 1024
 MAX_WORK_SYNC_TOTAL_BYTES = 25 * 1024 * 1024
 
+
+def is_sandbox_auto_sync_work_enabled() -> bool:
+    raw = str(get_env("SANDBOX_AUTO_SYNC_WORK", default="true") or "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
 _CONTAINER_PUSH_SCRIPT = r"""
 import base64, json, os, posixpath, shutil, sys
 
 payload = json.loads(sys.stdin.read() or "{}")
 files = payload.get("files") or []
 prune = bool(payload.get("prune_writable_areas"))
+ensure_standard_dirs = bool(payload.get("ensure_standard_dirs"))
 max_files = int(payload.get("max_files") or 200)
 max_single = int(payload.get("max_single") or 10 * 1024 * 1024)
 max_total = int(payload.get("max_total") or 25 * 1024 * 1024)
@@ -35,6 +43,11 @@ writable = ("notes", "drafts", "scripts", "outputs")
 
 real_work = os.path.realpath("/work")
 os.makedirs(real_work, exist_ok=True)
+if ensure_standard_dirs:
+    for area in writable:
+        area_dir = os.path.join(real_work, area)
+        if not os.path.islink(area_dir):
+            os.makedirs(area_dir, exist_ok=True)
 
 def _clean_rel(raw):
     text = str(raw or "").replace("\\", "/").strip()
@@ -131,12 +144,41 @@ sys.stdout.write(json.dumps({
 """
 
 _CONTAINER_PULL_SCRIPT = r"""
-import base64, hashlib, json, os, sys
+import base64, hashlib, json, os, posixpath, sys
 
 payload = json.loads(sys.stdin.read() or "{}")
 max_files = int(payload.get("max_files") or 200)
 max_single = int(payload.get("max_single") or 10 * 1024 * 1024)
 max_total = int(payload.get("max_total") or 25 * 1024 * 1024)
+raw_only = payload.get("only_paths")
+
+def _clean_only(raw):
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text or "\x00" in text or text.startswith("/"):
+        return None
+    parts = [p for p in text.split("/") if p]
+    if not parts:
+        return None
+    for p in parts:
+        if p in (".", "..") or p.startswith(".") or p == ".history.lock":
+            return None
+    if parts[0] == "inputs":
+        return None
+    norm = posixpath.normpath("/".join(parts))
+    if not norm or norm in (".", "..") or norm.startswith("/"):
+        return None
+    return norm
+
+only_set = None
+if raw_only is not None:
+    only_set = set()
+    for item in raw_only:
+        cleaned = _clean_only(item)
+        if cleaned:
+            only_set.add(cleaned)
+    if not only_set:
+        sys.stdout.write(json.dumps({"ok": True, "files": [], "skipped": []}, ensure_ascii=False))
+        raise SystemExit(0)
 
 real_work = os.path.realpath("/work")
 files = []
@@ -165,6 +207,8 @@ if os.path.isdir(real_work):
             if fname.startswith(".") or fname.endswith((".pyc", ".tmp")):
                 continue
             rel = f"{rel_dir}/{fname}" if rel_dir else fname
+            if only_set is not None and rel not in only_set:
+                continue
             fpath = os.path.join(dirpath, fname)
             if os.path.islink(fpath):
                 skipped.append(rel)
@@ -285,12 +329,18 @@ sys.stdout.write(json.dumps({
 """
 
 
-def map_container_rel_path_to_workspace(rel_path: str) -> str | None:
+def map_container_rel_path_to_workspace(
+    rel_path: str,
+    *,
+    include_top_level: bool = True,
+) -> str | None:
     """Map a relative path inside container ``/work`` into a valid workspace path.
 
     - Preserves ``notes/``, ``drafts/``, ``scripts/``, ``outputs/`` paths.
     - Rejects ``inputs/``, dot-files/dirs, traversal segments, and empty paths.
-    - Maps top-level files directly under ``/work/`` into ``drafts/<name>``.
+    - When ``include_top_level`` is True (manual pull), maps top-level files directly
+      under ``/work/`` into ``drafts/<name>``; when False (auto-sync), allows only the
+      four standard writable areas.
     """
     text = str(rel_path or "").replace("\\", "/").strip()
     if not text or "\x00" in text or text.startswith("/"):
@@ -303,6 +353,8 @@ def map_container_rel_path_to_workspace(rel_path: str) -> str | None:
             return None
     first = parts[0]
     if first == "inputs":
+        return None
+    if not include_top_level and first not in WRITABLE_WORKSPACE_AREAS:
         return None
     norm = posixpath.normpath("/".join(parts))
     if not norm or norm in {".", ".."}:
@@ -352,6 +404,7 @@ def push_files_to_container(
     *,
     env: dict[str, str] | None = None,
     prune_writable_areas: bool = False,
+    ensure_standard_dirs: bool = False,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Push validated ``[{rel_path, content_b64}]`` payloads into container ``/work``."""
@@ -362,6 +415,7 @@ def push_files_to_container(
         {
             "files": list(files or []),
             "prune_writable_areas": bool(prune_writable_areas),
+            "ensure_standard_dirs": bool(ensure_standard_dirs),
             "max_files": MAX_WORK_SYNC_FILES,
             "max_single": MAX_WORK_SYNC_SINGLE_BYTES,
             "max_total": MAX_WORK_SYNC_TOTAL_BYTES,
@@ -371,23 +425,52 @@ def push_files_to_container(
     )
 
 
+def _normalize_only_paths(only_paths: list[str] | None) -> list[str] | None:
+    if only_paths is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in only_paths:
+        text = str(raw or "").replace("\\", "/").strip()
+        if not text or "\x00" in text or text.startswith("/"):
+            continue
+        parts = [p for p in text.split("/") if p]
+        if not parts or any(p in {".", ".."} or p.startswith(".") or p == ".history.lock" for p in parts):
+            continue
+        if parts[0] == "inputs":
+            continue
+        norm = posixpath.normpath("/".join(parts))
+        if not norm or norm in {".", ".."} or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(norm)
+    return cleaned
+
+
 def pull_files_from_container(
     docker_bin: str,
     container_name: str,
     *,
+    only_paths: list[str] | None = None,
     env: dict[str, str] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Pull eligible files from container ``/work`` (skipping ``inputs/``, dotfiles, symlinks)."""
+    filtered_paths = _normalize_only_paths(only_paths)
+    if filtered_paths is not None and not filtered_paths:
+        return {"ok": True, "files": [], "skipped": []}
+    payload: dict[str, Any] = {
+        "max_files": MAX_WORK_SYNC_FILES,
+        "max_single": MAX_WORK_SYNC_SINGLE_BYTES,
+        "max_total": MAX_WORK_SYNC_TOTAL_BYTES,
+    }
+    if filtered_paths is not None:
+        payload["only_paths"] = filtered_paths
     return _run_container_sync_script(
         docker_bin,
         container_name,
         _CONTAINER_PULL_SCRIPT,
-        {
-            "max_files": MAX_WORK_SYNC_FILES,
-            "max_single": MAX_WORK_SYNC_SINGLE_BYTES,
-            "max_total": MAX_WORK_SYNC_TOTAL_BYTES,
-        },
+        payload,
         env=env,
         timeout=timeout,
     )
@@ -415,11 +498,7 @@ def list_container_work_manifest(
     )
 
 
-def compute_unsynced_work_files(
-    workspace_service: AgentWorkspaceService,
-    container_manifest_files: list[dict[str, Any]],
-) -> list[str]:
-    """Compare container manifest sha256 hashes against host workspace and return unsynced paths."""
+def _host_workspace_hashes(workspace_service: AgentWorkspaceService) -> dict[str, str]:
     existing_hashes: dict[str, str] = {}
     with suppress(Exception):
         for entry in workspace_service.list_files():
@@ -437,19 +516,52 @@ def compute_unsynced_work_files(
                                 h.update(chunk)
                         digest = h.hexdigest().lower()
             existing_hashes[rel_key] = digest
+    return existing_hashes
 
+
+def compute_unsynced_work_files(
+    workspace_service: AgentWorkspaceService,
+    container_manifest_files: list[dict[str, Any]],
+    *,
+    include_top_level: bool = True,
+) -> list[str]:
+    """Compare container manifest sha256 hashes against host workspace and return unsynced paths."""
+    existing_hashes = _host_workspace_hashes(workspace_service)
     unsynced: set[str] = set()
     for item in container_manifest_files or []:
         if not isinstance(item, dict):
             continue
         raw_rel = str(item.get("rel_path") or "").strip()
-        ws_rel = map_container_rel_path_to_workspace(raw_rel)
+        ws_rel = map_container_rel_path_to_workspace(raw_rel, include_top_level=include_top_level)
         if not ws_rel:
             continue
         c_sha = str(item.get("sha256") or "").strip().lower()
         if not c_sha or existing_hashes.get(ws_rel) != c_sha:
             unsynced.add(ws_rel)
     return sorted(unsynced)
+
+
+def compute_changed_container_paths(
+    workspace_service: AgentWorkspaceService,
+    container_manifest_files: list[dict[str, Any]],
+    *,
+    include_top_level: bool = False,
+) -> list[str]:
+    """Return sorted container relative paths that differ from host workspace by sha256."""
+    existing_hashes = _host_workspace_hashes(workspace_service)
+    changed: set[str] = set()
+    for item in container_manifest_files or []:
+        if not isinstance(item, dict):
+            continue
+        raw_rel = str(item.get("rel_path") or "").strip()
+        ws_rel = map_container_rel_path_to_workspace(raw_rel, include_top_level=include_top_level)
+        if not ws_rel:
+            continue
+        norm_container = posixpath.normpath("/".join(p for p in raw_rel.replace("\\", "/").split("/") if p))
+        c_sha = str(item.get("sha256") or "").strip().lower()
+        if not c_sha or existing_hashes.get(ws_rel) != c_sha:
+            changed.add(norm_container)
+    return sorted(changed)
 
 
 def collect_host_workspace_payloads(
@@ -513,14 +625,11 @@ def apply_container_files_to_host_workspace(
     tenant_id: str = "",
     owner_subject: str = "local",
     label: str = "沙箱 /work 同步",
+    include_top_level: bool = True,
+    snapshot_kind: str = "sandbox_sync",
 ) -> dict[str, Any]:
     """Incrementally write changed container files into host workspace and capture a snapshot."""
-    existing_hashes: dict[str, str] = {}
-    with suppress(Exception):
-        for entry in workspace_service.list_files():
-            rel_key = str(entry.get("path") or entry.get("rel_path") or "").strip()
-            if rel_key:
-                existing_hashes[rel_key] = str(entry.get("sha256") or "")
+    existing_hashes = _host_workspace_hashes(workspace_service)
 
     synced_files: list[str] = []
     unchanged_count = 0
@@ -531,7 +640,7 @@ def apply_container_files_to_host_workspace(
         if not isinstance(item, dict):
             continue
         raw_rel = str(item.get("rel_path") or "").strip()
-        ws_rel = map_container_rel_path_to_workspace(raw_rel)
+        ws_rel = map_container_rel_path_to_workspace(raw_rel, include_top_level=include_top_level)
         if not ws_rel:
             if raw_rel:
                 skipped.append(raw_rel)
@@ -548,7 +657,7 @@ def apply_container_files_to_host_workspace(
         if len(data) > MAX_WORK_SYNC_SINGLE_BYTES or (total_bytes + len(data)) > MAX_WORK_SYNC_TOTAL_BYTES:
             skipped.append(raw_rel)
             continue
-        digest = hashlib.sha256(data).hexdigest()
+        digest = hashlib.sha256(data).hexdigest().lower()
         total_bytes += len(data)
         if existing_hashes.get(ws_rel) == digest:
             unchanged_count += 1
@@ -564,7 +673,7 @@ def apply_container_files_to_host_workspace(
                 work_tree,
                 git_dir,
                 bot_id=bot_id,
-                kind="sandbox_sync",
+                kind=snapshot_kind,
                 label=label,
                 issuer=issuer,
                 tenant_id=tenant_id,
@@ -582,13 +691,71 @@ def apply_container_files_to_host_workspace(
     }
 
 
+def auto_sync_standard_areas_from_container(
+    workspace_service: AgentWorkspaceService,
+    snapshot_store: WorkspaceSnapshotStore | None,
+    *,
+    bot_id: str,
+    work_tree: str,
+    git_dir: str,
+    fetch_manifest_fn: Callable[[], dict[str, Any]],
+    pull_paths_fn: Callable[[list[str]], dict[str, Any]],
+    issuer: str = "",
+    tenant_id: str = "",
+    owner_subject: str = "local",
+    snapshot_kind: str = "sandbox_auto_sync",
+    label: str = "沙箱 /work 自动增量同步",
+) -> dict[str, Any]:
+    """Manifest-first selective auto-sync restricted to the four standard writable areas."""
+    if not is_sandbox_auto_sync_work_enabled():
+        return {
+            "synced_files": [],
+            "unchanged_count": 0,
+            "skipped": [],
+            "snapshot_id": None,
+            "disabled": True,
+        }
+    manifest = fetch_manifest_fn() or {}
+    changed = compute_changed_container_paths(
+        workspace_service,
+        list(manifest.get("files") or []),
+        include_top_level=False,
+    )
+    if not changed:
+        return {
+            "synced_files": [],
+            "unchanged_count": 0,
+            "skipped": list(manifest.get("skipped") or []),
+            "snapshot_id": None,
+        }
+    pulled = pull_paths_fn(changed) or {}
+    return apply_container_files_to_host_workspace(
+        workspace_service,
+        snapshot_store,
+        bot_id=bot_id,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        files=list(pulled.get("files") or []),
+        skipped_from_container=list(pulled.get("skipped") or []),
+        issuer=issuer,
+        tenant_id=tenant_id,
+        owner_subject=owner_subject,
+        label=label,
+        include_top_level=False,
+        snapshot_kind=snapshot_kind,
+    )
+
+
 __all__ = [
     "MAX_WORK_SYNC_FILES",
     "MAX_WORK_SYNC_SINGLE_BYTES",
     "MAX_WORK_SYNC_TOTAL_BYTES",
     "apply_container_files_to_host_workspace",
+    "auto_sync_standard_areas_from_container",
     "collect_host_workspace_payloads",
+    "compute_changed_container_paths",
     "compute_unsynced_work_files",
+    "is_sandbox_auto_sync_work_enabled",
     "list_container_work_manifest",
     "map_container_rel_path_to_workspace",
     "pull_files_from_container",

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from pydantic import BaseModel
 
 from core.agent.agent_workspace import AgentWorkspaceService
+from core.agent.capabilities import _scope_capability_snapshot_for_bot, load_capability_snapshot
 from core.agent.sandbox import (
     SandboxTerminalTicketStore,
     SandboxUnavailableError,
@@ -34,8 +35,10 @@ from core.agent.sandbox import (
 from core.agent.sandbox.pty_manager import DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS
 from core.agent.sandbox.work_sync import (
     apply_container_files_to_host_workspace,
+    auto_sync_standard_areas_from_container,
     collect_host_workspace_payloads,
     compute_unsynced_work_files,
+    is_sandbox_auto_sync_work_enabled,
     list_container_work_manifest,
     pull_files_from_container,
     push_files_to_container,
@@ -185,6 +188,109 @@ def _ensure_local_container(sandbox_key: str, cfg: Any) -> tuple[str, bool, Any]
     )
 
 
+def _is_forced_read_only(user: CurrentUser) -> bool:
+    return not bool(user.is_operator)
+
+
+def _is_files_capability_enabled(bot_id: str) -> bool:
+    mgr = agent_dependencies.bot_manager
+    if not hasattr(mgr, "settings_store") or getattr(mgr, "settings_store", None) is None:
+        return True
+    bot = mgr.get_bot(bot_id) if hasattr(mgr, "get_bot") else None
+    if bot is None:
+        return True
+    try:
+        snapshot = load_capability_snapshot(mgr)
+        scoped = _scope_capability_snapshot_for_bot(snapshot, bot)
+        return bool(scoped.enabled("files", "agent"))
+    except Exception as exc:
+        logger.warning("Failed to evaluate files capability for %s: %s", bot_id, exc)
+        return False
+
+
+def _auto_sync_standard_work_for_scope(
+    *,
+    bot_id: str,
+    sandbox_key: str,
+    subject: str,
+    issuer: str = "",
+    tenant_id: str = "",
+    cfg: Any | None = None,
+    executor: Any | None = None,
+    snapshot_kind: str = "sandbox_auto_sync",
+    label: str = "沙箱 /work 自动增量同步",
+) -> int:
+    if not is_sandbox_auto_sync_work_enabled() or not _is_files_capability_enabled(bot_id):
+        return 0
+    active_cfg = cfg if cfg is not None else _resolve_sandbox_cfg()
+    mgr = agent_dependencies.bot_manager
+    if not hasattr(mgr, "get_workspace_dir") or not hasattr(mgr, "get_shadow_git_dir"):
+        return 0
+    ws_svc = _build_workspace_service(
+        bot_id,
+        subject=subject,
+        issuer=issuer,
+        tenant_id=tenant_id,
+    )
+    db_path = _db_path()
+    snapshot_store = WorkspaceSnapshotStore(db_path) if db_path else None
+    work_tree = mgr.get_workspace_dir(bot_id, user_id=subject)
+    git_dir = mgr.get_shadow_git_dir(bot_id, user_id=subject)
+
+    if active_cfg.backend == "remote":
+        def _fetch_remote_manifest() -> dict[str, Any]:
+            return fetch_remote_sandbox_work_manifest(active_cfg, sandbox_key)
+
+        def _pull_remote_paths(paths: list[str]) -> dict[str, Any]:
+            return pull_remote_sandbox_work(active_cfg, sandbox_key, only_paths=paths)
+
+        res = auto_sync_standard_areas_from_container(
+            ws_svc,
+            snapshot_store,
+            bot_id=bot_id,
+            work_tree=work_tree,
+            git_dir=git_dir,
+            fetch_manifest_fn=_fetch_remote_manifest,
+            pull_paths_fn=_pull_remote_paths,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=subject,
+            snapshot_kind=snapshot_kind,
+            label=label,
+        )
+        return len(res.get("synced_files") or [])
+
+    target_exec = executor if executor is not None else persistent_sandbox_pool.get_executor(sandbox_key)
+    container_name = str(getattr(target_exec, "container_name", "") or "") if target_exec is not None else ""
+    if not container_name:
+        return 0
+    docker_bin = getattr(target_exec, "docker_bin", None) or shutil.which("docker")
+    if not docker_bin:
+        return 0
+    docker_env = getattr(target_exec, "docker_env", None)
+
+    res = auto_sync_standard_areas_from_container(
+        ws_svc,
+        snapshot_store,
+        bot_id=bot_id,
+        work_tree=work_tree,
+        git_dir=git_dir,
+        fetch_manifest_fn=lambda: list_container_work_manifest(docker_bin, container_name, env=docker_env),
+        pull_paths_fn=lambda paths: pull_files_from_container(
+            docker_bin,
+            container_name,
+            only_paths=paths,
+            env=docker_env,
+        ),
+        issuer=issuer,
+        tenant_id=tenant_id,
+        owner_subject=subject,
+        snapshot_kind=snapshot_kind,
+        label=label,
+    )
+    return len(res.get("synced_files") or [])
+
+
 def _push_workspace_into_sandbox(
     bot_id: str,
     user: CurrentUser,
@@ -193,6 +299,7 @@ def _push_workspace_into_sandbox(
     *,
     prune_writable_areas: bool = False,
     ensure: bool = True,
+    ensure_standard_dirs: bool = False,
 ) -> dict[str, Any]:
     ws_svc = _build_workspace_service(
         bot_id,
@@ -208,6 +315,7 @@ def _push_workspace_into_sandbox(
             payloads,
             prune_writable_areas=prune_writable_areas,
             ensure=ensure,
+            ensure_standard_dirs=ensure_standard_dirs,
         )
     else:
         if ensure:
@@ -227,6 +335,7 @@ def _push_workspace_into_sandbox(
             payloads,
             env=env,
             prune_writable_areas=prune_writable_areas,
+            ensure_standard_dirs=ensure_standard_dirs,
         )
     skipped = [*host_skipped, *(res.get("skipped") or [])]
     return {
@@ -271,6 +380,8 @@ def get_sandbox_terminal_status(
         "container_active": container_active,
         "pty_active": pty_active,
         "workspace_file_count": workspace_file_count,
+        "forced_read_only": _is_forced_read_only(user),
+        "files_enabled": _is_files_capability_enabled(bot_id),
     }
 
 
@@ -289,6 +400,9 @@ def issue_sandbox_terminal_ticket(
         raise HTTPException(status_code=503, detail="当前环境未启用持久化存储，无法签发终端票据")
     cfg = _resolve_sandbox_cfg()
     sandbox_key = _sandbox_session_key(bot_id, user)
+    forced_ro = _is_forced_read_only(user)
+    effective_ro = forced_ro or bool(body.read_only)
+    files_enabled = _is_files_capability_enabled(bot_id)
 
     created = False
     try:
@@ -306,8 +420,28 @@ def issue_sandbox_terminal_ticket(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"启动沙箱容器失败: {exc}") from exc
 
+    if cfg.backend == "docker" and not effective_ro and files_enabled:
+        _evict_subject = user.subject
+        _evict_issuer = user.issuer
+        _evict_tenant = user.tenant_id
+
+        def _evict_sync_cb(evicted_key: str, evicted_exec: Any) -> None:
+            _auto_sync_standard_work_for_scope(
+                bot_id=bot_id,
+                sandbox_key=evicted_key,
+                subject=_evict_subject,
+                issuer=_evict_issuer,
+                tenant_id=_evict_tenant,
+                cfg=cfg,
+                executor=evicted_exec,
+                snapshot_kind="sandbox_evict_sync",
+                label="沙箱回收前自动保底同步",
+            )
+
+        persistent_sandbox_pool.set_on_before_evict(sandbox_key, _evict_sync_cb)
+
     workspace_synced_count = 0
-    if created and body.sync_workspace:
+    if created and body.sync_workspace and not forced_ro and files_enabled:
         try:
             sync_res = _push_workspace_into_sandbox(
                 bot_id,
@@ -316,6 +450,7 @@ def issue_sandbox_terminal_ticket(
                 cfg,
                 prune_writable_areas=False,
                 ensure=False,
+                ensure_standard_dirs=True,
             )
             workspace_synced_count = int(sync_res.get("pushed_count") or 0)
         except Exception as exc:
@@ -327,7 +462,7 @@ def issue_sandbox_terminal_ticket(
         subject=user.subject,
         issuer=user.issuer,
         tenant_id=user.tenant_id,
-        read_only=bool(body.read_only),
+        read_only=effective_ro,
     )
     _append_audit(
         action="agent.sandbox.terminal_open",
@@ -336,6 +471,8 @@ def issue_sandbox_terminal_ticket(
         metadata={
             "backend": cfg.backend,
             "created": created,
+            "read_only": effective_ro,
+            "forced_read_only": forced_ro,
             "workspace_synced_count": workspace_synced_count,
         },
     )
@@ -347,6 +484,8 @@ def issue_sandbox_terminal_ticket(
         "backend": cfg.backend,
         "session_key": sandbox_key,
         "created": created,
+        "read_only": effective_ro,
+        "forced_read_only": forced_ro,
         "workspace_synced_count": workspace_synced_count,
     }
 
@@ -376,6 +515,9 @@ async def sandbox_terminal_websocket(
         return
 
     sandbox_key = str(consumed["sandbox_key"])
+    ticket_subject = str(consumed["subject"])
+    ticket_issuer = str(consumed.get("issuer") or "")
+    ticket_tenant = str(consumed.get("tenant_id") or "")
     is_read_only = bool(consumed.get("read_only"))
     read_only_notice = json.dumps(
         {
@@ -455,6 +597,22 @@ async def sandbox_terminal_websocket(
                     json.dumps({"type": "error", "error": str(exc)}, ensure_ascii=False)
                 )
         finally:
+            if not is_read_only:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _auto_sync_standard_work_for_scope,
+                            bot_id=bot_id,
+                            sandbox_key=sandbox_key,
+                            subject=ticket_subject,
+                            issuer=ticket_issuer,
+                            tenant_id=ticket_tenant,
+                            cfg=cfg,
+                            snapshot_kind="sandbox_auto_sync",
+                            label="终端断开自动增量同步",
+                        ),
+                        timeout=10.0,
+                    )
             with suppress(Exception):
                 await websocket.close()
         return
@@ -499,6 +657,23 @@ async def sandbox_terminal_websocket(
             extra_ready={"backend": "docker"},
         )
     finally:
+        if not is_read_only:
+            with suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _auto_sync_standard_work_for_scope,
+                        bot_id=bot_id,
+                        sandbox_key=sandbox_key,
+                        subject=ticket_subject,
+                        issuer=ticket_issuer,
+                        tenant_id=ticket_tenant,
+                        cfg=cfg,
+                        executor=executor,
+                        snapshot_kind="sandbox_auto_sync",
+                        label="终端断开自动增量同步",
+                    ),
+                    timeout=10.0,
+                )
         persistent_sandbox_pool.unpin_pty(sandbox_key)
         with suppress(Exception):
             await websocket.close()
@@ -512,6 +687,8 @@ def reset_sandbox_terminal(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
 ):
+    if _is_forced_read_only(user):
+        raise HTTPException(status_code=403, detail="当前账号无权重置沙箱容器")
     engine = agent_dependencies.agent_engine
     if hasattr(engine, "clear_sandbox"):
         engine.clear_sandbox(bot_id, user.subject)
@@ -606,6 +783,10 @@ def push_workspace_to_sandbox(
     payload: WorkspacePushPayload | None = None,
     user: CurrentUser = Depends(current_user),
 ):
+    if _is_forced_read_only(user):
+        raise HTTPException(status_code=403, detail="当前账号处于只读权限，禁止向沙箱推送工作区")
+    if not _is_files_capability_enabled(bot_id):
+        raise HTTPException(status_code=403, detail="当前智能体未启用文件能力，禁止推送工作区")
     body = payload or WorkspacePushPayload()
     cfg = _resolve_sandbox_cfg()
     sandbox_key = _sandbox_session_key(bot_id, user)
@@ -646,8 +827,10 @@ def pull_workspace_from_sandbox(
     user: CurrentUser = Depends(current_user),
 ):
     body = payload or WorkspacePullPayload()
-    if body.read_only:
+    if _is_forced_read_only(user) or body.read_only:
         raise HTTPException(status_code=403, detail="当前处于只读安全模式，禁止从沙箱写回工作区")
+    if not _is_files_capability_enabled(bot_id):
+        raise HTTPException(status_code=403, detail="当前智能体未启用文件能力，禁止从沙箱写回工作区")
     cfg = _resolve_sandbox_cfg()
     sandbox_key = _sandbox_session_key(bot_id, user)
     try:

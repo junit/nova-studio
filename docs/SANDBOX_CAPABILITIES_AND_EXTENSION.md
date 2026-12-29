@@ -434,13 +434,24 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
   - 容器在被 PTY 附着期间通过 `pty_pin_count` 防止 reaper 误驱逐，同时显式 reset / `/rewind` / 删除会话时会联动销毁 PTY 与容器。
 - **跨节点单次票据**（`core/agent/sandbox/terminal_tickets.py`）：
   - SQLite/PostgreSQL 表 `sandbox_terminal_tickets` 仅存 `sha256` 票据哈希，原子单次核销（`used_at IS NULL AND expires_at > now`），支持 Node A 签发、Node B 建立 WebSocket 并防重放。
-- **容器 `/work` 双向增量同步**（`core/agent/sandbox/work_sync.py`）：
+- **容器 `/work` 双向增量同步与自动回写**（`core/agent/sandbox/work_sync.py`）：
   - 经 `docker exec -i <container> python3 -I -c ...` 执行自包含标准库脚本，无需重建现有 `nova-studio-sandbox:latest` 镜像；
   - 跳过 `inputs/`、点文件、符号链接与 `__pycache__/`，严格校验路径穿越与大小上限（单文件 `10 MiB`、总量 `25 MiB`、最多 `200` 个文件）；
-  - `POST /api/agent/bots/{bot_id}/sandbox/workspace/pull` 按 `sha256` 增量写回宿主工作区并自动生成 `kind="sandbox_sync"` 的 `ShadowGitRepo` 快照；新建持久容器时自动尽力推送宿主工作区文件进 `/work`，与 `/rewind --workspace` 形成闭环。
+  - `GET /api/agent/bots/{bot_id}/sandbox/workspace/status` 与网关 `GET /v1/sandbox/sessions/{session_key}/work/manifest` 仅返回 `sha256` 元数据清单（不唤醒容器），支撑前端未同步文件角标、关闭提示与重置告警；
+  - **严格 manifest 优先自动增量同步**（可通过 `NOVA_STUDIO_SANDBOX_AUTO_SYNC_WORK=false` 关闭）：
+    - 仅同步 4 个标准可写目录（`notes/`、`drafts/`、`scripts/`、`outputs/`），绝不自动拉回 `/work` 根目录临时文件（手动 `POST /workspace/pull` 仍将根目录文件映射至 `drafts/`）；
+    - 先比对 `sha256` 清单再按 `only_paths` / 网关 `paths` 精确拉取变更文件（无变更时零文件读取、零 base64、零快照）；
+    - 仅在 3 个边界触发：Agent 沙箱工具步骤结束（`WorkspaceSnapshotHook` + `container_sync_fn`，`run_python`/`sandbox_shell` 无变更时跳过冗余 `post_step` 快照）、可写 PTY WebSocket 断开（含远程多节点）、以及本地容器**被动回收**（`prune_idle` / LRU 驱逐 / `close_all` 的 `on_before_evict`）；主动销毁（`close_session`、`close_prefix`、`/rewind`、reset）绝不触发保底回写；
+    - 4 道安全闸门：只读模式 / 非 `operator`、不可信网页污染（`is_untrusted_web_tainted()`）、`files` 能力关闭或环境变量关闭时一律禁止自动写回；`read_only_mode` 或受污染任务退出时会主动清除该容器的 `on_before_evict` 回调。
+  - `POST /api/agent/bots/{bot_id}/sandbox/workspace/pull` 按 `sha256` 增量写回宿主工作区并自动生成 `kind="sandbox_sync"` 的 `ShadowGitRepo` 快照；新建本地持久容器或无既有 PG 路由的新远程持久容器首次就绪时，自动按 `ensure_standard_dirs=True` 推送宿主工作区进 `/work`，与 `/rewind --workspace` 形成闭环。
+- **服务端硬只读安全边界与 API Key 作用域**：
+  - 非 `operator` 角色用户（`not user.is_operator`）由服务端强制判定 `forced_read_only=true`，即使请求体传入 `read_only: false` 仍签发只读票据、跳过首次工作区推送，并在 `reset`、`workspace/push`、`workspace/pull` 返回 `403`；
+  - `files` 能力关闭时 `workspace/push` 与 `workspace/pull` 返回 `403`，首次推送与自动回写同步跳过；
+  - PTY 只读模式在本地 WebSocket、远程代理与远程网关三层同时强制拦截（二进制输入与非 `resize`/`ping` 控制帧均返回 `code="read_only"`）；前端 `SandboxTerminalDrawer.tsx` 锁定 `serverReadOnly` 并同步禁用输入与写操作按钮；
+  - API Key 作用域映射（`core/api_keys.py`）：`/api/agent/bots/{id}/sandbox/*` 归属 `"chat"`，系统级 `/api/agent/sandbox` 与 `/api/agent/sandbox/*` 归属 `"admin:system"`。
 - **远程网关端点**（`core/agent/sandbox/gateway.py`）：
-  - `POST /v1/sandbox/terminal/ensure`、`WS /v1/sandbox/terminal`、`POST /v1/sandbox/sessions/{session_key}/work/push`、`POST /v1/sandbox/sessions/{session_key}/work/pull`（全部沿用 Bearer 鉴权与 PG `sandbox_session_routes` 亲和路由）；`/healthz` 新增 `pty_sessions`。
+  - `POST /v1/sandbox/terminal/ensure`、`WS /v1/sandbox/terminal`（支持 `read_only=1`）、`POST /v1/sandbox/sessions/{session_key}/work/push`（支持 `ensure_standard_dirs`）、`GET /v1/sandbox/sessions/{session_key}/work/manifest`、`POST /v1/sandbox/sessions/{session_key}/work/pull`（支持可选 `paths` 精确拉取）；全部沿用 Bearer 鉴权与 PG `sandbox_session_routes` 亲和路由；`/healthz` 新增 `pty_sessions`。
 - **前端面板**：
-  - `SandboxTerminalDrawer.tsx` 基于 `@xterm/xterm` + `@xterm/addon-fit`，支持明暗双主题自适应、断线重连回放、内联二次确认重置容器、一键同步到工作区 / 从工作区拉入；
+  - `SandboxTerminalDrawer.tsx` 基于 `@xterm/xterm` + `@xterm/addon-fit`，支持明暗双主题自适应、断线重连回放、内联二次确认重置容器、一键同步到工作区 / 从工作区拉入、未同步文件角标与服务端 `read_only` 强制锁定；
   - `AgentExtensionsTab.tsx` 新增 `BotSecretsSection.tsx`，接入既有 `GET/DELETE /api/agent/bots/{bot_id}/secrets`（仅显示字段名与更新时间，不回显明文）。
-- **实机验收（2026-12-29）**：`scripts/acceptance_pg_docker_multinode.py` 在真实 PostgreSQL 16 + 双网关 + 双业务实例 + 真实 Docker 容器上 **10/10 检查全绿**（含 `cross_node_pty_terminal_and_workspace_sync`：跨节点签发/核销单次票据、重放拒绝、`resize 40x120` → `PTY_OK_40 120`、`/work/scripts/pty_check.py` 增量拉回并生成快照 `snap_652288030a8149b0`、`node_b` 读回一致且退出零残留容器）；Chrome DevTools 实机走查确认桌面深/浅色（xterm 主题实时切换、真实敲命令输出 `LIVE_PTY_UID=65534` / `18 107` / `/work`）与移动端（`390×844`）布局无溢出且零 Console Error。
+- **实机验收（2026-12-29）**：`scripts/acceptance_pg_docker_multinode.py` 在真实 PostgreSQL 16 + 双网关 + 双业务实例 + 真实 Docker 容器上 **10/10 检查全绿**（含扩展后的 `cross_node_pty_terminal_and_workspace_sync`：写入 `/work/scripts/pty_check.py` 与 `/work/root_scratch.txt`、断开前 `GET /workspace/status` 报出 `scripts/pty_check.py` 未同步、重放票据拒绝、断开后 `scripts/pty_check.py` 自动同步至 PG 工作区且 `node_b` 可读而 `drafts/root_scratch.txt` 未被自动拉回返回 `404`、手动 `pull` 拉回 `drafts/root_scratch.txt` 且 `unchanged_count=1` 并生成快照 `snap_5bce556961fb41c4`、`workspace/status` 归零、跨节点只读 PTY 拦截二进制输入并返回 `code="read_only"` 且放行 `ping→pong`、实时 API Key 作用域校验 `bots:read`→`403` / `chat` 对 `workspace/status`→`200` 对 `sandbox/status`→`403`、退出零残留容器）；Chrome DevTools 此前实机走查确认桌面深/浅色（xterm 主题实时切换、真实敲命令输出 `LIVE_PTY_UID=65534` / `18 107` / `/work`）与移动端（`390×844`）布局无溢出且零 Console Error。

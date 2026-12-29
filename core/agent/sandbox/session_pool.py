@@ -84,6 +84,17 @@ def _close_quietly(executor: Any) -> None:
             close()
 
 
+def _evict_quietly(
+    session_key: str,
+    executor: Any,
+    on_before_evict: Callable[[str, Any], None] | None,
+) -> None:
+    if on_before_evict is not None:
+        with suppress(Exception):
+            on_before_evict(session_key, executor)
+    _close_quietly(executor)
+
+
 @dataclass
 class _PoolEntry:
     executor: Any
@@ -91,6 +102,7 @@ class _PoolEntry:
     in_use: bool
     last_used_at: float
     pty_pin_count: int = 0
+    on_before_evict: Callable[[str, Any], None] | None = None
 
 
 class PersistentSandboxPool:
@@ -123,19 +135,25 @@ class PersistentSandboxPool:
             return max(1, self._max_sessions_cfg)
         return sandbox_max_sessions()
 
-    def _prune_idle_locked(self, now: float) -> list[Any]:
+    def _prune_idle_locked(
+        self,
+        now: float,
+    ) -> list[tuple[str, Any, Callable[[str, Any], None] | None]]:
         ttl = self._idle_ttl()
-        to_close: list[Any] = []
+        to_close: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
         for key, entry in list(self._entries.items()):
             if entry.in_use or entry.pty_pin_count > 0:
                 continue
             if (now - entry.last_used_at) >= ttl or not _executor_is_reusable(entry.executor):
                 self._entries.pop(key, None)
-                to_close.append(entry.executor)
+                to_close.append((key, entry.executor, entry.on_before_evict))
         return to_close
 
-    def _evict_lru_idle_locked(self, max_sessions: int) -> list[Any]:
-        to_close: list[Any] = []
+    def _evict_lru_idle_locked(
+        self,
+        max_sessions: int,
+    ) -> list[tuple[str, Any, Callable[[str, Any], None] | None]]:
+        to_close: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
         if len(self._entries) < max_sessions:
             return to_close
         for key, entry in list(self._entries.items()):
@@ -143,8 +161,22 @@ class PersistentSandboxPool:
                 break
             if not entry.in_use and entry.pty_pin_count <= 0:
                 self._entries.pop(key, None)
-                to_close.append(entry.executor)
+                to_close.append((key, entry.executor, entry.on_before_evict))
         return to_close
+
+    def set_on_before_evict(
+        self,
+        session_key: str,
+        callback: Callable[[str, Any], None] | None,
+    ) -> None:
+        """Register or clear a safety-net callback invoked only on passive eviction."""
+        key = str(session_key or "").strip()
+        if not key:
+            return
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.on_before_evict = callback if callable(callback) else None
 
     def _close_pty_session(self, session_key: str) -> None:
         with suppress(Exception):
@@ -181,7 +213,8 @@ class PersistentSandboxPool:
         if not key:
             raise ValueError("session_key 不能为空")
 
-        stale: list[Any] = []
+        stale: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
+        discarded: list[Any] = []
         existing_exec: Any = None
         with self._lock:
             stale.extend(self._prune_idle_locked(self._clock()))
@@ -196,12 +229,14 @@ class PersistentSandboxPool:
                     existing_exec = entry.executor
                 elif not entry.in_use and entry.pty_pin_count <= 0:
                     self._entries.pop(key, None)
-                    stale.append(entry.executor)
+                    discarded.append(entry.executor)
                 elif c_name and is_alive:
                     entry.last_used_at = self._clock()
                     self._entries.move_to_end(key)
                     existing_exec = entry.executor
-        for item in stale:
+        for s_key, item, cb in stale:
+            _evict_quietly(s_key, item, cb)
+        for item in discarded:
             _close_quietly(item)
 
         if existing_exec is not None:
@@ -220,7 +255,8 @@ class PersistentSandboxPool:
             _close_quietly(executor)
             raise
 
-        evicted: list[Any] = []
+        evicted: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
+        losers: list[Any] = []
         winner_exec: Any = executor
         created = True
         with self._lock:
@@ -233,9 +269,9 @@ class PersistentSandboxPool:
                     winner_exec = current.executor
                     container_name = c_name
                     created = False
-                    evicted.append(executor)
+                    losers.append(executor)
                 else:
-                    evicted.append(current.executor)
+                    losers.append(current.executor)
                     self._entries[key] = _PoolEntry(
                         executor=executor,
                         fingerprint=fingerprint,
@@ -253,7 +289,9 @@ class PersistentSandboxPool:
                     last_used_at=now,
                 )
                 self._entries.move_to_end(key)
-        for item in evicted:
+        for e_key, item, cb in evicted:
+            _evict_quietly(e_key, item, cb)
+        for item in losers:
             _close_quietly(item)
         return container_name, created, winner_exec
 
@@ -306,7 +344,8 @@ class PersistentSandboxPool:
         if not key:
             return factory(), False
 
-        to_close: list[Any] = []
+        to_close: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
+        discarded: list[Any] = []
         reused_exec: Any = None
         reserve_slot = False
         now = self._clock()
@@ -324,13 +363,15 @@ class PersistentSandboxPool:
                     reused_exec = existing.executor
                 else:
                     self._entries.pop(key, None)
-                    to_close.append(existing.executor)
+                    discarded.append(existing.executor)
                     reserve_slot = True
             else:
                 reserve_slot = True
 
-        for stale in to_close:
-            _close_quietly(stale)
+        for s_key, stale, cb in to_close:
+            _evict_quietly(s_key, stale, cb)
+        for item in discarded:
+            _close_quietly(item)
 
         if reused_exec is not None:
             return reused_exec, True
@@ -346,7 +387,7 @@ class PersistentSandboxPool:
         ):
             return executor, False
 
-        evicted: list[Any] = []
+        evicted: list[tuple[str, Any, Callable[[str, Any], None] | None]] = []
         managed = False
         with self._lock:
             now = self._clock()
@@ -365,8 +406,8 @@ class PersistentSandboxPool:
                     )
                     self._entries.move_to_end(key)
                     managed = True
-        for stale in evicted:
-            _close_quietly(stale)
+        for e_key, stale, cb in evicted:
+            _evict_quietly(e_key, stale, cb)
         return executor, managed
 
     def release(
@@ -432,17 +473,20 @@ class PersistentSandboxPool:
     def prune_idle(self) -> int:
         with self._lock:
             to_close = self._prune_idle_locked(self._clock())
-        for executor in to_close:
-            _close_quietly(executor)
+        for s_key, executor, cb in to_close:
+            _evict_quietly(s_key, executor, cb)
         return len(to_close)
 
     def close_all(self) -> int:
         self._close_all_pty()
         with self._lock:
-            to_close = [entry.executor for entry in self._entries.values()]
+            to_close = [
+                (key, entry.executor, entry.on_before_evict)
+                for key, entry in self._entries.items()
+            ]
             self._entries.clear()
-        for executor in to_close:
-            _close_quietly(executor)
+        for s_key, executor, cb in to_close:
+            _evict_quietly(s_key, executor, cb)
         return len(to_close)
 
     def stats(self) -> dict[str, int]:

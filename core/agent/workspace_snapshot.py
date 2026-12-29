@@ -18,6 +18,8 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from core.db_backend import commit_if_needed, is_postgres_url, rollback_if_needed
@@ -985,6 +987,7 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "local",
+        container_sync_fn: Callable[[], int] | None = None,
     ) -> None:
         self._store = store
         self._work_tree = work_tree
@@ -994,8 +997,10 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         self._issuer = issuer
         self._tenant_id = tenant_id
         self._owner_subject = owner_subject
+        self._container_sync_fn = container_sync_fn
         self._baseline_captured = False
         self._step_mutated = False
+        self._sandbox_step_used = False
 
     def on_before_tool(
         self,
@@ -1008,7 +1013,10 @@ class WorkspaceSnapshotHook(AgentLoopHook):
         del call_id
         if not mutates_state or tool_name not in WORKSPACE_MUTATING_TOOLS:
             return
-        self._step_mutated = True
+        if tool_name in {"run_python", "sandbox_shell"} and self._container_sync_fn is not None:
+            self._sandbox_step_used = True
+        else:
+            self._step_mutated = True
         if self._baseline_captured or not os.path.isdir(self._work_tree):
             return
         try:
@@ -1032,9 +1040,18 @@ class WorkspaceSnapshotHook(AgentLoopHook):
             logger.debug("Pre-mutation snapshot skipped: %s", exc)
 
     def on_step_completed(self, ctx: LoopHookContext) -> None:
-        if not self._step_mutated:
+        mutated = self._step_mutated
+        sandbox_used = self._sandbox_step_used
+        if not mutated and not sandbox_used:
             return
         self._step_mutated = False
+        self._sandbox_step_used = False
+        synced_count = 0
+        if sandbox_used and self._container_sync_fn is not None:
+            with suppress(Exception):
+                synced_count = int(self._container_sync_fn() or 0)
+        if not mutated and synced_count <= 0:
+            return
         if not os.path.isdir(self._work_tree):
             return
         try:
