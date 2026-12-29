@@ -362,16 +362,19 @@ def load_tenant_quota_policy(
     issuer: str = "",
     tenant_id: str = "",
     db_path: Any = None,
+    *,
+    use_cache: bool = True,
 ) -> TenantQuotaPolicy:
     target = _resolve_safe_db_target(db_path)
     iss = str(issuer or "")
     tid = str(tenant_id or "")
     cache_key = (target, iss, tid)
     now = time.monotonic()
-    with _policy_cache_lock:
-        cached = _policy_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < _POLICY_CACHE_TTL_SECONDS:
-            return cached[1]
+    if use_cache:
+        with _policy_cache_lock:
+            cached = _policy_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < _POLICY_CACHE_TTL_SECONDS:
+                return cached[1]
     row = SqliteAppSettingsStore(target).get(TENANT_QUOTA_POLICY_KEY, issuer=iss, tenant_id=tid)
     policy = _policy_from_mapping(row["value"] if row and isinstance(row.get("value"), Mapping) else None)
     with _policy_cache_lock:
@@ -1217,7 +1220,7 @@ def resolve_effective_read_only(
     iss = str(issuer or "")
     tid = str(tenant_id or "")
     target = _resolve_safe_db_target(db_path)
-    policy = load_tenant_quota_policy(issuer=iss, tenant_id=tid, db_path=target)
+    policy = load_tenant_quota_policy(issuer=iss, tenant_id=tid, db_path=target, use_cache=False)
     lock_row = (
         get_session_read_only_lock(
             db_path=target,

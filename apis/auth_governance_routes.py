@@ -214,7 +214,9 @@ def update_rate_limit_policy(
 
 @router.get("/tenant-quota")
 def get_tenant_quota(user: CurrentUser = Depends(require_admin)):
-    policy = load_tenant_quota_policy(issuer=user.issuer, tenant_id=user.tenant_id)
+    policy = load_tenant_quota_policy(
+        issuer=user.issuer, tenant_id=user.tenant_id, use_cache=False
+    )
     live = get_tenant_live_quota_usage(issuer=user.issuer, tenant_id=user.tenant_id)
     return {
         "policy": policy.to_dict(),
@@ -231,7 +233,9 @@ def update_tenant_quota(
     try:
         raw = payload.model_dump()
         if raw.get("model_pricing") is None:
-            existing = load_tenant_quota_policy(issuer=user.issuer, tenant_id=user.tenant_id)
+            existing = load_tenant_quota_policy(
+                issuer=user.issuer, tenant_id=user.tenant_id, use_cache=False
+            )
             raw["model_pricing"] = existing.model_pricing
         policy = save_tenant_quota_policy(
             raw,

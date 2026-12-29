@@ -1667,6 +1667,239 @@ def _run_acceptance(
                 "snapshot_restored_git_head": "init",
             }
 
+            # Check 13: Real PG16 Stage 3D (tenant quota, usage ledger, persistent read-only lock)
+            # & Stage 3E (published multi-endpoint /mcp/{slug} with API key allowlist).
+            from core.agent.tenant_governance import record_tenant_token_usage
+
+            ak_allow_id = ""
+            ak_deny_id = ""
+            ep_slug = "pg-ops"
+            try:
+                # 3D: Tenant quota sync & PG ledger aggregation.
+                st_tq_put, tq_put = _request_json(
+                    client,
+                    node_a_url,
+                    "/api/auth/tenant-quota",
+                    method="PUT",
+                    payload={
+                        "enabled": True,
+                        "force_read_only": False,
+                        "max_concurrent_runs": 5,
+                        "max_concurrent_sandboxes": 2,
+                        "daily_token_limit": 500000,
+                        "daily_cost_limit_usd": 10.0,
+                    },
+                )
+                assert st_tq_put == 200 and (tq_put.get("policy") or {}).get("enabled") is True, (
+                    f"node-a PUT /tenant-quota failed: {st_tq_put} {tq_put}"
+                )
+                st_tq_get, tq_get = _request_json(client, node_b_url, "/api/auth/tenant-quota")
+                assert st_tq_get == 200 and (tq_get.get("policy") or {}).get("daily_token_limit") == 500000, (
+                    f"node-b GET /tenant-quota mismatch: {st_tq_get} {tq_get}"
+                )
+                assert isinstance(tq_get.get("live"), dict), f"missing live usage dict: {tq_get}"
+
+                record_tenant_token_usage(
+                    db_path=pg_url,
+                    issuer="",
+                    tenant_id="",
+                    owner_subject="local",
+                    bot_id=gov_bot_id,
+                    run_id="pg_run_3d",
+                    model_name="gpt-4o",
+                    input_tokens=100_000,
+                    cached_input_tokens=60_000,
+                    output_tokens=20_000,
+                )
+                st_ua, ua_body = _request_json(client, node_b_url, "/api/auth/usage-analytics?days=7")
+                assert st_ua == 200, f"node-b GET /usage-analytics failed: {st_ua} {ua_body}"
+                ua_sum = ua_body.get("summary") or {}
+                assert int(ua_sum.get("total_tokens") or 0) >= 120_000, f"unexpected total_tokens: {ua_sum}"
+                assert float(ua_sum.get("cache_hit_ratio") or 0.0) >= 0.59, f"unexpected cache_hit_ratio: {ua_sum}"
+                assert float(ua_sum.get("estimated_cache_savings_usd") or 0.0) > 0, f"missing cache savings: {ua_sum}"
+                assert any(r.get("key") == "gpt-4o" for r in (ua_body.get("by_model") or [])), f"by_model missing gpt-4o: {ua_body}"
+                assert any(r.get("key") == gov_bot_id for r in (ua_body.get("by_bot") or [])), f"by_bot missing {gov_bot_id}: {ua_body}"
+                assert any(r.get("key") == "local" for r in (ua_body.get("by_user") or [])), f"by_user missing local: {ua_body}"
+
+                # 3D: Persistent session read-only lock across nodes.
+                st_ro_on, ro_on = _request_json(
+                    client,
+                    node_a_url,
+                    f"/api/agent/bots/{gov_bot_id}/read-only-lock",
+                    method="PUT",
+                    payload={"locked": True, "reason": "pg-accept-lock"},
+                )
+                assert st_ro_on == 200 and ro_on.get("effective_read_only") is True, (
+                    f"node-a enable read-only-lock failed: {st_ro_on} {ro_on}"
+                )
+                st_ro_b, ro_b = _request_json(
+                    client, node_b_url, f"/api/agent/bots/{gov_bot_id}/read-only-lock"
+                )
+                assert st_ro_b == 200 and ro_b.get("effective_read_only") is True and ro_b.get("source") == "session_lock", (
+                    f"node-b did not observe session_lock: {st_ro_b} {ro_b}"
+                )
+                st_push_blk, push_blk = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{gov_bot_id}/sandbox/workspace/push",
+                    method="POST",
+                    payload={},
+                )
+                assert st_push_blk == 403, f"expected 403 push under read-only-lock, got {st_push_blk} {push_blk}"
+                st_tk_ro, tk_ro = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{gov_bot_id}/sandbox/terminal/ticket",
+                    method="POST",
+                    payload={"read_only": False, "sync_workspace": False},
+                    timeout=30.0,
+                )
+                assert st_tk_ro == 200 and tk_ro.get("read_only") is True and tk_ro.get("forced_read_only") is True, (
+                    f"terminal ticket bypassed read-only-lock: {st_tk_ro} {tk_ro}"
+                )
+                st_ro_off, ro_off = _request_json(
+                    client,
+                    node_a_url,
+                    f"/api/agent/bots/{gov_bot_id}/read-only-lock",
+                    method="PUT",
+                    payload={"locked": False},
+                )
+                assert st_ro_off == 200 and ro_off.get("effective_read_only") is False, (
+                    f"node-a unlock read-only-lock failed: {st_ro_off} {ro_off}"
+                )
+                st_ro_b2, ro_b2 = _request_json(
+                    client, node_b_url, f"/api/agent/bots/{gov_bot_id}/read-only-lock"
+                )
+                assert st_ro_b2 == 200 and ro_b2.get("effective_read_only") is False, (
+                    f"node-b did not observe unlock: {st_ro_b2} {ro_b2}"
+                )
+
+                # 3E: Published /mcp/{slug} multi-endpoint routing with API key allowlist across nodes.
+                st_ka, ka_body = _request_json(
+                    client,
+                    node_a_url,
+                    "/api/auth/api-keys",
+                    method="POST",
+                    payload={"name": f"pg-mcp-allow-{uuid.uuid4().hex[:6]}", "scopes": ["mcp:use"]},
+                )
+                assert st_ka == 200 and ka_body.get("api_key"), f"create allow mcp key failed: {st_ka} {ka_body}"
+                raw_ka = str(ka_body["api_key"])
+                ak_allow_id = str((ka_body.get("key") or {}).get("key_id") or "")
+
+                st_kd, kd_body = _request_json(
+                    client,
+                    node_a_url,
+                    "/api/auth/api-keys",
+                    method="POST",
+                    payload={"name": f"pg-mcp-deny-{uuid.uuid4().hex[:6]}", "scopes": ["mcp:use"]},
+                )
+                assert st_kd == 200 and kd_body.get("api_key"), f"create deny mcp key failed: {st_kd} {kd_body}"
+                raw_kd = str(kd_body["api_key"])
+                ak_deny_id = str((kd_body.get("key") or {}).get("key_id") or "")
+
+                st_ep_c, ep_c = _request_json(
+                    client,
+                    node_a_url,
+                    "/api/mcp-server/endpoints",
+                    method="POST",
+                    payload={
+                        "slug": ep_slug,
+                        "name": "PG Ops Readonly",
+                        "enabled": True,
+                        "policy": {"enabled": True, "mode": "readonly"},
+                        "require_api_key": True,
+                        "allowed_api_key_ids": [ak_allow_id],
+                    },
+                )
+                assert st_ep_c == 200, f"create /mcp/{ep_slug} failed: {st_ep_c} {ep_c}"
+
+                st_ep_l, ep_l = _request_json(client, node_b_url, "/api/mcp-server/endpoints")
+                assert st_ep_l == 200 and any(
+                    e.get("slug") == ep_slug and e.get("url") == f"/mcp/{ep_slug}"
+                    for e in (ep_l.get("endpoints") or [])
+                ), f"node-b did not see /mcp/{ep_slug}: {st_ep_l} {ep_l}"
+
+                mcp_init_body = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "pg-accept", "version": "1.0.0"},
+                    },
+                }
+                base_mcp_headers = {
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                }
+                r_sess = client.post(f"{node_b_url}/mcp/{ep_slug}", json=mcp_init_body, headers=base_mcp_headers, timeout=15.0)
+                assert r_sess.status_code == 403, f"expected 403 for session caller on /mcp/{ep_slug}, got {r_sess.status_code} {r_sess.text[:200]}"
+                r_deny = client.post(
+                    f"{node_b_url}/mcp/{ep_slug}",
+                    json=mcp_init_body,
+                    headers={**base_mcp_headers, "X-API-Key": raw_kd},
+                    timeout=15.0,
+                )
+                assert r_deny.status_code == 403, f"expected 403 for denied key on /mcp/{ep_slug}, got {r_deny.status_code} {r_deny.text[:200]}"
+                r_allow = client.post(
+                    f"{node_b_url}/mcp/{ep_slug}",
+                    json=mcp_init_body,
+                    headers={**base_mcp_headers, "X-API-Key": raw_ka},
+                    timeout=15.0,
+                )
+                assert r_allow.status_code == 200 and "serverInfo" in r_allow.text, (
+                    f"expected 200 serverInfo for allowed key on /mcp/{ep_slug}, got {r_allow.status_code} {r_allow.text[:300]}"
+                )
+
+                st_ep_del, ep_del = _request_json(
+                    client, node_a_url, f"/api/mcp-server/endpoints/{ep_slug}", method="DELETE"
+                )
+                assert st_ep_del == 200, f"delete /mcp/{ep_slug} failed: {st_ep_del} {ep_del}"
+                r_gone = client.post(
+                    f"{node_b_url}/mcp/{ep_slug}",
+                    json=mcp_init_body,
+                    headers={**base_mcp_headers, "X-API-Key": raw_ka},
+                    timeout=15.0,
+                )
+                assert r_gone.status_code == 404, f"expected 404 after deleting /mcp/{ep_slug}, got {r_gone.status_code}"
+
+                checks["cross_node_tenant_quota_readonly_lock_and_mcp_endpoints"] = True
+                details["cross_node_tenant_quota_readonly_lock_and_mcp_endpoints"] = {
+                    "usage_total_tokens": ua_sum.get("total_tokens"),
+                    "usage_cache_hit_ratio": ua_sum.get("cache_hit_ratio"),
+                    "read_only_lock_push_status": st_push_blk,
+                    "read_only_ticket_forced": tk_ro.get("forced_read_only"),
+                    "mcp_endpoint_slug": ep_slug,
+                    "mcp_session_status": r_sess.status_code,
+                    "mcp_denied_key_status": r_deny.status_code,
+                    "mcp_allowed_key_status": r_allow.status_code,
+                    "mcp_deleted_status": r_gone.status_code,
+                }
+            finally:
+                with suppress(Exception):
+                    _request_json(
+                        client,
+                        node_a_url,
+                        "/api/auth/tenant-quota",
+                        method="PUT",
+                        payload={"enabled": False, "force_read_only": False},
+                    )
+                with suppress(Exception):
+                    _request_json(
+                        client,
+                        node_a_url,
+                        f"/api/agent/bots/{gov_bot_id}/read-only-lock",
+                        method="PUT",
+                        payload={"locked": False},
+                    )
+                with suppress(Exception):
+                    _request_json(client, node_a_url, f"/api/mcp-server/endpoints/{ep_slug}", method="DELETE")
+                for kid in (ak_allow_id, ak_deny_id):
+                    if kid:
+                        with suppress(Exception):
+                            _request_json(client, node_a_url, f"/api/auth/api-keys/{kid}", method="DELETE")
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -1686,7 +1919,7 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
-        expected_checks = 11 if skip_browser else 12
+        expected_checks = 12 if skip_browser else 13
         return {
             "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),

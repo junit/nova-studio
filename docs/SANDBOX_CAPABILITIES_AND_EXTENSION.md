@@ -485,7 +485,7 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
   - 新增 `compute_intra_run_fold_char_cap(context_window)`：`<= 64k` 保持 `36,000` 字符，`> 64k` 按窗口线性缩放并封顶 `120,000` 字符（`128k` 模型为 `72,000` 字符）；
   - 用 `fold_native_tool_rounds_with_watermark()` 替代无状态滑窗折叠，按单调批次推进并随 `agent_step_checkpoints` / HITL 恢复持久化，且与 `tool_clear_watermark`（`min_watermark`）联动；在未触发批量推进前历史轮次保持字节级不变，避免每步触发 `prefix_diverged_at` 打穿模型 KV Prompt Cache，同时保留 `data:image/` 媒体内容不被截断。
 
-## 12. 双模板 Coding 沙箱（`analytics` / `coding`）与 12/12 PG16 多节点验收
+## 12. 双模板 Coding 沙箱（`analytics` / `coding`）与 13/13 PG16 多节点验收
 
 在原有数据分析沙箱镜像（`analytics` / `Dockerfile.sandbox`）之外，新增独立的软件工程模板（`coding` / `Dockerfile.sandbox.coding`），两者按模板灵活切换而不破坏现有数据分析环境：
 
@@ -496,26 +496,36 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
 - **`/work/repo` 隔离与 PG 仓库快照**：`/work/repo` 严格排除于 `/work` 自动增量同步与 `workspace/status` 之外（`notes/` 等标准目录仍正常自动同步）；仓库状态通过 `CodingRepoSnapshotStore` 持久化在 SQLite/PostgreSQL，支持容器重置后自动恢复 `.git/` 历史与未提交改动，并提供非阻塞 `GET /sandbox/coding/diff` 与 `POST /sandbox/coding/export-patch`。
 - **Coding 专属 HTTPS 白名单出口代理**：默认 `--network=none` 断网隔离；仅在显式配置 `egress_allowed_domains` 时按会话注入受控 HTTPS 出口代理，阻断未授权域名与私网/环回/元数据地址（DNS 重绑定防护与流量上限）。
 
-### 12.2 真实 PostgreSQL 16 + 双网关 + 双节点 12/12 实机验收（2026-12-29）
+### 12.2 真实 PostgreSQL 16 + 双网关 + 双节点 13/13 实机验收（2026-12-29）
 
-使用 `scripts/acceptance_pg_docker_multinode.py --timeout 120` 在真实 PostgreSQL 16 + 2 个 `nova_sandbox_gateway`（`gw-1`、`gw-2`）+ 2 个业务实例（`node_a`、`node_b`）+ 真实 `analytics` / `coding` / `browser` Docker 镜像上实测 **12/12 全绿**（耗时 `15s`，退出后 `docker ps -a --filter "name=nova-"` 无任何残留容器）：
+使用 `scripts/acceptance_pg_docker_multinode.py --timeout 120` 在真实 PostgreSQL 16 + 2 个 `nova_sandbox_gateway`（`gw-1`、`gw-2`）+ 2 个业务实例（`node_a`、`node_b`）+ 真实 `analytics` / `coding` / `browser` Docker 镜像上实测 **13/13 全绿**，退出后 `docker ps -a --filter "name=nova-"` 无任何残留容器：
 
 | 检查项 | 实测结果 |
 |---|---|
 | `gateway_auto_discovery` | 双节点自动发现 `["gw-1", "gw-2"]`，`browser_gateway_count: 2` |
-| `remote_sandbox_smoke_test` | `node_a`（`771ms`）/ `node_b`（`659ms`），`uid: 65534`，Python `3.13.18`，`has_pandas: true` |
-| `persistent_session_and_bg_shell` | 路由至 `gw-2`，后台 Shell `bg_3abe1cac6dd1` 正常 `completed` |
+| `remote_sandbox_smoke_test` | `node_a`（`713ms`）/ `node_b`（`599ms`），`uid: 65534`，Python `3.13.18`，`has_pandas: true` |
+| `persistent_session_and_bg_shell` | 路由至 `gw-2`，后台 Shell `bg_d72d954e3ac9` 正常 `completed` |
 | `gateway_drain_and_activate` | `gw-1` 排空期间新会话自动路由至 `gw-2` |
-| `cross_node_workspace_and_snapshots` | 跨节点同步 `notes/release.md` 并生成快照 `snap_76f7f2dbc7ea4542` |
-| `cross_node_background_subagents` | 跨节点 `steer` 与取消同步，取消后再次 `steer`/`cancel` 均返回 `409` |
-| `cross_node_remote_browser_novnc` | 远程浏览器容器经 WebSocket 隧道返回 `RFB 003.008` |
-| `cross_node_api_keys_rate_limit_secure_secrets_and_strict_rewind` | 跨节点 scoped API Key 限流/吊销、`secure_form` PG BYTEA 密文与严格回卷 `409` 通过 |
-| `cross_node_pty_terminal_and_workspace_sync` | 自动同步 `scripts/pty_check.py`、手动拉取 `drafts/root_scratch.txt`（`unchanged_count: 1`）、快照 `snap_7a2c3c8b4c0444cc`、只读 PTY 拦截、重放拒绝与 API Key 作用域校验全通过 |
+| `cross_node_workspace_and_snapshots` | 跨节点同步 `notes/release.md` 并生成快照 `snap_67cac579f38440d1` |
+| `cross_node_background_subagents` | 跨节点 `steer` 与取消同步（`bgsub_cbaea735279b4706`），取消后再次 `steer`/`cancel` 均返回 `409` |
+| `cross_node_remote_browser_novnc` | 远程浏览器容器（`bsess_1929ccae_22f36f8e5a8c`）经 WebSocket 隧道返回 `RFB 003.008` |
+| `cross_node_api_keys_rate_limit_secure_secrets_and_strict_rewind` | 跨节点 scoped API Key（`ak_7fca8d0773cf4d7e`）限流/吊销、`secure_form`（`sform_pg_ab9b2474c39a`）PG BYTEA 密文与严格回卷 `409` 通过 |
+| `cross_node_pty_terminal_and_workspace_sync` | 自动同步 `scripts/pty_check.py`、手动拉取 `drafts/root_scratch.txt`（`unchanged_count: 1`）、快照 `snap_9331db9ad2ca492a`、只读 PTY 拦截、重放拒绝与 API Key 作用域校验全通过 |
 | `cross_node_local_browser_pause_and_version` | 跨节点观察扩展暂停/恢复，`recommended_extension_version: "0.3.0"` |
-| `cross_node_coding_sandbox_repo_snapshot_and_diff` | `nova-studio-sandbox-coding:latest` 实测 `CODING_META:65534\|v22.24.0\|2.47.3\|14.1.1`、默认断网、`/work/repo` 隔离、`notes/coding_note.md` 自动同步、`diff` 识别 `app.py`、导出 `coding_accept.patch`、PG 仓库快照 `rsnap_0c5ed8e0fece42eb` 重置后完整恢复 `.git` `HEAD`（`init`）与脏文件 |
+| `cross_node_coding_sandbox_repo_snapshot_and_diff` | `nova-studio-sandbox-coding:latest` 实测 `CODING_META:65534\|v22.24.0\|2.47.3\|14.1.1`、默认断网、`/work/repo` 隔离、`notes/coding_note.md` 自动同步、`diff` 识别 `app.py`、导出 `coding_accept.patch`、PG 仓库快照 `rsnap_fc7f34a4fa444449` 重置后完整恢复 `.git` `HEAD`（`init`）与脏文件 |
+| `cross_node_tenant_quota_readonly_lock_and_mcp_endpoints` | 跨节点租户配额与用量账本（`usage_total_tokens: 120000`、`usage_cache_hit_ratio: 0.6`）；跨节点持久化只读锁拦截 `work/push`（`403`）并强制终端票据只读（`read_only_ticket_forced: true`）；`/mcp/pg-ops` 多端点鉴权（会话 `403`、未授权 Key `403`、授权 Key `200`、删除后 `404`）全通过 |
 | `gateway_shutdown_deregistration` | 网关优雅退出后自动注销，剩余 `gw-1` |
 
-本轮实机验收额外暴露并修复了 **3 个真实缺陷**：
+本轮实机验收额外暴露并修复了 **4 个真实缺陷**：
 1. **`Dockerfile.sandbox.coding` 离线 `pnpm` 不可用**：原 `corepack` 软链在 `--network=none` 下无法使用且输出 `0.37.0`；已改为独立安装 `pnpm@12.15.0` 并直接链接原生二进制 `../lib/node_modules/pnpm/pnpm`。
 2. **远程终端建票据 503 `TypeError`**：`core/agent/sandbox/remote_backend.py` 的 `ensure_remote_terminal_session()` 缺失 `template` 形参，导致 `POST /sandbox/terminal/ticket` 传参报错；已补齐并透传模板参数。
 3. **跨节点 PTY 建连默认模板误驱逐 `coding` 容器**：`core/agent/sandbox/gateway.py` 的 `WS /v1/sandbox/terminal` 在无 `?template=` 时按默认 `analytics` 校验并驱逐刚建好的 `coding` 容器，且 `apis/agent_sandbox_terminal.py` / `remote_backend.py` 未完整透传模板与复用已有本地容器；已修复三处链路并补充回归单测（`test_sandbox_coding_snapshots_and_diff.py`）。
+4. **跨节点租户配额策略 5 秒进程内缓存陈旧**：`node_a` 调用 `PUT /api/auth/tenant-quota` 更新后，`node_b` 立即调用 `GET /api/auth/tenant-quota` 或 `resolve_effective_read_only()` 会命中 5 秒本地 TTL 缓存读到旧策略；已在 `core/agent/tenant_governance.py` 为 `load_tenant_quota_policy()` 增加 `use_cache: bool = True`，并在 `resolve_effective_read_only()` 以及 `apis/auth_governance_routes.py` 的 `GET/PUT /tenant-quota` 传入 `use_cache=False`（`tests/test_tenant_quota_cost_and_readonly_lock.py` 回归全通过）。
+
+#### Stage 3D/3E 真实浏览器 UI 走查（Chrome DevTools MCP）
+
+在隔离临时服务（`http://127.0.0.1:18765`，临时库已清理）上逐屏验证 4 个新增界面，全程零 `console.error`：
+- **安全策略（`TenantQuotaAndCostCard`）**：`1440×900` 深浅色模式与 `500×844` 窄屏均无横向溢出；「保存配额策略」触发 `PUT /api/auth/tenant-quota [200]`；统计视图切至「按智能体」正常显示 `default_assistant`。
+- **MCP 对外网关（`McpPublishedEndpointsSection`）**：正常渲染 `/mcp/demo-ops` 与展开后的「新建端点」表单，无溢出。
+- **聊天页持久化「只读」锁（`AgentChatComposer`）**：点击开启后提示已持久化到服务端；执行忽略缓存的硬刷新（`ignoreCache=true`）后仍保持 `pressed`（`GET /api/agent/bots/default_assistant/read-only-lock [200]`）；再次点击成功关闭（`PUT /api/agent/bots/default_assistant/read-only-lock [200]`）。
+- **MCP 动态上下文请求头（`McpAuthSection` / `ExtensionDrawer`）**：展开「动态上下文请求头（可选）」后点击 `{{principal.subject}}` 快捷标签，正常插入 `X-Nova-User: {{principal.subject}}`。

@@ -225,7 +225,7 @@ def test_persistent_read_only_locks_and_http_routes(tmp_path: Path, monkeypatch:
 
     # Point default database resolution to temp db for auth_governance_routes.
     monkeypatch.setattr("apis.auth_governance_routes.load_tenant_quota_policy",
-                        lambda issuer="", tenant_id="": load_tenant_quota_policy(issuer, tenant_id, db_path=db_path))
+                        lambda issuer="", tenant_id="", **_kw: load_tenant_quota_policy(issuer, tenant_id, db_path=db_path, **_kw))
     monkeypatch.setattr("apis.auth_governance_routes.save_tenant_quota_policy",
                         lambda p, actor_subject="local", issuer="", tenant_id="": save_tenant_quota_policy(p, actor_subject=actor_subject, issuer=issuer, tenant_id=tenant_id, db_path=db_path))
     monkeypatch.setattr("apis.auth_governance_routes.get_tenant_live_quota_usage",
