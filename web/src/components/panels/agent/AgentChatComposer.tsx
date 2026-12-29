@@ -7,6 +7,7 @@ import {
   Database,
   Globe,
   Loader2,
+  Lock,
   Package,
   Paperclip,
   Plug,
@@ -141,6 +142,8 @@ export interface AgentChatComposerProps {
   isAdminUser: boolean
   onOpenModelSettings: () => void
   isReadOnlyMode: boolean
+  readOnlyLockedByServer?: boolean
+  readOnlyLockReason?: string
   onToggleReadOnlyMode: () => void
   showBrowserQuickButton?: boolean
   browserEnabled?: boolean
@@ -247,6 +250,8 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
   isAdminUser,
   onOpenModelSettings,
   isReadOnlyMode,
+  readOnlyLockedByServer = false,
+  readOnlyLockReason = '',
   onToggleReadOnlyMode,
   showBrowserQuickButton = false,
   browserEnabled = false,
@@ -882,17 +887,24 @@ export const AgentChatComposer: React.FC<AgentChatComposerProps> = ({
                 type="button"
                 data-composer-readonly-toggle="true"
                 aria-pressed={isReadOnlyMode}
+                disabled={readOnlyLockedByServer}
                 onClick={onToggleReadOnlyMode}
-                title={isReadOnlyMode
-                  ? '只读安全模式已开启：本轮将拦截所有写云 API、工作区 Shell 与浏览器交互写操作（点击关闭）'
-                  : '开启只读安全模式：巡检期间全局禁止写操作，仅允许只读查询'}
-                className={`h-7 px-1.5 @[480px]:px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+                title={readOnlyLockedByServer
+                  ? (readOnlyLockReason || '已由服务端安全策略锁定为只读模式，无法手动关闭')
+                  : isReadOnlyMode
+                  ? '只读安全模式已开启（已持久化到服务端）：本轮将拦截所有写云 API、工作区 Shell 与浏览器交互写操作（点击关闭）'
+                  : '开启只读安全模式（持久化到服务端）：巡检期间全局禁止写操作，仅允许只读查询'}
+                className={`h-7 px-1.5 @[480px]:px-2 rounded-lg border text-[11px] flex items-center gap-1 transition-colors shrink-0 ${
+                  readOnlyLockedByServer ? 'cursor-not-allowed opacity-90' : 'cursor-pointer'
+                } ${
                   isReadOnlyMode
                     ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold'
                     : 'border-transparent hover:border-slate-200 dark:hover:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400'
                 }`}
               >
-                <ShieldCheck className="h-3 w-3 shrink-0" />
+                {readOnlyLockedByServer
+                  ? <Lock className="h-3 w-3 shrink-0" />
+                  : <ShieldCheck className="h-3 w-3 shrink-0" />}
                 <span className="hidden @[480px]:inline">只读</span>
               </button>
 

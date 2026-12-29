@@ -11,11 +11,16 @@ from contextlib import suppress
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from core.agent.bot_manager import RewindWorkspaceError
+from core.agent.tenant_governance import (
+    TenantQuotaExceededError,
+    resolve_effective_read_only,
+    set_session_read_only_lock,
+)
 from core.agent.checkpoint_store import (
     StepCheckpointStore,
     UncertainExecutionError,
@@ -443,7 +448,10 @@ async def chat_with_bot_stream(
                 **({"llm_override": llm_override} if llm_override else {}),
             )
 
-    run = await run_in_threadpool(_prepare_and_start_run)
+    try:
+        run = await run_in_threadpool(_prepare_and_start_run)
+    except TenantQuotaExceededError as exc:
+        return JSONResponse(status_code=429, content=exc.to_payload())
     return _invoke_stream_run_sse(run, request)
 
 
@@ -513,7 +521,10 @@ async def regenerate_bot_stream(
                 ),
             )
 
-    run = await run_in_threadpool(_prepare_and_regenerate_run)
+    try:
+        run = await run_in_threadpool(_prepare_and_regenerate_run)
+    except TenantQuotaExceededError as exc:
+        return JSONResponse(status_code=429, content=exc.to_payload())
     return _invoke_stream_run_sse(run, request)
 
 
@@ -1462,7 +1473,10 @@ async def resume_bot_run_from_checkpoint(
                 resume_checkpoint=claimed,
             )
 
-    run = await run_in_threadpool(_prepare_and_resume_run)
+    try:
+        run = await run_in_threadpool(_prepare_and_resume_run)
+    except TenantQuotaExceededError as exc:
+        return JSONResponse(status_code=429, content=exc.to_payload())
     return _invoke_stream_run_sse(run, request)
 
 
@@ -1986,6 +2000,89 @@ def search_bot_history(
     return {"query": clean_q, "all_bots": all_bots, "results": results}
 
 
+class SessionReadOnlyLockPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    locked: bool
+    reason: str = Field(default="", max_length=240)
+    admin_lock: bool = False
+
+
+@router.get(
+    "/bots/{bot_id}/read-only-lock",
+    dependencies=[Depends(require_bot_access)],
+)
+def get_bot_read_only_lock(
+    bot_id: str,
+    user: CurrentUser = Depends(current_user),
+):
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    return resolve_effective_read_only(
+        db_path=db_path if isinstance(db_path, str) and db_path.strip() else None,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        bot_id=bot_id,
+        owner_subject=user.subject,
+        is_operator=user.is_operator,
+        is_admin=user.is_admin,
+    )
+
+
+@router.put(
+    "/bots/{bot_id}/read-only-lock",
+    dependencies=[Depends(require_bot_access)],
+)
+def update_bot_read_only_lock(
+    bot_id: str,
+    payload: SessionReadOnlyLockPayload,
+    user: CurrentUser = Depends(current_user),
+):
+    db_path = getattr(
+        getattr(agent_dependencies.bot_manager, "metadata_store", None), "path", None
+    )
+    safe_db = db_path if isinstance(db_path, str) and db_path.strip() else None
+    try:
+        state = set_session_read_only_lock(
+            db_path=safe_db,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            bot_id=bot_id,
+            owner_subject=user.subject,
+            locked=payload.locked,
+            actor_subject=user.subject,
+            actor_is_admin=user.is_admin,
+            actor_is_operator=user.is_operator,
+            reason=payload.reason,
+            admin_lock=payload.admin_lock,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with suppress(Exception):
+        from core.persistence import SqliteAuditStore
+
+        SqliteAuditStore(safe_db).append(
+            action="agent.session.read_only_lock",
+            resource_type="agent_session",
+            resource_id=bot_id,
+            outcome="SUCCESS",
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            metadata={
+                "locked": payload.locked,
+                "admin_lock": payload.admin_lock,
+                "source": state.get("source"),
+                "reason": payload.reason[:120],
+            },
+        )
+    return {"success": True, **state}
+
+
 __all__ = [
     "_resolve_chat_command",
     "_stream_run_sse",
@@ -1998,6 +2095,7 @@ __all__ = [
     "diff_bot_snapshot",
     "fork_bot_branch",
     "get_bot_active_run",
+    "get_bot_read_only_lock",
     "get_bot_subagent",
     "get_latest_bot_checkpoint",
     "list_all_active_runs",
@@ -2017,4 +2115,5 @@ __all__ = [
     "submit_bot_secure_form",
     "switch_bot_branch",
     "truncate_bot_history",
+    "update_bot_read_only_lock",
 ]

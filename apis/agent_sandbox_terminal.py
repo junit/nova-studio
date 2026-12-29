@@ -47,6 +47,12 @@ from core.agent.sandbox.work_sync import (
     push_files_to_container,
 )
 from core.agent.workspace_snapshot import WorkspaceSnapshotStore
+from core.agent.tenant_governance import (
+    TenantQuotaExceededError,
+    check_and_reserve_sandbox_quota,
+    release_sandbox_quota_lease,
+    resolve_effective_read_only,
+)
 from core.auth import CurrentUser, current_user
 from core.persistence import SqliteAuditStore
 from core.runtime_context import AuthScope, runtime_auth_scope
@@ -220,8 +226,33 @@ def _ensure_local_container(sandbox_key: str, cfg: Any) -> tuple[str, bool, Any]
     )
 
 
-def _is_forced_read_only(user: CurrentUser) -> bool:
-    return not bool(user.is_operator)
+def _read_only_lock_state(user: CurrentUser, bot_id: str | None = None) -> dict[str, Any]:
+    db_path = _db_path()
+    if not db_path:
+        ro = not bool(user.is_operator)
+        return {
+            "effective_read_only": ro,
+            "source": "user_role" if ro else "none",
+            "locked": False,
+            "locked_by": "",
+            "locked_by_admin": False,
+            "can_unlock": not ro,
+            "reason": "当前账号仅具备只读权限" if ro else "",
+            "updated_at": 0.0,
+        }
+    return resolve_effective_read_only(
+        db_path=db_path,
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        bot_id=str(bot_id or ""),
+        owner_subject=user.subject,
+        is_operator=bool(user.is_operator),
+        is_admin=bool(user.is_admin),
+    )
+
+
+def _is_forced_read_only(user: CurrentUser, bot_id: str | None = None) -> bool:
+    return bool(_read_only_lock_state(user, bot_id).get("effective_read_only"))
 
 
 def _is_files_capability_enabled(bot_id: str) -> bool:
@@ -413,7 +444,8 @@ def get_sandbox_terminal_status(
         "container_active": container_active,
         "pty_active": pty_active,
         "workspace_file_count": workspace_file_count,
-        "forced_read_only": _is_forced_read_only(user),
+        "forced_read_only": _is_forced_read_only(user, bot_id),
+        "read_only_lock": _read_only_lock_state(user, bot_id),
         "files_enabled": _is_files_capability_enabled(bot_id),
     }
 
@@ -433,9 +465,25 @@ def issue_sandbox_terminal_ticket(
         raise HTTPException(status_code=503, detail="当前环境未启用持久化存储，无法签发终端票据")
     cfg = _resolve_sandbox_cfg(bot_id, session_override=body.template)
     sandbox_key = _sandbox_session_key(bot_id, user)
-    forced_ro = _is_forced_read_only(user)
+    lock_state = _read_only_lock_state(user, bot_id)
+    forced_ro = bool(lock_state.get("effective_read_only"))
     effective_ro = forced_ro or bool(body.read_only)
     files_enabled = _is_files_capability_enabled(bot_id)
+
+    try:
+        check_and_reserve_sandbox_quota(
+            db_path=db_path,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            session_key=sandbox_key,
+            bot_id=bot_id,
+            owner_subject=user.subject,
+            template=str(getattr(cfg, "template", "analytics") or "analytics"),
+        )
+    except TenantQuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=exc.detail) from exc
+    except Exception:
+        pass
 
     created = False
     _executor: Any = None
@@ -534,6 +582,7 @@ def issue_sandbox_terminal_ticket(
         "created": created,
         "read_only": effective_ro,
         "forced_read_only": forced_ro,
+        "read_only_lock": lock_state,
         "workspace_synced_count": workspace_synced_count,
     }
 
@@ -747,14 +796,23 @@ def reset_sandbox_terminal(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
 ):
-    if _is_forced_read_only(user):
-        raise HTTPException(status_code=403, detail="当前账号无权重置沙箱容器")
+    if _is_forced_read_only(user, bot_id):
+        raise HTTPException(status_code=403, detail="当前处于只读安全模式或无权重置沙箱容器")
+    sandbox_key = _sandbox_session_key(bot_id, user)
     engine = agent_dependencies.agent_engine
     if hasattr(engine, "clear_sandbox"):
         engine.clear_sandbox(bot_id, user.subject)
     else:
-        sandbox_key = _sandbox_session_key(bot_id, user)
         persistent_sandbox_pool.close_session(sandbox_key)
+    db_path = _db_path()
+    if db_path:
+        with suppress(Exception):
+            release_sandbox_quota_lease(
+                db_path=db_path,
+                issuer=user.issuer,
+                tenant_id=user.tenant_id,
+                session_key=sandbox_key,
+            )
     _append_audit(
         action="agent.sandbox.terminal_reset",
         bot_id=bot_id,
@@ -841,8 +899,8 @@ def push_workspace_to_sandbox(
     payload: WorkspacePushPayload | None = None,
     user: CurrentUser = Depends(current_user),
 ):
-    if _is_forced_read_only(user):
-        raise HTTPException(status_code=403, detail="当前账号处于只读权限，禁止向沙箱推送工作区")
+    if _is_forced_read_only(user, bot_id):
+        raise HTTPException(status_code=403, detail="当前处于只读安全模式，禁止向沙箱推送工作区")
     if not _is_files_capability_enabled(bot_id):
         raise HTTPException(status_code=403, detail="当前智能体未启用文件能力，禁止推送工作区")
     body = payload or WorkspacePushPayload()
@@ -885,7 +943,7 @@ def pull_workspace_from_sandbox(
     user: CurrentUser = Depends(current_user),
 ):
     body = payload or WorkspacePullPayload()
-    if _is_forced_read_only(user) or body.read_only:
+    if _is_forced_read_only(user, bot_id) or body.read_only:
         raise HTTPException(status_code=403, detail="当前处于只读安全模式，禁止从沙箱写回工作区")
     if not _is_files_capability_enabled(bot_id):
         raise HTTPException(status_code=403, detail="当前智能体未启用文件能力，禁止从沙箱写回工作区")
@@ -1061,8 +1119,8 @@ def export_sandbox_coding_patch(
     user: CurrentUser = Depends(current_user),
 ):
     """Export unified .patch text from active container /work/repo (operator-only)."""
-    if _is_forced_read_only(user):
-        raise HTTPException(status_code=403, detail="当前账号处于只读权限，禁止导出代码补丁")
+    if _is_forced_read_only(user, bot_id):
+        raise HTTPException(status_code=403, detail="当前处于只读安全模式，禁止导出代码补丁")
     body = payload or CodingExportPatchPayload()
     try:
         active, data = _fetch_coding_diff_for_bot(

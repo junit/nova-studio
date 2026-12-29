@@ -35,6 +35,7 @@ from ..runtime_context import (
     runtime_auth_scope,
     runtime_user_id,
 )
+from .tenant_governance import check_tenant_run_quota, resolve_effective_read_only
 
 from .run_entity import (
     MAX_EVENTS_PER_RUN,
@@ -772,6 +773,26 @@ class AgentRunManager:
 
             raw_db_path = getattr(getattr(bot_manager, "metadata_store", None), "path", None)
             db_path = raw_db_path if isinstance(raw_db_path, str) and raw_db_path.strip() else self._db_path
+            effective_read_only = bool(read_only_mode)
+            if db_path:
+                check_tenant_run_quota(
+                    db_path=db_path,
+                    issuer=str(issuer or ""),
+                    tenant_id=str(tenant_id or ""),
+                    excluding_run_id=old_run_to_stop.run_id if old_run_to_stop is not None else None,
+                )
+                with suppress(Exception):
+                    lock_state = resolve_effective_read_only(
+                        db_path=db_path,
+                        issuer=str(issuer or ""),
+                        tenant_id=str(tenant_id or ""),
+                        bot_id=bot_id,
+                        owner_subject=user_id,
+                        is_operator=is_operator,
+                        is_admin=is_admin,
+                    )
+                    if lock_state.get("effective_read_only"):
+                        effective_read_only = True
             store = self._state_store(db_path)
             run_id = f"run_{bot_id}_{uuid.uuid4().hex}"
             run = AgentRun(
@@ -789,7 +810,7 @@ class AgentRunManager:
                 command=command,
                 question_followup=question_followup,
                 db_path=db_path,
-                read_only_mode=bool(read_only_mode),
+                read_only_mode=effective_read_only,
                 browser_backend=str(browser_backend or "auto"),
                 pinned_mcp_ids=list(pinned_mcp_ids or []),
                 pinned_skill_ids=list(pinned_skill_ids or []),

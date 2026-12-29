@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react'
 import { MODELS_UPDATED_EVENT, type AvailableChatModel } from '@/lib/model-registry'
+import type { SessionReadOnlyLockState } from '@/lib/tenant-governance'
 import {
   Bot,
   Sparkles,
@@ -874,6 +875,76 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
       return false
     }
   })
+  const [readOnlyLockState, setReadOnlyLockState] = useState<SessionReadOnlyLockState | null>(null)
+  const effectiveReadOnlyMode = Boolean(readOnlyLockState?.effective_read_only || isReadOnlyMode)
+  const readOnlyLockedByServer = Boolean(
+    readOnlyLockState?.effective_read_only && !readOnlyLockState.can_unlock,
+  )
+  useEffect(() => {
+    if (!activeBotId) {
+      setReadOnlyLockState(null)
+      return
+    }
+    let alive = true
+    const controller = new AbortController()
+    fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/read-only-lock`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!alive || !data || typeof data !== 'object') return
+        const lock = data as SessionReadOnlyLockState
+        setReadOnlyLockState(lock)
+        if (lock.effective_read_only) {
+          setIsReadOnlyMode(true)
+        } else {
+          setIsReadOnlyMode(false)
+        }
+      })
+      .catch(() => {
+        if (alive) setReadOnlyLockState(null)
+      })
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [activeBotId])
+
+  const handleToggleReadOnlyMode = useCallback(async () => {
+    if (readOnlyLockState?.effective_read_only && !readOnlyLockState.can_unlock) {
+      showToast({
+        type: 'info',
+        message: readOnlyLockState.reason || '当前会话已由服务端策略锁定为只读模式，无法手动关闭',
+      })
+      return
+    }
+    const nextLocked = !effectiveReadOnlyMode
+    if (!activeBotId) {
+      setIsReadOnlyMode(nextLocked)
+      return
+    }
+    try {
+      const res = await fetch(`/api/agent/bots/${encodeURIComponent(activeBotId)}/read-only-lock`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locked: nextLocked }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        showToast({
+          type: 'error',
+          message: typeof data?.detail === 'string' ? data.detail : '更新只读安全锁失败',
+        })
+        return
+      }
+      const nextState = data as SessionReadOnlyLockState
+      setReadOnlyLockState(nextState)
+      setIsReadOnlyMode(Boolean(nextState.effective_read_only))
+    } catch {
+      showToast({ type: 'error', message: '网络异常，未能更新只读安全锁' })
+    }
+  }, [activeBotId, effectiveReadOnlyMode, readOnlyLockState, showToast])
   const [terminalOpen, setTerminalOpen] = useState(false)
   const [terminalExpanded, setTerminalExpanded] = useState(false)
   const [terminalConnected, setTerminalConnected] = useState(false)
@@ -1961,7 +2032,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
     isStopping,
     isClearingHistory,
     isStartingNewTopic,
-    readOnlyMode: isReadOnlyMode,
+    readOnlyMode: effectiveReadOnlyMode,
     browserBackend: sessionBrowserBackendOverride,
     pinnedMcpIds,
     pinnedSkillIds,
@@ -4332,8 +4403,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
           onQuickUpdateModelOverride={handleQuickUpdateModelOverride}
           isAdminUser={isAdminUser}
           onOpenModelSettings={openModelSettings}
-          isReadOnlyMode={isReadOnlyMode}
-          onToggleReadOnlyMode={() => setIsReadOnlyMode((prev) => !prev)}
+          isReadOnlyMode={effectiveReadOnlyMode}
+          readOnlyLockedByServer={readOnlyLockedByServer}
+          readOnlyLockReason={readOnlyLockState?.reason || ''}
+          onToggleReadOnlyMode={() => void handleToggleReadOnlyMode()}
           showBrowserQuickButton={!isLightweightMode && Boolean(activeBotId)}
           browserEnabled={browserCapabilityAvailable}
           hasActiveLiveBrowser={browserSessionActive}
@@ -4414,7 +4487,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = (props) => {
         onExpandedChange={setTerminalExpanded}
         onClose={() => setTerminalOpen(false)}
         botId={activeBotId}
-        readOnly={isReadOnlyMode}
+        readOnly={effectiveReadOnlyMode}
         onConnectionChange={setTerminalConnected}
         onWorkspaceSynced={() => {
           if (activeBotId) {

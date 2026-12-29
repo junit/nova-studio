@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import logging
 from dataclasses import asdict
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.agent.tenant_governance import (
+    DEFAULT_MODEL_PRICING_USD_PER_1M,
+    get_tenant_live_quota_usage,
+    get_tenant_usage_analytics,
+    load_tenant_quota_policy,
+    save_tenant_quota_policy,
+)
 from core.api_keys import (
     API_KEY_SCOPE_CATALOG,
     ApiKeyError,
@@ -40,6 +47,20 @@ class RateLimitPolicyPayload(BaseModel):
     user_rpm: int = Field(..., ge=1, le=60_000)
     write_rpm: int = Field(..., ge=1, le=60_000)
     tenant_rpm: int = Field(..., ge=1, le=300_000)
+
+
+class TenantQuotaPolicyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    force_read_only: bool = False
+    max_concurrent_runs: int = Field(default=0, ge=0, le=500)
+    max_concurrent_sandboxes: int = Field(default=0, ge=0, le=200)
+    daily_token_limit: int = Field(default=0, ge=0, le=10_000_000_000)
+    monthly_token_limit: int = Field(default=0, ge=0, le=100_000_000_000)
+    daily_cost_limit_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    monthly_cost_limit_usd: float = Field(default=0.0, ge=0.0, le=10_000_000.0)
+    model_pricing: Optional[dict[str, dict[str, Any]]] = None
 
 
 def _write_audit(
@@ -189,3 +210,70 @@ def update_rate_limit_policy(
         metadata=asdict(policy),
     )
     return {"success": True, "policy": asdict(policy)}
+
+
+@router.get("/tenant-quota")
+def get_tenant_quota(user: CurrentUser = Depends(require_admin)):
+    policy = load_tenant_quota_policy(issuer=user.issuer, tenant_id=user.tenant_id)
+    live = get_tenant_live_quota_usage(issuer=user.issuer, tenant_id=user.tenant_id)
+    return {
+        "policy": policy.to_dict(),
+        "live": live,
+        "default_pricing": DEFAULT_MODEL_PRICING_USD_PER_1M,
+    }
+
+
+@router.put("/tenant-quota")
+def update_tenant_quota(
+    payload: TenantQuotaPolicyPayload,
+    user: CurrentUser = Depends(require_admin),
+):
+    try:
+        raw = payload.model_dump()
+        if raw.get("model_pricing") is None:
+            existing = load_tenant_quota_policy(issuer=user.issuer, tenant_id=user.tenant_id)
+            raw["model_pricing"] = existing.model_pricing
+        policy = save_tenant_quota_policy(
+            raw,
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    _write_audit(
+        user,
+        action="auth.tenant_quota.update",
+        resource_type="tenant_quota_policy",
+        resource_id="default",
+        metadata={
+            "enabled": policy.enabled,
+            "force_read_only": policy.force_read_only,
+            "max_concurrent_runs": policy.max_concurrent_runs,
+            "max_concurrent_sandboxes": policy.max_concurrent_sandboxes,
+            "daily_token_limit": policy.daily_token_limit,
+            "monthly_token_limit": policy.monthly_token_limit,
+            "daily_cost_limit_usd": policy.daily_cost_limit_usd,
+            "monthly_cost_limit_usd": policy.monthly_cost_limit_usd,
+            "custom_pricing_count": len(policy.model_pricing),
+        },
+    )
+    live = get_tenant_live_quota_usage(issuer=user.issuer, tenant_id=user.tenant_id)
+    return {
+        "success": True,
+        "policy": policy.to_dict(),
+        "live": live,
+    }
+
+
+@router.get("/usage-analytics")
+def get_usage_analytics(
+    days: int = Query(default=14, ge=1, le=90),
+    user: CurrentUser = Depends(require_admin),
+):
+    return get_tenant_usage_analytics(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        days=days,
+    )

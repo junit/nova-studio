@@ -138,7 +138,11 @@ def required_scope_for_request(method: str, path: str) -> str | None:
         return "mcp:use"
     if p.startswith("/api/auth/api-keys"):
         return "admin:api_keys"
-    if p.startswith("/api/auth/rate-limit"):
+    if (
+        p.startswith("/api/auth/rate-limit")
+        or p.startswith("/api/auth/tenant-quota")
+        or p.startswith("/api/auth/usage-analytics")
+    ):
         return "admin:system"
     if p.startswith("/api/mcp-server"):
         return "admin:system"
@@ -155,7 +159,7 @@ def required_scope_for_request(method: str, path: str) -> str | None:
     if p == "/api/agent/me/local-browser" or p.startswith("/api/agent/me/local-browser/"):
         return "chat"
     if re.match(
-        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|secure-forms|subagents|checkpoints|snapshots|workspace|browser|local-browser|sandbox)(?:/|$)",
+        r"^/api/agent/bots/[^/]+/(?:chat|runs|rewind|turns|branches|approvals|questions|secure-forms|subagents|checkpoints|snapshots|workspace|browser|local-browser|sandbox|read-only-lock)(?:/|$)",
         p,
     ) or p.startswith("/api/agent/runs"):
         return "chat"

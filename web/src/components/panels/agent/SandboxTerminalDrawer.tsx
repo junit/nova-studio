@@ -126,6 +126,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
   const [manualOnlyFiles, setManualOnlyFiles] = useState<string[]>([])
   const [hostOnlyFiles, setHostOnlyFiles] = useState<string[]>([])
   const [serverReadOnly, setServerReadOnly] = useState(false)
+  const [serverReadOnlyReason, setServerReadOnlyReason] = useState('')
   const [activeTab, setActiveTab] = useState<DrawerTab>('terminal')
   const [diffData, setDiffData] = useState<CodingDiffState>(EMPTY_DIFF)
   const [diffLoading, setDiffLoading] = useState(false)
@@ -331,6 +332,7 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
       const backend = String(ticketData.backend || '').trim().toLowerCase()
       setBackendLabel(backend === 'remote' ? 'Remote' : backend === 'docker' ? 'Docker' : '')
       setServerReadOnly(Boolean(ticketData.read_only || ticketData.forced_read_only))
+      setServerReadOnlyReason(String(ticketData?.read_only_lock?.reason || ''))
       if (ticketData.workspace_synced_count > 0 && showToast) {
         showToast({
           type: 'info',
@@ -700,7 +702,10 @@ export const SandboxTerminalDrawer: React.FC<SandboxTerminalDrawerProps> = ({
             </span>
           )}
           {effectiveReadOnly && (
-            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+            <span
+              title={serverReadOnlyReason || '只读安全模式已生效'}
+              className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+            >
               只读
             </span>
           )}

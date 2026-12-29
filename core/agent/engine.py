@@ -247,6 +247,18 @@ class AgentEngine:
             cfg = load_sandbox_config()
             if cfg.backend == "remote" and ((cfg.remote_url or "").strip() or is_gateway_registry_enabled()):
                 close_remote_sandbox_session(cfg, sandbox_key)
+        with suppress(Exception):
+            raw_db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+            if isinstance(raw_db, str) and raw_db.strip():
+                from .tenant_governance import release_sandbox_quota_lease
+
+                active_scope = runtime_auth_scope.get()
+                release_sandbox_quota_lease(
+                    db_path=raw_db,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                    session_key=sandbox_key,
+                )
 
     def clear_bot_sandboxes(self, bot_id: str) -> None:
         """删除智能体时清掉该智能体的全部用户沙箱，避免其他用户的状态残留（含远程网关）。"""
@@ -270,6 +282,18 @@ class AgentEngine:
             cfg = load_sandbox_config()
             if cfg.backend == "remote" and ((cfg.remote_url or "").strip() or is_gateway_registry_enabled()):
                 close_remote_sandbox_prefix(cfg, prefix)
+        with suppress(Exception):
+            raw_db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+            if isinstance(raw_db, str) and raw_db.strip():
+                from .tenant_governance import release_sandbox_quota_leases_by_prefix
+
+                active_scope = runtime_auth_scope.get()
+                release_sandbox_quota_leases_by_prefix(
+                    db_path=raw_db,
+                    issuer=active_scope.issuer,
+                    tenant_id=active_scope.tenant_id,
+                    prefix=prefix,
+                )
 
     def get_effective_llm_config(self, bot: BotConfig) -> LLMConfig:
         """获取智能体生效的 LLM 配置（智能体级别覆盖 > 全局配置）"""
@@ -865,6 +889,29 @@ class AgentEngine:
                             tenant_id=_eff_tenant,
                             owner_subject=_eff_user,
                         )
+
+            if is_remote_persistent or persistent_enabled:
+                raw_q_db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+                if isinstance(raw_q_db, str) and raw_q_db.strip():
+                    from .tenant_governance import (
+                        TenantQuotaExceededError,
+                        check_and_reserve_sandbox_quota,
+                    )
+
+                    try:
+                        check_and_reserve_sandbox_quota(
+                            db_path=raw_q_db,
+                            issuer=_eff_issuer,
+                            tenant_id=_eff_tenant,
+                            session_key=sandbox_key,
+                            bot_id=bot_id,
+                            owner_subject=_eff_user,
+                            template=eff_template,
+                        )
+                    except TenantQuotaExceededError:
+                        raise
+                    except Exception:
+                        pass
 
             if is_remote_persistent:
                 # Stateless multi-instance mode: let the remote gateway own container lifetime.
@@ -2703,6 +2750,27 @@ class AgentEngine:
                 if not skip_history_persist:
                     # 记录到智能体累计指标库
                     self.manager.record_run_stats(bot_id, metrics)
+                with suppress(Exception):
+                    raw_usage_db = getattr(getattr(self.manager, "metadata_store", None), "path", None)
+                    if isinstance(raw_usage_db, str) and raw_usage_db.strip() and total_tokens > 0:
+                        from .tenant_governance import record_tenant_token_usage
+
+                        usage_scope = runtime_auth_scope.get()
+                        record_tenant_token_usage(
+                            db_path=raw_usage_db,
+                            issuer=usage_scope.issuer,
+                            tenant_id=usage_scope.tenant_id,
+                            owner_subject=usage_scope.subject or runtime_user_id.get(),
+                            bot_id=bot_id,
+                            run_id=str(run_id or ""),
+                            model_name=str(llm_cfg.model_name or ""),
+                            provider=str(llm_cfg.provider or ""),
+                            input_tokens=input_tokens,
+                            cached_input_tokens=cached_input_tokens,
+                            output_tokens=output_tokens,
+                            kind="main",
+                        )
+                if not skip_history_persist:
 
                     self.manager.append_history(
                         bot_id,

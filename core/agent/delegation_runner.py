@@ -757,6 +757,27 @@ def execute_subtask(
                     usage_in = int(getattr(counts, "input_tokens", 0) or 0)
                     usage_cached = int(getattr(counts, "cached_input_tokens", 0) or 0)
                     usage_out = int(getattr(counts, "output_tokens", 0) or 0)
+            if (usage_in + usage_out) > 0:
+                with suppress(Exception):
+                    raw_usage_db = getattr(getattr(engine.manager, "metadata_store", None), "path", None)
+                    if isinstance(raw_usage_db, str) and raw_usage_db.strip():
+                        from .tenant_governance import record_tenant_token_usage
+
+                        usage_scope = runtime_auth_scope.get()
+                        record_tenant_token_usage(
+                            db_path=raw_usage_db,
+                            issuer=usage_scope.issuer,
+                            tenant_id=usage_scope.tenant_id,
+                            owner_subject=usage_scope.subject or runtime_user_id.get(),
+                            bot_id=target_bot_id,
+                            run_id=str(session_id or ""),
+                            model_name=str(getattr(llm_cfg, "model_name", "") or ""),
+                            provider=str(getattr(llm_cfg, "provider", "") or ""),
+                            input_tokens=usage_in,
+                            cached_input_tokens=usage_cached,
+                            output_tokens=usage_out,
+                            kind="subagent",
+                        )
             artifacts = list(getattr(capabilities, "files", None) or [])
             return {
                 "delegation_id": session_id,
