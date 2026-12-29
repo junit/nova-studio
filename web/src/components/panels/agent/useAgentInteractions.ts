@@ -120,30 +120,38 @@ export function useAgentInteractions({
         typeof resultData?.resumed_run_id === 'string' && resultData.resumed_run_id
           ? resultData.resumed_run_id
           : ''
+      const isInlineMode = resultData?.mode === 'inline'
       showToast({
         type: isAllowed ? 'success' : 'info',
         message: resumedRunId && !isAllowed
           ? '已拒绝并反馈给智能体，正在重新调整执行方案'
           : resumedRunId && isAllowed
             ? '已批准，正在自动执行并唤醒智能体继续收尾'
-            : decision === 'always'
-              ? '已授权并记住「始终允许」规则'
-              : decision === 'approve'
-                ? '已授权高危操作执行'
-                : options?.cancelRun
-                  ? '已拒绝此操作并终止任务'
-                  : '已拒绝此高危操作',
+            : isInlineMode && !isAllowed
+              ? '已拒绝本次操作，智能体将继续回复'
+              : decision === 'always'
+                ? '已授权并记住「始终允许」规则'
+                : decision === 'approve'
+                  ? '已授权高危操作执行'
+                  : options?.cancelRun
+                    ? '已拒绝此操作并终止任务'
+                    : '已拒绝此高危操作',
       })
       setMessages((previous) =>
         previous.map((message) => {
           if (message.pendingApproval?.approval_id !== approvalId) return message
+          const isNonBlocking = Boolean(
+            isInlineMode ||
+            message.pendingApproval.non_blocking ||
+            message.pendingApproval.kind === 'page_action',
+          )
           return {
             ...message,
             pendingApproval: {
               ...message.pendingApproval,
               decision: decision === 'reject' && options?.cancelRun ? 'cancelled' : decision,
             },
-            streamStatus: resumedRunId ? 'executing' : isAllowed ? 'executing' : 'done',
+            streamStatus: resumedRunId || isAllowed || isNonBlocking ? 'executing' : 'done',
           }
         })
       )

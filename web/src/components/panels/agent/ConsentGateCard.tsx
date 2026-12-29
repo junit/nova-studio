@@ -15,7 +15,10 @@ import {
   Users,
   Lock,
   ExternalLink,
+  Eye,
   Layers,
+  MousePointerClick,
+  PenLine,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -51,9 +54,11 @@ export interface ApprovalData {
   timeout_seconds?: number
   decision?: 'approve' | 'always' | 'reject' | 'cancelled' | 'timeout' | 'suspended' | 'expired' | 'failed'
   durable?: boolean
+  non_blocking?: boolean
+  requested_at?: number
   expires_at?: number | null
   execution_result?: { ok?: boolean; error?: string } | null
-  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'browser_tab_borrow' | 'batch_delegation' | 'permission_rule'
+  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'browser_tab_borrow' | 'page_action' | 'batch_delegation' | 'permission_rule'
   allow_always?: boolean
   connection_id?: string
   screenshot_file?: string
@@ -102,8 +107,18 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
   const oauthRequestedAtRef = useRef<number>(
     typeof approval.payload?.requested_at === 'number' ? approval.payload.requested_at * 1000 : Date.now(),
   )
+  const pageActionMountRef = useRef<number>(Date.now())
+  const [pageNow, setPageNow] = useState(() => Date.now())
   const isPendingDecision = !approval.decision || approval.decision === 'suspended'
   const isApprovedDecision = approval.decision === 'approve' || approval.decision === 'always'
+
+  useEffect(() => {
+    if (approval.kind !== 'page_action' || !isPendingDecision) return
+    pageActionMountRef.current = Date.now()
+    setPageNow(Date.now())
+    const tick = window.setInterval(() => setPageNow(Date.now()), 500)
+    return () => window.clearInterval(tick)
+  }, [approval.kind, isPendingDecision, approval.approval_id])
 
   const stopOAuthPoll = () => {
     if (oauthPollRef.current !== null) {
@@ -302,6 +317,148 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               取消协助
             </Button>
           </div>
+        )}
+      </div>
+    )
+  }
+
+  if (approval.kind === 'page_action') {
+    const p = approval.payload && typeof approval.payload === 'object' ? approval.payload : {}
+    const paType = String(p.page_action || 'read_page')
+    const tabId = p.tab_id !== undefined && p.tab_id !== null ? String(p.tab_id) : ''
+    const realTitle = String(p.title || approval.target_summary || '').trim()
+    const realUrl = String(p.url || '').trim()
+    const reason = String(p.reason || '').trim()
+    const promptText = String(p.prompt || '').trim()
+    const fieldsPreview: Array<{ target?: string; value?: string }> = Array.isArray(p.fields_preview)
+      ? p.fields_preview
+      : []
+    const timeoutSec =
+      typeof approval.timeout_seconds === 'number' && approval.timeout_seconds > 0
+        ? approval.timeout_seconds
+        : 20
+    const deadlineMs =
+      typeof approval.expires_at === 'number' && approval.expires_at > 0
+        ? approval.expires_at * 1000
+        : typeof approval.requested_at === 'number' && approval.requested_at > 0
+          ? approval.requested_at * 1000 + timeoutSec * 1000
+          : pageActionMountRef.current + timeoutSec * 1000
+    const remainingMs = Math.max(0, deadlineMs - pageNow)
+    const secondsLeft = Math.ceil(remainingMs / 1000)
+    const progressPct = Math.max(0, Math.min(100, (remainingMs / (timeoutSec * 1000)) * 100))
+
+    const ActionIcon =
+      paType === 'fill_page' ? PenLine : paType === 'pick_element' ? MousePointerClick : Eye
+    const pendingTitle =
+      paType === 'fill_page'
+        ? '请求填写当前 Chrome 页面表单'
+        : paType === 'pick_element'
+          ? '请求在当前 Chrome 页面点选元素'
+          : '请求读取当前 Chrome 页面'
+    const approveLabel =
+      paType === 'fill_page'
+        ? '允许填写当前页'
+        : paType === 'pick_element'
+          ? '前往页面点选'
+          : '允许本次读取'
+    const isTimeout = approval.decision === 'timeout' || approval.decision === 'expired'
+    const statusText = isApprovedDecision
+      ? '已允许'
+      : isTimeout
+        ? '已超时（未挂起，智能体继续回复）'
+        : '已拒绝（智能体继续回复）'
+    const badgeTone =
+      secondsLeft <= 4
+        ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+        : secondsLeft <= 8
+          ? 'border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+          : 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+    const barTone =
+      secondsLeft <= 4 ? 'bg-rose-500' : secondsLeft <= 8 ? 'bg-amber-500' : 'bg-sky-500'
+
+    return (
+      <div className="my-3 space-y-2.5 rounded-xl border border-sky-300 dark:border-sky-800 bg-sky-50/55 dark:bg-sky-950/25 p-3.5 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-sky-900 dark:text-sky-200">
+            <ActionIcon className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+            <span>{isPendingDecision ? pendingTitle : `${pendingTitle} · ${statusText}`}</span>
+          </div>
+          {isPendingDecision && (
+            <Badge variant="outline" className={`font-mono text-[10px] ${badgeTone}`}>
+              非阻塞 · 剩余 {secondsLeft}s
+            </Badge>
+          )}
+        </div>
+
+        {isPendingDecision && (
+          <div className="h-1 w-full overflow-hidden rounded-full bg-sky-100 dark:bg-sky-950/70">
+            <div
+              className={`h-full transition-[width] duration-300 ease-linear ${barTone}`}
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        )}
+
+        <div className="space-y-1 rounded-lg border border-sky-200/70 bg-white/85 px-3 py-2 text-[11px] dark:border-sky-900/60 dark:bg-slate-900/60">
+          <div className="flex flex-wrap items-center gap-2">
+            {realTitle && (
+              <span className="font-medium text-slate-900 dark:text-slate-100 break-all">
+                {realTitle}
+              </span>
+            )}
+            {tabId && (
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                Tab #{tabId}
+              </span>
+            )}
+          </div>
+          {realUrl && (
+            <div className="font-mono text-slate-500 dark:text-slate-400 break-all">{realUrl}</div>
+          )}
+          {reason && (
+            <div className="text-slate-700 dark:text-slate-300 break-all">原因：{reason}</div>
+          )}
+          {paType === 'fill_page' && fieldsPreview.length > 0 && (
+            <ul className="mt-1 space-y-0.5 border-t border-slate-100 pt-1.5 dark:border-slate-800">
+              {fieldsPreview.map((field, idx) => (
+                <li key={`${field.target || 'f'}-${idx}`} className="font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                  <span className="text-sky-700 dark:text-sky-400">{String(field.target || '')}</span>
+                  {' ← '}
+                  <span>{String(field.value || '')}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {paType === 'pick_element' && promptText && (
+            <div className="text-sky-700 dark:text-sky-300 break-all">点选提示：{promptText}</div>
+          )}
+        </div>
+
+        {isPendingDecision && (
+          <>
+            {approval.warning && (
+              <p className="text-[11px] text-sky-800/90 dark:text-sky-300/90">{approval.warning}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                disabled={isResolving}
+                onClick={() => onDecide('approve')}
+                className="h-7 text-xs bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
+              >
+                {approveLabel}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isResolving}
+                onClick={() => onDecide('reject')}
+                className="h-7 text-xs cursor-pointer"
+              >
+                拒绝
+              </Button>
+            </div>
+          </>
         )}
       </div>
     )

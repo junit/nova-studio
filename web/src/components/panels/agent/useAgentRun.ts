@@ -324,8 +324,14 @@ export function useAgentRun({
               }
             }
             if (currentEvent === 'approval_resolved') {
+              const isNonBlocking = Boolean(
+                payload?.non_blocking ||
+                payload?.kind === 'page_action' ||
+                run.pending_approval?.non_blocking ||
+                run.pending_approval?.kind === 'page_action',
+              )
               const isAllowed = payload.decision === 'approve' || payload.decision === 'always'
-              return { ...prev, [botId]: { ...run, stream_status: isAllowed ? 'executing' : run.stream_status, pending_approval: undefined } }
+              return { ...prev, [botId]: { ...run, stream_status: isAllowed || isNonBlocking ? 'executing' : run.stream_status, pending_approval: undefined } }
             }
             if (currentEvent === 'question_required') {
               return { ...prev, [botId]: { ...run, stream_status: 'waiting_input', pending_question: receiveQuestion(payload) ?? undefined } }
@@ -542,6 +548,12 @@ export function useAgentRun({
                   updated.pendingApproval = { ...updated.pendingApproval, decision: 'suspended' }
                 }
               } else if (currentEvent === 'approval_resolved') {
+                const isNonBlocking = Boolean(
+                  payload?.non_blocking ||
+                  payload?.kind === 'page_action' ||
+                  updated.pendingApproval?.non_blocking ||
+                  updated.pendingApproval?.kind === 'page_action',
+                )
                 if (updated.pendingApproval && updated.pendingApproval.approval_id === payload.approval_id) {
                   updated.pendingApproval = {
                     ...updated.pendingApproval,
@@ -550,7 +562,7 @@ export function useAgentRun({
                     expires_at: payload.expires_at ?? updated.pendingApproval.expires_at,
                   }
                 }
-                if (payload.decision === 'approve' || payload.decision === 'always') {
+                if (payload.decision === 'approve' || payload.decision === 'always' || isNonBlocking) {
                   updated.streamStatus = 'executing'
                 }
               } else if (currentEvent === 'question_required') {

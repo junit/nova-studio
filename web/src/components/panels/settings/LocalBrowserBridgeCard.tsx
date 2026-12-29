@@ -323,7 +323,7 @@ export const LocalBrowserBridgeCard: React.FC<LocalBrowserBridgeCardProps> = ({ 
                 本机 Chrome 扩展
               </h4>
               <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                v{status?.device?.extension_version || status?.min_extension_version || '0.2.0'}
+                v{status?.device?.extension_version || status?.min_extension_version || '0.3.0'}
               </span>
               <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusMeta.cls}`}>
                 <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
@@ -362,7 +362,7 @@ export const LocalBrowserBridgeCard: React.FC<LocalBrowserBridgeCardProps> = ({ 
         >
           <span className="min-w-0">
             检测到扩展版本较低（当前 v{status.device?.extension_version || '未知'}，建议升级至 v
-            {status.recommended_extension_version || '0.2.0'}）；解压覆盖后在扩展管理页点击刷新即可。
+            {status.recommended_extension_version || '0.3.0'}）；解压覆盖后在扩展管理页点击刷新即可。
           </span>
           <Button
             type="button"

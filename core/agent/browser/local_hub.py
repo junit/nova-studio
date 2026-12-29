@@ -33,7 +33,7 @@ WS_AUTH_SUBPROTOCOL_PREFIX = "nova-browser-auth."
 HEARTBEAT_INTERVAL_MS = 15000
 CLUSTER_TOKEN_HEADER = "X-Local-Browser-Cluster-Token"
 MIN_EXTENSION_VERSION = "0.1.0"
-RECOMMENDED_EXTENSION_VERSION = "0.2.0"
+RECOMMENDED_EXTENSION_VERSION = "0.3.0"
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 PREVIEW_CACHE_SECONDS = 0.8
 
@@ -47,6 +47,7 @@ _PAUSE_BYPASS_RPC_METHODS = frozenset(
         "tab_list",
         "tab_return",
         "close_task",
+        "page_action_active_tab",
     }
 )
 
@@ -849,6 +850,7 @@ class LocalBrowserHub:
             "network_logs",
             "inspect_element",
             "tab_list",
+            "page_action_active_tab",
         }
         with self._lock:
             if track_action:
@@ -875,11 +877,18 @@ class LocalBrowserHub:
             raise BrowserAccessError(f"本机浏览器操作「{method}」失败: {exc}") from exc
         else:
             clear_pause = False
+            is_page_action = method in {
+                "page_action_active_tab",
+                "page_action_read",
+                "page_action_fill",
+                "page_action_pick",
+            }
             with self._lock:
-                if data.get("url"):
-                    state.url = str(data["url"])
-                if data.get("title"):
-                    state.title = str(data["title"])
+                if not is_page_action:
+                    if data.get("url"):
+                        state.url = str(data["url"])
+                    if data.get("title"):
+                        state.title = str(data["title"])
                 if method == "close_task":
                     state.active = False
                     state.paused = False
@@ -908,8 +917,10 @@ class LocalBrowserHub:
                         state._resume_event.set()
                         clear_pause = True
                     state.last_error = ""
-                elif method not in {"focus", "tab_list"}:
+                elif not is_page_action and method not in {"focus", "tab_list"}:
                     state.active = True
+                    state.last_error = ""
+                elif is_page_action:
                     state.last_error = ""
                 state.updated_at = time.time()
             if clear_pause:

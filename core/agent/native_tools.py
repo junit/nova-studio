@@ -61,6 +61,7 @@ _CORE_TOOL_NAMES = frozenset(
         "browser_select",
         "browser_navigate",
         "browser_tabs",
+        "browser_page_action",
         "browser_fill_secret",
         "browser_request_help",
         "browser_console",

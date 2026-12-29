@@ -624,6 +624,7 @@ class CapabilitySession:
                 "静态公开文档仍可优先用 web_fetch；需要复用登录态、内网页面、JS 渲染、截图或交互时使用浏览器工具组："
                 "browser_open(url) → browser_snapshot() → 按需 browser_scroll() / browser_hover() / browser_navigate(back|forward|reload) / browser_screenshot() / browser_click() / browser_type() / browser_select() / browser_press()；"
                 "支持多标签页与经用户审批后临时借用已打开标签页：browser_tabs(list|create|select|close|borrow|return)（归还或停止绝不会关闭借用页）；"
+                "遇到「看一眼当前页 / 帮填当前页非密码表单 / 让用户点选页面元素」等轻量协同，优先调用 browser_page_action(action='read_page'|'fill_page'|'pick_element', reason=...)（20 秒非阻塞轻确认、不挂起整轮任务、用完自动释放调试器）；"
                 "遇到登录、扫码、验证码或需要用户亲自确认的步骤，调用 browser_request_help(reason, instructions) 暂停并提示用户去本机 Chrome 窗口操作，切勿在聊天中索要账号密码；"
                 "排查前端报错或页面接口失败时可调用 browser_console() 与 browser_network(status='failed')；"
                 "提交/删除/支付/回车确认等写操作会自动触发高亮截图审批。\n"
@@ -1341,7 +1342,7 @@ def _builtin_catalog():
             "browser",
             "隔离浏览器沙箱",
             "在独立受控浏览器容器中访问批准 HTTPS 域名，支持无障碍树快照、截图与受审批交互（默认关闭；与无网 Python 沙箱完全隔离）。",
-            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_hover", "browser_scroll", "browser_navigate", "browser_tabs", "browser_fill_secret", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
+            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_hover", "browser_scroll", "browser_navigate", "browser_tabs", "browser_page_action", "browser_fill_secret", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
             contexts=("agent", "delegate"),
             requires=("files",),
             default_enabled=False,

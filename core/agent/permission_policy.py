@@ -235,6 +235,11 @@ def extract_tool_action_and_resources(
         ).strip()
         return (name, [target or "*"])
 
+    if name == "browser_page_action":
+        act = str(args.get("action") or "*").strip().lower() or "*"
+        target = str(args.get("tab_id") or "*").strip() or "*"
+        return (f"browser_page_action:{act}", [target])
+
     if name.startswith("browser_"):
         target = str(args.get("url") or args.get("ref") or "*").strip()
         return (name, [target or "*"])

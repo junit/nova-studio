@@ -525,7 +525,7 @@ def test_extension_zip_download_and_manifest_integrity(tmp_path: Path):
                 assert not any("/tests/" in name for name in names)
                 manifest = json.loads(zf.read("nova-browser-bridge/manifest.json").decode("utf-8"))
                 assert manifest["manifest_version"] == 3
-                assert manifest["version"] == "0.2.0"
+                assert manifest["version"] == "0.3.0"
                 assert "debugger" in manifest["permissions"]
                 popup_html = zf.read("nova-browser-bridge/popup.html").decode("utf-8")
                 assert "onclick=" not in popup_html.lower()
@@ -859,7 +859,7 @@ def test_persistent_pause_survives_hub_restart_and_version_drift_flag(tmp_path):
     dev = store.get_active_device(issuer="iss", tenant_id="t1", owner_subject="u1")
     assert dev is not None
     store.set_device_online(
-        dev["device_id"], node_id="n2", node_url="", lease_ttl_seconds=45.0, extension_version="0.2.0", browser_name="Chrome"
+        dev["device_id"], node_id="n2", node_url="", lease_ttl_seconds=45.0, extension_version=RECOMMENDED_EXTENSION_VERSION, browser_name="Chrome"
     )
     payload_new = _build_status_payload(user, db_path=db_file)
     assert payload_new["update_available"] is False

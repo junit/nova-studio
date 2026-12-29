@@ -990,6 +990,10 @@ class AgentEngine:
         )
 
         def _hitl_approval_requester(req: dict[str, Any]) -> Any:
+            if isinstance(req, dict) and (req.get("non_blocking") is True or req.get("kind") == "page_action"):
+                if callable(approval_requester):
+                    return approval_requester(req)
+                return "unavailable"
             from ..runtime_context import runtime_tool_call_id as _rt_call_id
 
             active_call_id = _rt_call_id.get()

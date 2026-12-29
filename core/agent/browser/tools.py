@@ -1106,6 +1106,294 @@ class BrowserFillSecretTool(Tool):
         }
 
 
+class BrowserPageActionTool(Tool):
+    name = "browser_page_action"
+    concurrent_safe = False
+    description = (
+        "仅本机 Chrome 扩展模式可用：在不挂起整轮任务、不长期借用标签页的前提下，向用户发起 20 秒内联轻确认，"
+        "直接读取当前活跃标签页（read_page）、填写非密码表单（fill_page）或让用户在页面上单击点选目标元素（pick_element）。"
+        "用完立即卸载调试器且绝不关闭用户标签页；若用户拒绝或 20 秒超时会直接返回状态让本轮继续回复。"
+    )
+    inputs = {
+        "action": {
+            "type": "string",
+            "description": "轻协同动作：read_page（读取当前页）/ fill_page（填写非密码表单）/ pick_element（请用户在当前页点选元素）",
+        },
+        "reason": {
+            "type": "string",
+            "description": "向用户展示的简明请求原因（例如「查看你当前打开的报错页面」「帮你填入工单标题」）",
+        },
+        "tab_id": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：目标标签页 ID；留空表示用户当前活跃标签页",
+        },
+        "max_chars": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：read_page 读取正文上限（500~40000），默认 12000",
+        },
+        "fields": {
+            "type": "array",
+            "nullable": True,
+            "description": "fill_page 必填：待填写字段列表（1~20 项），每项形如 {\"target\": \"字段标签/name/id/ref\", \"value\": \"填写值\"}",
+        },
+        "prompt": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：pick_element 时展示在用户页面顶部的简短引导文案",
+        },
+        "timeout_seconds": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：内联确认等待秒数（5~60），默认 20",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager, approval_requester: Any | None = None) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session, approval_requester=approval_requester)
+
+    def forward(
+        self,
+        action: str,
+        reason: str,
+        tab_id: int | None = None,
+        max_chars: int | None = 12000,
+        fields: list[dict[str, Any]] | None = None,
+        prompt: str | None = "",
+        timeout_seconds: int | None = 20,
+    ) -> dict[str, Any]:
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        if str(getattr(session, "backend_kind", "sandbox")) != "local":
+            return {
+                "ok": False,
+                "status": "unsupported",
+                "non_blocking": True,
+                "error": "仅本机 Chrome 扩展模式支持非阻塞快捷页面协作（browser_page_action）。",
+            }
+        act = str(action or "").strip().lower()
+        if act not in {"read_page", "fill_page", "pick_element"}:
+            return {
+                "ok": False,
+                "status": "invalid_action",
+                "non_blocking": True,
+                "error": f"不支持的 page_action 动作: {act or '(空)'}（仅支持 read_page / fill_page / pick_element）",
+            }
+        if act == "fill_page" and is_read_only_mode():
+            return {
+                "ok": False,
+                "status": "blocked",
+                "non_blocking": True,
+                "action": act,
+                "error": "当前会话处于「只读安全模式」，已拦截当前页表单填写请求。",
+            }
+
+        clean_fields: list[dict[str, str]] = []
+        fields_preview: list[dict[str, str]] = []
+        if act == "fill_page":
+            raw_fields = fields if isinstance(fields, list) else []
+            if not raw_fields or len(raw_fields) > 20:
+                return {
+                    "ok": False,
+                    "status": "invalid_fields",
+                    "non_blocking": True,
+                    "action": act,
+                    "error": "fill_page 必须提供 1–20 个待填写字段（{target, value}）。",
+                }
+            for item in raw_fields:
+                if not isinstance(item, dict):
+                    return {
+                        "ok": False,
+                        "status": "invalid_fields",
+                        "non_blocking": True,
+                        "action": act,
+                        "error": "fields 中每一项都必须是包含 target 和 value 的对象。",
+                    }
+                target = str(item.get("target") or "").strip()
+                if not target:
+                    return {
+                        "ok": False,
+                        "status": "invalid_fields",
+                        "non_blocking": True,
+                        "action": act,
+                        "error": "fields 中每项的 target 不能为空。",
+                    }
+                val = str(item.get("value") if item.get("value") is not None else "")
+                clean_fields.append({"target": target[:120], "value": val[:4000]})
+                masked = "[已脱敏]" if _SENSITIVE_SECRET_FIELD_RE.search(target) else val[:120]
+                fields_preview.append({"target": target[:120], "value": masked})
+
+        clean_reason = str(reason or "请求协作操作当前浏览器页面").strip()[:300]
+        clean_prompt = str(prompt or "").strip()[:200]
+        timeout_sec = max(5, min(60, int(timeout_seconds if timeout_seconds is not None else 20)))
+
+        target_tab: dict[str, Any] | None = None
+        if tab_id is None:
+            active_info = session.get_active_browser_tab()
+            if isinstance(active_info, dict) and active_info.get("tab_id") is not None:
+                target_tab = active_info
+        else:
+            req_tid = int(tab_id)
+            listed = session.manage_tabs("list", scope="all")
+            for candidate in (listed.get("tabs") or []):
+                if isinstance(candidate, dict) and int(candidate.get("tab_id", -1)) == req_tid:
+                    target_tab = candidate
+                    break
+
+        if not target_tab or target_tab.get("tab_id") is None:
+            return {
+                "ok": False,
+                "status": "no_active_tab",
+                "non_blocking": True,
+                "action": act,
+                "error": "未找到可协作的本机 Chrome 活跃标签页，请确认扩展在线且至少打开了一个普通网页。",
+            }
+
+        target_tab_id = int(target_tab["tab_id"])
+        real_url = str(target_tab.get("url") or "").strip()
+        real_title = str(target_tab.get("title") or "").strip()
+        try:
+            normalized_url, _host, _port = validate_local_browser_url(
+                real_url,
+                session.policy,
+                is_navigation=True,
+            )
+        except BrowserAccessError as exc:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "non_blocking": True,
+                "action": act,
+                "tab_id": target_tab_id,
+                "error": str(exc),
+            }
+
+        approval_requester = _get_tool_dep(self, "approval_requester")
+        if not callable(approval_requester):
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "non_blocking": True,
+                "action": act,
+                "reason": "当前运行上下文不支持非阻塞页面确认卡片。",
+            }
+
+        action_warnings = {
+            "read_page": "仅本次读取当前标签页文本与元素索引，完成后立即卸载调试器，不会关闭原页面。",
+            "fill_page": "仅本次向当前标签页填写下列非密码表单字段，完成后立即卸载调试器；如需填入密码请使用安全表单。",
+            "pick_element": "同意后请在你的本机 Chrome 当前标签页上单击目标元素（按 Esc 可随时取消）。",
+        }
+        decision = approval_requester(
+            {
+                "approval_id": f"pa_{uuid.uuid4().hex}",
+                "kind": "page_action",
+                "non_blocking": True,
+                "allow_always": False,
+                "api_path": f"browser:page_action:{act}",
+                "target_summary": f"{real_title or normalized_url} (Tab #{target_tab_id})",
+                "warning": action_warnings[act],
+                "timeout_seconds": timeout_sec,
+                "reason": clean_reason,
+                "payload": {
+                    "page_action": act,
+                    "tab_id": target_tab_id,
+                    "url": normalized_url,
+                    "title": real_title,
+                    "reason": clean_reason,
+                    "fields_preview": fields_preview,
+                    "prompt": clean_prompt,
+                    "browser_backend": "local",
+                },
+            }
+        )
+
+        if decision == "circuit_broken":
+            return {
+                "ok": False,
+                "status": "blocked",
+                "non_blocking": True,
+                "action": act,
+                "tab_id": target_tab_id,
+                "reason": "连续多次未获批准，已触发安全熔断，请不要重复发起页面协作请求。",
+            }
+        if decision == "unavailable":
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "non_blocking": True,
+                "action": act,
+                "tab_id": target_tab_id,
+                "reason": "当前运行上下文不支持非阻塞页面确认卡片。",
+            }
+        if decision == "timeout" or (isinstance(decision, dict) and decision.get("status") == "timeout"):
+            return {
+                "ok": False,
+                "status": "timeout",
+                "non_blocking": True,
+                "action": act,
+                "tab_id": target_tab_id,
+                "url": normalized_url,
+                "title": real_title,
+                "reason": (
+                    f"等待用户确认超时（{timeout_sec} 秒），任务未挂起；"
+                    "请告知用户或改用其他方式继续，切勿连续重复弹窗。"
+                ),
+            }
+        if not is_approval_granted(decision):
+            return {
+                "ok": False,
+                "status": "rejected",
+                "non_blocking": True,
+                "action": act,
+                "tab_id": target_tab_id,
+                "url": normalized_url,
+                "title": real_title,
+                "reason": "用户拒绝了本次页面协作请求，任务未挂起；请尊重用户选择并继续回复。",
+            }
+
+        if act == "read_page":
+            clamped_chars = max(500, min(40000, int(max_chars if max_chars is not None else 12000)))
+            res = session.page_action_read(tab_id=target_tab_id, max_chars=clamped_chars)
+            return {
+                "ok": True,
+                "status": "completed",
+                "non_blocking": True,
+                "action": act,
+                **res,
+            }
+        if act == "fill_page":
+            res = session.page_action_fill(clean_fields, tab_id=target_tab_id)
+            return {
+                "ok": True,
+                "status": "completed",
+                "non_blocking": True,
+                "action": act,
+                **res,
+            }
+        res = session.page_action_pick(
+            tab_id=target_tab_id,
+            prompt=clean_prompt or clean_reason,
+            timeout_seconds=timeout_sec,
+        )
+        if not res.get("picked"):
+            return {
+                "ok": False,
+                "status": str(res.get("reason") or "cancelled"),
+                "non_blocking": True,
+                "action": act,
+                **res,
+            }
+        return {
+            "ok": True,
+            "status": "completed",
+            "non_blocking": True,
+            "action": act,
+            **res,
+        }
+
+
 def build_browser_tools(
     session: BrowserSessionManager,
     *,
@@ -1132,6 +1420,8 @@ def build_browser_tools(
         BrowserNetworkTool(session),
         BrowserCloseTool(session),
     ]
+    if str(getattr(session, "backend_kind", "sandbox")) == "local":
+        tools.append(BrowserPageActionTool(session, approval_requester=approval_requester))
     if bot_id and bot_manager is not None:
         tools.append(
             BrowserFillSecretTool(
@@ -1155,6 +1445,7 @@ __all__ = [
     "BrowserNavigateTool",
     "BrowserNetworkTool",
     "BrowserOpenTool",
+    "BrowserPageActionTool",
     "BrowserPressTool",
     "BrowserRequestHelpTool",
     "BrowserScreenshotTool",

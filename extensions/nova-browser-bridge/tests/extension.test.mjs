@@ -15,9 +15,11 @@ import {
   validateExtensionUrl,
 } from '../lib/protocol.js';
 import {
+  buildElementPickerExpression,
   buildFocusAndSetValueExpression,
   buildHighlightExpression,
   buildLocateRefExpression,
+  buildPageFillExpression,
   buildScrollExpression,
   buildSelectOptionExpression,
   buildSnapshotExpression,
@@ -382,7 +384,7 @@ test('BridgeWsClient handles handshake, RPC, control, revoked 4401, and backoff 
 });
 
 test('V2 multi-tab management, ironclad non-destructive borrow, hover/select/navigate, and iframe/shadowDOM scripts', async () => {
-  assert.equal(EXTENSION_VERSION, '0.2.0');
+  assert.equal(EXTENSION_VERSION, '0.3.0');
 
   // Script syntax & deep traversal checks
   const snapExpr = buildSnapshotExpression(6000);
@@ -488,4 +490,97 @@ test('V2 multi-tab management, ironclad non-destructive borrow, hover/select/nav
   assert.equal(mock.removedTabs.includes(createdA.tab_id), true, 'owned tab should be closed on stopTask');
   assert.ok(mock.events.some((e) => e.ev === 'tab_borrowed'));
   assert.ok(mock.events.some((e) => e.ev === 'tab_returned'));
+});
+
+test('V3 non-blocking page_action RPCs attach ephemerally, block passwords, and never close user tabs', async () => {
+  const fillExpr = buildPageFillExpression([
+    { target: 'email', value: 'a@example.com' },
+    { target: 'pwd', value: 'secret' },
+  ]);
+  const pickExpr = buildElementPickerExpression('请选择按钮', 12000);
+  assert.doesNotThrow(() => new Function(`return (${fillExpr})`));
+  assert.doesNotThrow(() => new Function(`return (${pickExpr})`));
+  assert.ok(fillExpr.includes('SENSITIVE_AUTOCOMPLETE_RE') && fillExpr.includes('browser_fill_secret'));
+  assert.ok(pickExpr.includes('data-nova-picker-cancel') && pickExpr.includes('Escape'));
+
+  const mock = createMockChrome();
+  const baseQuery = mock.chromeApi.tabs.query;
+  mock.chromeApi.tabs.query = async (queryInfo = {}) => {
+    const all = await baseQuery(queryInfo);
+    if (queryInfo.active) {
+      return all.filter((t) => t.id === 1);
+    }
+    return all;
+  };
+  mock.allowAttachIds.add(1);
+  const attachCalls = [];
+  const baseAttach = mock.chromeApi.debugger.attach;
+  mock.chromeApi.debugger.attach = async (target, version) => {
+    attachCalls.push(target.tabId);
+    return baseAttach(target, version);
+  };
+  mock.setEvalResult('filled_count', {
+    url: 'https://example.com/form',
+    title: 'Form',
+    filled_count: 1,
+    total: 2,
+    results: [
+      { target: 'email', ok: true, tag: 'input', matched_label: '邮箱' },
+      { target: 'pwd', ok: false, blocked: true, tag: 'input', error: '禁止通过 page_action 填写密码或支付敏感输入框，请使用 browser_fill_secret' },
+    ],
+  });
+  mock.setEvalResult('data-nova-picker-cancel', {
+    picked: true,
+    url: 'https://example.com/form',
+    title: 'Form',
+    element: { tag: 'button', text: '提交', selector: '#submit-btn', rect: { x: 10, y: 20, width: 80, height: 32 } },
+  });
+
+  const engine = new CdpTaskEngine({ chromeApi: mock.chromeApi, settleMs: 0 });
+
+  // 1. Active tab discovery MUST NOT attach debugger.
+  const activeInfo = await engine.dispatchRpc('bot_pa', 'page_action_active_tab', {});
+  assert.equal(activeInfo.tab_id, 1);
+  assert.equal(activeInfo.in_task, false);
+  assert.equal(attachCalls.length, 0);
+
+  // 2. page_action_read attaches ephemerally, detaches automatically, and keeps tab open.
+  const readRes = await engine.dispatchRpc('bot_pa', 'page_action_read', { max_chars: 4000 });
+  assert.equal(readRes.tab_id, 1);
+  assert.ok(mock.detachedTabs.includes(1));
+  assert.ok(mock.tabs.has(1));
+
+  // 3. Rejects chrome:// tab cleanly without attaching.
+  await assert.rejects(
+    () => engine.dispatchRpc('bot_pa', 'page_action_read', { tab_id: 2 }),
+    /禁止访问非 HTTP\/HTTPS/,
+  );
+
+  // 4. page_action_fill enforces validation and detaches ephemerally.
+  await assert.rejects(
+    () => engine.dispatchRpc('bot_pa', 'page_action_fill', { fields: [] }),
+    /1–20/,
+  );
+  const fillRes = await engine.dispatchRpc('bot_pa', 'page_action_fill', {
+    tab_id: 1,
+    fields: [
+      { target: 'email', value: 'a@example.com' },
+      { target: 'pwd', value: 'secret' },
+    ],
+  });
+  assert.equal(fillRes.filled_count, 1);
+  assert.equal(fillRes.results[1].blocked, true);
+  assert.ok(mock.tabs.has(1));
+
+  // 5. page_action_pick focuses tab, returns element info, and detaches.
+  const detachBeforePick = mock.detachedTabs.length;
+  const pickRes = await engine.dispatchRpc('bot_pa', 'page_action_pick', {
+    tab_id: 1,
+    prompt: '点选提交按钮',
+    timeout_ms: 8000,
+  });
+  assert.equal(pickRes.picked, true);
+  assert.equal(pickRes.element.selector, '#submit-btn');
+  assert.ok(mock.detachedTabs.length > detachBeforePick);
+  assert.ok(mock.tabs.has(1));
 });

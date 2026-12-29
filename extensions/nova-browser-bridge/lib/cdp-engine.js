@@ -5,9 +5,11 @@
  */
 
 import {
+  buildElementPickerExpression,
   buildFocusAndSetValueExpression,
   buildHighlightExpression,
   buildLocateRefExpression,
+  buildPageFillExpression,
   buildScrollExpression,
   buildSelectOptionExpression,
   buildSnapshotExpression,
@@ -1073,11 +1075,148 @@ export class CdpTaskEngine {
       case 'focus':
         return await this.focusTask(key);
 
+      case 'page_action_active_tab':
+        return await this._getActiveTabInfoForPageAction(key);
+
+      case 'page_action_read': {
+        const { tab, existingEntry } = await this._resolveTargetTabForPageAction(key, params.tab_id ?? null);
+        return await this._withEphemeralTabDebugger(tab, existingEntry, async (tabId, entry) => {
+          const data = await this._evaluate(tabId, buildSnapshotExpression(params.max_chars));
+          if (!data || typeof data !== 'object') {
+            throw new Error('无法读取当前页面快照');
+          }
+          if (entry) {
+            entry.refs.clear();
+            for (const item of data.refs || []) {
+              if (item?.ref) entry.refs.set(item.ref, item);
+            }
+            if (data.url) entry.url = String(data.url);
+            if (data.title !== undefined) entry.title = String(data.title || '');
+          }
+          return { tab_id: tabId, ...data };
+        });
+      }
+
+      case 'page_action_fill': {
+        if (!Array.isArray(params.fields) || params.fields.length === 0 || params.fields.length > 20) {
+          throw new Error('page_action_fill 必须提供 1–20 个待填写字段');
+        }
+        const { tab, existingEntry } = await this._resolveTargetTabForPageAction(key, params.tab_id ?? null);
+        return await this._withEphemeralTabDebugger(tab, existingEntry, async (tabId) => {
+          const result = await this._evaluate(tabId, buildPageFillExpression(params.fields));
+          if (!result || typeof result !== 'object') {
+            throw new Error('当前页面表单填写失败');
+          }
+          return { tab_id: tabId, ...result };
+        });
+      }
+
+      case 'page_action_pick': {
+        const { tab, existingEntry } = await this._resolveTargetTabForPageAction(key, params.tab_id ?? null);
+        if (this.chrome.windows?.update && tab.windowId !== null && tab.windowId !== undefined) {
+          try { await this.chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+        }
+        if (this.chrome.tabs?.update) {
+          try { await this.chrome.tabs.update(tab.id, { active: true }); } catch {}
+        }
+        return await this._withEphemeralTabDebugger(tab, existingEntry, async (tabId) => {
+          const result = await this._evaluate(
+            tabId,
+            buildElementPickerExpression(params.prompt || '', params.timeout_ms ?? 20000),
+          );
+          if (!result || typeof result !== 'object') {
+            throw new Error('页面元素点选未返回结果');
+          }
+          return { tab_id: tabId, ...result };
+        });
+      }
+
       case 'close_task':
         return await this.stopTask(key);
 
       default:
         throw new Error(`本机浏览器扩展不支持的命令: ${method}`);
+    }
+  }
+
+  async _getActiveTabInfoForPageAction(sessionKey) {
+    const task = this.tasks.get(sessionKey);
+    let candidate = null;
+    if (this.chrome.tabs?.query) {
+      let activeList = [];
+      try {
+        activeList = (await this.chrome.tabs.query({ active: true, lastFocusedWindow: true })) || [];
+      } catch {
+        activeList = [];
+      }
+      if (!activeList.length) {
+        try {
+          activeList = (await this.chrome.tabs.query({ active: true })) || [];
+        } catch {
+          activeList = [];
+        }
+      }
+      for (const tab of activeList) {
+        if (typeof tab?.id !== 'number') continue;
+        const ownerKey = this.tabToSession.get(tab.id);
+        if (ownerKey && ownerKey !== sessionKey) continue;
+        candidate = tab;
+        break;
+      }
+    }
+    if (!candidate) return { tab_id: null };
+    const inTask = Boolean(task?.tabs.has(candidate.id));
+    const url = String(candidate.url || '');
+    return {
+      tab_id: candidate.id,
+      window_id: candidate.windowId ?? null,
+      url,
+      title: String(candidate.title || ''),
+      in_task: inTask,
+      borrowable: !inTask && isBorrowableUrl(url),
+    };
+  }
+
+  async _resolveTargetTabForPageAction(sessionKey, rawTabId = null) {
+    const task = this.tasks.get(sessionKey);
+    let tab = null;
+    if (rawTabId !== null && rawTabId !== undefined) {
+      const tabId = Number(rawTabId);
+      if (!Number.isInteger(tabId) || tabId < 0) {
+        throw new Error(`无效的标签页 ID: ${rawTabId}`);
+      }
+      const ownerKey = this.tabToSession.get(tabId);
+      if (ownerKey && ownerKey !== sessionKey) {
+        throw new Error(`标签页 #${tabId} 正在被另一个 AI 任务使用`);
+      }
+      tab = await this.chrome.tabs.get(tabId);
+      if (!tab || typeof tab.id !== 'number') {
+        throw new Error(`未找到标签页 #${tabId}`);
+      }
+    } else {
+      const info = await this._getActiveTabInfoForPageAction(sessionKey);
+      if (info.tab_id === null) {
+        throw new Error('当前没有可协作的活跃标签页');
+      }
+      tab = await this.chrome.tabs.get(info.tab_id);
+      if (!tab || typeof tab.id !== 'number') {
+        throw new Error('无法获取当前活跃标签页');
+      }
+    }
+    validateExtensionUrl(tab.url || '');
+    return { tab, existingEntry: task?.tabs.get(tab.id) || null };
+  }
+
+  async _withEphemeralTabDebugger(tab, existingEntry, fn) {
+    if (existingEntry) {
+      await this._attachEntryDebugger(existingEntry);
+      return await fn(tab.id, existingEntry);
+    }
+    await this.chrome.debugger.attach({ tabId: tab.id }, '1.3');
+    try {
+      return await fn(tab.id, null);
+    } finally {
+      await this._detachQuietly(tab.id);
     }
   }
 

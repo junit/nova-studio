@@ -404,8 +404,11 @@ class AgentRun:
             if explicit_timeout is not None
             else float(policy.inline_wait_seconds)
         )
+        now_ts = time.time()
         event_payload = dict(approval_data)
         event_payload["timeout_seconds"] = timeout_sec
+        event_payload.setdefault("requested_at", now_ts)
+        event_payload.setdefault("expires_at", now_ts + timeout_sec)
 
         with self._lock:
             if self._stop_requested or self.status != "running":
@@ -440,6 +443,8 @@ class AgentRun:
             {
                 "approval_id": approval_data.get("approval_id"),
                 "decision": decision,
+                "non_blocking": bool(approval_data.get("non_blocking")),
+                "kind": approval_data.get("kind"),
             },
         )
         return decision

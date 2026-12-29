@@ -361,6 +361,97 @@ class LocalExtensionBrowserSession:
         mark_untrusted_web_tainted()
         return {**data, **self._meta()}
 
+    def _call_page_action_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 25.0,
+        respect_pause: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return self._rpc(method, params or {}, timeout=timeout, respect_pause=respect_pause)
+        except BrowserAccessError as exc:
+            if "不支持的命令: page_action_" in str(exc):
+                raise BrowserAccessError(
+                    "当前本机 Chrome 扩展版本较旧（需升级至 v0.3.0 以上）暂不支持快捷页面协作，"
+                    "请在「系统配置 → 沙箱与执行 → 本机浏览器」重新下载扩展包升级。"
+                ) from exc
+            raise
+
+    def get_active_browser_tab(self) -> dict[str, Any]:
+        return self._call_page_action_rpc(
+            "page_action_active_tab",
+            {},
+            timeout=10.0,
+            respect_pause=False,
+        )
+
+    def page_action_read(
+        self,
+        *,
+        tab_id: int | None = None,
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        clamped = max(500, min(int(max_chars or 12000), 40000))
+        params: dict[str, Any] = {"max_chars": clamped}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        data = self._call_page_action_rpc("page_action_read", params, timeout=25.0, respect_pause=False)
+        raw_url = str(data.get("url") or "")
+        url = self._validate_post_action_url(raw_url) if raw_url else ""
+        title = str(data.get("title") or "")
+        raw_content = str(data.get("content") or "")
+        mark_untrusted_web_tainted()
+        return {
+            "tab_id": data.get("tab_id"),
+            "url": url,
+            "title": title,
+            "content": wrap_untrusted_browser_content(url, title, raw_content),
+            "refs_count": len(data.get("refs") or []),
+            **self._meta(),
+        }
+
+    def page_action_fill(
+        self,
+        fields: list[dict[str, str]],
+        *,
+        tab_id: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"fields": list(fields or [])}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        data = self._call_page_action_rpc("page_action_fill", params, timeout=25.0, respect_pause=False)
+        if data.get("url"):
+            data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+        mark_untrusted_web_tainted()
+        return {**data, **self._meta()}
+
+    def page_action_pick(
+        self,
+        *,
+        tab_id: int | None = None,
+        prompt: str = "",
+        timeout_seconds: int = 20,
+    ) -> dict[str, Any]:
+        clamped_sec = max(5, min(60, int(timeout_seconds or 20)))
+        params: dict[str, Any] = {
+            "prompt": str(prompt or "").strip()[:200],
+            "timeout_ms": clamped_sec * 1000,
+        }
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        data = self._call_page_action_rpc(
+            "page_action_pick",
+            params,
+            timeout=max(12.0, float(clamped_sec) + 8.0),
+            respect_pause=False,
+        )
+        if data.get("url"):
+            data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+        mark_untrusted_web_tainted()
+        return {**data, **self._meta()}
+
     def set_waiting_for_help(self, waiting: bool) -> None:
         self._hub.set_waiting_for_help(
             issuer=self.issuer,
