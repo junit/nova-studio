@@ -20,8 +20,8 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.uri_template import UriTemplate
 
-from core.agent.permission_policy import is_approval_granted
-from core.runtime_context import AuthScope
+from core.agent.permission_policy import is_always_approval, is_approval_granted
+from core.runtime_context import AuthScope, is_untrusted_web_tainted
 from .config import McpConfig, OAUTH_TYPES
 from .admission import McpAdmission
 from .contracts import validate_arguments, validate_schema
@@ -605,7 +605,8 @@ class McpRuntime:
 
     async def call_tool(self, scope: AuthScope, asset_id: str, name: str, arguments: dict[str, Any], *,
                         expected_digest: str, approval_requester: Callable | None = None, cancelled: Callable[[], bool] | None = None,
-                        guard: Callable[[], None] | None = None, input_context: dict | None = None, sampler_factory=None) -> dict[str, Any]:
+                        guard: Callable[[], None] | None = None, input_context: dict | None = None, sampler_factory=None,
+                        force_require_approval: bool = False, allow_always_override: bool = True) -> dict[str, Any]:
         async with tracked_activity(self.store, scope, asset_id, "tool", name, input_context) as (progress, activity_check, status):
             def check():
                 activity_check()
@@ -613,13 +614,16 @@ class McpRuntime:
                     guard()
             result = await self._call_tool(scope, asset_id, name, arguments, expected_digest=expected_digest,
                                            approval_requester=approval_requester, cancelled=cancelled, guard=check,
-                                           input_context=input_context, progress=progress, sampler_factory=sampler_factory)
+                                           input_context=input_context, progress=progress, sampler_factory=sampler_factory,
+                                           force_require_approval=force_require_approval,
+                                           allow_always_override=allow_always_override)
             status["remote_error"] = bool(result.get("isError"))
             return result
 
     async def _call_tool(self, scope: AuthScope, asset_id: str, name: str, arguments: dict[str, Any], *,
                          expected_digest: str, approval_requester: Callable | None = None, cancelled: Callable[[], bool] | None = None,
-                         guard: Callable[[], None] | None = None, input_context: dict | None = None, progress=None, sampler_factory=None) -> dict[str, Any]:
+                         guard: Callable[[], None] | None = None, input_context: dict | None = None, progress=None, sampler_factory=None,
+                         force_require_approval: bool = False, allow_always_override: bool = True) -> dict[str, Any]:
         asset, config = self.asset(scope, asset_id)
         snapshot = self.store.get_catalog(scope, asset_id)
         if snapshot["stale"]:
@@ -632,18 +636,46 @@ class McpRuntime:
         # keep its bounded CPU work off the HTTP event loop.
         async with self._slot(scope, asset, config, guard=guard, cancelled=cancelled):
             await _settled_local(lambda: validate_arguments(definition["inputSchema"], "json-schema-2020-12", arguments))
-        if policy["require_approval"]:
-            if not approval_requester:
-                raise ExtensionPermissionError("此工具必须逐次确认，当前调用缺少审批上下文")
-            approval = {
-                "approval_id": "appr_" + uuid.uuid4().hex, "api_path": f"mcp:{asset_id}:{name}",
-                "api_id": f"mcp:{asset_id}:{name}", "canonical_action": name,
-                "payload": arguments, "warning": f"确认调用外部工具 {asset['name']} / {name}",
-                "target_summary": asset["name"],
-            }
-            decision = await anyio.to_thread.run_sync(approval_requester, approval)
-            if not is_approval_granted(decision):
-                raise ExtensionPermissionError("用户已取消此工具调用")
+        needs_approval = bool(policy["require_approval"]) or bool(force_require_approval)
+        if needs_approval:
+            tainted = is_untrusted_web_tainted()
+            can_use_always = (
+                bool(allow_always_override)
+                and not tainted
+                and policy.get("risk") != "destructive"
+            )
+            already_granted = (
+                can_use_always
+                and not force_require_approval
+                and self.store.has_tool_approval_grant(scope, asset_id, name, expected_digest)
+            )
+            if not already_granted:
+                if not approval_requester:
+                    raise ExtensionPermissionError("此工具必须逐次确认，当前调用缺少审批上下文")
+                approval = {
+                    "approval_id": "appr_" + uuid.uuid4().hex,
+                    "api_path": f"mcp:{asset_id}:{name}",
+                    "api_id": f"mcp:{asset_id}:{name}",
+                    "canonical_action": name,
+                    "payload": arguments,
+                    "warning": (
+                        f"租户安全策略要求确认调用外部工具 {asset['name']} / {name}"
+                        if force_require_approval and not policy["require_approval"]
+                        else f"确认调用外部工具 {asset['name']} / {name}"
+                    ),
+                    "target_summary": asset["name"],
+                    "allow_always": can_use_always,
+                    "schema_digest": expected_digest,
+                }
+                decision = await anyio.to_thread.run_sync(approval_requester, approval)
+                if not is_approval_granted(decision):
+                    raise ExtensionPermissionError("用户已取消此工具调用")
+                if can_use_always and is_always_approval(decision) and not is_untrusted_web_tainted():
+                    await _settled_local(
+                        lambda: self.store.grant_tool_approval(
+                            scope, asset_id, name, schema_digest=expected_digest
+                        )
+                    )
         if cancelled and cancelled():
             raise ExtensionPermissionError("任务已取消")
         if guard:

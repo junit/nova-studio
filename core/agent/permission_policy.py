@@ -40,6 +40,17 @@ def is_approval_granted(decision: Any) -> bool:
     return False
 
 
+def is_always_approval(decision: Any) -> bool:
+    """Return True when an approval decision explicitly requests persistent approval."""
+    if isinstance(decision, str):
+        return decision.strip().lower() == "always"
+    if isinstance(decision, Mapping):
+        if bool(decision.get("always")):
+            return True
+        return str(decision.get("decision") or "").strip().lower() == "always"
+    return False
+
+
 _EFFECT_RANK: dict[str, int] = {
     "allow": 0,
     "ask": 1,
@@ -53,6 +64,7 @@ EXPLICIT_ACTIONS: frozenset[str] = frozenset(
         "cloud_call",
         "sandbox_shell:publish",
         "sandbox_diff:export_patch",
+        "mcp:call",
         "save_script_skill",
         "delete_script_skill",
         "create_bot",
@@ -226,6 +238,17 @@ def extract_tool_action_and_resources(
     if name.startswith("browser_"):
         target = str(args.get("url") or args.get("ref") or "*").strip()
         return (name, [target or "*"])
+
+    if name == "use_mcp_connection":
+        act = str(args.get("action") or "").strip().lower()
+        conn_id = str(args.get("connection_id") or "").strip()
+        res = str(args.get("resource") or "*").strip() or "*"
+        if act == "call-tool":
+            return ("mcp:call", [f"{conn_id}:{res}", res] if conn_id else [res])
+        return ("mcp:read", [f"{conn_id}:{res}"] if conn_id else [res])
+
+    if name.startswith("mcp_"):
+        return ("mcp:call", [name])
 
     return (name, ["*"])
 
@@ -818,6 +841,7 @@ __all__ = [
     "PermissionRuleset",
     "PermissionRulesetHook",
     "extract_tool_action_and_resources",
+    "is_always_approval",
     "is_approval_granted",
     "load_permission_policy",
     "parse_permission_policy",

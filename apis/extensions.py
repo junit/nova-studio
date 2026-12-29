@@ -529,10 +529,58 @@ def get_catalog(asset_id: str, user: CurrentUser = Depends(current_user), extens
         snapshot = extensions.store.get_catalog(user.auth_scope, asset_id)
         if snapshot["catalog"]:
             policies = extensions.store.tool_policies(user.auth_scope, asset_id)
+            grants = {
+                item["tool_name"]: item
+                for item in extensions.store.list_tool_approval_grants(user.auth_scope, asset_id)
+            }
             for tool in snapshot["catalog"].get("tools", []):
-                tool["schema_digest"] = definition_digest(tool)
+                digest = definition_digest(tool)
+                tool["schema_digest"] = digest
                 tool["policy"] = policies.get(tool["name"])
+                grant = grants.get(tool["name"])
+                tool["approval_grant"] = (
+                    {"schema_digest": grant["schema_digest"], "granted_at": grant["granted_at"]}
+                    if grant and grant["schema_digest"] == digest
+                    else None
+                )
         return snapshot
+
+
+@router.get("/mcp/{asset_id}/approval-grants")
+def list_mcp_approval_grants(
+    asset_id: str,
+    response: Response,
+    user: CurrentUser = Depends(current_user),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return {"grants": extensions.store.list_tool_approval_grants(user.auth_scope, asset_id)}
+
+
+@router.delete("/mcp/{asset_id}/approval-grants/{tool_name}")
+def revoke_mcp_approval_grant(
+    asset_id: str,
+    tool_name: str,
+    response: Response,
+    user: CurrentUser = Depends(require_operator),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return {"revoked": extensions.store.revoke_tool_approval_grant(user.auth_scope, asset_id, tool_name)}
+
+
+@router.delete("/mcp/{asset_id}/approval-grants")
+def revoke_all_mcp_approval_grants(
+    asset_id: str,
+    response: Response,
+    user: CurrentUser = Depends(require_operator),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return {"revoked": extensions.store.revoke_tool_approval_grant(user.auth_scope, asset_id)}
 
 
 @router.post("/mcp/{asset_id}/catalog/refresh")
@@ -1826,6 +1874,130 @@ async def market_import(payload: MarketSkillPayload, response: Response, user: C
                 value.update(await run_in_threadpool(install_known_skill, extensions, user.auth_scope,
                                                      {"asset_id": value["asset"]["id"], "version_id": value["version"]["id"]}))
             return value
+
+
+class AdminMcpTogglePayload(Payload):
+    expected_version: int | None = Field(default=None, ge=1)
+    reason: str = Field(default="", max_length=240)
+
+
+def _record_admin_mcp_audit(
+    user: CurrentUser,
+    action: str,
+    asset_id: str,
+    updated: dict[str, Any],
+    reason: str,
+) -> None:
+    try:
+        from core.persistence import SqliteAuditStore
+
+        SqliteAuditStore(bot_manager.database_path).append(
+            action=action,
+            resource_type="mcp_asset",
+            resource_id=asset_id,
+            outcome="SUCCESS",
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            metadata={
+                "asset_name": updated.get("name"),
+                "asset_owner_subject": updated.get("owner_subject"),
+                "visibility": updated.get("visibility"),
+                "enabled": updated.get("enabled"),
+                "version": updated.get("version"),
+                "reason": str(reason or "").strip()[:240],
+            },
+        )
+    except Exception:
+        pass
+
+
+@router.get("/admin/mcp")
+def admin_list_tenant_mcp(
+    response: Response,
+    search: str = Query(default="", max_length=128),
+    owner_subject: str = Query(default="", max_length=256),
+    enabled: bool | None = Query(default=None),
+    visibility: Literal["personal", "shared"] | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+    user: CurrentUser = Depends(require_admin),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return extensions.store.list_tenant_mcp_assets(
+            user.auth_scope,
+            search=search,
+            owner_subject=owner_subject,
+            enabled=enabled,
+            visibility=visibility,
+            limit=limit,
+        )
+
+
+@router.post("/admin/mcp/{asset_id}/disable")
+def admin_disable_tenant_mcp(
+    asset_id: str,
+    response: Response,
+    payload: AdminMcpTogglePayload | None = None,
+    user: CurrentUser = Depends(require_admin),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        body = payload or AdminMcpTogglePayload()
+        updated = extensions.store.admin_set_mcp_enabled(
+            user.auth_scope,
+            asset_id,
+            enabled=False,
+            expected_version=body.expected_version,
+        )
+        _record_admin_mcp_audit(user, "extension.mcp.admin_disable", asset_id, updated, body.reason)
+        return {"asset": updated}
+
+
+@router.post("/admin/mcp/{asset_id}/enable")
+def admin_enable_tenant_mcp(
+    asset_id: str,
+    response: Response,
+    payload: AdminMcpTogglePayload | None = None,
+    user: CurrentUser = Depends(require_admin),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        body = payload or AdminMcpTogglePayload()
+        updated = extensions.store.admin_set_mcp_enabled(
+            user.auth_scope,
+            asset_id,
+            enabled=True,
+            expected_version=body.expected_version,
+        )
+        _record_admin_mcp_audit(user, "extension.mcp.admin_enable", asset_id, updated, body.reason)
+        return {"asset": updated}
+
+
+@router.get("/admin/mcp/audit")
+def admin_list_tenant_mcp_audit(
+    response: Response,
+    asset_id: str | None = Query(default=None, max_length=128),
+    actor_subject: str | None = Query(default=None, max_length=256),
+    action: str | None = Query(default=None, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(require_admin),
+    extensions: ExtensionService = Depends(service),
+):
+    response.headers["Cache-Control"] = "no-store"
+    with errors():
+        return {
+            "records": extensions.store.list_tenant_mcp_audit(
+                user.auth_scope,
+                asset_id=asset_id,
+                actor_subject=actor_subject,
+                action=action,
+                limit=limit,
+            )
+        }
 
 
 @router.delete("/{asset_id}")

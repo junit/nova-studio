@@ -7,10 +7,12 @@ import base64
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 import uuid
 
 from core.db_backend import DbIntegrityError, acquire_tx_lock, is_integrity_error, is_postgres_url
@@ -178,7 +180,32 @@ CREATE TABLE IF NOT EXISTS extension_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_extension_audit_history
 ON extension_audit(issuer,tenant_id,owner_subject,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS extension_tool_approval_grants (
+    issuer TEXT NOT NULL, tenant_id TEXT NOT NULL, owner_subject TEXT NOT NULL,
+    asset_id TEXT NOT NULL REFERENCES extension_assets(id), tool_name TEXT NOT NULL,
+    schema_digest TEXT NOT NULL, granted_at REAL NOT NULL,
+    PRIMARY KEY(issuer,tenant_id,owner_subject,asset_id,tool_name)
+);
+CREATE INDEX IF NOT EXISTS idx_extension_audit_tenant
+ON extension_audit(issuer,tenant_id,created_at DESC,id DESC);
 """
+
+
+def _sanitize_mcp_url(raw_url: str) -> str:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.hostname:
+            return ""
+        host = parts.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}"
+    except ValueError:
+        return ""
 
 
 def scope_values(scope: AuthScope) -> tuple[str, str, str]:
@@ -285,15 +312,28 @@ class ExtensionStore:
         elif asset["owner_subject"] != scope.subject:
             raise ExtensionPermissionError("无权修改其他用户的扩展")
 
-    def _audit(self, connection: sqlite3.Connection, scope: AuthScope, asset_id: str, action: str) -> None:
-        asset = connection.execute(
-            "SELECT kind,name FROM extension_assets WHERE id=? AND issuer=? AND tenant_id=? AND (owner_subject=? OR visibility='shared')",
-            (asset_id, *scope_values(scope)),
-        ).fetchone()
+    def _audit(
+        self,
+        connection: sqlite3.Connection,
+        scope: AuthScope,
+        asset_id: str,
+        action: str,
+        *,
+        asset_kind: str | None = None,
+        asset_name: str | None = None,
+    ) -> None:
+        asset = None
+        if asset_kind is None or asset_name is None:
+            asset = connection.execute(
+                "SELECT kind,name FROM extension_assets WHERE id=? AND issuer=? AND tenant_id=? AND (owner_subject=? OR visibility='shared')",
+                (asset_id, *scope_values(scope)),
+            ).fetchone()
+        resolved_kind = asset_kind if asset_kind is not None else (asset["kind"] if asset else None)
+        resolved_name = asset_name if asset_name is not None else (asset["name"] if asset else None)
         connection.execute(
             "INSERT INTO extension_audit(issuer,tenant_id,owner_subject,asset_id,action,created_at,asset_kind,asset_name) "
             "VALUES(?,?,?,?,?,?,?,?)", (*scope_values(scope), asset_id, action, time.time(),
-                                      asset["kind"] if asset else None, asset["name"] if asset else None),
+                                      resolved_kind, resolved_name),
         )
         # Audit capacity is independent of user payload capacity. Recording a
         # completed remote write must never fail because a user filled a package.
@@ -421,7 +461,7 @@ class ExtensionStore:
                 "UPDATE extension_assets SET deleted=1,enabled=0,version=version+1,updated_at=? WHERE id=?",
                 (time.time(), asset_id),
             )
-            for table in ("extension_secrets", "extension_catalogs", "extension_catalog_revisions", "extension_mcp_health", "extension_oauth_revocations", "extension_bindings", "extension_installs", "extension_bot_templates", "extension_tool_policies", "extension_bot_tool_scopes", "extension_runtime_versions"):
+            for table in ("extension_secrets", "extension_catalogs", "extension_catalog_revisions", "extension_mcp_health", "extension_oauth_revocations", "extension_bindings", "extension_installs", "extension_bot_templates", "extension_tool_policies", "extension_tool_approval_grants", "extension_bot_tool_scopes", "extension_runtime_versions"):
                 connection.execute(f"DELETE FROM {table} WHERE asset_id=?", (asset_id,))
             connection.execute("DELETE FROM extension_oauth_states WHERE asset_id=?", (asset_id,))
             connection.execute("DELETE FROM extension_leases WHERE resource=?", (asset_id,))
@@ -1082,6 +1122,15 @@ class ExtensionStore:
                     "enabled=excluded.enabled,require_approval=excluded.require_approval,risk=excluded.risk,schema_digest=excluded.schema_digest,updated_at=excluded.updated_at",
                     (*scope_values(scope), asset_id, tool_name, int(policy["enabled"]), int(policy["require_approval"]), policy["risk"], policy["schema_digest"], time.time()),
                 )
+                if (
+                    not policy["enabled"]
+                    or policy["risk"] == "destructive"
+                    or (previous_policy and previous_policy["schema_digest"] != policy["schema_digest"])
+                ):
+                    connection.execute(
+                        "DELETE FROM extension_tool_approval_grants WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? AND tool_name=?",
+                        (*scope_values(scope), asset_id, tool_name),
+                    )
                 self._audit(connection, scope, asset_id, "tool.policy")
             if bot_id is not None:
                 previous = {row[0] for row in connection.execute(
@@ -1096,6 +1145,371 @@ class ExtensionStore:
                         (*scope_values(scope), bot_id, asset_id, time.time()),
                     )
                     self._audit(connection, scope, asset_id, "bot.bind")
+
+    def has_tool_approval_grant(
+        self, scope: AuthScope, asset_id: str, tool_name: str, schema_digest: str
+    ) -> bool:
+        if not tool_name or not schema_digest:
+            return False
+        with self.connection() as connection:
+            self._get(connection, scope, asset_id)
+            row = connection.execute(
+                "SELECT 1 FROM extension_tool_approval_grants "
+                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? AND tool_name=? AND schema_digest=?",
+                (*scope_values(scope), asset_id, tool_name, schema_digest),
+            ).fetchone()
+            return row is not None
+
+    def grant_tool_approval(
+        self, scope: AuthScope, asset_id: str, tool_name: str, *, schema_digest: str
+    ) -> dict[str, Any]:
+        if not isinstance(tool_name, str) or not 1 <= len(tool_name) <= 256:
+            raise ValueError("工具名称无效")
+        if not isinstance(schema_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", schema_digest):
+            raise ValueError("工具定义摘要无效")
+        now = time.time()
+        with self.connection(write=True, accounting_only=True) as connection:
+            asset = self._get(connection, scope, asset_id)
+            if asset["kind"] != "mcp" or not asset["enabled"]:
+                raise ExtensionConflict("连接未启用或类型不支持")
+            connection.execute(
+                "INSERT INTO extension_tool_approval_grants(issuer,tenant_id,owner_subject,asset_id,tool_name,schema_digest,granted_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer,tenant_id,owner_subject,asset_id,tool_name) DO UPDATE SET "
+                "schema_digest=excluded.schema_digest,granted_at=excluded.granted_at",
+                (*scope_values(scope), asset_id, tool_name, schema_digest, now),
+            )
+            self._audit(connection, scope, asset_id, "tool.approval_grant")
+        return {
+            "asset_id": asset_id,
+            "tool_name": tool_name,
+            "schema_digest": schema_digest,
+            "granted_at": now,
+        }
+
+    def list_tool_approval_grants(self, scope: AuthScope, asset_id: str) -> list[dict[str, Any]]:
+        with self.connection() as connection:
+            self._get(connection, scope, asset_id)
+            rows = connection.execute(
+                "SELECT asset_id,tool_name,schema_digest,granted_at FROM extension_tool_approval_grants "
+                "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? "
+                "ORDER BY granted_at DESC,tool_name ASC",
+                (*scope_values(scope), asset_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def revoke_tool_approval_grant(
+        self, scope: AuthScope, asset_id: str, tool_name: str | None = None
+    ) -> int:
+        with self.connection(write=True, accounting_only=True) as connection:
+            self._get(connection, scope, asset_id)
+            if tool_name is not None:
+                deleted = connection.execute(
+                    "DELETE FROM extension_tool_approval_grants "
+                    "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=? AND tool_name=?",
+                    (*scope_values(scope), asset_id, tool_name),
+                ).rowcount
+            else:
+                deleted = connection.execute(
+                    "DELETE FROM extension_tool_approval_grants "
+                    "WHERE issuer=? AND tenant_id=? AND owner_subject=? AND asset_id=?",
+                    (*scope_values(scope), asset_id),
+                ).rowcount
+            if deleted:
+                self._audit(connection, scope, asset_id, "tool.approval_revoke")
+            return int(deleted or 0)
+
+    def list_tenant_mcp_assets(
+        self,
+        scope: AuthScope,
+        *,
+        search: str = "",
+        owner_subject: str = "",
+        enabled: bool | None = None,
+        visibility: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Tenant-wide sanitized MCP inventory for administrators (zero secrets)."""
+        issuer, tenant, _subject = scope_values(scope)
+        clamped_limit = max(1, min(int(limit or 200), 500))
+        needle = str(search or "").strip().lower()
+        owner_filter = str(owner_subject or "").strip()
+        vis_filter = str(visibility or "").strip().lower() if visibility else None
+        if vis_filter not in {None, "personal", "shared"}:
+            raise ValueError("归属筛选参数无效")
+        now = time.time()
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM extension_assets WHERE issuer=? AND tenant_id=? AND kind='mcp' AND deleted=0 "
+                "ORDER BY updated_at DESC,id DESC",
+                (issuer, tenant),
+            ).fetchall()
+            all_assets = [self._asset(row) for row in rows]
+            asset_ids = [a["id"] for a in all_assets]
+
+            binding_counts: dict[str, int] = {}
+            policy_counts: dict[str, int] = {}
+            enabled_tool_counts: dict[str, int] = {}
+            grant_counts: dict[str, int] = {}
+            catalog_by_asset: dict[str, dict[str, Any]] = {}
+            health_by_asset: dict[str, dict[str, Any]] = {}
+
+            for start in range(0, len(asset_ids), 500):
+                chunk = asset_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in connection.execute(
+                    f"SELECT asset_id,count(*) AS cnt FROM extension_bindings "
+                    f"WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph}) GROUP BY asset_id",
+                    (issuer, tenant, *chunk),
+                ):
+                    binding_counts[r["asset_id"]] = binding_counts.get(r["asset_id"], 0) + int(r["cnt"] or 0)
+                for r in connection.execute(
+                    f"SELECT asset_id,count(*) AS cnt FROM extension_bot_templates "
+                    f"WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph}) GROUP BY asset_id",
+                    (issuer, tenant, *chunk),
+                ):
+                    binding_counts[r["asset_id"]] = binding_counts.get(r["asset_id"], 0) + int(r["cnt"] or 0)
+                for r in connection.execute(
+                    f"SELECT asset_id,count(*) AS total_cnt,sum(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS enabled_cnt "
+                    f"FROM extension_tool_policies WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph}) GROUP BY asset_id",
+                    (issuer, tenant, *chunk),
+                ):
+                    policy_counts[r["asset_id"]] = int(r["total_cnt"] or 0)
+                    enabled_tool_counts[r["asset_id"]] = int(r["enabled_cnt"] or 0)
+                for r in connection.execute(
+                    f"SELECT asset_id,count(*) AS cnt FROM extension_tool_approval_grants "
+                    f"WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph}) GROUP BY asset_id",
+                    (issuer, tenant, *chunk),
+                ):
+                    grant_counts[r["asset_id"]] = int(r["cnt"] or 0)
+                for r in connection.execute(
+                    f"SELECT asset_id,owner_subject,asset_version,credential_version,value_json,synced_at "
+                    f"FROM extension_catalogs WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph})",
+                    (issuer, tenant, *chunk),
+                ):
+                    try:
+                        parsed_cat = json.loads(r["value_json"] or "{}")
+                        tool_cnt = len(parsed_cat.get("tools", [])) if isinstance(parsed_cat, dict) else 0
+                    except (TypeError, ValueError):
+                        tool_cnt = 0
+                    prev = catalog_by_asset.get(r["asset_id"])
+                    if prev is None or float(r["synced_at"] or 0) >= float(prev["synced_at"] or 0):
+                        catalog_by_asset[r["asset_id"]] = {
+                            "owner_subject": r["owner_subject"],
+                            "asset_version": int(r["asset_version"] or 0),
+                            "credential_version": int(r["credential_version"] or 0),
+                            "synced_at": float(r["synced_at"]) if r["synced_at"] is not None else None,
+                            "tool_count": tool_cnt,
+                        }
+                for r in connection.execute(
+                    f"SELECT asset_id,failures,opened_until,retry_at FROM extension_mcp_health "
+                    f"WHERE issuer=? AND tenant_id=? AND asset_id IN ({ph})",
+                    (issuer, tenant, *chunk),
+                ):
+                    cur = health_by_asset.get(r["asset_id"]) or {
+                        "failures": 0,
+                        "opened_until": 0.0,
+                        "retry_at": 0.0,
+                    }
+                    cur["failures"] = max(cur["failures"], int(r["failures"] or 0))
+                    cur["opened_until"] = max(cur["opened_until"], float(r["opened_until"] or 0.0))
+                    cur["retry_at"] = max(cur["retry_at"], float(r["retry_at"] or 0.0))
+                    health_by_asset[r["asset_id"]] = cur
+
+        summary = {
+            "total": len(all_assets),
+            "enabled": 0,
+            "disabled": 0,
+            "shared": 0,
+            "personal": 0,
+            "circuit_open": 0,
+        }
+        items: list[dict[str, Any]] = []
+        for asset in all_assets:
+            aid = asset["id"]
+            cfg = asset.get("config") if isinstance(asset.get("config"), dict) else {}
+            safe_url = _sanitize_mcp_url(str(cfg.get("url") or ""))
+            health_raw = health_by_asset.get(aid) or {"failures": 0, "opened_until": 0.0, "retry_at": 0.0}
+            circuit_open = bool(health_raw["opened_until"] > now)
+            cat_raw = catalog_by_asset.get(aid)
+            if cat_raw is not None:
+                catalog_stale = (
+                    cat_raw["asset_version"] != asset["version"]
+                    or cat_raw["credential_version"] != asset["credential_version"]
+                    or not asset["enabled"]
+                )
+                catalog_synced_at = cat_raw["synced_at"]
+                catalog_tool_count = cat_raw["tool_count"]
+            else:
+                catalog_stale = True
+                catalog_synced_at = None
+                catalog_tool_count = 0
+
+            if asset["enabled"]:
+                summary["enabled"] += 1
+            else:
+                summary["disabled"] += 1
+            if asset["visibility"] == "shared":
+                summary["shared"] += 1
+            else:
+                summary["personal"] += 1
+            if circuit_open:
+                summary["circuit_open"] += 1
+
+            if owner_filter and asset["owner_subject"] != owner_filter:
+                continue
+            if enabled is not None and bool(asset["enabled"]) != bool(enabled):
+                continue
+            if vis_filter and asset["visibility"] != vis_filter:
+                continue
+            if needle:
+                haystack = f"{asset['name']} {asset['owner_subject']} {safe_url}".lower()
+                if needle not in haystack:
+                    continue
+            items.append(
+                {
+                    "id": aid,
+                    "name": asset["name"],
+                    "owner_subject": asset["owner_subject"],
+                    "visibility": asset["visibility"],
+                    "enabled": bool(asset["enabled"]),
+                    "version": int(asset["version"]),
+                    "credential_version": int(asset["credential_version"]),
+                    "transport": str(cfg.get("transport") or "streamable-http"),
+                    "mode": str(cfg.get("mode") or "direct"),
+                    "auth_type": str(cfg.get("auth_type") or "none"),
+                    "url": safe_url,
+                    "description": str(cfg.get("description") or "")[:300],
+                    "template_id": cfg.get("template_id"),
+                    "binding_count": binding_counts.get(aid, 0),
+                    "policy_count": policy_counts.get(aid, 0),
+                    "enabled_tool_count": enabled_tool_counts.get(aid, 0),
+                    "approval_grant_count": grant_counts.get(aid, 0),
+                    "catalog_synced_at": catalog_synced_at,
+                    "catalog_tool_count": catalog_tool_count,
+                    "catalog_stale": catalog_stale,
+                    "health": {
+                        "failures": health_raw["failures"],
+                        "opened_until": health_raw["opened_until"],
+                        "retry_at": health_raw["retry_at"],
+                        "circuit_open": circuit_open,
+                    },
+                    "created_at": asset["created_at"],
+                    "updated_at": asset["updated_at"],
+                }
+            )
+            if len(items) >= clamped_limit:
+                break
+        return {"assets": items, "summary": summary}
+
+    def admin_set_mcp_enabled(
+        self,
+        scope: AuthScope,
+        asset_id: str,
+        *,
+        enabled: bool,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Tenant admin emergency disable/enable; bumps version to fence active runs."""
+        issuer, tenant, _subject = scope_values(scope)
+        now = time.time()
+        with self.connection(write=True, accounting_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM extension_assets WHERE id=? AND issuer=? AND tenant_id=? AND kind='mcp' AND deleted=0",
+                (asset_id, issuer, tenant),
+            ).fetchone()
+            if row is None:
+                raise ExtensionNotFound("MCP 连接不存在")
+            if expected_version is not None and int(row["version"]) != expected_version:
+                raise ExtensionConflict("MCP 配置版本已变更，请刷新后重试")
+            connection.execute(
+                "UPDATE extension_assets SET enabled=?,version=version+1,updated_at=? "
+                "WHERE id=? AND issuer=? AND tenant_id=?",
+                (int(bool(enabled)), now, asset_id, issuer, tenant),
+            )
+            if not enabled:
+                active_jobs = connection.execute(
+                    "SELECT id,operation,payload_json FROM extension_jobs "
+                    "WHERE asset_id=? AND issuer=? AND tenant_id=? AND state IN ('queued','running','reconnecting')",
+                    (asset_id, issuer, tenant),
+                ).fetchall()
+                for active_job in active_jobs:
+                    new_payload = active_job["payload_json"]
+                    if active_job["operation"] == "mcp-input":
+                        try:
+                            parsed = json.loads(new_payload or "{}")
+                            if isinstance(parsed, dict) and "prompt_sealed" in parsed:
+                                parsed.pop("prompt_sealed", None)
+                                new_payload = encode(parsed)
+                        except (TypeError, ValueError):
+                            pass
+                    connection.execute(
+                        "UPDATE extension_jobs SET state='cancelled',cancel_requested=1,lease_id=NULL,lease_until=NULL,"
+                        "result_json=CASE WHEN operation IN ('validation','mcp-input','mcp-watch','mcp-activity') THEN NULL ELSE result_json END,"
+                        "payload_json=?,updated_at=? WHERE id=? AND state IN ('queued','running','reconnecting')",
+                        (new_payload, now, active_job["id"]),
+                    )
+            self._audit(
+                connection,
+                scope,
+                asset_id,
+                "admin.enable" if enabled else "admin.disable",
+                asset_kind=row["kind"],
+                asset_name=row["name"],
+            )
+            updated = connection.execute(
+                "SELECT id,name,owner_subject,visibility,enabled,version,credential_version,updated_at "
+                "FROM extension_assets WHERE id=? AND issuer=? AND tenant_id=?",
+                (asset_id, issuer, tenant),
+            ).fetchone()
+            return {
+                "id": updated["id"],
+                "name": updated["name"],
+                "owner_subject": updated["owner_subject"],
+                "visibility": updated["visibility"],
+                "enabled": bool(updated["enabled"]),
+                "version": int(updated["version"]),
+                "credential_version": int(updated["credential_version"]),
+                "updated_at": updated["updated_at"],
+            }
+
+    def list_tenant_mcp_audit(
+        self,
+        scope: AuthScope,
+        *,
+        asset_id: str | None = None,
+        actor_subject: str | None = None,
+        action: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        issuer, tenant, _subject = scope_values(scope)
+        clamped_limit = max(1, min(int(limit or 50), 200))
+        clauses = ["e.issuer=?", "e.tenant_id=?", "coalesce(e.asset_kind,a.kind)='mcp'"]
+        params: list[Any] = [issuer, tenant]
+        if asset_id:
+            clauses.append("e.asset_id=?")
+            params.append(str(asset_id).strip())
+        if actor_subject:
+            clauses.append("e.owner_subject=?")
+            params.append(str(actor_subject).strip())
+        if action:
+            clean_action = str(action).strip()
+            if clean_action == "tool.call":
+                clauses.append("(e.action=? OR e.action LIKE 'tool.call:%')")
+                params.append(clean_action)
+            else:
+                clauses.append("e.action=?")
+                params.append(clean_action)
+        params.append(clamped_limit)
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT e.id,e.asset_id,coalesce(e.asset_name,a.name) AS asset_name,"
+                "e.owner_subject AS actor_subject,a.owner_subject AS asset_owner_subject,"
+                "e.action,e.created_at FROM extension_audit e "
+                "LEFT JOIN extension_assets a ON a.id=e.asset_id AND a.issuer=e.issuer AND a.tenant_id=e.tenant_id "
+                f"WHERE {' AND '.join(clauses)} ORDER BY e.created_at DESC,e.id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def create_job(self, scope: AuthScope, operation: str, payload: dict[str, Any], *, asset_id: str | None = None) -> dict[str, Any]:
         if operation not in {"import", "install", "uninstall", "sync"}:
@@ -1255,6 +1669,7 @@ class ExtensionStore:
             allowed = {"save", "delete", "version.publish", "version.archive", "version.install", "uninstall", "catalog.sync", "tool.policy", "tool.call",
                        "credentials.update", "credentials.rotate", "oauth.authorized", "oauth.revoke.requested", "oauth.disconnected",
                        "bot.bind", "bot.unbind", "bot.template.bind", "bot.template.unbind", "bot.tools", "connection.test",
+                       "admin.disable", "admin.enable", "tool.approval_grant", "tool.approval_revoke",
                        "runtime.prepare", "runtime.repair", "runtime.switch", "runtime.discard",
                        "import", "install", "sync", "validation", "mcp-activity", "mcp-watch", "mcp-input"}
             state = row["state"]

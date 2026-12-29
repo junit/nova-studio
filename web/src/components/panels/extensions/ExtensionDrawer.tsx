@@ -1361,8 +1361,35 @@ export const ExtensionDrawer: React.FC<Props> = ({
         }),
       })
       setTools((prev) =>
-        prev.map((t) => (t.name === toolName ? { ...t, policy: merged } : t)),
+        prev.map((t) =>
+          t.name === toolName
+            ? {
+                ...t,
+                policy: merged,
+                approval_grant:
+                  !merged.enabled || merged.risk === 'destructive' ? null : t.approval_grant,
+              }
+            : t,
+        ),
       )
+    } catch (err: any) {
+      showToast({ type: 'error', message: String(err?.message || err) })
+    } finally {
+      setPolicySaving(false)
+    }
+  }
+
+  const revokeToolApprovalGrant = async (toolName: string) => {
+    if (!asset || policySaving) return
+    setPolicySaving(true)
+    try {
+      await extRequest(`/mcp/${asset.id}/approval-grants/${encodeURIComponent(toolName)}`, {
+        method: 'DELETE',
+      })
+      setTools((prev) =>
+        prev.map((t) => (t.name === toolName ? { ...t, approval_grant: null } : t)),
+      )
+      showToast({ type: 'success', message: `已撤销「${toolName}」的始终允许授权` })
     } catch (err: any) {
       showToast({ type: 'error', message: String(err?.message || err) })
     } finally {
@@ -2279,6 +2306,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
                   scopeHint="勾选此连接许可使用的工具，关联它的智能体共用此许可。如需按单个智能体缩小工具范围，请在对应智能体的「扩展」抽屉操作。"
                   onPolicyChange={(tName, patch) => void updateSingleToolPolicy(tName, patch)}
                   onBatchPolicyChange={(tNames, patch) => void updateBatchToolPolicies(tNames, patch)}
+                  onRevokeGrant={(tName) => void revokeToolApprovalGrant(tName)}
                 />
               )}
               {(catalogResources.length > 0 || catalogResourceTemplates.length > 0 || catalogPrompts.length > 0) && (

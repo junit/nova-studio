@@ -161,6 +161,8 @@ def required_scope_for_request(method: str, path: str) -> str | None:
         return "chat"
     if p.startswith("/api/agent/"):
         return "bots:read" if is_read else "bots:write"
+    if p == "/api/extensions/admin" or p.startswith("/api/extensions/admin/"):
+        return "admin:system"
     if p.startswith("/api/extensions"):
         return "extensions:read" if is_read else "extensions:write"
     if p.startswith(_WORKBENCH_PREFIXES):

@@ -954,6 +954,42 @@ class McpConnectionRun(BoundAssetRun):
                     self.check(extension_id)
                     BotToolScopes(self.service.store).check(self.scope, self.context.bot_id, extension_id, resource, definition_digest(definition))
                 tool_guard()
+                from core.agent.permission_policy import load_permission_policy
+
+                policy_db_path = (
+                    getattr(getattr(self.context.manager, "metadata_store", None), "path", None)
+                    or self.service.store.path
+                )
+                perm_ruleset, perm_default_effect = load_permission_policy(
+                    policy_db_path,
+                    issuer=self.scope.issuer,
+                    tenant_id=self.scope.tenant_id,
+                )
+                conn_name = str((self.assets.get(extension_id) or {}).get("name") or extension_id)
+                canonical_resources = list(
+                    dict.fromkeys(
+                        item
+                        for item in (f"{conn_name}:{resource}", f"{extension_id}:{resource}", str(resource or ""))
+                        if item
+                    )
+                )
+                tenant_decision = perm_ruleset.evaluate_all(
+                    "mcp:call",
+                    canonical_resources,
+                    default_effect=perm_default_effect,
+                )
+                if tenant_decision.effect == "deny":
+                    raise ExtensionPermissionError(
+                        tenant_decision.reason
+                        or f"租户权限策略拒绝调用外部 MCP 工具 '{conn_name}:{resource}'"
+                    )
+                # 避免与外层 PermissionRulesetHook 的通配 '*' ask 规则重复弹窗：
+                # 仅对命中具体 MCP 资源模式（如 'prod-db:*' 或 '*:delete_*'）的租户 ask 规则在连接层强制审批。
+                force_tenant_ask = bool(
+                    tenant_decision.effect == "ask"
+                    and tenant_decision.matched_rule is not None
+                    and tenant_decision.matched_rule.resource != "*"
+                )
                 annotations = definition.get("annotations") if isinstance(definition.get("annotations"), dict) else {}
                 is_declared_read_only = annotations.get("readOnlyHint") is True
                 if is_untrusted_web_tainted() and not is_declared_read_only:
@@ -979,6 +1015,8 @@ class McpConnectionRun(BoundAssetRun):
                     self.scope, extension_id, resource, arguments or {}, expected_digest=definition_digest(definition),
                     approval_requester=self.context.approval_requester, cancelled=runtime_capability_cancelled.get(),
                     guard=tool_guard, input_context=self.input_context, sampler_factory=self.sampler,
+                    force_require_approval=force_tenant_ask,
+                    allow_always_override=not force_tenant_ask,
                 )
 
             return self.authorized_call(extension_id, invoke)

@@ -3,15 +3,17 @@ import { Search, X, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 
 export type ToolPolicy = { enabled?: boolean; risk?: string; require_approval?: boolean; schema_digest?: string }
+export type ToolApprovalGrant = { schema_digest: string; granted_at: number }
 export type McpTool = {
   name: string; title?: string; description?: string; inputSchema?: unknown; outputSchema?: unknown
-  schema_digest?: string; needs_review?: boolean; policy?: ToolPolicy | null
+  schema_digest?: string; needs_review?: boolean; policy?: ToolPolicy | null; approval_grant?: ToolApprovalGrant | null
 }
 type Props = {
   tools: McpTool[]; disabled: boolean; hasOtherCapabilities: boolean
   scopeHint?: string
   onPolicyChange: (name: string, change: ToolPolicy) => void
   onBatchPolicyChange?: (names: string[], change: ToolPolicy) => void
+  onRevokeGrant?: (name: string) => void
 }
 type DetailTab = 'description' | 'parameters' | 'schema'
 const pageSize = 20
@@ -32,7 +34,7 @@ export function schemaParameters(schema: unknown) {
   })
 }
 
-export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, onPolicyChange, onBatchPolicyChange }: Props) {
+export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, onPolicyChange, onBatchPolicyChange, onRevokeGrant }: Props) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(1)
@@ -123,7 +125,24 @@ export function McpToolList({ tools, disabled, hasOtherCapabilities, scopeHint, 
               return <li key={tool.name} data-mcp-tool={tool.name} className="min-w-0">
                 <div className={`grid grid-cols-[minmax(0,1fr)_2.75rem_3.75rem] items-start gap-1 px-3 py-2.5 transition-colors hover:bg-slate-50 dark:hover:bg-slate-900/60 ${expanded ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''}`}>
                   <div className="min-w-0 pr-1">
-                    <p title={tool.title || tool.name} className="line-clamp-2 break-words text-[13px] font-medium leading-5 [overflow-wrap:anywhere]">{tool.title || tool.name}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p title={tool.title || tool.name} className="line-clamp-2 break-words text-[13px] font-medium leading-5 [overflow-wrap:anywhere]">{tool.title || tool.name}</p>
+                      {tool.approval_grant && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                          已始终允许
+                          {onRevokeGrant && !disabled && (
+                            <button
+                              type="button"
+                              aria-label={`撤销 ${tool.name} 的始终允许授权`}
+                              onClick={event => { event.stopPropagation(); onRevokeGrant(tool.name) }}
+                              className="cursor-pointer rounded-full hover:text-emerald-950 dark:hover:text-emerald-100"
+                            >
+                              <X aria-hidden="true" className="h-2.5 w-2.5" />
+                            </button>
+                          )}
+                        </span>
+                      )}
+                    </div>
                     {tool.title && tool.title !== tool.name && <p className={'truncate font-mono text-[11px] leading-4 ' + muted} title={tool.name}>{tool.name}</p>}
                     <p className={'mt-0.5 line-clamp-2 break-words text-xs leading-[18px] [overflow-wrap:anywhere] ' + muted}>{tool.description || '服务商未提供说明，请在启用前核对用途。'}</p>
                     <p className={'mt-1 text-[11px] leading-4 ' + (tool.needs_review ? 'text-amber-700 dark:text-amber-400' : muted)}>{tool.needs_review ? '工具定义已变化，需重新检查' : approval ? '逐次确认' : '已确认只读 · 无需逐次确认'}</p>

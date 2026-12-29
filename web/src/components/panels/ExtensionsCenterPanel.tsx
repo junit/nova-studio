@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -18,6 +19,7 @@ import { ExtensionMarketPanel } from './agent/ExtensionMarketPanel'
 import { ExtensionCardGrid } from './extensions/ExtensionCardGrid'
 import { ExtensionDrawer } from './extensions/ExtensionDrawer'
 import { SkillFilesDrawer } from './extensions/SkillFilesDrawer'
+import { TenantMcpGovernancePanel } from './extensions/TenantMcpGovernancePanel'
 import { FilterSegmentedBar, SettingsPageShell } from './settings/SettingsPageShell'
 import { SETTINGS_SECTION_META } from './settings/settingsNavMeta'
 import {
@@ -26,7 +28,7 @@ import {
   extRequest,
 } from './extensions/types'
 
-type CenterTab = 'mcp' | 'skill_package' | 'market'
+type CenterTab = 'mcp' | 'skill_package' | 'market' | 'governance'
 
 interface ExtensionsCenterPanelProps {
   initialTab?: 'mcp' | 'skill_package'
@@ -303,6 +305,7 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
         { id: 'mcp', label: '接入 MCP 工具', count: mcpCount, Icon: Plug },
         { id: 'skill_package', label: '技能包', count: skillCount, Icon: Package },
         { id: 'market', label: '扩展市场', Icon: Compass },
+        ...(canManageTemplates ? [{ id: 'governance', label: '租户治理', Icon: ShieldCheck }] : []),
       ]}
       activeTab={centerTab}
       onTabChange={(id) => {
@@ -337,6 +340,9 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
           </div>
         )}
 
+        {centerTab === 'governance' ? (
+          <TenantMcpGovernancePanel />
+        ) : (
         <div className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
           {centerTab === 'market' ? (
             <div className="space-y-4 p-4">
@@ -438,6 +444,7 @@ export const ExtensionsCenterPanel: React.FC<ExtensionsCenterPanelProps> = ({
             </>
           )}
         </div>
+        )}
       </div>
 
       <ExtensionDrawer
