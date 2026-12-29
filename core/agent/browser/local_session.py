@@ -93,6 +93,7 @@ class LocalExtensionBrowserSession:
                 owner_subject=self.owner_subject,
                 bot_id=self.bot_id,
                 stop_checker=stop_fn if callable(stop_fn) else None,
+                db_path=self.db_path,
             )
             if self._closed or (callable(stop_fn) and stop_fn()):
                 raise BrowserAccessError("任务已取消或本机浏览器已停止，已中止操作")

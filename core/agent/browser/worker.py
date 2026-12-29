@@ -575,6 +575,7 @@ class _BrowserWorkerSession:
                         ref,
                         tag,
                         role,
+                        input_type: tag === 'input' ? (typeAttr || 'text') : '',
                         text: label,
                         href: tag === 'a' ? (el.getAttribute('href') || '').slice(0, 240) : '',
                     });

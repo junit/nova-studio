@@ -1311,3 +1311,103 @@ def test_session_regressions_core_tools_tab_risk_preview_dedup_and_font_fallback
     finally:
         runtime_preapproved_call_id.reset(tok_pre)
         runtime_tool_call_id.reset(tok_cid)
+
+
+def test_browser_fill_secret_enforces_https_password_type_and_never_leaks_plaintext(tmp_path):
+    from unittest.mock import MagicMock
+
+    from core.agent.bot_manager import BotManager
+    from core.agent.browser.policy import BrowserPolicy
+    from core.agent.browser.tools import build_browser_tools
+    from core.agent.secure_forms import BotSecretVault
+    from core.runtime_context import AuthScope
+
+    mgr = BotManager(data_dir=str(tmp_path / "bot_data"))
+    bot = mgr.create_bot("fill_secret_bot", name="FillBot", service_scope="none")
+    scope = AuthScope(issuer="iss", tenant_id="t1", subject="alice")
+    secret_pw = "S3cr3t!Passw0rd#999"
+    secret_user = "admin@example.com"
+    BotSecretVault(mgr.database_path).put_secrets(
+        scope, bot.id, {"username": secret_user, "password": secret_pw}
+    )
+
+    fake_session = MagicMock()
+    fake_session.backend_kind = "sandbox"
+    fake_session.policy = BrowserPolicy(
+        mode="allowlist",
+        allowed_domains=("portal.example.com",),
+        allow_interactions=True,
+        require_approval_for_writes=True,
+    )
+    fake_session.session_id = "bsess_sec"
+    fake_session.live_desktop_ready = False
+
+    def _inspect(ref: str):
+        if ref == "e1":
+            return {"url": "https://portal.example.com/login", "title": "Login", "tag": "input", "role": "textbox", "input_type": "text"}
+        if ref == "e2":
+            return {"url": "https://portal.example.com/login", "title": "Login", "tag": "input", "role": "password", "input_type": "password"}
+        if ref == "e_http":
+            return {"url": "http://portal.example.com/login", "title": "Login", "tag": "input", "role": "password", "input_type": "password"}
+        if ref == "e_bad_host":
+            return {"url": "https://evil.example.org/login", "title": "Login", "tag": "input", "role": "password", "input_type": "password"}
+        raise ValueError("missing ref")
+
+    fake_session.inspect_element.side_effect = _inspect
+    approval_requests: list[dict] = []
+
+    def _approve(req: dict):
+        approval_requests.append(req)
+        return "approve"
+
+    tools = {
+        t.name: t
+        for t in build_browser_tools(
+            fake_session,
+            approval_requester=_approve,
+            bot_id=bot.id,
+            bot_manager=mgr,
+            auth_scope=scope,
+        )
+    }
+    fill_tool = tools["browser_fill_secret"]
+
+    # 1. Missing credential reports credential_unavailable without typing.
+    res_missing = fill_tool.forward({"api_token": "e2"})
+    assert res_missing["ok"] is False
+    assert res_missing["results"]["api_token"] == "credential_unavailable"
+
+    # 2. HTTP origin rejected with insecure_origin.
+    res_http = fill_tool.forward({"password": "e_http"})
+    assert res_http["ok"] is False
+    assert res_http["results"]["password"] == "insecure_origin"
+
+    # 3. Disallowed host rejected with host_mismatch.
+    res_host = fill_tool.forward({"password": "e_bad_host"})
+    assert res_host["ok"] is False
+    assert res_host["results"]["password"] == "host_mismatch"
+
+    # 4. Sensitive field targeting a non-password text input rejected with not_password_field.
+    res_non_pw = fill_tool.forward({"password": "e1"})
+    assert res_non_pw["ok"] is False
+    assert res_non_pw["results"]["password"] == "not_password_field"
+    fake_session.type_text.assert_not_called()
+
+    # 5. Valid HTTPS fill succeeds, requests approval with empty text_preview, never submits, never leaks plaintext.
+    res_ok = fill_tool.forward({"username": "e1", "password": "e2"})
+    assert res_ok == {
+        "ok": True,
+        "url": "https://portal.example.com/login",
+        "filled": ["username", "password"],
+        "results": {"username": "filled", "password": "filled"},
+    }
+    assert secret_pw not in str(res_ok)
+    assert secret_user not in str(res_ok)
+    assert len(approval_requests) == 1
+    assert secret_pw not in str(approval_requests[0])
+    assert secret_user not in str(approval_requests[0])
+    assert approval_requests[0]["payload"]["text_preview"] == ""
+    assert fake_session.type_text.call_args_list == [
+        (("e1", secret_user), {"submit": False}),
+        (("e2", secret_pw), {"submit": False}),
+    ]

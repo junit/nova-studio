@@ -62,6 +62,7 @@ def test_ephemeral_subagent_executes_without_registered_target_and_enforces_read
         service_scope="all",
     )
     fake_manager = MagicMock()
+    fake_manager.database_path = db_path
     fake_manager.metadata_store = SimpleNamespace(path=db_path)
     fake_manager.get_bot.side_effect = lambda bid: caller_bot if bid == "lead" else None
     fake_manager.bot_scope_matches.return_value = True
@@ -138,6 +139,7 @@ def test_background_subagent_spawn_wait_notify_and_cancel(tmp_path: Path) -> Non
 
     fast_engine = MagicMock()
     fast_engine.manager = MagicMock()
+    fast_engine.manager.database_path = db_path
     fast_engine.manager.get_bot.return_value = SimpleNamespace(name="数据分析师")
 
     def _fast_exec(**kwargs):
@@ -175,6 +177,7 @@ def test_background_subagent_spawn_wait_notify_and_cancel(tmp_path: Path) -> Non
     started = threading.Event()
     slow_engine = MagicMock()
     slow_engine.manager = MagicMock()
+    slow_engine.manager.database_path = db_path
     slow_engine.manager.get_bot.return_value = SimpleNamespace(name="慢速研究员")
 
     def _slow_exec(**kwargs):
@@ -204,6 +207,7 @@ def test_background_subagent_spawn_wait_notify_and_cancel(tmp_path: Path) -> Non
 def test_spawn_and_check_tools_and_http_endpoints(tmp_path: Path, monkeypatch) -> None:
     db_path = _make_db(tmp_path)
     bot_mgr = MagicMock()
+    bot_mgr.database_path = db_path
     bot_mgr.metadata_store = SimpleNamespace(path=db_path)
     bot_mgr.get_bot.return_value = BotConfig(
         id="lead", name="主助手", base_prompt="sys", owner_id="alice", visibility="private"

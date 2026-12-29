@@ -143,7 +143,8 @@ export function buildSnapshotExpression(maxChars = 12000) {
       const ref = 'e' + idx;
       el.setAttribute('data-nova-ref', ref);
       const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? (el.getAttribute('type') || 'textbox') : tag);
-      const isPassword = tag === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
+      const inputType = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+      const isPassword = tag === 'input' && inputType === 'password';
       let rawText = el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.getAttribute('placeholder') || '';
       if (!isPassword && !rawText && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
         rawText = el.value || '';
@@ -157,7 +158,7 @@ export function buildSnapshotExpression(maxChars = 12000) {
       if (isPassword) rawText = '[密码输入框]';
       const text = String(rawText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
       const href = tag === 'a' ? String(el.getAttribute('href') || '').slice(0, 200) : '';
-      refs.push({ ref, tag, role, text, href });
+      refs.push({ ref, tag, role, input_type: inputType, text, href });
     }
     let bodyText = (document.body && document.body.innerText) ? String(document.body.innerText).trim() : '';
     if (iframeTexts.length > 0 && bodyText.length < MAX_CHARS) {
@@ -205,7 +206,8 @@ export function buildLocateRefExpression(ref) {
     const rect = el.getBoundingClientRect();
     const tag = String(el.tagName || '').toLowerCase();
     const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? (el.getAttribute('type') || 'textbox') : tag);
-    const isPassword = tag === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
+    const inputType = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+    const isPassword = tag === 'input' && inputType === 'password';
     const text = isPassword
       ? '[密码输入框]'
       : String(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
@@ -213,6 +215,7 @@ export function buildLocateRefExpression(ref) {
       ref: targetRef,
       tag,
       role,
+      input_type: inputType,
       text,
       href: tag === 'a' ? String(el.getAttribute('href') || '').slice(0, 200) : '',
       x: Math.round(offsetX + rect.left + rect.width / 2),

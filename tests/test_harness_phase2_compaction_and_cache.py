@@ -521,3 +521,83 @@ def test_fold_watermark_persists_in_checkpoint_and_hydrates_on_resume(tmp_path):
     assert agent_2._fold_watermark == agent_1._fold_watermark
     wire_after = agent_2.write_memory_to_messages("继续任务")
     assert wire_after == wire_before
+
+
+def test_compaction_overflow_guards_silent_limit_and_strict_fallback_budget():
+    from core.agent.context_runtime import is_context_overflow_error, response_hit_context_limit
+    from core.agent.model_streaming import NativeStreamDelta, is_length_finish_reason
+
+    # 1. Throttling / rate-limit mentioning "too many tokens" must NOT be classified as overflow.
+    assert is_context_overflow_error(RuntimeError("ThrottlingException: Too many tokens, please wait")) is False
+    assert is_context_overflow_error(RuntimeError("Rate limit exceeded: too many tokens")) is False
+    assert is_context_overflow_error(RuntimeError("model_context_window_exceeded")) is True
+    assert is_context_overflow_error(RuntimeError("request_too_large")) is True
+    assert is_length_finish_reason("model_context_window_exceeded") is True
+
+    # 2. Silent context-window cap detection (z.ai / GLM / MiMo shapes).
+    assert response_hit_context_limit(
+        prompt_tokens=130_000, output_tokens=20, finish_reason="stop", context_window=128_000
+    ) is True
+    assert response_hit_context_limit(
+        prompt_tokens=127_000, output_tokens=0, finish_reason="length", context_window=128_000
+    ) is True
+    assert response_hit_context_limit(
+        prompt_tokens=50_000, output_tokens=100, finish_reason="length", context_window=128_000, completion_budget=4096
+    ) is True
+    assert response_hit_context_limit(
+        prompt_tokens=50_000, output_tokens=100, finish_reason="stop", context_window=128_000
+    ) is False
+
+    # 3. NativeToolCallingAgent automatically compacts and retries on silent context-window cap.
+    class _SilentCapModel:
+        model_id = "glm-5.3-flash"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate_native_stream(self, messages, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield NativeStreamDelta(
+                    finish_reason="model_context_window_exceeded",
+                    token_usage=SimpleNamespace(input_tokens=129_000, output_tokens=0, cached_input_tokens=0),
+                )
+            else:
+                yield NativeStreamDelta(content="已压缩并完成", finish_reason="stop")
+
+    model = _SilentCapModel()
+    agent = NativeToolCallingAgent(
+        tools=[],
+        model=model,
+        instructions="sys",
+        context_window=128_000,
+        stream_outputs=True,
+    )
+    out = agent.run("继续分析")
+    assert out == "已压缩并完成"
+    assert model.calls == 2
+    assert agent._overflow_compaction_level == 1
+
+    # 4. Degraded fallback strips duplicate <read-files> and strictly obeys max_chars & max_tokens.
+    msgs = [
+        {"role": "user", "content": f"第 {i} 轮排查 core/agent/engine_{i}.py 错误 " + ("x" * 300)}
+        for i in range(1, 25)
+    ]
+    prev = (
+        "长期目标：保持 API 兼容。\n\n"
+        "<read-files>\nold_stale.py\n</read-files>\n\n"
+        "<modified-files>\nold_mod.py\n</modified-files>\n\n"
+        + ("历史背景" * 300)
+    )
+    degraded = build_degraded_archive(
+        msgs,
+        max_chars=1200,
+        file_ops_block="<read-files>\nfresh.py\n</read-files>",
+        previous_summary=prev,
+        max_tokens=800,
+    )
+    assert degraded["degraded"] is True
+    assert len(degraded["summary"]) <= 1200
+    assert "old_stale.py" not in degraded["summary"]
+    assert degraded["summary"].count("<read-files>") <= 1
+    assert "长期目标：保持 API 兼容" in degraded["summary"]

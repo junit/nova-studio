@@ -49,6 +49,7 @@ from .context_runtime import (
     estimate_tools_tokens,
     fold_native_tool_rounds_with_watermark,
     is_context_overflow_error,
+    response_hit_context_limit,
     sanitize_dangling_tool_calls,
 )
 from .model_parsing import strip_think_content
@@ -1188,6 +1189,35 @@ class NativeToolCallingAgent:
             for _recovery_attempt in range(3):
                 try:
                     yield from _consume_step_stream(wire_messages)
+                    if (
+                        not streamed_this_step
+                        and not tool_acc
+                        and self._overflow_compaction_level < 2
+                        and response_hit_context_limit(
+                            prompt_tokens=step_prompt_tokens,
+                            output_tokens=step_output_tokens,
+                            finish_reason=step_finish_reason,
+                            context_window=self.context_window,
+                        )
+                    ):
+                        self._overflow_compaction_level += 1
+                        self._context_rewrites += 1
+                        yield ReasoningDelta(
+                            delta="⚠️ 检测到模型静默触发上下文窗口上限，已自动压缩历史观测并重试当前步骤。\n"
+                        )
+                        wire_messages = self.write_memory_to_messages(task)
+                        pending_answer_chunks.clear()
+                        pending_answer_chars = 0
+                        step_reasoning_parts.clear()
+                        step_model_reasoning_parts.clear()
+                        step_content_parts.clear()
+                        step_provider_metadata.clear()
+                        saw_tool_calls = False
+                        streamed_this_step = False
+                        step_prompt_tokens = 0
+                        step_output_tokens = 0
+                        step_finish_reason = ""
+                        continue
                     break
                 except Exception as exc:
                     if (

@@ -1134,7 +1134,13 @@ def _browser_tools(c):
             generated_files=c.files,
             db_path=local_db_path,
         )
-        return build_browser_tools(local_session, approval_requester=c.approval_requester)
+        return build_browser_tools(
+            local_session,
+            approval_requester=c.approval_requester,
+            bot_id=bot_id,
+            bot_manager=c.manager,
+            auth_scope=identity,
+        )
 
     bcfg, rt = effective_browser_container_config(getattr(c.manager, "settings_store", None))
     eff_idle_ttl = resolve_effective_browser_idle_ttl(rt)
@@ -1156,7 +1162,13 @@ def _browser_tools(c):
             persist_across_turns=should_persist,
             idle_ttl_seconds=float(eff_idle_ttl) if should_persist else None,
         )
-        return build_browser_tools(session, approval_requester=c.approval_requester)
+        return build_browser_tools(
+        session,
+        approval_requester=c.approval_requester,
+        bot_id=bot_id,
+        bot_manager=c.manager,
+        auth_scope=identity,
+    )
 
     def _create_session() -> BrowserSessionManager:
         return BrowserSessionManager(
@@ -1188,7 +1200,13 @@ def _browser_tools(c):
         session.allow_proxy_fake_ip = allow_fake_ip
     else:
         session = _create_session()
-    return build_browser_tools(session, approval_requester=c.approval_requester)
+    return build_browser_tools(
+        session,
+        approval_requester=c.approval_requester,
+        bot_id=bot_id,
+        bot_manager=c.manager,
+        auth_scope=identity,
+    )
 
 
 def _skill_package_tools(c):
@@ -1275,7 +1293,7 @@ def _builtin_catalog():
             "browser",
             "隔离浏览器沙箱",
             "在独立受控浏览器容器中访问批准 HTTPS 域名，支持无障碍树快照、截图与受审批交互（默认关闭；与无网 Python 沙箱完全隔离）。",
-            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_hover", "browser_scroll", "browser_navigate", "browser_tabs", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
+            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_hover", "browser_scroll", "browser_navigate", "browser_tabs", "browser_fill_secret", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
             contexts=("agent", "delegate"),
             requires=("files",),
             default_enabled=False,

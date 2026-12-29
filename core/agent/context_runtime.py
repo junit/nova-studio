@@ -47,7 +47,15 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"context_length_exceeded|maximum context length|context window|too many tokens"
     r"|prompt is too long|input length.{0,32}exceed|exceeds? the maximum"
     r"|range of input length|token limit|max_tokens.{0,32}exceed|request too large"
+    r"|request_too_large|input is too long for requested model"
+    r"|exceeds the available context size|greater than the context length"
+    r"|context window exceeds limit|model_context_window_exceeded"
     r"|上下文超长|长度超限|超出最大.{0,12}(?:长度|token)",
+    re.IGNORECASE,
+)
+
+_NON_OVERFLOW_RE = re.compile(
+    r"throttling|service unavailable|rate limit|too many requests",
     re.IGNORECASE,
 )
 
@@ -130,9 +138,36 @@ def is_context_overflow_error(exc: BaseException) -> bool:
     status_code = getattr(exc, "status_code", None)
     if status_code in {401, 403, 429}:
         return False
+    msg = str(exc or "")
+    if _NON_OVERFLOW_RE.search(msg):
+        return False
     if status_code == 413:
         return True
-    return bool(_CONTEXT_OVERFLOW_RE.search(str(exc or "")))
+    return bool(_CONTEXT_OVERFLOW_RE.search(msg))
+
+
+def response_hit_context_limit(
+    *,
+    prompt_tokens: int,
+    output_tokens: int,
+    finish_reason: str | None,
+    context_window: int,
+    completion_budget: int = 0,
+) -> bool:
+    """Detect successful responses silently capped by a full context window (e.g. z.ai/GLM)."""
+    from .model_streaming import is_length_finish_reason
+
+    cw = max(0, int(context_window or 0))
+    prompt = max(0, int(prompt_tokens or 0))
+    output = max(0, int(output_tokens or 0))
+    budget = max(0, int(completion_budget or 0))
+    length_stop = is_length_finish_reason(finish_reason)
+
+    if cw > 0 and prompt > cw:
+        return True
+    if cw > 0 and length_stop and output == 0 and prompt >= (cw * 99) // 100:
+        return True
+    return length_stop and budget > 0 and 0 < output < budget
 
 
 @dataclass

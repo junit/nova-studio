@@ -33,8 +33,52 @@ WS_AUTH_SUBPROTOCOL_PREFIX = "nova-browser-auth."
 HEARTBEAT_INTERVAL_MS = 15000
 CLUSTER_TOKEN_HEADER = "X-Local-Browser-Cluster-Token"
 MIN_EXTENSION_VERSION = "0.1.0"
+RECOMMENDED_EXTENSION_VERSION = "0.2.0"
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 PREVIEW_CACHE_SECONDS = 0.8
+
+_PAUSE_BYPASS_RPC_METHODS = frozenset(
+    {
+        "screenshot",
+        "focus",
+        "console_logs",
+        "network_logs",
+        "inspect_element",
+        "tab_list",
+        "tab_return",
+        "close_task",
+    }
+)
+
+
+def _parse_version_tuple(raw: str | None) -> tuple[int, ...] | None:
+    text = str(raw or "").strip().lstrip("vV")
+    if not text:
+        return None
+    parts = text.split(".")
+    nums: list[int] = []
+    for part in parts:
+        clean = part.split("-", 1)[0].split("+", 1)[0].strip()
+        if not clean.isdigit():
+            return None
+        nums.append(int(clean))
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def is_extension_version_outdated(
+    version: str | None,
+    recommended: str = RECOMMENDED_EXTENSION_VERSION,
+) -> bool:
+    """Return True when the connected extension version is missing or older than recommended."""
+    curr = _parse_version_tuple(version)
+    target = _parse_version_tuple(recommended)
+    if target is None:
+        return False
+    if curr is None:
+        return True
+    return curr < target
 
 
 def extract_ws_device_token(subprotocols: Sequence[str], query_token: str = "") -> str:
@@ -83,6 +127,7 @@ class _LocalTaskState:
     last_preview_format: str = "jpeg"
     last_preview_at: float = 0.0
     updated_at: float = field(default_factory=time.time)
+    _pause_hydrated: bool = field(default=False, repr=False)
     _resume_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def __post_init__(self) -> None:
@@ -269,6 +314,7 @@ class LocalBrowserHub:
         self._conn_cond = threading.Condition(self._lock)
         self._conns_by_device: dict[str, _ExtensionConnection] = {}
         self._device_by_owner: dict[tuple[str, str, str], str] = {}
+        self._db_path_by_owner: dict[tuple[str, str, str], str] = {}
         self._tasks: dict[tuple[str, str, str, str], _LocalTaskState] = {}
         self._explicit_node_id = node_id
         self._explicit_internal_url = internal_url
@@ -356,6 +402,8 @@ class LocalBrowserHub:
         to_replace: list[_ExtensionConnection] = []
         okey = _owner_key(issuer, tenant_id, owner_subject)
         with self._lock:
+            if db_path:
+                self._db_path_by_owner[okey] = str(db_path)
             prev_owner_dev = self._device_by_owner.get(okey)
             if prev_owner_dev and prev_owner_dev != device_id:
                 prev_conn = self._conns_by_device.pop(prev_owner_dev, None)
@@ -450,6 +498,102 @@ class LocalBrowserHub:
                 self._tasks[tkey] = state
             return state
 
+    def _remember_db_path(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        db_path: str | None,
+    ) -> str | None:
+        okey = _owner_key(issuer, tenant_id, owner_subject)
+        if db_path:
+            clean = str(db_path)
+            with self._lock:
+                self._db_path_by_owner[okey] = clean
+            return clean
+        with self._lock:
+            return self._db_path_by_owner.get(okey)
+
+    def _persist_pause(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        bot_id: str,
+        paused: bool,
+        reason: str = "",
+        db_path: str | None = None,
+    ) -> None:
+        eff_db = self._remember_db_path(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            db_path=db_path,
+        )
+        if not eff_db:
+            return
+        with suppress(Exception):
+            store = LocalBrowserStore(eff_db)
+            if paused:
+                store.mark_task_paused(
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    bot_id=bot_id,
+                    reason=reason,
+                )
+            else:
+                store.clear_task_paused(
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    bot_id=bot_id,
+                )
+
+    def _hydrate_task_pause(
+        self,
+        state: _LocalTaskState,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        bot_id: str,
+        db_path: str | None = None,
+        force: bool = False,
+    ) -> bool:
+        eff_db = self._remember_db_path(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            db_path=db_path,
+        )
+        with self._lock:
+            if state._pause_hydrated and not force:
+                return bool(state.paused)
+        if not eff_db:
+            with self._lock:
+                return bool(state.paused)
+        try:
+            db_paused = LocalBrowserStore(eff_db).is_task_paused(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+            )
+        except Exception:
+            with self._lock:
+                return bool(state.paused)
+        with self._lock:
+            state.paused = bool(db_paused)
+            if db_paused:
+                state._resume_event.clear()
+            else:
+                state._resume_event.set()
+            state._pause_hydrated = True
+            return bool(state.paused)
+
     def _apply_task_event(
         self,
         *,
@@ -466,14 +610,19 @@ class LocalBrowserHub:
             owner_subject=owner_subject,
             bot_id=bot_id,
         )
+        persist_action: tuple[bool, str] | None = None
         with self._lock:
             state.updated_at = time.time()
             if event == "paused":
                 state.paused = True
+                state._pause_hydrated = True
                 state._resume_event.clear()
+                persist_action = (True, str(payload.get("reason") or "user_interrupt"))
             elif event == "resumed":
                 state.paused = False
+                state._pause_hydrated = True
                 state._resume_event.set()
+                persist_action = (False, "")
             elif event == "tab_borrowed":
                 state.borrowed = True
                 raw_tid = payload.get("tab_id")
@@ -492,17 +641,21 @@ class LocalBrowserHub:
                 state.active = has_active
                 if not has_active:
                     state.paused = False
+                    state._pause_hydrated = True
                     state.current_action = ""
                     state.action_started_at = 0.0
                     state._resume_event.set()
+                    persist_action = (False, "")
             elif event == "stopped":
                 state.active = False
                 state.paused = False
+                state._pause_hydrated = True
                 state.borrowed = False
                 state.borrowed_tab_id = None
                 state.current_action = ""
                 state.action_started_at = 0.0
                 state._resume_event.set()
+                persist_action = (False, "")
             elif event == "tab_closed":
                 raw_tid = payload.get("tab_id")
                 if raw_tid is None or state.borrowed_tab_id == raw_tid or not payload.get("has_borrowed_tab", False):
@@ -512,9 +665,11 @@ class LocalBrowserHub:
                 state.active = has_active
                 if not has_active:
                     state.paused = False
+                    state._pause_hydrated = True
                     state.current_action = ""
                     state.action_started_at = 0.0
                     state._resume_event.set()
+                    persist_action = (False, "")
             elif event == "page_updated":
                 if payload.get("url"):
                     state.url = str(payload["url"])
@@ -523,6 +678,15 @@ class LocalBrowserHub:
                 state.active = True
             elif event == "error":
                 state.last_error = str(payload.get("error") or "")[:300]
+        if persist_action is not None:
+            self._persist_pause(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+                paused=persist_action[0],
+                reason=persist_action[1],
+            )
 
     def _resolve_peer_device(
         self,
@@ -710,6 +874,7 @@ class LocalBrowserHub:
                 state.last_error = str(exc)[:300]
             raise BrowserAccessError(f"本机浏览器操作「{method}」失败: {exc}") from exc
         else:
+            clear_pause = False
             with self._lock:
                 if data.get("url"):
                     state.url = str(data["url"])
@@ -718,9 +883,11 @@ class LocalBrowserHub:
                 if method == "close_task":
                     state.active = False
                     state.paused = False
+                    state._pause_hydrated = True
                     state.borrowed = False
                     state.borrowed_tab_id = None
                     state._resume_event.set()
+                    clear_pause = True
                 elif method == "tab_borrow":
                     state.borrowed = True
                     raw_tid = data.get("tab_id")
@@ -735,14 +902,25 @@ class LocalBrowserHub:
                     state.active = bool(data.get("has_active_tab", False))
                     if not state.active:
                         state.paused = False
+                        state._pause_hydrated = True
                         state.last_preview_b64 = ""
                         state.last_preview_at = 0.0
                         state._resume_event.set()
+                        clear_pause = True
                     state.last_error = ""
                 elif method not in {"focus", "tab_list"}:
                     state.active = True
                     state.last_error = ""
                 state.updated_at = time.time()
+            if clear_pause:
+                self._persist_pause(
+                    issuer=conn.issuer,
+                    tenant_id=conn.tenant_id,
+                    owner_subject=conn.owner_subject,
+                    bot_id=bot_id,
+                    paused=False,
+                    db_path=conn._db_path,
+                )
             return data
         finally:
             if track_action:
@@ -763,6 +941,14 @@ class LocalBrowserHub:
         db_path: str | None = None,
         reconnect_wait_seconds: float = 4.0,
     ) -> dict[str, Any]:
+        if method not in _PAUSE_BYPASS_RPC_METHODS:
+            self.wait_if_paused(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+                db_path=db_path,
+            )
         conn = self._get_local_conn(issuer=issuer, tenant_id=tenant_id, owner_subject=owner_subject)
         peer = None
         if conn is None:
@@ -836,6 +1022,21 @@ class LocalBrowserHub:
             owner_subject=owner_subject,
             bot_id=bot_id,
         )
+        eff_db = self._remember_db_path(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            db_path=db_path,
+        )
+        self._hydrate_task_pause(
+            state,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            bot_id=bot_id,
+            db_path=eff_db,
+            force=bool(eff_db),
+        )
         with self._lock:
             elapsed_ms = (
                 max(0, int((time.time() - state.action_started_at) * 1000))
@@ -870,8 +1071,31 @@ class LocalBrowserHub:
         bot_id: str,
         timeout: float = 300.0,
         stop_checker: Callable[[], bool] | None = None,
+        db_path: str | None = None,
     ) -> None:
+        eff_db = self._remember_db_path(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            db_path=db_path,
+        )
+        state = self._get_or_create_task(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            bot_id=bot_id,
+        )
+        self._hydrate_task_pause(
+            state,
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            bot_id=bot_id,
+            db_path=eff_db,
+            force=bool(eff_db),
+        )
         deadline = time.monotonic() + max(0.5, float(timeout))
+        last_db_check = time.monotonic()
         while time.monotonic() < deadline:
             if stop_checker and stop_checker():
                 return
@@ -887,6 +1111,18 @@ class LocalBrowserHub:
                 evt = state._resume_event
             if evt.wait(timeout=0.5):
                 return
+            if eff_db and (time.monotonic() - last_db_check) >= 1.0:
+                last_db_check = time.monotonic()
+                if not self._hydrate_task_pause(
+                    state,
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    bot_id=bot_id,
+                    db_path=eff_db,
+                    force=True,
+                ):
+                    return
 
     def set_waiting_for_help(
         self,
@@ -978,17 +1214,29 @@ class LocalBrowserHub:
                 with self._lock:
                     if act == "pause":
                         state.paused = True
+                        state._pause_hydrated = True
                         state._resume_event.clear()
                     elif act == "resume":
                         state.paused = False
+                        state._pause_hydrated = True
                         state._resume_event.set()
                     elif act == "stop":
                         state.active = False
                         state.paused = False
+                        state._pause_hydrated = True
                         state.current_action = ""
                         state.action_started_at = 0.0
                         state._resume_event.set()
                     state.updated_at = time.time()
+                self._persist_pause(
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    bot_id=bot_id,
+                    paused=(act == "pause"),
+                    reason="user_pause" if act == "pause" else "",
+                    db_path=db_path,
+                )
                 return self.get_task_status(
                     issuer=issuer,
                     tenant_id=tenant_id,
@@ -1024,8 +1272,18 @@ class LocalBrowserHub:
         if act == "pause":
             with self._lock:
                 state.paused = True
+                state._pause_hydrated = True
                 state._resume_event.clear()
                 state.updated_at = time.time()
+            self._persist_pause(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+                paused=True,
+                reason="user_pause",
+                db_path=db_path,
+            )
             self._send_task_control_best_effort(conn, bot_id=bot_id, action="pause")
             return self.get_task_status(
                 issuer=issuer,
@@ -1038,8 +1296,17 @@ class LocalBrowserHub:
         if act == "resume":
             with self._lock:
                 state.paused = False
+                state._pause_hydrated = True
                 state._resume_event.set()
                 state.updated_at = time.time()
+            self._persist_pause(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+                paused=False,
+                db_path=db_path,
+            )
             self._send_task_control_best_effort(conn, bot_id=bot_id, action="resume")
             return self.get_task_status(
                 issuer=issuer,
@@ -1116,6 +1383,7 @@ class LocalBrowserHub:
         with self._lock:
             state.active = False
             state.paused = False
+            state._pause_hydrated = True
             state.borrowed = False
             state.borrowed_tab_id = None
             state.current_action = ""
@@ -1124,6 +1392,14 @@ class LocalBrowserHub:
             state.last_preview_at = 0.0
             state._resume_event.set()
             state.updated_at = time.time()
+        self._persist_pause(
+            issuer=issuer,
+            tenant_id=tenant_id,
+            owner_subject=owner_subject,
+            bot_id=bot_id,
+            paused=False,
+            db_path=db_path,
+        )
         return self.get_task_status(
             issuer=issuer,
             tenant_id=tenant_id,
@@ -1204,8 +1480,10 @@ __all__ = [
     "MAX_WS_MESSAGE_BYTES",
     "MIN_EXTENSION_VERSION",
     "PROTOCOL_VERSION",
+    "RECOMMENDED_EXTENSION_VERSION",
     "WS_AUTH_SUBPROTOCOL_PREFIX",
     "WS_SUBPROTOCOL",
     "extract_ws_device_token",
+    "is_extension_version_outdated",
     "local_browser_hub",
 ]

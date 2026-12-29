@@ -39,6 +39,8 @@ interface LocalBrowserStatus {
   preferred_backend: BrowserBackendPreference
   extension_package_available: boolean
   min_extension_version: string
+  recommended_extension_version?: string
+  update_available?: boolean
   protocol_version: number
 }
 
@@ -350,6 +352,28 @@ export const LocalBrowserBridgeCard: React.FC<LocalBrowserBridgeCardProps> = ({ 
       {error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
           {error}
+        </div>
+      )}
+
+      {paired && status?.update_available && (
+        <div
+          data-testid="local-browser-update-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          <span className="min-w-0">
+            检测到扩展版本较低（当前 v{status.device?.extension_version || '未知'}，建议升级至 v
+            {status.recommended_extension_version || '0.2.0'}）；解压覆盖后在扩展管理页点击刷新即可。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={downloading || status?.extension_package_available === false}
+            onClick={() => void handleDownloadZip()}
+            className="h-7 px-2.5 text-[11px] border-amber-300 text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:text-amber-100 dark:hover:bg-amber-900/50 cursor-pointer shrink-0"
+          >
+            下载新版扩展 ZIP
+          </Button>
         </div>
       )}
 

@@ -254,6 +254,8 @@ def classify_browser_action_risk(
     match = _HIGH_RISK_TEXT_RE.search(text)
     if match:
         return "high_risk", f"目标元素包含敏感写操作词「{match.group(0)}」"
+    if act == "fill_secret":
+        return "high_risk", "将加密凭据填入浏览器表单（明文不进入模型上下文）"
     if act == "type":
         return "write", "向页面输入框键入文本"
     if act == "select":

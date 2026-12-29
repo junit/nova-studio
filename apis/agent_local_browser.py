@@ -21,8 +21,10 @@ from core.agent.browser.local_hub import (
     MAX_WS_MESSAGE_BYTES,
     MIN_EXTENSION_VERSION,
     PROTOCOL_VERSION,
+    RECOMMENDED_EXTENSION_VERSION,
     WS_SUBPROTOCOL,
     extract_ws_device_token,
+    is_extension_version_outdated,
     local_browser_hub,
 )
 from core.agent.browser.local_store import LocalBrowserStore
@@ -176,6 +178,10 @@ def _build_status_payload(user: CurrentUser, *, db_path: str | None) -> dict:
         "preferred_backend": pref,
         "extension_package_available": _extension_package_available(),
         "min_extension_version": MIN_EXTENSION_VERSION,
+        "recommended_extension_version": RECOMMENDED_EXTENSION_VERSION,
+        "update_available": bool(
+            device is not None and is_extension_version_outdated(device.get("extension_version"))
+        ),
         "protocol_version": PROTOCOL_VERSION,
     }
 

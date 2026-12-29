@@ -780,3 +780,86 @@ def test_stale_single_node_lease_not_false_online_and_reconnect_grace_wait(tmp_p
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=2.0)
         loop.close()
+
+
+def test_persistent_pause_survives_hub_restart_and_version_drift_flag(tmp_path):
+    from apis.agent_local_browser import _build_status_payload
+    from core.agent.browser.local_hub import LocalBrowserHub, RECOMMENDED_EXTENSION_VERSION, is_extension_version_outdated
+    from core.agent.browser.local_store import LocalBrowserStore
+    from core.auth import CurrentUser
+
+    db_file = str(tmp_path / "pause_persist.sqlite3")
+    store = LocalBrowserStore(db_file)
+
+    hub_1 = LocalBrowserHub(node_id="n1", internal_url="", cluster_secret="")
+    st_paused = hub_1.control_task(
+        issuer="iss",
+        tenant_id="t1",
+        owner_subject="u1",
+        bot_id="bot_p1",
+        action="pause",
+        db_path=db_file,
+    )
+    assert st_paused["paused"] is True
+    assert store.is_task_paused(issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1") is True
+    assert store.list_paused_bots(issuer="iss", tenant_id="t1", owner_subject="u1") == ["bot_p1"]
+
+    # Simulate server restart with a brand new hub instance.
+    hub_2 = LocalBrowserHub(node_id="n2", internal_url="", cluster_secret="")
+    st_after_restart = hub_2.get_task_status(
+        issuer="iss",
+        tenant_id="t1",
+        owner_subject="u1",
+        bot_id="bot_p1",
+        db_path=db_file,
+    )
+    assert st_after_restart["paused"] is True
+
+    # Resuming clears DB pause flag.
+    st_resumed = hub_2.control_task(
+        issuer="iss",
+        tenant_id="t1",
+        owner_subject="u1",
+        bot_id="bot_p1",
+        action="resume",
+        db_path=db_file,
+    )
+    assert st_resumed["paused"] is False
+    assert store.is_task_paused(issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1") is False
+
+    # Stopping also clears DB pause flag.
+    hub_2.control_task(
+        issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1", action="pause", db_path=db_file
+    )
+    assert store.is_task_paused(issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1") is True
+    hub_2.control_task(
+        issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1", action="stop", db_path=db_file
+    )
+    assert store.is_task_paused(issuer="iss", tenant_id="t1", owner_subject="u1", bot_id="bot_p1") is False
+
+    # Extension version drift detection.
+    assert is_extension_version_outdated("0.1.0", "0.2.0") is True
+    assert is_extension_version_outdated("", "0.2.0") is True
+    assert is_extension_version_outdated("0.2.0", "0.2.0") is False
+    assert is_extension_version_outdated("0.3.0", "0.2.0") is False
+
+    issued = store.create_pairing_code(issuer="iss", tenant_id="t1", owner_subject="u1", label="OldMac")
+    store.exchange_pairing_code(
+        issued["pairing_code"], label="OldMac", extension_version="0.1.0", browser_name="Chrome"
+    )
+    user = CurrentUser(
+        subject="u1",
+        roles=frozenset({"operator"}),
+        claims={"iss": "iss", "tid": "t1"},
+    )
+    payload_old = _build_status_payload(user, db_path=db_file)
+    assert payload_old["recommended_extension_version"] == RECOMMENDED_EXTENSION_VERSION
+    assert payload_old["update_available"] is True
+
+    dev = store.get_active_device(issuer="iss", tenant_id="t1", owner_subject="u1")
+    assert dev is not None
+    store.set_device_online(
+        dev["device_id"], node_id="n2", node_url="", lease_ttl_seconds=45.0, extension_version="0.2.0", browser_name="Chrome"
+    )
+    payload_new = _build_status_payload(user, db_path=db_file)
+    assert payload_new["update_available"] is False

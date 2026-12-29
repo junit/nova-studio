@@ -686,6 +686,7 @@ export class CdpTaskEngine {
           ref: located.ref,
           tag: located.tag,
           role: located.role,
+          input_type: located.input_type || '',
           text: located.text,
           href: located.href,
         };

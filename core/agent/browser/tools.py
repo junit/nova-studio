@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
 from core.agent.permission_policy import is_approval_granted
+from core.agent.secure_forms import BotSecretVault
 from core.agent.tool_base import BaseTool as Tool
 from core.agent.tool_runtime import _get_tool_dep, _register_tool_deps
 from core.runtime_context import (
@@ -17,9 +19,16 @@ from core.runtime_context import (
 from .policy import (
     BrowserAccessError,
     classify_browser_action_risk,
+    validate_browser_url,
     validate_local_browser_url,
 )
 from .session import BrowserSessionManager
+
+_SENSITIVE_SECRET_FIELD_RE = re.compile(
+    r"(?:pass|pwd|secret|token|pin|api_?key|private_?key|credential)",
+    re.IGNORECASE,
+)
+_MAX_FILL_SECRET_TARGETS = 8
 
 
 def _is_current_call_preapproved() -> bool:
@@ -922,12 +931,190 @@ class BrowserCloseTool(Tool):
         return {"ok": True, "closed": True}
 
 
+class BrowserFillSecretTool(Tool):
+    name = "browser_fill_secret"
+    concurrent_safe = False
+    mutates_state = True
+    description = (
+        "将用户通过 request_secure_form 存入加密凭据库的字段值直接填入当前浏览器的 HTTPS 表单输入框。"
+        "明文由服务端直接解析并注入，绝不会进入模型上下文、审批预览或返回结果；"
+        "密码类字段仅允许填入 type='password' 输入框，且绝不会自动提交。"
+        "填入完成后严禁对密码框执行截图确认。"
+    )
+    inputs = {
+        "targets": {
+            "type": "object",
+            "description": "加密字段名到页面元素 ref 的映射（1~8 项），例如 {\"username\": \"e2\", \"password\": \"e3\"}",
+        }
+    }
+    output_type = "object"
+
+    def __init__(
+        self,
+        session: BrowserSessionManager,
+        *,
+        bot_id: str,
+        bot_manager: Any | None = None,
+        auth_scope: Any | None = None,
+        approval_requester: Any | None = None,
+    ) -> None:
+        super().__init__()
+        _register_tool_deps(
+            self,
+            browser_session=session,
+            bot_id=str(bot_id or "").strip(),
+            bot_manager=bot_manager,
+            auth_scope=auth_scope,
+            approval_requester=approval_requester,
+        )
+
+    def forward(self, targets: dict[str, str]) -> dict[str, Any]:
+        if is_read_only_mode():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "当前会话处于「只读安全模式」，已拦截向浏览器填入加密凭据。",
+            }
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        if not session.policy.allow_interactions:
+            return {"ok": False, "error": "当前浏览器策略未开启页面交互（allow_interactions=false）"}
+        if not isinstance(targets, dict) or not (1 <= len(targets) <= _MAX_FILL_SECRET_TARGETS):
+            return {
+                "ok": False,
+                "error": f"targets 必须是包含 1~{_MAX_FILL_SECRET_TARGETS} 项的字段名到元素 ref 映射对象",
+            }
+        clean_targets: dict[str, str] = {}
+        for raw_field, raw_ref in targets.items():
+            field_name = str(raw_field or "").strip()
+            ref = str(raw_ref or "").strip()
+            if not field_name or len(field_name) > 64 or not ref or len(ref) > 32:
+                return {"ok": False, "error": "targets 中的字段名或元素 ref 格式无效"}
+            clean_targets[field_name] = ref
+
+        bot_id = str(_get_tool_dep(self, "bot_id", "") or "").strip()
+        bot_manager = _get_tool_dep(self, "bot_manager", None)
+        auth_scope = _get_tool_dep(self, "auth_scope", None)
+        db_path = (
+            getattr(getattr(bot_manager, "metadata_store", None), "path", None)
+            or getattr(bot_manager, "database_path", None)
+        )
+        if not bot_id or not db_path:
+            return {"ok": False, "error": "当前上下文未绑定加密凭据库，无法解析凭据"}
+        if auth_scope is None:
+            scope_helper = getattr(bot_manager, "_bot_secret_scope", None)
+            if not callable(scope_helper):
+                return {"ok": False, "error": "当前上下文缺少认证范围，无法读取凭据"}
+            auth_scope = scope_helper(bot_id)
+
+        vault = BotSecretVault(str(db_path))
+        resolved_values: dict[str, str] = {}
+        missing_results: dict[str, str] = {}
+        for field_name in clean_targets:
+            secret_val = vault.get_secret(auth_scope, bot_id, field_name)
+            if secret_val is None:
+                missing_results[field_name] = "credential_unavailable"
+            else:
+                resolved_values[field_name] = secret_val
+        if missing_results:
+            return {
+                "ok": False,
+                "results": missing_results,
+                "error": "部分加密凭据不存在，请先调用 request_secure_form 收集后再试。",
+            }
+
+        backend_kind = str(getattr(session, "backend_kind", "sandbox") or "sandbox").strip().lower()
+        primary_url = ""
+        primary_title = ""
+        field_results: dict[str, str] = {}
+        for field_name, ref in clean_targets.items():
+            try:
+                info = dict(session.inspect_element(ref) or {})
+            except Exception:
+                return {
+                    "ok": False,
+                    "results": {field_name: "ref_not_found"},
+                    "error": f"未找到元素引用 '{ref}'，请先调用 browser_snapshot 刷新页面索引。",
+                }
+            page_url = str(info.get("url") or "").strip()
+            page_title = str(info.get("title") or "").strip()
+            if not page_url.lower().startswith("https://"):
+                return {
+                    "ok": False,
+                    "results": {field_name: "insecure_origin"},
+                    "error": "加密凭据仅允许填入 HTTPS 安全页面，已拒绝明文 HTTP 或未知来源。",
+                }
+            try:
+                if backend_kind in {"local", "local_extension"}:
+                    validate_local_browser_url(page_url, session.policy, is_navigation=False)
+                else:
+                    validate_browser_url(page_url, session.policy, is_navigation=False)
+            except BrowserAccessError as exc:
+                return {
+                    "ok": False,
+                    "results": {field_name: "host_mismatch"},
+                    "error": f"当前页面域名未通过策略校验：{exc}",
+                }
+            tag = str(info.get("tag") or "").strip().lower()
+            role = str(info.get("role") or "").strip().lower()
+            input_type = str(info.get("input_type") or "").strip().lower()
+            is_editable = tag in {"input", "textarea"} or role in {"textbox", "searchbox", "password"}
+            if not is_editable:
+                return {
+                    "ok": False,
+                    "results": {field_name: "not_editable"},
+                    "error": f"元素引用 '{ref}' 不是可编辑输入框。",
+                }
+            if _SENSITIVE_SECRET_FIELD_RE.search(field_name) and not (
+                input_type == "password" or role == "password"
+            ):
+                return {
+                    "ok": False,
+                    "results": {field_name: "not_password_field"},
+                    "error": f"敏感字段 '{field_name}' 仅允许填入 type='password' 密码框。",
+                }
+            if not primary_url:
+                primary_url = page_url
+                primary_title = page_title
+
+        denied = _check_browser_approval(
+            self,
+            action="fill_secret",
+            session=session,
+            ref=",".join(clean_targets.values()),
+            target_info={
+                "url": primary_url,
+                "title": primary_title,
+                "role": "form",
+                "text": f"加密字段: {', '.join(sorted(clean_targets.keys()))}",
+            },
+            submit=False,
+            text_preview="",
+        )
+        if denied is not None:
+            return denied
+
+        filled: list[str] = []
+        for field_name, ref in clean_targets.items():
+            session.type_text(ref, resolved_values[field_name], submit=False)
+            filled.append(field_name)
+            field_results[field_name] = "filled"
+        return {
+            "ok": True,
+            "url": primary_url,
+            "filled": filled,
+            "results": field_results,
+        }
+
+
 def build_browser_tools(
     session: BrowserSessionManager,
     *,
     approval_requester: Any | None = None,
+    bot_id: str | None = None,
+    bot_manager: Any | None = None,
+    auth_scope: Any | None = None,
 ) -> list[Tool]:
-    return [
+    tools: list[Tool] = [
         BrowserOpenTool(session),
         BrowserSnapshotTool(session),
         BrowserScreenshotTool(session),
@@ -945,6 +1132,17 @@ def build_browser_tools(
         BrowserNetworkTool(session),
         BrowserCloseTool(session),
     ]
+    if bot_id and bot_manager is not None:
+        tools.append(
+            BrowserFillSecretTool(
+                session,
+                bot_id=bot_id,
+                bot_manager=bot_manager,
+                auth_scope=auth_scope,
+                approval_requester=approval_requester,
+            )
+        )
+    return tools
 
 
 __all__ = [
@@ -952,6 +1150,7 @@ __all__ = [
     "BrowserCloseTool",
     "BrowserConsoleTool",
     "BrowserDownloadTool",
+    "BrowserFillSecretTool",
     "BrowserHoverTool",
     "BrowserNavigateTool",
     "BrowserNetworkTool",

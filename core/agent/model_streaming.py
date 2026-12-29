@@ -406,7 +406,7 @@ class NativeModelResponse:
 
 
 _LENGTH_FINISH_REASONS = frozenset(
-    {"length", "max_tokens", "max_output_tokens", "incomplete"}
+    {"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"}
 )
 
 

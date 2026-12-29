@@ -61,6 +61,16 @@ CREATE TABLE IF NOT EXISTS local_browser_preferences (
     updated_at DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (issuer, tenant_id, owner_subject)
 );
+
+CREATE TABLE IF NOT EXISTS local_browser_task_pauses (
+    issuer TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    paused_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (issuer, tenant_id, owner_subject, bot_id)
+);
 """
 
 _schema_lock = threading.RLock()
@@ -625,6 +635,122 @@ class LocalBrowserStore:
         except Exception:
             rollback_if_needed(conn)
             raise
+        finally:
+            conn.close()
+
+    def mark_task_paused(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        bot_id: str,
+        reason: str = "",
+    ) -> None:
+        now = time.time()
+        conn = _ensure_schema(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO local_browser_task_pauses (
+                    issuer, tenant_id, owner_subject, bot_id, reason, paused_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(issuer, tenant_id, owner_subject, bot_id) DO UPDATE SET
+                    reason = excluded.reason,
+                    paused_at = excluded.paused_at
+                """,
+                (
+                    str(issuer or ""),
+                    str(tenant_id or ""),
+                    str(owner_subject or ""),
+                    str(bot_id or ""),
+                    str(reason or "")[:300],
+                    now,
+                ),
+            )
+            commit_if_needed(conn)
+        except Exception:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def clear_task_paused(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        bot_id: str,
+    ) -> bool:
+        conn = _ensure_schema(self.db_path)
+        try:
+            cur = conn.execute(
+                """
+                DELETE FROM local_browser_task_pauses
+                WHERE issuer = ? AND tenant_id = ? AND owner_subject = ? AND bot_id = ?
+                """,
+                (
+                    str(issuer or ""),
+                    str(tenant_id or ""),
+                    str(owner_subject or ""),
+                    str(bot_id or ""),
+                ),
+            )
+            commit_if_needed(conn)
+            return int(getattr(cur, "rowcount", 0) or 0) > 0
+        except Exception:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
+    def is_task_paused(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        bot_id: str,
+    ) -> bool:
+        conn = _ensure_schema(self.db_path)
+        try:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM local_browser_task_pauses
+                WHERE issuer = ? AND tenant_id = ? AND owner_subject = ? AND bot_id = ?
+                """,
+                (
+                    str(issuer or ""),
+                    str(tenant_id or ""),
+                    str(owner_subject or ""),
+                    str(bot_id or ""),
+                ),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def list_paused_bots(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+    ) -> list[str]:
+        conn = _ensure_schema(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT bot_id
+                FROM local_browser_task_pauses
+                WHERE issuer = ? AND tenant_id = ? AND owner_subject = ?
+                ORDER BY paused_at DESC
+                """,
+                (str(issuer or ""), str(tenant_id or ""), str(owner_subject or "")),
+            ).fetchall()
+            return [str(r["bot_id"]) for r in rows]
         finally:
             conn.close()
 

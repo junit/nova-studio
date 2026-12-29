@@ -172,13 +172,70 @@ def repair_summary_with_gaps(
     return "\n\n".join(p for p in parts if p).strip()
 
 
+_FALLBACK_OMISSION = "[Earlier context omitted to keep the fallback summary within its token budget.]"
+
+
+def _strip_file_ops_blocks(text: str) -> str:
+    """Remove persisted <read-files>/<modified-files> XML blocks to avoid duplicate stacking."""
+    cleaned = str(text or "")
+    for tag in ("read-files", "modified-files"):
+        open_tag = f"<{tag}>"
+        close_tag = f"</{tag}>"
+        while True:
+            start = cleaned.find(open_tag)
+            if start < 0:
+                break
+            end = cleaned.find(close_tag, start + len(open_tag))
+            if end < 0:
+                break
+            cleaned = cleaned[:start] + cleaned[end + len(close_tag) :]
+    return cleaned.strip()
+
+
+def _fit_text_to_budget(
+    text: str,
+    *,
+    max_chars: int,
+    max_tokens: int | None,
+    keep_end: bool,
+) -> str:
+    """Binary-search the largest prefix or suffix that fits within char and token budgets."""
+    from ..context_runtime import estimate_text_tokens
+
+    def _fits(candidate: str) -> bool:
+        if len(candidate) > max_chars:
+            return False
+        if max_tokens is not None and max_tokens >= 0:
+            return estimate_text_tokens(candidate) <= max_tokens
+        return True
+
+    if _fits(text):
+        return text
+    if max_chars <= 0:
+        return ""
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        cand = text[-mid:] if keep_end else text[:mid]
+        if _fits(cand):
+            low = mid
+        else:
+            high = mid - 1
+    return text[-low:] if (keep_end and low > 0) else text[:low]
+
+
 def build_degraded_archive(
     messages: Sequence[Mapping[str, Any]],
     *,
     max_chars: int = 4000,
     file_ops_block: str = "",
+    previous_summary: str = "",
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Build a bounded raw-excerpt fallback archive when semantic compaction fails."""
+    """Build a strictly bounded raw-excerpt fallback archive when semantic compaction fails."""
+    from ..context_runtime import estimate_text_tokens
+
+    budget_chars = max(0, int(max_chars))
     identifiers = extract_critical_identifiers(messages, limit=40)
     lines: list[str] = []
     for msg in messages:
@@ -189,22 +246,99 @@ def build_degraded_archive(
         if text:
             lines.append(f"[{role}] {text[:240]}")
 
-    joined = "\n".join(lines)
-    if len(joined) > max_chars:
-        head_len = max(200, int(max_chars * 0.45))
-        tail_len = max(200, max_chars - head_len - 48)
-        joined = joined[:head_len] + "\n...(中间已降级归档省略)...\n" + joined[-tail_len:]
+    prev_clean = _strip_file_ops_blocks(redact_secrets(previous_summary)) if previous_summary else ""
+    ops_clean = file_ops_block.strip()
+    header = "【上下文降级原始归档】"
 
-    parts = ["【上下文降级原始归档】", joined] if joined else ["【上下文降级原始归档】"]
-    if identifiers:
-        parts.append("<identifiers>\n" + "\n".join(identifiers) + "\n</identifiers>")
-    if file_ops_block.strip():
-        parts.append(file_ops_block.strip())
+    def _assemble(prev_txt: str, body_txt: str, idents: list[str], ops_txt: str) -> str:
+        parts = [header]
+        if prev_txt:
+            parts.append(prev_txt)
+        if body_txt:
+            parts.append(body_txt)
+        if idents:
+            parts.append("<identifiers>\n" + "\n".join(idents) + "\n</identifiers>")
+        if ops_txt:
+            parts.append(ops_txt)
+        return "\n\n".join(parts).strip()
+
+    def _within_budget(text: str) -> bool:
+        if len(text) > budget_chars:
+            return False
+        if max_tokens is not None and max_tokens >= 0:
+            return estimate_text_tokens(text) <= max_tokens
+        return True
+
+    joined = "\n".join(lines)
+    candidate = _assemble(prev_clean, joined, identifiers, ops_clean)
+    if _within_budget(candidate):
+        return {
+            "degraded": True,
+            "summary": candidate,
+            "identifiers": identifiers,
+        }
+
+    # Trim previous_summary first (keep start/goal within half the budget), never stacking old file ops.
+    if prev_clean:
+        prev_clean = _fit_text_to_budget(
+            prev_clean,
+            max_chars=max(0, budget_chars // 2),
+            max_tokens=(max_tokens // 2) if (max_tokens is not None and max_tokens >= 0) else None,
+            keep_end=False,
+        )
+        candidate = _assemble(prev_clean, joined, identifiers, ops_clean)
+        if _within_budget(candidate):
+            return {
+                "degraded": True,
+                "summary": candidate,
+                "identifiers": identifiers,
+            }
+
+    # Shrink raw archive excerpt (preserving newest lines with an omission marker).
+    if joined:
+        overhead = _assemble(prev_clean, _FALLBACK_OMISSION + "\n", identifiers, ops_clean)
+        rem_chars = budget_chars - len(overhead) - 2
+        if rem_chars > 0:
+            # Binary search newest suffix of joined so total assembled text strictly fits.
+            low, high = 0, len(joined)
+            best_body = ""
+            while low <= high:
+                mid = (low + high) // 2
+                body_try = f"{_FALLBACK_OMISSION}\n{joined[-mid:]}" if mid > 0 else _FALLBACK_OMISSION
+                if _within_budget(_assemble(prev_clean, body_try, identifiers, ops_clean)):
+                    best_body = body_try
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            joined = best_body
+        else:
+            joined = _FALLBACK_OMISSION if _within_budget(_assemble(prev_clean, _FALLBACK_OMISSION, identifiers, ops_clean)) else ""
+
+    # Shrink identifiers if total still exceeds strict budget.
+    kept_idents = list(identifiers)
+    while kept_idents and not _within_budget(_assemble(prev_clean, joined, kept_idents, ops_clean)):
+        kept_idents.pop()
+
+    # Last resort: drop omission marker or trim remaining text to strictly obey budget.
+    final = _assemble(prev_clean, joined, kept_idents, ops_clean)
+    if not _within_budget(final) and joined:
+        joined = ""
+        final = _assemble(prev_clean, joined, kept_idents, ops_clean)
+    if not _within_budget(final) and prev_clean:
+        prev_clean = _fit_text_to_budget(
+            prev_clean,
+            max_chars=max(0, budget_chars - len(_assemble("", "", kept_idents, ops_clean)) - 2),
+            max_tokens=None,
+            keep_end=False,
+        )
+        final = _assemble(prev_clean, joined, kept_idents, ops_clean)
+    if not _within_budget(final):
+        final = _fit_text_to_budget(final, max_chars=budget_chars, max_tokens=max_tokens, keep_end=False)
 
     return {
         "degraded": True,
-        "summary": "\n\n".join(parts).strip(),
-        "identifiers": identifiers,
+        "summary": final,
+        "identifiers": kept_idents,
     }
 
 
