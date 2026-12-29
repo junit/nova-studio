@@ -49,6 +49,7 @@ from core.agent.sandbox.work_sync import (
 from core.agent.workspace_snapshot import WorkspaceSnapshotStore
 from core.auth import CurrentUser, current_user
 from core.persistence import SqliteAuditStore
+from core.runtime_context import AuthScope, runtime_auth_scope
 
 from . import agent_dependencies
 from .agent_dependencies import require_bot_access
@@ -574,7 +575,13 @@ async def sandbox_terminal_websocket(
         },
         ensure_ascii=False,
     )
-    cfg = _resolve_sandbox_cfg()
+    scope_token = runtime_auth_scope.set(
+        AuthScope(issuer=ticket_issuer, tenant_id=ticket_tenant, subject=ticket_subject)
+    )
+    try:
+        cfg = _resolve_sandbox_cfg(bot_id)
+    finally:
+        runtime_auth_scope.reset(scope_token)
 
     if cfg.backend == "remote":
         try:
@@ -585,6 +592,7 @@ async def sandbox_terminal_websocket(
                 rows=rows,
                 cols=cols,
                 read_only=is_read_only,
+                template=getattr(cfg, "template", None),
             )
         except SandboxUnavailableError as exc:
             await websocket.close(code=1011, reason=str(exc)[:120])
@@ -665,15 +673,20 @@ async def sandbox_terminal_websocket(
         return
 
     # Local Docker backend
-    try:
-        container_name, _created, executor = await asyncio.to_thread(
-            _ensure_local_container,
-            sandbox_key,
-            cfg,
-        )
-    except Exception as exc:
-        await websocket.close(code=1011, reason=str(exc)[:120])
-        return
+    existing_exec = persistent_sandbox_pool.get_executor(sandbox_key)
+    if existing_exec is not None and getattr(existing_exec, "container_name", ""):
+        container_name = str(existing_exec.container_name)
+        executor = existing_exec
+    else:
+        try:
+            container_name, _created, executor = await asyncio.to_thread(
+                _ensure_local_container,
+                sandbox_key,
+                cfg,
+            )
+        except Exception as exc:
+            await websocket.close(code=1011, reason=str(exc)[:120])
+            return
 
     if not persistent_sandbox_pool.pin_pty(sandbox_key):
         await websocket.close(code=1011, reason="Sandbox container unavailable")
@@ -833,7 +846,7 @@ def push_workspace_to_sandbox(
     if not _is_files_capability_enabled(bot_id):
         raise HTTPException(status_code=403, detail="当前智能体未启用文件能力，禁止推送工作区")
     body = payload or WorkspacePushPayload()
-    cfg = _resolve_sandbox_cfg()
+    cfg = _resolve_sandbox_cfg(bot_id)
     sandbox_key = _sandbox_session_key(bot_id, user)
     try:
         res = _push_workspace_into_sandbox(

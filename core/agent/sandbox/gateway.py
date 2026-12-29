@@ -1008,6 +1008,7 @@ def create_sandbox_gateway_app(
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="Invalid payload")
         want_ensure = bool(body.get("ensure", True))
+        req_template = body.get("template")
         prune = bool(body.get("prune_writable_areas", False))
         ensure_standard_dirs = bool(body.get("ensure_standard_dirs", False))
         files = list(body.get("files") or [])
@@ -1017,7 +1018,7 @@ def create_sandbox_gateway_app(
             if not want_ensure:
                 raise HTTPException(status_code=404, detail="Sandbox session not found")
             try:
-                entry, created = await _ensure_persistent_container(clean_key)
+                entry, created = await _ensure_persistent_container(clean_key, template=req_template)
             except SandboxUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except RuntimeError as exc:
@@ -1146,9 +1147,18 @@ def create_sandbox_gateway_app(
             cols = DEFAULT_PTY_COLS
         raw_ro = str(websocket.query_params.get("read_only") or "").strip().lower()
         is_read_only = raw_ro in {"1", "true", "yes"}
+        raw_tpl = str(websocket.query_params.get("template") or "").strip()
 
         try:
-            entry, _created = await _ensure_persistent_container(clean_key)
+            if raw_tpl:
+                entry, _created = await _ensure_persistent_container(clean_key, template=raw_tpl)
+            else:
+                await session_registry.prune_idle()
+                existing = await session_registry.get_entry(clean_key)
+                if existing is not None:
+                    entry = existing
+                else:
+                    entry, _created = await _ensure_persistent_container(clean_key)
         except SandboxUnavailableError as exc:
             await websocket.close(code=1011, reason=str(exc)[:120])
             return

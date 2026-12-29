@@ -446,3 +446,210 @@ def test_coding_diff_script_api_and_gateway(tmp_path: Path, monkeypatch: pytest.
             ).status_code
             == 404
         )
+
+
+def test_ensure_remote_terminal_session_forwards_explicit_template(monkeypatch):
+    from core.agent.sandbox import remote_backend
+
+    captured: dict = {}
+
+    class _FakeResp:
+        status_code = 200
+        content = b'{"container_name":"c1","created":true}'
+
+        def json(self):
+            return {"container_name": "c1", "created": True}
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return _FakeResp()
+
+    monkeypatch.setattr(remote_backend.httpx2, "Client", _FakeClient)
+    cfg = SandboxConfig(
+        backend="remote",
+        remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions",
+        remote_token="tok-123",
+        template="analytics",
+    )
+    out = remote_backend.ensure_remote_terminal_session(cfg, "bot_1:alice", template="coding")
+    assert out["created"] is True
+    assert captured["url"].endswith("/v1/sandbox/terminal/ensure")
+    assert captured["json"] == {"session_key": "bot_1:alice", "template": "coding"}
+    assert captured["headers"] == {"Authorization": "Bearer tok-123"}
+
+
+def test_derive_terminal_ws_url_and_work_push_template_forwarding(monkeypatch):
+    from core.agent.sandbox import remote_backend
+
+    coding_url = remote_backend._derive_terminal_ws_url(
+        "ws://127.0.0.1:9999/v1/sandbox/sessions",
+        "bot_1:alice",
+        rows=30,
+        cols=100,
+        read_only=False,
+        template="coding",
+    )
+    assert "template=coding" in coding_url
+
+    analytics_url = remote_backend._derive_terminal_ws_url(
+        "ws://127.0.0.1:9999/v1/sandbox/sessions",
+        "bot_1:alice",
+        template="analytics",
+    )
+    assert "template=" not in analytics_url
+
+    captured: dict = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True, "pushed_count": 0}
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return _FakeResp()
+
+    monkeypatch.setattr(remote_backend.httpx2, "Client", _FakeClient)
+    cfg = SandboxConfig(
+        backend="remote",
+        remote_url="ws://127.0.0.1:9999/v1/sandbox/sessions",
+        remote_token="tok-push",
+        template="coding",
+    )
+    res = remote_backend.push_remote_sandbox_work(cfg, "bot_1:alice", [], ensure=True)
+    assert res["ok"] is True
+    assert captured["url"].endswith("/v1/sandbox/sessions/bot_1%3Aalice/work/push")
+    assert captured["json"]["template"] == "coding"
+    assert captured["headers"] == {"Authorization": "Bearer tok-push"}
+
+
+def test_gateway_terminal_ws_preserves_existing_coding_container():
+    import pty
+
+    from fastapi.testclient import TestClient
+
+    from core.agent.sandbox import gateway as sb_gateway
+    from core.agent.sandbox.pty_manager import SpawnedPtyHandle
+
+    spawned: list[str] = []
+    disposed: list[str] = []
+    pty_containers: list[str] = []
+
+    class _AsyncFakeProc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            self.returncode = 0
+            return 0
+
+    class _SyncFakeProc:
+        def __init__(self):
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            del timeout
+            self.returncode = 0
+            return 0
+
+        def send_signal(self, _sig):
+            pass
+
+        def terminate(self):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+    async def _fake_spawner():
+        cname = f"fake-coding-{len(spawned) + 1}"
+        spawned.append(cname)
+        return cname, _AsyncFakeProc(), b'{"kind":"ready"}'
+
+    async def _fake_disposer(cname, _proc):
+        disposed.append(cname)
+
+    def _fake_pty_spawner(docker_bin, container_name, *, rows=24, cols=80, env=None):
+        del docker_bin, rows, cols, env
+        pty_containers.append(container_name)
+        master_fd, slave_fd = pty.openpty()
+        proc = _SyncFakeProc()
+
+        def _close():
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+
+        return SpawnedPtyHandle(
+            master_fd=master_fd,
+            proc=proc,
+            on_resize=lambda _r, _c: None,
+            on_close=_close,
+        )
+
+    gw_app = sb_gateway.create_sandbox_gateway_app(
+        auth_token="gw-tok",
+        config=SandboxConfig(backend="docker", template="analytics"),
+        warm_pool_size=0,
+        container_spawner=_fake_spawner,
+        container_disposer=_fake_disposer,
+        pty_spawner=_fake_pty_spawner,
+    )
+    with TestClient(gw_app) as client:
+        ens = client.post(
+            "/v1/sandbox/terminal/ensure",
+            json={"session_key": "coder_1:alice", "template": "coding"},
+            headers={"Authorization": "Bearer gw-tok"},
+        )
+        assert ens.status_code == 200
+        body = ens.json()
+        assert body["template"] == "coding"
+        assert body["created"] is True
+        assert body["container_name"] == "fake-coding-1"
+
+        with client.websocket_connect(
+            "/v1/sandbox/terminal?session_key=coder_1:alice&rows=24&cols=80",
+            headers={"Authorization": "Bearer gw-tok"},
+        ) as ws:
+            ready = json.loads(ws.receive_text())
+            assert ready["type"] == "ready"
+            assert ready["container_name"] == "fake-coding-1"
+
+    assert spawned == ["fake-coding-1"]
+    assert pty_containers == ["fake-coding-1"]
+    assert disposed == ["fake-coding-1"]

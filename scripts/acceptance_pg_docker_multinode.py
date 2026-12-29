@@ -205,6 +205,7 @@ def _start_gateway(
     pg_url: str,
     shared_token: str,
     sandbox_image: str,
+    coding_image: str,
     browser_image: str,
 ) -> subprocess.Popen[str]:
     env = _python_env()
@@ -219,6 +220,7 @@ def _start_gateway(
             "NOVA_STUDIO_SANDBOX_WARM_POOL_SIZE": "0",
             "NOVA_STUDIO_SANDBOX_GATEWAY_HEARTBEAT_INTERVAL": "2",
             "NOVA_STUDIO_SANDBOX_IMAGE": sandbox_image,
+            "NOVA_STUDIO_SANDBOX_CODING_IMAGE": coding_image,
             "NOVA_STUDIO_BROWSER_IMAGE": browser_image,
             "NOVA_STUDIO_BROWSER_LIVE_DESKTOP": "true",
         }
@@ -238,6 +240,7 @@ def _start_app_node(
     port: int,
     pg_url: str,
     shared_token: str,
+    coding_image: str,
     browser_image: str,
     master_key_b64: str,
 ) -> subprocess.Popen[str]:
@@ -261,6 +264,7 @@ def _start_app_node(
             "NOVA_STUDIO_SANDBOX_BACKEND": "remote",
             "NOVA_STUDIO_SANDBOX_REMOTE_URL": "auto",
             "NOVA_STUDIO_SANDBOX_REMOTE_TOKEN": shared_token,
+            "NOVA_STUDIO_SANDBOX_CODING_IMAGE": coding_image,
             "NOVA_STUDIO_BROWSER_IMAGE": browser_image,
             "NOVA_STUDIO_BROWSER_LIVE_DESKTOP": "true",
             "NOVA_STUDIO_AUTO_RESUME_ENABLED": "false",
@@ -323,6 +327,7 @@ def _run_acceptance(
     pg_image: str,
     database_url: str | None,
     sandbox_image: str,
+    coding_image: str,
     browser_image: str,
     skip_browser: bool,
     timeout: float,
@@ -366,8 +371,8 @@ def _run_acceptance(
             pg_container, pg_url = _start_postgres_container(pg_image, pg_port)
         _wait_for_postgres(pg_url, min(timeout, 45.0))
 
-        gw1_proc = _start_gateway("gw-1", gw1_port, pg_url, shared_token, sandbox_image, browser_image)
-        gw2_proc = _start_gateway("gw-2", gw2_port, pg_url, shared_token, sandbox_image, browser_image)
+        gw1_proc = _start_gateway("gw-1", gw1_port, pg_url, shared_token, sandbox_image, coding_image, browser_image)
+        gw2_proc = _start_gateway("gw-2", gw2_port, pg_url, shared_token, sandbox_image, coding_image, browser_image)
 
         with httpx2.Client(timeout=10.0, trust_env=False, follow_redirects=False) as client:
             _wait_for_http_ready(
@@ -390,10 +395,10 @@ def _run_acceptance(
             )
 
             node_a_proc = _start_app_node(
-                work_dir / "node_a", node_a_port, pg_url, shared_token, browser_image, shared_master_key_b64
+                work_dir / "node_a", node_a_port, pg_url, shared_token, coding_image, browser_image, shared_master_key_b64
             )
             node_b_proc = _start_app_node(
-                work_dir / "node_b", node_b_port, pg_url, shared_token, browser_image, shared_master_key_b64
+                work_dir / "node_b", node_b_port, pg_url, shared_token, coding_image, browser_image, shared_master_key_b64
             )
             _wait_for_http_ready(
                 client,
@@ -1364,8 +1369,10 @@ def _run_acceptance(
             }
 
             # Check 11: Cross-node local browser persistent pause state & recommended extension version.
+            from core.agent.browser.local_hub import RECOMMENDED_EXTENSION_VERSION
+
             st_lb_me, lb_me_body = _request_json(client, node_a_url, "/api/agent/me/local-browser")
-            assert st_lb_me == 200 and lb_me_body.get("recommended_extension_version") == "0.2.0", (
+            assert st_lb_me == 200 and lb_me_body.get("recommended_extension_version") == RECOMMENDED_EXTENSION_VERSION, (
                 f"unexpected me/local-browser response: {st_lb_me} {lb_me_body}"
             )
             st_pause_a, pause_a_body = _request_json(
@@ -1411,6 +1418,255 @@ def _run_acceptance(
                 "node_a_observed_resume": True,
             }
 
+            # Check 12: Cross-node Coding sandbox (dual-template, /work/repo isolation,
+            # diff & patch export, and PG /work/repo snapshot restore).
+            from core.agent.sandbox.repo_snapshot import CodingRepoSnapshotStore
+            from core.agent.sandbox.templates import resolve_sandbox_config_for_template
+
+            for node_label, node_url in (("node_a", node_a_url), ("node_b", node_b_url)):
+                st_sb, sb_body = _request_json(client, node_url, "/api/agent/sandbox/status", timeout=10.0)
+                assert st_sb == 200, f"{node_label} sandbox/status failed: {st_sb} {sb_body}"
+                csb = sb_body.get("coding_sandbox") or {}
+                assert csb.get("image") == coding_image, f"{node_label} coding image mismatch: {csb}"
+                assert csb.get("runtime_policy_ok") is True, f"{node_label} coding policy failed: {csb}"
+
+            st_cap_get, cap_get = _request_json(client, node_a_url, "/api/agent/capabilities", timeout=10.0)
+            assert st_cap_get == 200, f"GET /capabilities failed: {st_cap_get} {cap_get}"
+            cur_enabled = list(cap_get.get("enabled_ids") or [])
+            if "sandbox_coding" not in cur_enabled:
+                cur_enabled.append("sandbox_coding")
+            cur_disabled = [cid for cid in (cap_get.get("disabled_ids") or []) if cid != "sandbox_coding"]
+            st_cap_put, cap_put = _request_json(
+                client,
+                node_a_url,
+                "/api/agent/capabilities",
+                method="PUT",
+                payload={
+                    "expected_version": int(cap_get.get("version") or 0),
+                    "catalog_version": str(cap_get.get("catalog_version") or ""),
+                    "disabled_ids": cur_disabled,
+                    "enabled_ids": cur_enabled,
+                },
+                timeout=10.0,
+            )
+            assert st_cap_put == 200, f"PUT /capabilities enable sandbox_coding failed: {st_cap_put} {cap_put}"
+
+            coding_bot_id = f"pg_coding_{uuid.uuid4().hex[:10]}"
+            st_cb, cb_body = _request_json(
+                client,
+                node_a_url,
+                "/api/agent/bots",
+                method="POST",
+                payload={
+                    "id": coding_bot_id,
+                    "name": "PG Coding 验收助手",
+                    "avatar": "💻",
+                    "description": "PG coding sandbox acceptance bot",
+                    "base_prompt": "coding sandbox test",
+                    "suggested_prompts": ["check repo"],
+                    "service_scope": "all",
+                    "capabilities": {"sandbox_coding": True, "sandbox_template": "coding"},
+                },
+            )
+            assert st_cb == 200, f"create coding bot failed: {st_cb} {cb_body}"
+
+            st_t12, t12_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{coding_bot_id}/sandbox/terminal/ticket",
+                method="POST",
+                payload={"sync_workspace": True, "read_only": False},
+                timeout=30.0,
+            )
+            assert st_t12 == 200 and t12_body.get("ticket"), f"coding terminal ticket failed: {st_t12} {t12_body}"
+            ws_url_c = (
+                f"{ws_base_b}/api/agent/bots/{coding_bot_id}/sandbox/terminal/ws"
+                f"?ticket={t12_body['ticket']}&rows=24&cols=100"
+            )
+            coding_out = bytearray()
+            with ws_connect(ws_url_c, open_timeout=25.0) as ws_coding:
+                c_ready = json.loads(ws_coding.recv(timeout=15.0))
+                assert c_ready.get("type") == "ready", f"unexpected coding ready frame: {c_ready}"
+                c_cmd = (
+                    "mkdir -p /work/repo /work/notes && "
+                    "printf 'coding note ok\\n' > /work/notes/coding_note.md && "
+                    "cd /work/repo && "
+                    "git init -b main && "
+                    "git config user.email 'accept@nova.local' && "
+                    "git config user.name 'NovaAccept' && "
+                    "printf 'v1\\n' > app.py && "
+                    "git add app.py && git commit -m 'init' && "
+                    "printf 'v2\\n' >> app.py && "
+                    "python3 -c \"import socket; s=socket.socket(); s.settimeout(1); "
+                    "print('NET_BLOCKED' if s.connect_ex(('1.1.1.1', 443))!=0 else 'NET_OPEN')\" && "
+                    "printf 'CODING_META:%s|%s|%s|%s\\n' \"$(id -u)\" \"$(node -v)\" \"$(git --version | awk '{print $3}')\" \"$(rg --version | head -n1 | awk '{print $2}')\"\n"
+                )
+                ws_coding.send(c_cmd.encode("utf-8"))
+                c_deadline = time.monotonic() + 25.0
+                while time.monotonic() < c_deadline and b"CODING_META:65534|" not in coding_out:
+                    try:
+                        chunk = ws_coding.recv(timeout=1.0)
+                    except TimeoutError:
+                        continue
+                    if isinstance(chunk, (bytes, bytearray)):
+                        coding_out.extend(chunk)
+                    elif isinstance(chunk, str):
+                        coding_out.extend(chunk.encode("utf-8", errors="replace"))
+                # Wait briefly for trailing newline after CODING_META:65534| marker
+                end_deadline = time.monotonic() + 1.0
+                while time.monotonic() < end_deadline and b"\n" not in coding_out.split(b"CODING_META:65534|")[-1]:
+                    try:
+                        chunk = ws_coding.recv(timeout=0.3)
+                    except TimeoutError:
+                        break
+                    if isinstance(chunk, (bytes, bytearray)):
+                        coding_out.extend(chunk)
+                    elif isinstance(chunk, str):
+                        coding_out.extend(chunk.encode("utf-8", errors="replace"))
+
+            coding_text = coding_out.decode("utf-8", errors="replace")
+            assert "NET_BLOCKED" in coding_text, f"coding container was not air-gapped by default: {coding_text[-500:]}"
+            assert "CODING_META:65534|" in coding_text, f"unexpected coding uid/meta: {coding_text[-500:]}"
+            meta_line = next(
+                (ln.strip() for ln in coding_text.splitlines() if "CODING_META:65534|" in ln),
+                "",
+            )
+
+            # Auto-sync pulls notes/coding_note.md while /work/repo stays strictly excluded.
+            def _assert_coding_note_synced() -> dict[str, Any]:
+                st_cn, cn_body = _request_json(
+                    client,
+                    node_b_url,
+                    f"/api/agent/bots/{coding_bot_id}/workspace/file?path=notes/coding_note.md",
+                    timeout=15.0,
+                )
+                assert st_cn == 200 and (cn_body.get("file") or {}).get("content") == "coding note ok\n", (
+                    f"waiting for coding_note.md auto-sync: {st_cn} {cn_body}"
+                )
+                return cn_body
+
+            _poll_until("node-b sees auto-synced notes/coding_note.md", 12.0, _assert_coding_note_synced)
+            st_c_stat, c_stat = _request_json(
+                client, node_a_url, f"/api/agent/bots/{coding_bot_id}/sandbox/workspace/status", timeout=15.0
+            )
+            assert st_c_stat == 200
+            all_ws_lists = (
+                list(c_stat.get("unsynced_files") or [])
+                + list(c_stat.get("auto_sync_files") or [])
+                + list(c_stat.get("manual_only_files") or [])
+            )
+            assert not any(p.startswith("repo/") for p in all_ws_lists), (
+                f"/work/repo leaked into workspace status: {c_stat}"
+            )
+
+            # Non-blocking coding diff via node-b & patch export via node-a.
+            st_diff, diff_body = _request_json(
+                client, node_b_url, f"/api/agent/bots/{coding_bot_id}/sandbox/coding/diff", timeout=20.0
+            )
+            assert st_diff == 200 and diff_body.get("container_active") is True, f"coding/diff failed: {st_diff} {diff_body}"
+            assert diff_body.get("is_git_repo") is True and diff_body.get("clean") is False, f"unexpected diff: {diff_body}"
+            assert "app.py" in (diff_body.get("modified") or []), f"app.py missing from modified: {diff_body}"
+            assert "+v2" in str(diff_body.get("diff") or ""), f"diff missing +v2: {diff_body}"
+
+            st_patch, patch_body = _request_json(
+                client,
+                node_a_url,
+                f"/api/agent/bots/{coding_bot_id}/sandbox/coding/export-patch",
+                method="POST",
+                payload={"patch_name": "coding_accept.patch", "include_untracked": True},
+                timeout=20.0,
+            )
+            assert st_patch == 200 and patch_body.get("filename") == "coding_accept.patch", (
+                f"export-patch failed: {st_patch} {patch_body}"
+            )
+            assert "+v2" in str(patch_body.get("patch_text") or ""), f"patch missing +v2: {patch_body}"
+
+            # Real PG CodingRepoSnapshotStore capture -> container reset -> restore -> verify .git & dirty file.
+            from dataclasses import replace as _dc_replace
+
+            coding_session_key = str(t12_body.get("session_key") or f"{coding_bot_id}:")
+            coding_owner_subject = coding_session_key.split(":", 1)[1] if ":" in coding_session_key else ""
+            coding_exec_cfg = _dc_replace(
+                resolve_sandbox_config_for_template(sandbox_cfg, "coding"),
+                image=coding_image,
+            )
+            repo_store = CodingRepoSnapshotStore(pg_url)
+            ex_c1 = RemoteSandboxExecutor(
+                config=coding_exec_cfg,
+                session_key=coding_session_key,
+                persistent_session=True,
+                registry_store=registry_store,
+                timeout_seconds=30.0,
+            )
+            try:
+                snap_saved = repo_store.capture_from_executor(
+                    ex_c1,
+                    bot_id=coding_bot_id,
+                    owner_subject=coding_owner_subject,
+                    kind="manual",
+                    label="pg-accept-v2",
+                )
+                assert snap_saved is not None and snap_saved.get("snapshot_id"), "PG repo snapshot capture failed"
+                ex_c1.detach_remote()
+            finally:
+                with suppress(Exception):
+                    if not ex_c1._closed:
+                        ex_c1.detach_remote()
+
+            st_c_rst, _ = _request_json(
+                client, node_b_url, f"/api/agent/bots/{coding_bot_id}/sandbox/terminal/reset", method="POST", timeout=20.0
+            )
+            assert st_c_rst == 200, f"coding reset before restore failed: {st_c_rst}"
+
+            repo_store.set_pending_restore(
+                coding_bot_id,
+                str(snap_saved["snapshot_id"]),
+                owner_subject=coding_owner_subject,
+            )
+            ex_c2 = RemoteSandboxExecutor(
+                config=coding_exec_cfg,
+                session_key=coding_session_key,
+                persistent_session=True,
+                registry_store=registry_store,
+                timeout_seconds=30.0,
+            )
+            try:
+                restored_info = repo_store.restore_pending_to_executor(
+                    ex_c2,
+                    bot_id=coding_bot_id,
+                    owner_subject=coding_owner_subject,
+                )
+                assert restored_info is not None and restored_info.get("ok") is True, (
+                    f"PG repo snapshot restore failed: {restored_info}"
+                )
+                verify_out = ex_c2(
+                    "import subprocess\n"
+                    "content = open('/work/repo/app.py', 'r', encoding='utf-8').read()\n"
+                    "msg = subprocess.check_output(['git', '-C', '/work/repo', 'log', '-1', '--pretty=%s'], text=True).strip()\n"
+                    "(content, msg)\n"
+                )
+                assert list(verify_out.output or []) == ["v1\nv2\n", "init"], f"restored repo mismatch: {verify_out!r}"
+            finally:
+                with suppress(Exception):
+                    ex_c2.close()
+            with suppress(Exception):
+                _request_json(
+                    client, node_b_url, f"/api/agent/bots/{coding_bot_id}/sandbox/terminal/reset", method="POST", timeout=20.0
+                )
+
+            checks["cross_node_coding_sandbox_repo_snapshot_and_diff"] = True
+            details["cross_node_coding_sandbox_repo_snapshot_and_diff"] = {
+                "coding_image": coding_image,
+                "meta": meta_line,
+                "default_network_blocked": True,
+                "repo_excluded_from_workspace_sync": True,
+                "notes_auto_synced": True,
+                "diff_modified": diff_body.get("modified"),
+                "patch_filename": patch_body.get("filename"),
+                "snapshot_id": snap_saved["snapshot_id"],
+                "snapshot_restored_git_head": "init",
+            }
+
             # Check 7: Gateway shutdown auto-deregistration.
             _terminate_process(gw2_proc, timeout=10.0)
             gw2_proc = None
@@ -1430,7 +1686,7 @@ def _run_acceptance(
             checks["gateway_shutdown_deregistration"] = True
             details["gateway_shutdown_deregistration"] = dereg
 
-        expected_checks = 10 if skip_browser else 11
+        expected_checks = 11 if skip_browser else 12
         return {
             "ok": all(checks.values()) and len(checks) == expected_checks,
             "work_dir": str(work_dir),
@@ -1467,6 +1723,7 @@ def main() -> int:
     parser.add_argument("--pg-image", default="postgres:16-alpine")
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--sandbox-image", default="nova-studio-sandbox:latest")
+    parser.add_argument("--coding-image", default="nova-studio-sandbox-coding:latest")
     parser.add_argument("--browser-image", default="nova-studio-browser:latest")
     parser.add_argument("--skip-browser", action="store_true")
     parser.add_argument("--timeout", type=float, default=90.0)
@@ -1481,6 +1738,7 @@ def main() -> int:
             pg_image=args.pg_image,
             database_url=args.database_url,
             sandbox_image=args.sandbox_image,
+            coding_image=args.coding_image,
             browser_image=args.browser_image,
             skip_browser=args.skip_browser,
             timeout=args.timeout,
@@ -1495,6 +1753,7 @@ def main() -> int:
             pg_image=args.pg_image,
             database_url=args.database_url,
             sandbox_image=args.sandbox_image,
+            coding_image=args.coding_image,
             browser_image=args.browser_image,
             skip_browser=args.skip_browser,
             timeout=args.timeout,

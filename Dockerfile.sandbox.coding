@@ -63,6 +63,11 @@ RUN if [ "$INSTALL_GO" = "true" ]; then \
         curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" | tar -C /usr/local -xz; \
     fi
 
+RUN rm -f /usr/local/bin/pnpm \
+    && npm install -g --no-audit --no-fund pnpm@12.15.0 \
+    && ln -sf ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
+    && rm -rf /tmp/npm-cache /root/.npm
+
 WORKDIR /opt/nova_sandbox
 COPY core/agent/executor_transport.py /opt/nova_sandbox/executor_transport.py
 COPY core/agent/file_capabilities.py /opt/nova_sandbox/file_capabilities.py

@@ -389,6 +389,7 @@ def _derive_terminal_ws_url(
     rows: int = 24,
     cols: int = 80,
     read_only: bool = False,
+    template: str | None = None,
 ) -> str:
     parsed = urllib.parse.urlsplit(str(base_ws_url or "").strip())
     path = parsed.path.rstrip("/")
@@ -403,6 +404,9 @@ def _derive_terminal_ws_url(
     }
     if read_only:
         params["read_only"] = "1"
+    clean_tpl = str(template or "").strip().lower()
+    if clean_tpl and clean_tpl != "analytics":
+        params["template"] = clean_tpl
     query = urllib.parse.urlencode(params)
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, term_path, query, ""))
 
@@ -419,6 +423,7 @@ def ensure_remote_terminal_session(
     config: SandboxConfig,
     session_key: str,
     *,
+    template: str | None = None,
     timeout: float = 20.0,
     registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> dict[str, Any]:
@@ -446,7 +451,7 @@ def ensure_remote_terminal_session(
                     f"{base_url}/v1/sandbox/terminal/ensure",
                     json={
                         "session_key": clean_key,
-                        "template": str(getattr(config, "template", "analytics") or "analytics"),
+                        "template": str(template or getattr(config, "template", "analytics") or "analytics"),
                     },
                     headers=headers,
                 )
@@ -466,7 +471,11 @@ def ensure_remote_terminal_session(
                 return {
                     "base_url": base_url,
                     "ws_url": ws_url,
-                    "ws_terminal_url": _derive_terminal_ws_url(ws_url, clean_key),
+                    "ws_terminal_url": _derive_terminal_ws_url(
+                        ws_url,
+                        clean_key,
+                        template=template or getattr(config, "template", None),
+                    ),
                     "gateway_id": gw_id,
                     "container_name": str(data.get("container_name") or ""),
                     "created": bool(data.get("created")),
@@ -486,6 +495,7 @@ def resolve_remote_terminal_ws_url(
     rows: int = 24,
     cols: int = 80,
     read_only: bool = False,
+    template: str | None = None,
     registry_store: SandboxGatewayRegistryStore | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Resolve the sticky remote gateway PTY WebSocket URL and Bearer headers."""
@@ -499,7 +509,14 @@ def resolve_remote_terminal_ws_url(
         raise SandboxUnavailableError("未找到可用的远程沙箱网关")
     ws_url = str(candidates[0]["ws_url"])
     return (
-        _derive_terminal_ws_url(ws_url, clean_key, rows=rows, cols=cols, read_only=read_only),
+        _derive_terminal_ws_url(
+            ws_url,
+            clean_key,
+            rows=rows,
+            cols=cols,
+            read_only=read_only,
+            template=template or getattr(config, "template", None),
+        ),
         _auth_headers(config),
     )
 
@@ -541,6 +558,7 @@ def push_remote_sandbox_work(
                         "prune_writable_areas": bool(prune_writable_areas),
                         "ensure": bool(ensure),
                         "ensure_standard_dirs": bool(ensure_standard_dirs),
+                        "template": str(getattr(config, "template", "analytics") or "analytics"),
                     },
                     headers=headers,
                 )

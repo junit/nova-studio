@@ -32,6 +32,7 @@
 | `live_urls` | 推拉流地址生成 | 是 | 是 | 是 |
 | `files` | 统一持久化工作区（支持 `local/db/s3`）、`read_file`、`list_files`、`write_workspace_file`、`edit_workspace_file`、`delete_workspace_file`、`grep_files`、`read_file_lines`、`inspect_image`、`query_table` 与用户级产物发布 | 是 | 是 | 是 |
 | `sandbox_shell` | 隔离容器 `/work` 内受控非交互式 Shell 命令（无外网、只读根文件系统） | 是 | 是 | 否 |
+| `sandbox_coding` | 独立 `Dockerfile.sandbox.coding` 模板的软件工程工具集（`/work/repo` 文件读写/编辑/diff、仓库快照与专属 HTTPS 白名单出口代理）；默认关闭，依赖 `files` | 是 | 是 | 否 |
 | `pdf` | 中文 PDF 报告；依赖 `files` | 是 | 是 | 是 |
 | `charts` | 图表描述生成 | 是 | 是 | 是 |
 | `prompt` | 当前用户提示词改进 | 是 | 是 | 否 |
@@ -47,7 +48,7 @@
 | `bot_creation` | 创建 BOT，仍仅内建全能助手可用 | 是 | 是 | 否 |
 | `web_fetch` | 抓取批准域名或公网策略允许的网页、JSON/RSS 与在线 PDF，经 WebXtract 抽取干净 Markdown；默认关闭 | 是 | 是 | 是 |
 | `web_search` | 通过已配置搜索引擎（Tavily / 博查 / Brave / SearXNG）检索公开网页线索；默认关闭 | 是 | 是 | 否 |
-| `browser` | 双模浏览器访问：隔离浏览器容器（无头 / noVNC 实时桌面）或本机 Chrome/Edge MV3 扩展（`Nova Browser Bridge` v0.2.0），支持快照、截图、多标签页、借用确认与受审批交互；默认关闭，依赖 `files` | 是 | 是 | 否 |
+| `browser` | 双模浏览器访问：隔离浏览器容器（无头 / noVNC 实时桌面）或本机 Chrome/Edge MV3 扩展（`Nova Browser Bridge` v0.3.0），支持快照、截图、多标签页、借用确认、非挂起轻量页面交互 `page_action` 与受审批交互；默认关闭，依赖 `files` | 是 | 是 | 否 |
 
 “是”表示目录支持该执行上下文，不代表授予新的用户权限。operator、所有权、租户范围、
 高风险审批、知识库和文件隔离规则仍在原有业务入口执行。公共 BOT 仍然是共享定义 + 用户独立运行资源。
@@ -483,3 +484,38 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
 - **单调批量折叠水位线 `fold_watermark` 与窗口缩放上限**（`core/agent/context_runtime.py`、`native_agent.py`、`checkpoint_store.py`、`engine.py`）：
   - 新增 `compute_intra_run_fold_char_cap(context_window)`：`<= 64k` 保持 `36,000` 字符，`> 64k` 按窗口线性缩放并封顶 `120,000` 字符（`128k` 模型为 `72,000` 字符）；
   - 用 `fold_native_tool_rounds_with_watermark()` 替代无状态滑窗折叠，按单调批次推进并随 `agent_step_checkpoints` / HITL 恢复持久化，且与 `tool_clear_watermark`（`min_watermark`）联动；在未触发批量推进前历史轮次保持字节级不变，避免每步触发 `prefix_diverged_at` 打穿模型 KV Prompt Cache，同时保留 `data:image/` 媒体内容不被截断。
+
+## 12. 双模板 Coding 沙箱（`analytics` / `coding`）与 12/12 PG16 多节点验收
+
+在原有数据分析沙箱镜像（`analytics` / `Dockerfile.sandbox`）之外，新增独立的软件工程模板（`coding` / `Dockerfile.sandbox.coding`），两者按模板灵活切换而不破坏现有数据分析环境：
+
+### 12.1 双模板切换、镜像工具链与安全边界
+
+- **三层模板解析**：支持全局配置、BOT 级能力开关（`sandbox_coding` / `sandbox_template`）以及会话/终端请求级覆盖（`TerminalTicketPayload.template`）；未显式开启 `sandbox_coding` 时保持默认 `analytics` 模板。
+- **离线工具链（`nova-studio-sandbox-coding:latest`）**：在 `--read-only --network=none --cap-drop=ALL` 加固条件下实测运行：`uid=65534`、Python `3.13.18`、Node `v22.24.0`、npm `10.9.9`、pnpm `12.15.0`（离线独立安装，不依赖 corepack 联网）、uv `0.13.7`、git `2.47.3`、ripgrep `14.1.1`、fdfind `10.2.0`、jq `1.7`、pytest `8.4.2`、ruff `0.17.8`、GNU patch `2.8`。
+- **`/work/repo` 隔离与 PG 仓库快照**：`/work/repo` 严格排除于 `/work` 自动增量同步与 `workspace/status` 之外（`notes/` 等标准目录仍正常自动同步）；仓库状态通过 `CodingRepoSnapshotStore` 持久化在 SQLite/PostgreSQL，支持容器重置后自动恢复 `.git/` 历史与未提交改动，并提供非阻塞 `GET /sandbox/coding/diff` 与 `POST /sandbox/coding/export-patch`。
+- **Coding 专属 HTTPS 白名单出口代理**：默认 `--network=none` 断网隔离；仅在显式配置 `egress_allowed_domains` 时按会话注入受控 HTTPS 出口代理，阻断未授权域名与私网/环回/元数据地址（DNS 重绑定防护与流量上限）。
+
+### 12.2 真实 PostgreSQL 16 + 双网关 + 双节点 12/12 实机验收（2026-12-29）
+
+使用 `scripts/acceptance_pg_docker_multinode.py --timeout 120` 在真实 PostgreSQL 16 + 2 个 `nova_sandbox_gateway`（`gw-1`、`gw-2`）+ 2 个业务实例（`node_a`、`node_b`）+ 真实 `analytics` / `coding` / `browser` Docker 镜像上实测 **12/12 全绿**（耗时 `15s`，退出后 `docker ps -a --filter "name=nova-"` 无任何残留容器）：
+
+| 检查项 | 实测结果 |
+|---|---|
+| `gateway_auto_discovery` | 双节点自动发现 `["gw-1", "gw-2"]`，`browser_gateway_count: 2` |
+| `remote_sandbox_smoke_test` | `node_a`（`771ms`）/ `node_b`（`659ms`），`uid: 65534`，Python `3.13.18`，`has_pandas: true` |
+| `persistent_session_and_bg_shell` | 路由至 `gw-2`，后台 Shell `bg_3abe1cac6dd1` 正常 `completed` |
+| `gateway_drain_and_activate` | `gw-1` 排空期间新会话自动路由至 `gw-2` |
+| `cross_node_workspace_and_snapshots` | 跨节点同步 `notes/release.md` 并生成快照 `snap_76f7f2dbc7ea4542` |
+| `cross_node_background_subagents` | 跨节点 `steer` 与取消同步，取消后再次 `steer`/`cancel` 均返回 `409` |
+| `cross_node_remote_browser_novnc` | 远程浏览器容器经 WebSocket 隧道返回 `RFB 003.008` |
+| `cross_node_api_keys_rate_limit_secure_secrets_and_strict_rewind` | 跨节点 scoped API Key 限流/吊销、`secure_form` PG BYTEA 密文与严格回卷 `409` 通过 |
+| `cross_node_pty_terminal_and_workspace_sync` | 自动同步 `scripts/pty_check.py`、手动拉取 `drafts/root_scratch.txt`（`unchanged_count: 1`）、快照 `snap_7a2c3c8b4c0444cc`、只读 PTY 拦截、重放拒绝与 API Key 作用域校验全通过 |
+| `cross_node_local_browser_pause_and_version` | 跨节点观察扩展暂停/恢复，`recommended_extension_version: "0.3.0"` |
+| `cross_node_coding_sandbox_repo_snapshot_and_diff` | `nova-studio-sandbox-coding:latest` 实测 `CODING_META:65534\|v22.24.0\|2.47.3\|14.1.1`、默认断网、`/work/repo` 隔离、`notes/coding_note.md` 自动同步、`diff` 识别 `app.py`、导出 `coding_accept.patch`、PG 仓库快照 `rsnap_0c5ed8e0fece42eb` 重置后完整恢复 `.git` `HEAD`（`init`）与脏文件 |
+| `gateway_shutdown_deregistration` | 网关优雅退出后自动注销，剩余 `gw-1` |
+
+本轮实机验收额外暴露并修复了 **3 个真实缺陷**：
+1. **`Dockerfile.sandbox.coding` 离线 `pnpm` 不可用**：原 `corepack` 软链在 `--network=none` 下无法使用且输出 `0.37.0`；已改为独立安装 `pnpm@12.15.0` 并直接链接原生二进制 `../lib/node_modules/pnpm/pnpm`。
+2. **远程终端建票据 503 `TypeError`**：`core/agent/sandbox/remote_backend.py` 的 `ensure_remote_terminal_session()` 缺失 `template` 形参，导致 `POST /sandbox/terminal/ticket` 传参报错；已补齐并透传模板参数。
+3. **跨节点 PTY 建连默认模板误驱逐 `coding` 容器**：`core/agent/sandbox/gateway.py` 的 `WS /v1/sandbox/terminal` 在无 `?template=` 时按默认 `analytics` 校验并驱逐刚建好的 `coding` 容器，且 `apis/agent_sandbox_terminal.py` / `remote_backend.py` 未完整透传模板与复用已有本地容器；已修复三处链路并补充回归单测（`test_sandbox_coding_snapshots_and_diff.py`）。
