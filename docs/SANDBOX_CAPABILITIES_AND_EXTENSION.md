@@ -529,3 +529,7 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
 - **MCP 对外网关（`McpPublishedEndpointsSection`）**：正常渲染 `/mcp/demo-ops` 与展开后的「新建端点」表单，无溢出。
 - **聊天页持久化「只读」锁（`AgentChatComposer`）**：点击开启后提示已持久化到服务端；执行忽略缓存的硬刷新（`ignoreCache=true`）后仍保持 `pressed`（`GET /api/agent/bots/default_assistant/read-only-lock [200]`）；再次点击成功关闭（`PUT /api/agent/bots/default_assistant/read-only-lock [200]`）。
 - **MCP 动态上下文请求头（`McpAuthSection` / `ExtensionDrawer`）**：展开「动态上下文请求头（可选）」后点击 `{{principal.subject}}` 快捷标签，正常插入 `X-Nova-User: {{principal.subject}}`。
+
+### 12.3 Linux 生产强隔离预检与部署套件
+
+Linux 生产环境启用 `gVisor (runsc)` / `Kata` 与 `--internal` 隔离网络时，请参阅 [production-sandbox-isolation-runbook.md](operations/production-sandbox-isolation-runbook.md) 及 `deploy/production/`、`deploy/systemd/nova-sandbox-gateway.service` 模板。独立沙箱网关节点启动前可执行 `scripts/check_deployment.py --sandbox-only --check-coding-sandbox --check-browser-sandbox` 做 fail-closed 预检（支持 `--skip-docker-inspect` 供无 Docker socket 的 API 节点使用）。

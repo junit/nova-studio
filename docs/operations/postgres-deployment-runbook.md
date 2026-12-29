@@ -100,3 +100,9 @@ readinessProbe:
 1. **启动后旧服务密钥解密失败**：确认所有新旧节点均设置了完全一致的 `NOVA_STUDIO_CREDENTIAL_MASTER_KEY`；若密钥轮换，将旧密钥加入 `NOVA_STUDIO_CREDENTIAL_PREVIOUS_KEYS='["<OLD_KEY>"]'`。
 2. **`/readyz` 返回 `503`**：查看响应中的 `database.error`（仅输出异常类名如 `OperationalTimeout` / `ConnectionRefusedError`，不含 DSN 密码），核查安全组、连接池上限与 PG `max_connections`。
 3. **紧急回滚至单机 SQLite**：将副本数降为 `1`，移除 `NOVA_STUDIO_DATABASE_URL` 并还原迁移前备份的 SQLite 文件重启即可（注意回滚期间 PG 增量写入需通过导出/重跑同步）。
+
+---
+
+## 5. 相关文档
+
+- Linux 生产沙箱强隔离（gVisor / Kata、`--internal` 网络与网关排空升级）：[production-sandbox-isolation-runbook.md](production-sandbox-isolation-runbook.md)

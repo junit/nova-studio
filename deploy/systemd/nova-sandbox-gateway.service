@@ -1,0 +1,29 @@
+[Unit]
+Description=Nova Studio remote sandbox gateway (Docker + gVisor/Kata)
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User=nova-gateway
+Group=docker
+WorkingDirectory=/opt/nova-studio
+EnvironmentFile=/etc/nova-studio/nova-sandbox-gateway.env
+ExecStartPre=/opt/nova-studio/.venv/bin/python scripts/check_deployment.py --sandbox-only --check-coding-sandbox --check-browser-sandbox
+ExecStart=/opt/nova-studio/.venv/bin/python nova_sandbox_gateway.py
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+LimitNOFILE=65536
+LimitNPROC=1024
+MemoryMax=4G
+TasksMax=1024
+
+[Install]
+WantedBy=multi-user.target

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import sqlite3
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from core.db_backend import acquire_tx_lock
@@ -227,6 +230,116 @@ class SqliteAppSettingsStore:
             connection.close()
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_AUDIT_CSV_COLUMNS = (
+    "event_id",
+    "created_at_iso",
+    "created_at",
+    "actor_subject",
+    "action",
+    "resource_type",
+    "resource_id",
+    "outcome",
+    "metadata_json",
+)
+
+
+def _escape_like_pattern(value: str, escape_char: str = "!") -> str:
+    text = str(value or "")
+    return (
+        text.replace(escape_char, escape_char + escape_char)
+        .replace("%", escape_char + "%")
+        .replace("_", escape_char + "_")
+    )
+
+
+def _format_utc_iso(ts: Any) -> str:
+    try:
+        numeric = float(ts)
+    except (TypeError, ValueError):
+        return ""
+    try:
+        return datetime.fromtimestamp(numeric, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _decode_audit_row(row: Any) -> dict[str, Any]:
+    raw = dict(row)
+    meta_raw = raw.get("metadata_json")
+    metadata: dict[str, Any] = {}
+    if isinstance(meta_raw, Mapping):
+        metadata = dict(meta_raw)
+    elif isinstance(meta_raw, str) and meta_raw.strip():
+        try:
+            parsed = json.loads(meta_raw)
+            if isinstance(parsed, Mapping):
+                metadata = dict(parsed)
+        except (TypeError, ValueError):
+            metadata = {}
+    created_at_raw = raw.get("created_at")
+    try:
+        created_at = float(created_at_raw) if created_at_raw is not None else 0.0
+    except (TypeError, ValueError):
+        created_at = 0.0
+    return {
+        "event_id": str(raw.get("event_id") or ""),
+        "issuer": str(raw.get("issuer") or ""),
+        "tenant_id": str(raw.get("tenant_id") or ""),
+        "actor_subject": str(raw.get("actor_subject") or ""),
+        "action": str(raw.get("action") or ""),
+        "resource_type": str(raw.get("resource_type") or ""),
+        "resource_id": None if raw.get("resource_id") is None else str(raw.get("resource_id")),
+        "outcome": str(raw.get("outcome") or ""),
+        "metadata": metadata,
+        "created_at": created_at,
+        "created_at_iso": _format_utc_iso(created_at),
+    }
+
+
+def _neutralize_csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if not text:
+        return ""
+    if text[0] in _CSV_FORMULA_PREFIXES or text.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def format_audit_events_csv(events: list[dict[str, Any]]) -> str:
+    """Serialize audit events as UTF-8 BOM CSV with spreadsheet formula neutralization."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(_AUDIT_CSV_COLUMNS)
+    for event in events:
+        meta_obj = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+        metadata_json = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":"), default=str)
+        writer.writerow(
+            [
+                _neutralize_csv_cell(event.get("event_id") or ""),
+                _neutralize_csv_cell(event.get("created_at_iso") or ""),
+                str(event.get("created_at") if event.get("created_at") is not None else ""),
+                _neutralize_csv_cell(event.get("actor_subject") or ""),
+                _neutralize_csv_cell(event.get("action") or ""),
+                _neutralize_csv_cell(event.get("resource_type") or ""),
+                _neutralize_csv_cell(event.get("resource_id") or ""),
+                _neutralize_csv_cell(event.get("outcome") or ""),
+                _neutralize_csv_cell(metadata_json),
+            ]
+        )
+    return "\ufeff" + buf.getvalue()
+
+
+def format_audit_events_jsonl(events: list[dict[str, Any]]) -> str:
+    """Serialize audit events as newline-delimited UTF-8 JSON."""
+    if not events:
+        return ""
+    return "".join(
+        json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        for event in events
+    )
+
+
 class SqliteAuditStore:
     """Append-only audit event adapter shared by API and worker boundaries."""
 
@@ -305,6 +418,119 @@ class SqliteAuditStore:
             return [dict(row) for row in rows]
         finally:
             connection.close()
+
+    def query_events(
+        self,
+        *,
+        issuer: str | None = None,
+        tenant_id: str | None = None,
+        actor_subject: str | None = None,
+        action: str | None = None,
+        action_prefix: str | None = None,
+        resource_type: str | None = None,
+        outcome: str | None = None,
+        search: str | None = None,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        max_limit: int = 500,
+        include_facets: bool = True,
+    ) -> dict[str, Any]:
+        iss = str(issuer or "")
+        tid = str(tenant_id or "")
+        eff_max = max(1, int(max_limit))
+        eff_limit = max(1, min(int(limit), eff_max))
+        eff_offset = max(0, int(offset))
+
+        clauses = ["issuer = ?", "tenant_id = ?"]
+        params: list[Any] = [iss, tid]
+
+        if actor_subject and str(actor_subject).strip():
+            clauses.append("actor_subject = ?")
+            params.append(str(actor_subject).strip())
+        if action and str(action).strip():
+            clauses.append("action = ?")
+            params.append(str(action).strip())
+        if action_prefix and str(action_prefix).strip():
+            clauses.append("action LIKE ? ESCAPE '!'")
+            params.append(_escape_like_pattern(str(action_prefix).strip()) + "%")
+        if resource_type and str(resource_type).strip():
+            clauses.append("resource_type = ?")
+            params.append(str(resource_type).strip())
+        if outcome and str(outcome).strip():
+            clauses.append("UPPER(outcome) = ?")
+            params.append(str(outcome).strip().upper())
+        if since_ts is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until_ts))
+        if search and str(search).strip():
+            like_pat = "%" + _escape_like_pattern(str(search).strip().lower()) + "%"
+            clauses.append(
+                "("
+                "LOWER(action) LIKE ? ESCAPE '!' "
+                "OR LOWER(actor_subject) LIKE ? ESCAPE '!' "
+                "OR LOWER(resource_type) LIKE ? ESCAPE '!' "
+                "OR LOWER(COALESCE(resource_id, '')) LIKE ? ESCAPE '!' "
+                "OR LOWER(COALESCE(metadata_json, '')) LIKE ? ESCAPE '!'"
+                ")"
+            )
+            params.extend([like_pat, like_pat, like_pat, like_pat, like_pat])
+
+        where_sql = " AND ".join(clauses)
+        connection = _persistence.open_database(self.path)
+        try:
+            count_row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM audit_events WHERE {where_sql}",
+                tuple(params),
+            ).fetchone()
+            total = int(count_row["total"]) if count_row is not None else 0
+
+            rows = connection.execute(
+                f"""
+                SELECT * FROM audit_events
+                WHERE {where_sql}
+                ORDER BY created_at DESC, event_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, eff_limit, eff_offset),
+            ).fetchall()
+            events = [_decode_audit_row(row) for row in rows]
+
+            facets = {"actions": [], "resource_types": [], "outcomes": []}
+            if include_facets:
+                for key, column in (
+                    ("actions", "action"),
+                    ("resource_types", "resource_type"),
+                    ("outcomes", "outcome"),
+                ):
+                    f_rows = connection.execute(
+                        f"""
+                        SELECT DISTINCT {column} AS val
+                        FROM audit_events
+                        WHERE issuer = ? AND tenant_id = ? AND {column} <> ''
+                        ORDER BY {column} ASC
+                        LIMIT 100
+                        """,
+                        (iss, tid),
+                    ).fetchall()
+                    facets[key] = [
+                        str(r["val"]) for r in f_rows if r is not None and str(r["val"] or "").strip()
+                    ]
+        finally:
+            connection.close()
+
+        return {
+            "events": events,
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(events)) < total,
+            "facets": facets,
+        }
 
 
 class SqliteOrchestrationStore:

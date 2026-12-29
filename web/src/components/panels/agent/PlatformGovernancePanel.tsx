@@ -10,6 +10,7 @@ import {
   type PlatformSecuritySettingsHandle,
 } from './PlatformSecuritySettings'
 import { AuthGovernanceSettingsCard } from '../settings/AuthGovernanceSettingsCard'
+import { TenantAuditLogCard } from '../settings/TenantAuditLogCard'
 import { TenantQuotaAndCostCard } from '../settings/TenantQuotaAndCostCard'
 import { ModelManagementPanel } from '../settings/models/ModelManagementPanel'
 import { SettingsPageShell, SettingsStickyFooter } from '../settings/SettingsPageShell'
@@ -315,6 +316,7 @@ function PlatformNetworkSecurityPanel({
               />
               <AuthGovernanceSettingsCard />
               <TenantQuotaAndCostCard />
+              <TenantAuditLogCard />
             </>
           )}
         </div>

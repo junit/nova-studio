@@ -1,0 +1,87 @@
+# Nova Studio 生产多节点参考编排
+# 前置准备：
+#   1. 在宿主机 /etc/docker/daemon.json 注册 runsc（gVisor）或 kata 运行时并重启 dockerd
+#   2. 创建 --internal 隔离网络（仅放行受控出网代理，阻断容器直连公网/内网）：
+#        docker network create --internal nova-browser-isolated
+#        docker network create --internal nova-coding-isolated
+#   3. 构建三套镜像：Dockerfile / Dockerfile.sandbox / Dockerfile.sandbox.coding / Dockerfile.browser
+#   4. 将密钥写入受限 env 文件（勿把真实密钥提交到仓库）
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nova_studio
+      POSTGRES_USER: nova_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nova_app -d nova_studio"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - control_plane
+
+  api:
+    image: ${NOVA_APP_IMAGE:-nova-studio:latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NOVA_STUDIO_APP_ENV: production
+      NOVA_STUDIO_DATABASE_URL: postgresql://nova_app:${POSTGRES_PASSWORD}@postgres:5432/nova_studio
+      NOVA_STUDIO_CREDENTIAL_MASTER_KEY: ${NOVA_STUDIO_CREDENTIAL_MASTER_KEY:?set master key}
+      NOVA_STUDIO_BLOB_STORE: db
+      NOVA_STUDIO_SANDBOX_BACKEND: remote
+      NOVA_STUDIO_SANDBOX_REMOTE_TOKEN: ${NOVA_GATEWAY_TOKEN:?set gateway token}
+      NOVA_STUDIO_BROWSER_REMOTE_TOKEN: ${NOVA_GATEWAY_TOKEN:?set gateway token}
+      NOVA_STUDIO_AUDIT_RETENTION_DAYS: "180"
+    ports:
+      - "127.0.0.1:8000:8000"
+    # 重要：API 业务副本不挂载 /var/run/docker.sock，与容器执行面彻底解耦
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - control_plane
+
+  sandbox-gateway:
+    image: ${NOVA_APP_IMAGE:-nova-studio:latest}
+    command: ["python", "nova_sandbox_gateway.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NOVA_STUDIO_APP_ENV: production
+      NOVA_STUDIO_DATABASE_URL: postgresql://nova_app:${POSTGRES_PASSWORD}@postgres:5432/nova_studio
+      NOVA_STUDIO_SANDBOX_BACKEND: docker
+      NOVA_STUDIO_SANDBOX_DOCKER_RUNTIME: ${NOVA_SANDBOX_RUNTIME:-runsc}
+      NOVA_STUDIO_SANDBOX_GATEWAY_HOST: 0.0.0.0
+      NOVA_STUDIO_SANDBOX_GATEWAY_PORT: "8765"
+      NOVA_STUDIO_SANDBOX_GATEWAY_TOKEN: ${NOVA_GATEWAY_TOKEN:?set gateway token}
+      NOVA_STUDIO_SANDBOX_GATEWAY_ID: ${NOVA_GATEWAY_ID:-gw-prod-1}
+      NOVA_STUDIO_SANDBOX_GATEWAY_ADVERTISE_URL: http://sandbox-gateway:8765
+      NOVA_STUDIO_SANDBOX_GATEWAY_CAPABILITIES: code,browser
+      NOVA_STUDIO_BROWSER_DOCKER_NETWORK: nova-browser-isolated
+      NOVA_STUDIO_BROWSER_REQUIRE_INTERNAL_NETWORK: "true"
+      NOVA_STUDIO_SANDBOX_CODING_DOCKER_NETWORK: nova-coding-isolated
+      NOVA_STUDIO_SANDBOX_CODING_REQUIRE_INTERNAL_NETWORK: "true"
+    volumes:
+      # 仅独立沙箱网关节点挂载 docker.sock，并通过 gVisor/Kata 运行用户容器
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - control_plane
+
+volumes:
+  pg_data:
+
+networks:
+  control_plane:
+    driver: bridge

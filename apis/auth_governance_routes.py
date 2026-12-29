@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import asdict
-from typing import Any, Optional
+from datetime import datetime, timezone
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.agent.tenant_governance import (
@@ -24,6 +27,7 @@ from core.api_keys import (
 )
 from core.auth import CurrentUser, current_user, require_admin
 from core.persistence import SqliteAuditStore
+from core.persistence_platform import format_audit_events_csv, format_audit_events_jsonl
 from core.rate_limit import load_effective_rate_limit_policy, save_rate_limit_policy
 
 router = APIRouter(prefix="/api/auth", tags=["auth-governance"])
@@ -280,4 +284,131 @@ def get_usage_analytics(
         issuer=user.issuer,
         tenant_id=user.tenant_id,
         days=days,
+    )
+
+
+def _resolve_audit_since_ts(since_ts: Optional[float], days: Optional[int]) -> Optional[float]:
+    if since_ts is not None:
+        return since_ts
+    if days is not None:
+        return time.time() - (int(days) * 86400.0)
+    return None
+
+
+@router.get("/audit-events")
+def query_tenant_audit_events(
+    actor_subject: Optional[str] = Query(default=None, max_length=256),
+    action: Optional[str] = Query(default=None, max_length=128),
+    action_prefix: Optional[str] = Query(default=None, max_length=128),
+    resource_type: Optional[str] = Query(default=None, max_length=128),
+    outcome: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=256),
+    days: Optional[int] = Query(default=None, ge=1, le=365),
+    since_ts: Optional[float] = Query(default=None, ge=0),
+    until_ts: Optional[float] = Query(default=None, ge=0),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    user: CurrentUser = Depends(require_admin),
+):
+    eff_since = _resolve_audit_since_ts(since_ts, days)
+    result = SqliteAuditStore().query_events(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        actor_subject=actor_subject,
+        action=action,
+        action_prefix=action_prefix,
+        resource_type=resource_type,
+        outcome=outcome,
+        search=search,
+        since_ts=eff_since,
+        until_ts=until_ts,
+        limit=limit,
+        offset=offset,
+        max_limit=500,
+        include_facets=True,
+    )
+    return {"success": True, **result}
+
+
+@router.get("/audit-events/export")
+def export_tenant_audit_events(
+    format: Literal["csv", "jsonl"] = Query(default="jsonl"),
+    actor_subject: Optional[str] = Query(default=None, max_length=256),
+    action: Optional[str] = Query(default=None, max_length=128),
+    action_prefix: Optional[str] = Query(default=None, max_length=128),
+    resource_type: Optional[str] = Query(default=None, max_length=128),
+    outcome: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=256),
+    days: Optional[int] = Query(default=None, ge=1, le=365),
+    since_ts: Optional[float] = Query(default=None, ge=0),
+    until_ts: Optional[float] = Query(default=None, ge=0),
+    limit: int = Query(default=2000, ge=1, le=5000),
+    user: CurrentUser = Depends(require_admin),
+):
+    eff_since = _resolve_audit_since_ts(since_ts, days)
+    result = SqliteAuditStore().query_events(
+        issuer=user.issuer,
+        tenant_id=user.tenant_id,
+        actor_subject=actor_subject,
+        action=action,
+        action_prefix=action_prefix,
+        resource_type=resource_type,
+        outcome=outcome,
+        search=search,
+        since_ts=eff_since,
+        until_ts=until_ts,
+        limit=limit,
+        offset=0,
+        max_limit=5000,
+        include_facets=False,
+    )
+    events = result["events"]
+    total = int(result["total"])
+
+    _write_audit(
+        user,
+        action="auth.audit_events.export",
+        resource_type="audit_events",
+        resource_id=format,
+        metadata={
+            "format": format,
+            "exported_count": len(events),
+            "total_matches": total,
+            "filters": {
+                k: v
+                for k, v in (
+                    ("actor_subject", actor_subject),
+                    ("action", action),
+                    ("action_prefix", action_prefix),
+                    ("resource_type", resource_type),
+                    ("outcome", outcome),
+                    ("search", search),
+                    ("days", days),
+                    ("since_ts", since_ts),
+                    ("until_ts", until_ts),
+                )
+                if v is not None and v != ""
+            },
+        },
+    )
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    if format == "csv":
+        payload = format_audit_events_csv(events)
+        media_type = "text/csv; charset=utf-8"
+        filename = f"nova-audit-{stamp}.csv"
+    else:
+        payload = format_audit_events_jsonl(events)
+        media_type = "application/x-ndjson; charset=utf-8"
+        filename = f"nova-audit-{stamp}.jsonl"
+
+    return Response(
+        content=payload.encode("utf-8"),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Audit-Export-Count": str(len(events)),
+            "X-Audit-Total-Matches": str(total),
+            "Cache-Control": "no-store",
+        },
     )

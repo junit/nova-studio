@@ -142,6 +142,7 @@ def required_scope_for_request(method: str, path: str) -> str | None:
         p.startswith("/api/auth/rate-limit")
         or p.startswith("/api/auth/tenant-quota")
         or p.startswith("/api/auth/usage-analytics")
+        or p.startswith("/api/auth/audit-events")
     ):
         return "admin:system"
     if p.startswith("/api/mcp-server"):
