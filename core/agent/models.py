@@ -90,6 +90,11 @@ class BotCapabilities(BaseModel):
 
     cloud: bool | None = Field(default=None, description="云业务接口与文档检索")
     sandbox_shell: bool | None = Field(default=None, description="沙箱工作区 Shell")
+    sandbox_coding: bool | None = Field(default=None, description="代码开发沙箱模板")
+    sandbox_template: Literal["analytics", "coding"] = Field(
+        default="analytics",
+        description="默认沙箱模板：analytics（数据分析）或 coding（代码开发）",
+    )
     web_search: bool | None = Field(default=None, description="联网搜索")
     web_fetch: bool | None = Field(default=None, description="网页抓取 (web_fetch)")
     browser: bool | None = Field(default=None, description="隔离浏览器沙箱")

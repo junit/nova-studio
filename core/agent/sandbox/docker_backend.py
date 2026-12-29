@@ -56,6 +56,12 @@ def build_docker_run_command(
     container_name: str,
 ) -> list[str]:
     """Single source of truth for container hardening flags (shared with gateway)."""
+    template_id = str(getattr(config, "template", "analytics") or "analytics").strip().lower()
+    nofile = max(64, int(getattr(config, "nofile_limit", 256) or 256))
+    allow_exec = bool(getattr(config, "allow_exec_in_work", False))
+    exec_opt = "" if allow_exec else ",noexec"
+    work_volume = str(getattr(config, "work_volume", "") or "").strip()
+    work_size = str(getattr(config, "work_tmpfs_size", "") or config.tmpfs_size).strip()
     cmd = [
         docker_bin,
         "run",
@@ -69,6 +75,8 @@ def build_docker_run_command(
         container_name,
         "--label",
         "nova-studio.sandbox=agent",
+        "--label",
+        f"nova-studio.sandbox.template={template_id}",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -77,15 +85,22 @@ def build_docker_run_command(
         f"--memory-swap={config.memory_limit}",
         f"--cpus={config.cpus}",
         "--ulimit",
-        "nofile=256:256",
+        f"nofile={nofile}:{nofile}",
         "--user=65534:65534",
         "--network=none",
         "--tmpfs",
-        f"/tmp:rw,noexec,nosuid,nodev,size={config.tmpfs_size},mode=1777",
-        "--tmpfs",
-        f"/work:rw,noexec,nosuid,nodev,size={config.tmpfs_size},mode=1777",
-        "--workdir=/work",
+        f"/tmp:rw{exec_opt},nosuid,nodev,size={config.tmpfs_size},mode=1777",
     ]
+    if work_volume:
+        cmd.extend(["-v", f"{work_volume}:/work:rw"])
+    else:
+        cmd.extend(
+            [
+                "--tmpfs",
+                f"/work:rw{exec_opt},nosuid,nodev,size={work_size},mode=1777",
+            ]
+        )
+    cmd.append("--workdir=/work")
     if config.docker_runtime:
         cmd.extend(["--runtime", config.docker_runtime])
     if config.timezone:
@@ -157,7 +172,14 @@ class DockerSandboxExecutor(BaseRpcSandboxExecutor):
             raise SandboxUnavailableError(
                 "未安装 Docker 客户端；请安装并启动 Docker，或配置 NOVA_STUDIO_SANDBOX_BACKEND=remote。"
             )
-        verify_docker_image(docker_bin, self.config.image, self._env)
+        from .templates import get_sandbox_template
+
+        verify_docker_image(
+            docker_bin,
+            self.config.image,
+            self._env,
+            dockerfile_hint=get_sandbox_template(self.config.template).dockerfile,
+        )
         container_name = f"nova-studio-sb-{uuid.uuid4().hex}"
         cmd = build_docker_run_command(docker_bin, self.config, container_name)
         try:

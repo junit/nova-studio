@@ -763,10 +763,12 @@ class AgentEngine:
             )
 
             try:
-                from .sandbox import effective_sandbox_config
+                from .sandbox import effective_sandbox_config, resolve_bot_sandbox_template
 
+                eff_template = resolve_bot_sandbox_template(bot, snapshot, kind="agent")
                 sandbox_cfg, sandbox_rt = effective_sandbox_config(
-                    getattr(self.manager, "settings_store", None)
+                    getattr(self.manager, "settings_store", None),
+                    template=eff_template,
                 )
                 code_timeout = sandbox_rt.code_timeout_seconds
             except Exception:

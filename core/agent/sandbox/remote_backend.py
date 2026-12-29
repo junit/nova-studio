@@ -36,15 +36,24 @@ def _build_remote_ws_url(
     *,
     session_key: str | None = None,
     persistent_session: bool = False,
+    template: str | None = None,
 ) -> str:
     raw = str(base_url or "").strip()
-    if not (persistent_session and session_key):
+    clean_template = str(template or "").strip().lower()
+    want_template = bool(clean_template and clean_template != "analytics")
+    if not ((persistent_session and session_key) or want_template):
         return raw
     parts = urllib.parse.urlsplit(raw)
     query_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    filtered = [(k, v) for k, v in query_pairs if k not in {"session_key", "persistent"}]
-    filtered.append(("session_key", str(session_key).strip()))
-    filtered.append(("persistent", "1"))
+    drop_keys = {"template"} if want_template else set()
+    if persistent_session and session_key:
+        drop_keys |= {"session_key", "persistent"}
+    filtered = [(k, v) for k, v in query_pairs if k not in drop_keys]
+    if persistent_session and session_key:
+        filtered.append(("session_key", str(session_key).strip()))
+        filtered.append(("persistent", "1"))
+    if want_template:
+        filtered.append(("template", clean_template))
     new_query = urllib.parse.urlencode(filtered)
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
@@ -271,6 +280,7 @@ class RemoteSandboxExecutor(BaseRpcSandboxExecutor):
                 base_ws_url,
                 session_key=self._session_key,
                 persistent_session=self._persistent_session,
+                template=getattr(self.config, "template", "analytics"),
             )
             try:
                 stack = ExitStack()
@@ -434,7 +444,10 @@ def ensure_remote_terminal_session(
             try:
                 resp = client.post(
                     f"{base_url}/v1/sandbox/terminal/ensure",
-                    json={"session_key": clean_key},
+                    json={
+                        "session_key": clean_key,
+                        "template": str(getattr(config, "template", "analytics") or "analytics"),
+                    },
                     headers=headers,
                 )
                 if resp.status_code >= 400:

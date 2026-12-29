@@ -204,6 +204,11 @@ class SandboxConfig:
     warm_pool_ttl_seconds: float = 600.0
     preimport_modules: tuple[str, ...] = ()
     timezone: str = DEFAULT_SANDBOX_TIMEZONE
+    template: str = "analytics"
+    nofile_limit: int = 256
+    allow_exec_in_work: bool = False
+    work_tmpfs_size: str = ""
+    work_volume: str = ""
 
 
 def load_sandbox_config() -> SandboxConfig:
@@ -318,6 +323,52 @@ class BaseRpcSandboxExecutor(PythonExecutor):
         self._in_worker = False
         self._in_rpc_dispatch = False
         self._on_first_ready_callbacks: list[Callable[[Any], None]] = []
+        self._active_bg_jobs: int = 0
+        self._bg_job_pinned_since: float = 0.0
+
+    def _update_active_bg_jobs(self, count: int) -> None:
+        val = max(0, int(count or 0))
+        with self._lifecycle_lock:
+            self._active_bg_jobs = val
+            if val > 0:
+                if self._bg_job_pinned_since <= 0:
+                    self._bg_job_pinned_since = time.monotonic()
+            else:
+                self._bg_job_pinned_since = 0.0
+
+    def _sync_bg_jobs_from_reply(self, reply: Any, *, action: str) -> None:
+        if not isinstance(reply, dict):
+            return
+        if "running_bg_jobs" in reply and reply.get("running_bg_jobs") is not None:
+            try:
+                self._update_active_bg_jobs(int(reply["running_bg_jobs"]))
+                return
+            except (TypeError, ValueError):
+                pass
+        jobs = reply.get("jobs")
+        if isinstance(jobs, list):
+            running = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "running")
+            self._update_active_bg_jobs(running)
+            return
+        if not reply.get("ok"):
+            return
+        status = str(reply.get("status") or "").strip().lower()
+        if action == "start_bg" and status == "running":
+            with self._lifecycle_lock:
+                self._update_active_bg_jobs(self._active_bg_jobs + 1)
+        elif action == "stop_bg" or (action == "poll_bg" and status in {"completed", "failed", "stopped", "exited"}):
+            with self._lifecycle_lock:
+                self._update_active_bg_jobs(max(0, self._active_bg_jobs - 1))
+
+    def has_active_bg_jobs(self, *, max_pin_seconds: float = 3600.0) -> bool:
+        with self._lifecycle_lock:
+            if self._closed or self._active_bg_jobs <= 0:
+                return False
+            if self._bg_job_pinned_since > 0 and (time.monotonic() - self._bg_job_pinned_since) >= max_pin_seconds:
+                self._active_bg_jobs = 0
+                self._bg_job_pinned_since = 0.0
+                return False
+            return True
 
     def set_on_first_ready(self, callback: Callable[[Any], None] | None) -> None:
         """Register a one-shot callback invoked right after a fresh backend starts."""
@@ -690,11 +741,13 @@ class BaseRpcSandboxExecutor(PythonExecutor):
             if sync_files:
                 payload["sync_files"] = list(sync_files)
             self._send_message(payload)
-            return self._run_rpc_loop(
+            reply = self._run_rpc_loop(
                 timeout_seconds=30.0,
                 expect_kind="shell_bg_result",
                 execution_guard=execution_guard,
             )
+            self._sync_bg_jobs_from_reply(reply, action="start_bg")
+            return reply
 
     def poll_shell_background(
         self,
@@ -717,11 +770,13 @@ class BaseRpcSandboxExecutor(PythonExecutor):
             if export_files:
                 payload["export_files"] = list(export_files)
             self._send_message(payload)
-            return self._run_rpc_loop(
+            reply = self._run_rpc_loop(
                 timeout_seconds=eff_wait + 10.0,
                 expect_kind="shell_bg_result",
                 execution_guard=execution_guard,
             )
+            self._sync_bg_jobs_from_reply(reply, action="poll_bg")
+            return reply
 
     def stop_shell_background(
         self,
@@ -737,11 +792,13 @@ class BaseRpcSandboxExecutor(PythonExecutor):
                     "job_id": str(job_id or ""),
                 }
             )
-            return self._run_rpc_loop(
+            reply = self._run_rpc_loop(
                 timeout_seconds=15.0,
                 expect_kind="shell_bg_result",
                 execution_guard=execution_guard,
             )
+            self._sync_bg_jobs_from_reply(reply, action="stop_bg")
+            return reply
 
     def list_shell_background(
         self,
@@ -751,11 +808,13 @@ class BaseRpcSandboxExecutor(PythonExecutor):
         with self._lifecycle_lock:
             self._ensure_ready()
             self._send_message({"kind": "shell_bg_list"})
-            return self._run_rpc_loop(
+            reply = self._run_rpc_loop(
                 timeout_seconds=15.0,
                 expect_kind="shell_bg_result",
                 execution_guard=execution_guard,
             )
+            self._sync_bg_jobs_from_reply(reply, action="list_bg")
+            return reply
 
     def is_reusable(self) -> bool:
         with self._lifecycle_lock:

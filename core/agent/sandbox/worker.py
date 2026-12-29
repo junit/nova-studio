@@ -1085,12 +1085,14 @@ class _SandboxSession:
         job = _BackgroundShellJob(job_id, cmd, proc)
         with self._bg_lock:
             self._bg_jobs[job_id] = job
+            running_bg_jobs = sum(1 for j in self._bg_jobs.values() if j.status == "running")
         return {
             "kind": "shell_bg_result",
             "ok": True,
             "action": "start_bg",
             "job_id": job_id,
             "status": "running",
+            "running_bg_jobs": running_bg_jobs,
             "pid": proc.pid,
             "cwd": work_dir,
             "work_files": _list_shallow_work_files(real_work, limit=50),
@@ -1121,12 +1123,17 @@ class _SandboxSession:
             job.wait_for_change(offset, wait_seconds)
         output, next_offset, truncated = job.read_output(offset)
         summary = job.summary()
+        with self._bg_lock:
+            running_bg_jobs = sum(
+                1 for j in self._bg_jobs.values() if j.summary()["status"] == "running"
+            )
         reply: dict[str, Any] = {
             "kind": "shell_bg_result",
             "ok": True,
             "action": "poll_bg",
             "job_id": clean_id,
             "status": summary["status"],
+            "running_bg_jobs": running_bg_jobs,
             "exit_code": summary["exit_code"],
             "duration_ms": summary["duration_ms"],
             "output": output,
@@ -1157,12 +1164,17 @@ class _SandboxSession:
         job.terminate_group()
         output, next_offset, truncated = job.read_output(max(0, job.total_bytes - 4096))
         summary = job.summary()
+        with self._bg_lock:
+            running_bg_jobs = sum(
+                1 for j in self._bg_jobs.values() if j.summary()["status"] == "running"
+            )
         return {
             "kind": "shell_bg_result",
             "ok": True,
             "action": "stop_bg",
             "job_id": clean_id,
             "status": summary["status"],
+            "running_bg_jobs": running_bg_jobs,
             "exit_code": summary["exit_code"],
             "duration_ms": summary["duration_ms"],
             "output": output,
@@ -1175,10 +1187,12 @@ class _SandboxSession:
     def list_bg_shells(self) -> dict[str, Any]:
         with self._bg_lock:
             jobs = [j.summary() for j in self._bg_jobs.values()]
+        running_bg_jobs = sum(1 for j in jobs if j["status"] == "running")
         return {
             "kind": "shell_bg_result",
             "ok": True,
             "action": "list_bg",
+            "running_bg_jobs": running_bg_jobs,
             "jobs": jobs,
         }
 

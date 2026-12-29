@@ -51,16 +51,33 @@ def sandbox_config_fingerprint(config: SandboxConfig | None) -> str:
         return "default"
     parts = (
         str(getattr(config, "backend", "") or ""),
+        str(getattr(config, "template", "analytics") or "analytics"),
         str(getattr(config, "image", "") or ""),
         str(getattr(config, "docker_runtime", "") or ""),
         str(getattr(config, "memory_limit", "") or ""),
         str(getattr(config, "cpus", "") or ""),
         str(getattr(config, "pids_limit", "") or ""),
+        str(getattr(config, "nofile_limit", 256) or 256),
+        "exec" if getattr(config, "allow_exec_in_work", False) else "noexec",
         str(getattr(config, "tmpfs_size", "") or ""),
+        str(getattr(config, "work_tmpfs_size", "") or ""),
+        str(getattr(config, "work_volume", "") or ""),
         str(getattr(config, "timezone", "") or ""),
         str(getattr(config, "remote_url", "") or ""),
     )
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _executor_has_active_bg_jobs(executor: Any) -> bool:
+    if isinstance(executor, NonCallableMock):
+        return False
+    fn = getattr(executor, "has_active_bg_jobs", None)
+    if not callable(fn):
+        return False
+    try:
+        return fn() is True
+    except Exception:
+        return False
 
 
 def _executor_is_reusable(executor: Any) -> bool:
@@ -144,7 +161,10 @@ class PersistentSandboxPool:
         for key, entry in list(self._entries.items()):
             if entry.in_use or entry.pty_pin_count > 0:
                 continue
-            if (now - entry.last_used_at) >= ttl or not _executor_is_reusable(entry.executor):
+            reusable = _executor_is_reusable(entry.executor)
+            if reusable and _executor_has_active_bg_jobs(entry.executor):
+                continue
+            if (now - entry.last_used_at) >= ttl or not reusable:
                 self._entries.pop(key, None)
                 to_close.append((key, entry.executor, entry.on_before_evict))
         return to_close
@@ -159,7 +179,11 @@ class PersistentSandboxPool:
         for key, entry in list(self._entries.items()):
             if len(self._entries) < max_sessions:
                 break
-            if not entry.in_use and entry.pty_pin_count <= 0:
+            if (
+                not entry.in_use
+                and entry.pty_pin_count <= 0
+                and not _executor_has_active_bg_jobs(entry.executor)
+            ):
                 self._entries.pop(key, None)
                 to_close.append((key, entry.executor, entry.on_before_evict))
         return to_close

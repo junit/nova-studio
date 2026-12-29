@@ -228,12 +228,18 @@ def effective_browser_container_config(
 
 def effective_sandbox_config(
     settings_store: Any | None = None,
+    *,
+    template: str | None = None,
 ) -> tuple[SandboxConfig, SandboxRuntimeSettings]:
-    """Combine deployment-level SandboxConfig with DB-backed runtime settings."""
+    """Combine deployment-level SandboxConfig with DB-backed runtime settings and template."""
+    from .templates import resolve_sandbox_config_for_template
+
     cfg = load_sandbox_config()
     rt = load_sandbox_runtime_settings(settings_store)
     if rt.timezone:
         cfg = replace(cfg, timezone=rt.timezone)
+    if template is not None:
+        cfg = resolve_sandbox_config_for_template(cfg, template)
     return cfg, rt
 
 
@@ -246,6 +252,30 @@ def _make_executor(cfg: SandboxConfig, timeout_seconds: float):
     if cfg.backend == "remote":
         return RemoteSandboxExecutor(config=cfg, timeout_seconds=timeout_seconds)
     return DockerSandboxExecutor(config=cfg, timeout_seconds=timeout_seconds)
+
+
+def _probe_templates_summary(base_cfg: SandboxConfig) -> list[dict[str, Any]]:
+    from .templates import list_sandbox_templates_public
+
+    items = list_sandbox_templates_public(base_cfg)
+    if base_cfg.backend == "docker":
+        docker_bin = shutil.which("docker")
+        docker_env = safe_docker_env()
+        for item in items:
+            ready = False
+            if docker_bin:
+                try:
+                    verify_docker_image(
+                        docker_bin,
+                        str(item["image"]),
+                        docker_env,
+                        dockerfile_hint=str(item["dockerfile"]),
+                    )
+                    ready = True
+                except SandboxUnavailableError:
+                    ready = False
+            item["image_ready"] = ready
+    return items
 
 
 def probe_sandbox_status(
@@ -307,6 +337,7 @@ def probe_sandbox_status(
         "warm_pool_ttl_seconds": cfg.warm_pool_ttl_seconds,
         "preimport_modules": list(cfg.preimport_modules),
         "preinstalled_packages": list(SANDBOX_PREINSTALLED_PACKAGES),
+        "templates": _probe_templates_summary(cfg),
         "security_flags": [
             "--network=none",
             "--read-only",

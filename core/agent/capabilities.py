@@ -724,6 +724,7 @@ def bot_allowed_services(bot_or_scope: Any) -> tuple[str, ...] | None:
 _BOT_CAPABILITY_KEYS: tuple[str, ...] = (
     "cloud",
     "sandbox_shell",
+    "sandbox_coding",
     "web_search",
     "web_fetch",
     "browser",
@@ -1273,6 +1274,8 @@ def _builtin_catalog():
                              tools=_read_tools, scope=_file_scope),
         CapabilityDefinition("sandbox_shell", "沙箱工作区 Shell", "在隔离容器 /work 内执行受控非交互式 Shell 命令（无外网、只读根文件系统）。",
                              ("sandbox_shell",), contexts=("agent", "delegate"), requires=("files",), tools=_sandbox_shell_tools),
+        CapabilityDefinition("sandbox_coding", "代码开发沙箱（Coding）", "允许智能体按需切换到内置 Git / Python(uv/pytest) / Node.js(pnpm) 工具链的代码开发隔离沙箱模板，支持可执行工作区与高并发编译测试（默认关闭，需管理员按租户开通）。",
+                             (), contexts=("agent", "delegate"), requires=("files", "sandbox_shell"), default_enabled=False),
         CapabilityDefinition("pdf", "PDF 报告", "使用受控字体和排版服务生成可下载的中文 PDF。",
                              exports=("create_pdf_report",), contexts=all_contexts, requires=("files",), scope=_pdf_scope),
         CapabilityDefinition("charts", "图表", "输出供客户端安全渲染的图表数据。", exports=("render_chart",),

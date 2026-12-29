@@ -470,10 +470,12 @@ def execute_subtask(
         code_timeout = _engine_mod._executor_runtime.DEFAULT_CODE_EXECUTION_TIMEOUT_SECONDS
         if use_sandbox:
             try:
-                from .sandbox import effective_sandbox_config
+                from .sandbox import effective_sandbox_config, resolve_bot_sandbox_template
 
+                eff_template = resolve_bot_sandbox_template(target_bot, snapshot, kind="delegate")
                 sandbox_cfg, sandbox_rt = effective_sandbox_config(
-                    getattr(engine.manager, "settings_store", None)
+                    getattr(engine.manager, "settings_store", None),
+                    template=eff_template,
                 )
                 code_timeout = sandbox_rt.code_timeout_seconds
             except Exception:

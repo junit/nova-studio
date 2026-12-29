@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 from contextlib import suppress
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import websockets
@@ -62,6 +62,7 @@ def _remote_ws_connect(url: str, **kwargs: Any):
 class TerminalTicketPayload(BaseModel):
     sync_workspace: bool = True
     read_only: bool = False
+    template: Literal["analytics", "coding"] | None = None
 
 
 class WorkspacePushPayload(BaseModel):
@@ -118,9 +119,31 @@ def _db_path() -> str | None:
     return raw if isinstance(raw, str) and raw.strip() else None
 
 
-def _resolve_sandbox_cfg() -> Any:
+def _resolve_sandbox_cfg(
+    bot_id: str | None = None,
+    *,
+    session_override: str | None = None,
+) -> Any:
     mgr = agent_dependencies.bot_manager
-    cfg, _rt = effective_sandbox_config(getattr(mgr, "settings_store", None))
+    eff_template: str | None = None
+    if bot_id and hasattr(mgr, "get_bot"):
+        from core.agent.sandbox import resolve_bot_sandbox_template
+
+        bot = mgr.get_bot(bot_id)
+        if bot is not None and getattr(mgr, "settings_store", None) is not None:
+            try:
+                snapshot = load_capability_snapshot(mgr)
+                scoped = _scope_capability_snapshot_for_bot(snapshot, bot)
+                eff_template = resolve_bot_sandbox_template(
+                    bot,
+                    scoped,
+                    kind="agent",
+                    session_override=session_override,
+                )
+            except Exception as exc:
+                logger.warning("Failed to resolve sandbox template for %s: %s", bot_id, exc)
+                eff_template = "analytics"
+    cfg, _rt = effective_sandbox_config(getattr(mgr, "settings_store", None), template=eff_template)
     return cfg
 
 
@@ -354,7 +377,7 @@ def get_sandbox_terminal_status(
     bot_id: str,
     user: CurrentUser = Depends(current_user),
 ):
-    cfg = _resolve_sandbox_cfg()
+    cfg = _resolve_sandbox_cfg(bot_id)
     sandbox_key = _sandbox_session_key(bot_id, user)
     container_active = False
     pty_active = False
@@ -376,6 +399,7 @@ def get_sandbox_terminal_status(
         "success": True,
         "enabled": True,
         "backend": cfg.backend,
+        "template": str(getattr(cfg, "template", "analytics") or "analytics"),
         "session_key": sandbox_key,
         "container_active": container_active,
         "pty_active": pty_active,
@@ -398,7 +422,7 @@ def issue_sandbox_terminal_ticket(
     db_path = _db_path()
     if not db_path:
         raise HTTPException(status_code=503, detail="当前环境未启用持久化存储，无法签发终端票据")
-    cfg = _resolve_sandbox_cfg()
+    cfg = _resolve_sandbox_cfg(bot_id, session_override=body.template)
     sandbox_key = _sandbox_session_key(bot_id, user)
     forced_ro = _is_forced_read_only(user)
     effective_ro = forced_ro or bool(body.read_only)
