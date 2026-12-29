@@ -43,18 +43,76 @@ class _MemSettingsStore:
         self._data[key] = value
 
 
+def _recv_http_response(sock: socket.socket) -> bytes:
+    buf = bytearray()
+    header_end = -1
+    while header_end == -1:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+        header_end = buf.find(b"\r\n\r\n")
+    head_bytes = bytes(buf[: header_end + 4])
+    body_start = header_end + 4
+    content_length: int | None = None
+    for line in head_bytes.decode("latin1").split("\r\n")[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        if k.strip().lower() == "content-length":
+            try:
+                content_length = max(0, int(v.strip()))
+            except ValueError:
+                content_length = None
+            break
+    if content_length is not None:
+        target_len = body_start + content_length
+        while len(buf) < target_len:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    return bytes(buf)
+
+
 def _raw_http_exchange(host: str, port: int, request_bytes: bytes, *, payload: bytes = b"") -> bytes:
     with socket.create_connection((host, port), timeout=5.0) as sock:
         sock.settimeout(5.0)
         sock.sendall(request_bytes)
         if not payload:
-            return sock.recv(4096)
-        head = sock.recv(4096)
-        if b"200 Connection Established" in head:
+            return _recv_http_response(sock)
+        head = bytearray()
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return bytes(head)
+            head.extend(chunk)
+        status_line = bytes(head).split(b"\r\n", 1)[0]
+        if b"200 Connection Established" in status_line:
             sock.sendall(payload)
             echo = sock.recv(4096)
-            return head + echo
-        return head
+            return bytes(head) + echo
+        header_end = head.find(b"\r\n\r\n")
+        head_bytes = bytes(head[: header_end + 4])
+        content_length: int | None = None
+        for line in head_bytes.decode("latin1").split("\r\n")[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            if k.strip().lower() == "content-length":
+                try:
+                    content_length = max(0, int(v.strip()))
+                except ValueError:
+                    content_length = None
+                break
+        if content_length is not None:
+            target_len = header_end + 4 + content_length
+            while len(head) < target_len:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                head.extend(chunk)
+        return bytes(head)
 
 
 # ---------------------------------------------------------------------------

@@ -412,20 +412,36 @@ def test_linux_production_blocks_bare_runc_unless_explicitly_allowed():
     )
 
 
-def test_remote_gateway_warm_pool_preimport_and_zero_leak():
+def test_remote_gateway_warm_pool_preimport_and_zero_leak(monkeypatch: pytest.MonkeyPatch):
     import json
     import subprocess
     import urllib.request
 
-    def _docker_sandbox_ids() -> list[str]:
+    from core.agent.sandbox import gateway as sb_gateway
+
+    spawned_lock = threading.Lock()
+    spawned_names: set[str] = set()
+    orig_build_cmd = sb_gateway.build_docker_run_command
+
+    def _tracking_build_cmd(docker_bin, config, container_name, **kwargs):
+        with spawned_lock:
+            spawned_names.add(str(container_name))
+        return orig_build_cmd(docker_bin, config, container_name, **kwargs)
+
+    monkeypatch.setattr(sb_gateway, "build_docker_run_command", _tracking_build_cmd)
+
+    def _leaked_owned_containers() -> list[str]:
         proc = subprocess.run(
-            ["docker", "ps", "-a", "-q", "--filter", "label=nova-studio.sandbox=agent"],
+            ["docker", "ps", "-a", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
             timeout=10.0,
             check=False,
         )
-        return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        existing = {line.strip() for line in (proc.stdout or "").splitlines() if line.strip()}
+        with spawned_lock:
+            owned = set(spawned_names)
+        return sorted(n for n in existing if n in owned)
 
     port = _free_port()
     token = "test-warm-pool-token"
@@ -495,10 +511,15 @@ total = int(pd.DataFrame({"v": [10, 20, 30]})["v"].sum())
         server.should_exit = True
         thread.join(timeout=15.0)
 
+    with spawned_lock:
+        total_spawned = len(spawned_names)
+    assert total_spawned >= 3, f"Expected >= 3 spawned containers, got {total_spawned}"
+
     cleanup_deadline = time.monotonic() + 10.0
-    while _docker_sandbox_ids() and time.monotonic() < cleanup_deadline:
+    while _leaked_owned_containers() and time.monotonic() < cleanup_deadline:
         time.sleep(0.2)
-    assert _docker_sandbox_ids() == [], f"Leaked sandbox containers: {_docker_sandbox_ids()}"
+    leaked = _leaked_owned_containers()
+    assert leaked == [], f"Leaked sandbox containers: {leaked}"
 
 
 def test_default_timezone_is_utc_plus_8(sandbox_factory):

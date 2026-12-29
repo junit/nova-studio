@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from pathlib import PurePath
 from typing import Any
 
 from core.agent.permission_policy import is_approval_granted
@@ -994,9 +995,14 @@ class BrowserFillSecretTool(Tool):
         bot_id = str(_get_tool_dep(self, "bot_id", "") or "").strip()
         bot_manager = _get_tool_dep(self, "bot_manager", None)
         auth_scope = _get_tool_dep(self, "auth_scope", None)
-        db_path = (
+        raw_db_path = (
             getattr(getattr(bot_manager, "metadata_store", None), "path", None)
             or getattr(bot_manager, "database_path", None)
+        )
+        db_path = (
+            str(raw_db_path).strip()
+            if isinstance(raw_db_path, (str, PurePath))
+            else ""
         )
         if not bot_id or not db_path:
             return {"ok": False, "error": "当前上下文未绑定加密凭据库，无法解析凭据"}
@@ -1006,7 +1012,7 @@ class BrowserFillSecretTool(Tool):
                 return {"ok": False, "error": "当前上下文缺少认证范围，无法读取凭据"}
             auth_scope = scope_helper(bot_id)
 
-        vault = BotSecretVault(str(db_path))
+        vault = BotSecretVault(db_path)
         resolved_values: dict[str, str] = {}
         missing_results: dict[str, str] = {}
         for field_name in clean_targets:

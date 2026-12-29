@@ -11,9 +11,11 @@ import hashlib
 import inspect
 import json
 import keyword
+import os
 import re
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from pathlib import PurePath
 from typing import Any, Callable
 
 from ..runtime_context import (
@@ -352,6 +354,14 @@ def _ensure_context_allowed_services(context: CapabilityContext) -> None:
             context.allowed_services = bot_allowed_services(bot)
 
 
+def _safe_manager_db_path(manager: Any) -> str | None:
+    raw = getattr(manager, "database_path", None)
+    if isinstance(raw, (str, PurePath)):
+        text = str(raw).strip()
+        return text or None
+    return None
+
+
 def resolve_effective_browser_backend(
     snapshot: CapabilitySnapshot,
     *,
@@ -388,7 +398,7 @@ def resolve_effective_browser_backend(
     eff_issuer = str(issuer if issuer else scope.issuer)
     eff_tenant = str(tenant_id if tenant_id else scope.tenant_id)
     eff_subject = str(subject if subject else runtime_user_id.get() or "")
-    db_path = str(getattr(manager, "database_path", "") or "") or None
+    db_path = _safe_manager_db_path(manager)
 
     local_ready = False
     if eff_subject:
@@ -1102,7 +1112,7 @@ def _browser_tools(c):
     quarantine_dir = os.path.join(uploads_dir, ".browser_quarantine")
     allow_fake_ip = False
     try:
-        db_path = str(getattr(c.manager, "database_path", "") or "") or None
+        db_path = _safe_manager_db_path(c.manager)
         allow_fake_ip = bool(proxy_fake_ip_allowed(db_path))
     except Exception:
         allow_fake_ip = False
@@ -1170,7 +1180,7 @@ def _browser_tools(c):
             allow_downloads=False,
             denied_domains=snapshot.browser.denied_domains,
         )
-        local_db_path = str(getattr(c.manager, "database_path", "") or "") or None
+        local_db_path = _safe_manager_db_path(c.manager)
         local_session = LocalExtensionBrowserSession(
             local_policy,
             bot_id=bot_id,

@@ -1539,9 +1539,8 @@ class BackgroundSubagentManager:
             tenant_id=tenant_id,
             owner_subject=owner_subject,
         )
-        if job is None or job["status"] in _TERMINAL_STATUSES:
-            _ensure_parent_checkpoint_woken_for_job(db_path, job)
-            return job
+        if job is None:
+            return None
         deadline = time.monotonic() + max(0.05, float(timeout_seconds))
         with self._lock:
             live = self._live_jobs.get(job_id)
@@ -1560,6 +1559,9 @@ class BackgroundSubagentManager:
             )
             _ensure_parent_checkpoint_woken_for_job(db_path, latest_job)
             return latest_job
+        if job["status"] in _TERMINAL_STATUSES:
+            _ensure_parent_checkpoint_woken_for_job(db_path, job)
+            return job
 
         wake_evt = threading.Event()
         unsub = get_notification_hub(store.db_path).subscribe(

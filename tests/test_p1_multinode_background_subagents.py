@@ -447,6 +447,58 @@ def test_cross_node_parent_notify_and_waiting_delegation_checkpoint_wake(tmp_pat
     assert any(item["run_id"] == parent_rid and item["resume_action"] == ResumeAction.AUTO_AT for item in due)
 
 
+def test_wait_for_job_waits_for_parent_notify_after_db_completed(tmp_path: Path, monkeypatch) -> None:
+    db_path = _make_db(tmp_path)
+    run_store = AgentRunStateStore(db_path)
+    parent_rid = "run_parent_wait_race"
+    run_store.register_run(
+        run_id=parent_rid,
+        bot_id="lead",
+        run_key="lead:alice",
+        issuer="",
+        tenant_id="",
+        user_id="alice",
+        worker_id="node-B",
+        user_message="等待通知落库",
+        snapshot={"status": "running"},
+        start_time=time.time(),
+    )
+
+    orig_enqueue = AgentRunStateStore.enqueue_command
+
+    def _delayed_enqueue(self, *args, **kwargs):
+        time.sleep(0.15)
+        return orig_enqueue(self, *args, **kwargs)
+
+    monkeypatch.setattr(AgentRunStateStore, "enqueue_command", _delayed_enqueue)
+
+    mgr = BackgroundSubagentManager(worker_id="node-A", heartbeat_interval_seconds=0.1)
+    remote_rm = MagicMock()
+    remote_rm.get_active_run.return_value = None
+    remote_rm.follow_up_run = None
+
+    eng = MagicMock()
+    eng.manager = MagicMock()
+    eng.manager.get_bot.return_value = SimpleNamespace(name="延迟通知子助手")
+    eng.execute_subtask.return_value = {"result": "done-after-delay"}
+
+    job = mgr.spawn(
+        db_path=db_path,
+        engine=eng,
+        caller_bot_id="lead",
+        target_bot_id="worker",
+        task="t_race",
+        owner_subject="alice",
+        parent_run_id=parent_rid,
+        run_manager=remote_rm,
+    )
+    waited = mgr.wait_for_job(db_path, job["job_id"], timeout_seconds=5.0, owner_subject="alice")
+    assert waited is not None and waited["status"] == "completed"
+    cmds = run_store.claim_pending_commands(parent_rid)
+    assert len(cmds) == 1
+    assert cmds[0]["command_type"] == "follow_up"
+
+
 def test_parent_final_answer_hold_guard_saves_waiting_delegation_checkpoint(tmp_path: Path) -> None:
     db_path = _make_db(tmp_path)
     bg_store = BackgroundSubagentStore(db_path)

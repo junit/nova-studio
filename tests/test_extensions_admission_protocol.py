@@ -110,7 +110,7 @@ async def unreliable(monkeypatch):
 
 async def prepared(extensions, identity, base, **overrides):
     saved = extensions.save_mcp(identity, name="unreliable", config={
-        "url": base + "/http/mcp", "call_timeout": 1, "max_concurrency": 1,
+        "url": base + "/http/mcp", "call_timeout": 5, "max_concurrency": 1,
         "failure_threshold": 1, "recovery_timeout": 1, "backoff_base": 0.1, **overrides,
     })
     catalog = await extensions.mcp.discover(identity, saved["id"])
@@ -129,7 +129,7 @@ def state(extensions, identity, saved):
 @pytest.mark.parametrize("status", [429, 503])
 async def test_tcp_ambiguous_write_failure_opens_circuit_without_replay(unreliable, extensions, identity, status):
     base, observed = unreliable
-    saved, digest = await prepared(extensions, identity, base)
+    saved, digest = await prepared(extensions, identity, base, recovery_timeout=3)
     observed["status"] = status
     kwargs = {"expected_digest": digest, "approval_requester": lambda _: "approve"}
     with pytest.raises(UpstreamError):
@@ -140,7 +140,7 @@ async def test_tcp_ambiguous_write_failure_opens_circuit_without_replay(unreliab
         await extensions.mcp.call_tool(identity, saved["id"], "write", {"value": 8}, **kwargs)
     assert caught.value.status_code == 503
     assert observed["calls"] == observed["effects"] == 1
-    await anyio.sleep(1.1)
+    await anyio.sleep(max(0.1, float(caught.value.retry_after or 3.0) + 0.25))
     observed["status"] = 200
     await extensions.mcp.call_tool(identity, saved["id"], "write", {"value": 9}, **kwargs)
     assert observed["calls"] == observed["effects"] == 2
@@ -150,8 +150,8 @@ async def test_tcp_ambiguous_write_failure_opens_circuit_without_replay(unreliab
 @pytest.mark.asyncio
 async def test_tcp_sdk_timeout_counts_failure_without_replaying_effect(unreliable, extensions, identity):
     base, observed = unreliable
-    saved, digest = await prepared(extensions, identity, base)
-    observed["delay"] = 2
+    saved, digest = await prepared(extensions, identity, base, call_timeout=2)
+    observed["delay"] = 3
     with pytest.raises(UpstreamError):
         await extensions.mcp.call_tool(identity, saved["id"], "write", {"value": 7}, expected_digest=digest, approval_requester=lambda _: "approve")
     assert observed["calls"] == observed["effects"] == 1
@@ -161,8 +161,8 @@ async def test_tcp_sdk_timeout_counts_failure_without_replaying_effect(unreliabl
 @pytest.mark.asyncio
 async def test_tcp_completion_timeout_is_sdk_failure_without_competing_local_timer(unreliable, extensions, identity):
     base, observed = unreliable
-    saved, _digest = await prepared(extensions, identity, base)
-    observed["complete_delay"] = 2
+    saved, _digest = await prepared(extensions, identity, base, call_timeout=2)
+    observed["complete_delay"] = 3
     with pytest.raises(UpstreamError):
         await extensions.mcp.complete(identity, saved["id"], "prompt", "suggestion", "name", "s")
     assert observed["completions"] == 1 and observed["effects"] == 0

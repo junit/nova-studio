@@ -125,6 +125,13 @@ def test_non_blocking_timeout_and_reject_and_approve_via_agent_run(monkeypatch):
     assert events_t["approval_resolved"]["kind"] == "page_action"
     assert events_t["approval_resolved"]["decision"] == "timeout"
 
+    def _resolve_when_pending(run_obj: AgentRun, approval_id: str, decision: str) -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if run_obj.resolve_approval(approval_id, decision):
+                return
+            time.sleep(0.01)
+
     # 2. Reject wakes immediately and keeps run alive.
     run_reject = _make_run()
     session_r = _FakeLocalSession(active_tab=tab)
@@ -133,11 +140,11 @@ def test_non_blocking_timeout_and_reject_and_approve_via_agent_run(monkeypatch):
     def ask_and_reject(req: dict):
         captured_ids.append(req["approval_id"])
 
-        def _reject_soon():
-            time.sleep(0.05)
-            run_reject.resolve_approval(req["approval_id"], "reject")
-
-        threading.Thread(target=_reject_soon, daemon=True).start()
+        threading.Thread(
+            target=_resolve_when_pending,
+            args=(run_reject, req["approval_id"], "reject"),
+            daemon=True,
+        ).start()
         return run_reject.request_approval({**req, "timeout_seconds": 5.0})
 
     tool_r = BrowserPageActionTool(session_r, approval_requester=ask_and_reject)
@@ -160,11 +167,11 @@ def test_non_blocking_timeout_and_reject_and_approve_via_agent_run(monkeypatch):
         session_ok = _FakeLocalSession(active_tab=tab)
 
         def ask_and_approve(req: dict, _run=run_ok):
-            def _approve_soon():
-                time.sleep(0.05)
-                _run.resolve_approval(req["approval_id"], "approve")
-
-            threading.Thread(target=_approve_soon, daemon=True).start()
+            threading.Thread(
+                target=_resolve_when_pending,
+                args=(_run, req["approval_id"], "approve"),
+                daemon=True,
+            ).start()
             return _run.request_approval({**req, "timeout_seconds": 5.0})
 
         tool_ok = BrowserPageActionTool(session_ok, approval_requester=ask_and_approve)

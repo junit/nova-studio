@@ -85,6 +85,8 @@ jobs:
           pnpm run typecheck
           pnpm run test:all
           pnpm run build
+      - name: Run browser extension tests
+        run: node --test extensions/nova-browser-bridge/tests/extension.test.mjs
 
   multinode-acceptance:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
@@ -98,7 +100,9 @@ jobs:
         run: uv sync --frozen --group dev --extra postgres
       - name: Build sandbox image
         run: docker build -f Dockerfile.sandbox -t nova-studio-sandbox:latest .
+      - name: Build coding sandbox image
+        run: docker build -f Dockerfile.sandbox.coding -t nova-studio-sandbox-coding:latest .
       - name: Build browser image
         run: docker build -f Dockerfile.browser -t nova-studio-browser:latest .
       - name: Run PostgreSQL + Docker multi-node acceptance
-        run: uv run --no-sync python scripts/acceptance_pg_docker_multinode.py
+        run: uv run --no-sync python scripts/acceptance_pg_docker_multinode.py --timeout 120
