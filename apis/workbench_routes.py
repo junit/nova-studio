@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import suppress
+import time
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,6 +21,7 @@ from core.protocols.models import (
     ResolvedCredentialProfile,
 )
 from core.protocols.transport import GuardedHttpTransport, HttpTransport
+from core.workbench_copilot import generate_workbench_copilot_draft
 from core.workbench_store import WorkbenchStore
 
 router = APIRouter(prefix="/api/workbench", tags=["workbench"])
@@ -29,6 +32,26 @@ _ALLOWED_ADHOC_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HE
 def _create_adhoc_transport() -> HttpTransport:
     """Factory hook for ad-hoc HTTP execution (monkeypatched in unit tests)."""
     return GuardedHttpTransport()
+
+
+def _create_copilot_model_factory():
+    """Return ``(model_factory, model_name)`` when a global LLM channel is configured."""
+    with suppress(Exception):
+        from apis import agent_dependencies
+
+        mgr = getattr(agent_dependencies, "bot_manager", None)
+        engine = getattr(agent_dependencies, "agent_engine", None)
+        if mgr is None or engine is None or not hasattr(mgr, "get_llm_config"):
+            return None, ""
+        cfg = mgr.get_llm_config()
+        if cfg is None or not getattr(cfg, "model_name", ""):
+            return None, ""
+        provider = str(getattr(cfg, "provider", "") or "").lower()
+        api_key = str(getattr(cfg, "api_key", "") or "").strip()
+        if provider not in {"ollama", "lmstudio", "vllm", "local"} and not api_key:
+            return None, ""
+        return (lambda: engine.create_model(cfg)), str(cfg.model_name)
+    return None, ""
 
 
 def _write_workbench_audit(
@@ -82,6 +105,19 @@ class VariableUpsertRequest(BaseModel):
     value: str = ""
     description: str = ""
     enabled: bool = True
+
+
+class WorkbenchCopilotDraftRequest(BaseModel):
+    mode: Literal["single", "batch"] = "single"
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    service_id: str = Field(default="", max_length=128)
+    api_id: str = Field(default="", max_length=128)
+    api_spec: dict[str, Any] = Field(default_factory=dict)
+    current_draft: dict[str, Any] | None = None
+    last_response: dict[str, Any] | None = None
+    batch_columns: list[str] = Field(default_factory=list, max_length=100)
+    batch_sample_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    existing_mapping: dict[str, Any] | None = None
 
 
 @router.get("/presets")
@@ -329,4 +365,64 @@ def adhoc_invoke(
         "response": resp,
         "invocation": invocation_payload,
         "cost_ms": resp.get("_cost_ms", inv_result.cost_ms),
+    }
+
+
+@router.post("/copilot/draft")
+def generate_copilot_draft(
+    req: WorkbenchCopilotDraftRequest,
+    user: CurrentUser = Depends(require_operator),
+):
+    model_factory, model_name = _create_copilot_model_factory()
+    result = generate_workbench_copilot_draft(
+        mode=req.mode,
+        prompt=req.prompt,
+        api_spec=req.api_spec,
+        current_draft=req.current_draft,
+        last_response=req.last_response,
+        batch_columns=req.batch_columns,
+        batch_sample_rows=req.batch_sample_rows,
+        existing_mapping=req.existing_mapping,
+        model_factory=model_factory,
+    )
+
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        cached_tok = int(usage.get("cached_input_tokens") or 0)
+        if in_tok + out_tok > 0:
+            with suppress(Exception):
+                from core.agent.tenant_governance import record_tenant_token_usage
+
+                record_tenant_token_usage(
+                    issuer=user.issuer,
+                    tenant_id=user.tenant_id,
+                    user_id=user.subject,
+                    bot_id="workbench_copilot",
+                    run_id=f"wc_{req.mode}_{int(time.time() * 1000)}" if "time" in globals() else "",
+                    model_name=model_name or "unknown",
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    kind="workbench_copilot",
+                )
+
+    _write_workbench_audit(
+        user,
+        action="workbench.copilot.draft",
+        resource_id=f"{req.mode}:{req.service_id or 'unknown'}/{req.api_id or 'unknown'}",
+        metadata={
+            "mode": req.mode,
+            "source": result["source"],
+            "latency_ms": result["latency_ms"],
+        },
+    )
+    return {
+        "status": "success",
+        "mode": result["mode"],
+        "source": result["source"],
+        "draft": result["draft"],
+        "warnings": result["warnings"],
+        "latency_ms": result["latency_ms"],
     }

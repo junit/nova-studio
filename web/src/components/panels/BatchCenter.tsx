@@ -7,11 +7,13 @@ import {
   Clock,
   PanelLeftOpen,
   Play,
+  Sparkles,
   X,
 } from 'lucide-react'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
 import { ResizableSidebarLayout } from '@/components/common/ApiSidebarShell'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { ResizeHandle } from '@/components/ui/resize-handle'
 import { useBatchStore } from '@/stores/batchStore'
@@ -28,6 +30,8 @@ import {
 import { BatchDataAndMappingSection } from '@/components/panels/batch/BatchDataAndMappingSection'
 import { BatchExecutionControls } from '@/components/panels/batch/BatchExecutionControls'
 import { BatchStreamTerminal } from '@/components/panels/batch/BatchStreamTerminal'
+import { WorkbenchCopilotModal } from '@/components/panels/workbench/WorkbenchCopilotModal'
+import { applyBatchCopilotDraft, buildCopilotApiSpec } from '@/lib/workbench-copilot'
 
 export { getApiCategoryInfo }
 
@@ -124,6 +128,7 @@ export const BatchCenter: React.FC = () => {
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(true)
   const [showStopConfirm, setShowStopConfirm] = useState(false)
+  const [isCopilotOpen, setIsCopilotOpen] = useState(false)
   const [batchView, setBatchView] = useState<'runner' | 'history'>('runner')
   const { historyList, fetchHistory } = useHistoryStore()
   const [isTerminalCollapsed, setIsTerminalCollapsed] = useState(false)
@@ -297,20 +302,35 @@ export const BatchCenter: React.FC = () => {
             </div>
           </div>
 
-          <div className="hidden sm:flex items-center gap-2 shrink-0">
-            {isRunning ? (
-              <span className="flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-2.5 py-1 rounded-lg">
-                <span className="h-2 w-2 rounded-full bg-blue-500 animate-pulse" />
-                <span>
-                  任务执行中 ({progress.current}/{progress.total})
+          <div className="flex items-center gap-2 shrink-0">
+            {batchView === 'runner' && selectedApi && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setIsCopilotOpen(true)}
+                className="h-7 gap-1 px-2.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800 bg-violet-50/70 hover:bg-violet-100/80 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 cursor-pointer"
+                title="AI 批量映射助手（仅生成草稿，绝不自动启动任务）"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>AI 配映射</span>
+              </Button>
+            )}
+            <div className="hidden sm:flex items-center gap-2 shrink-0">
+              {isRunning ? (
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-2.5 py-1 rounded-lg">
+                  <span className="h-2 w-2 rounded-full bg-blue-500 animate-pulse" />
+                  <span>
+                    任务执行中 ({progress.current}/{progress.total})
+                  </span>
                 </span>
-              </span>
-            ) : activeTaskId ? (
-              <span className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                <span>就绪</span>
-              </span>
-            ) : null}
+              ) : activeTaskId ? (
+                <span className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                  <span>就绪</span>
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
 
@@ -489,6 +509,60 @@ export const BatchCenter: React.FC = () => {
             void stopBatch()
           }}
           onCancel={() => setShowStopConfirm(false)}
+        />
+      )}
+
+      {selectedApi && (
+        <WorkbenchCopilotModal
+          open={isCopilotOpen}
+          mode="batch"
+          serviceId={selectedApi.service_type || activeService?.id || activeServiceId}
+          apiId={selectedApi.api_id}
+          apiName={selectedApi.name || selectedApi.command || selectedApi.api_id}
+          apiSpec={buildCopilotApiSpec(
+            selectedApi,
+            activeService,
+            selectedApi.http_method || 'POST',
+            selectedApi.path_template || selectedApi.command || '',
+          )}
+          batchColumns={
+            items.length > 0 && items[0] && typeof items[0] === 'object'
+              ? Object.keys(items[0])
+              : []
+          }
+          batchSampleRows={items.slice(0, 3)}
+          existingMapping={fieldMapping}
+          onClose={() => setIsCopilotOpen(false)}
+          onApplyBatch={(draft, options) => {
+            const existingCols =
+              items.length > 0 && items[0] && typeof items[0] === 'object'
+                ? Object.keys(items[0])
+                : []
+            const sampleCols =
+              options.applySampleRows && draft.sample_rows.length > 0
+                ? Object.keys(draft.sample_rows[0] || {})
+                : existingCols
+            const availableColumns = sampleCols.length > 0 ? sampleCols : existingCols
+            if (options.applySampleRows && draft.sample_rows.length > 0) {
+              setItems(draft.sample_rows, 'copilot-sample.json')
+            }
+            const merged = applyBatchCopilotDraft(
+              fieldMapping,
+              extractFields,
+              draft,
+              availableColumns,
+            )
+            if (options.applyMapping) {
+              setFieldMapping(merged.fieldMapping)
+            }
+            if (options.applyExtract) {
+              setExtractFields(merged.extractFields)
+            }
+            showToast({
+              type: 'success',
+              message: '已应用批量配置草稿（未启动执行），建议先点击前置校验',
+            })
+          }}
         />
       )}
     </div>

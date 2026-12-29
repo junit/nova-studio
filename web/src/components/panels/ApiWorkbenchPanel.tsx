@@ -35,7 +35,16 @@ import type { WorkbenchPreset } from '@/components/panels/workbench/PresetsPopov
 import { VariablesModal } from '@/components/panels/workbench/VariablesModal'
 import { ImportCurlModal } from '@/components/panels/workbench/ImportCurlModal'
 import { CodegenModal } from '@/components/panels/workbench/CodegenModal'
+import { WorkbenchCopilotModal } from '@/components/panels/workbench/WorkbenchCopilotModal'
 import { ConfirmationDialog } from '@/components/common/ConfirmationDialog'
+import {
+  applySingleCopilotDraftToLegacy,
+  applySingleCopilotDraftToPartitioned,
+  buildCopilotApiSpec,
+  mergeCopilotAssertions,
+  sanitizeDraftForCopilot,
+  summarizeLastResponseForCopilot,
+} from '@/lib/workbench-copilot'
 import {
   extractBaseRequestOptionsFromDraft,
   extractBaseRequestOptionsFromLegacyPayload,
@@ -220,6 +229,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
   const [varPrefill, setVarPrefill] = useState<{ key: string; value: string; sourcePath?: string } | null>(null)
   const [isImportCurlOpen, setIsImportCurlOpen] = useState(false)
   const [isCodegenOpen, setIsCodegenOpen] = useState(false)
+  const [isCopilotOpen, setIsCopilotOpen] = useState(false)
   const [timeoutSec, setTimeoutSec] = useState<number>(30)
   const [variables, setVariables] = useState<WorkbenchVariable[]>([])
   const [pendingHighRiskConfirm, setPendingHighRiskConfirm] = useState<{
@@ -1258,6 +1268,7 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         }}
         onOpenImportCurl={() => setIsImportCurlOpen(true)}
         onOpenCodegen={() => setIsCodegenOpen(true)}
+        onOpenCopilot={() => setIsCopilotOpen(true)}
         onSetBatch={() => {
           const svcId = activeApi.service_type || activeService?.id || null
           const baseOptions = usesPartitionedEditor
@@ -1606,6 +1617,48 @@ export const ApiWorkbenchPanel: React.FC<ApiWorkbenchPanelProps> = ({
         executableCurl={effectiveCurlCommand}
         hasRealCredentials={hasRealCredentials}
         onNotify={(type, message) => showToast({ type, message })}
+      />
+
+      <WorkbenchCopilotModal
+        open={isCopilotOpen}
+        mode="single"
+        serviceId={isAdhocTab ? '__adhoc__' : activeApi.service_type || activeService?.id || activeServiceId}
+        apiId={isAdhocTab ? 'quick_http' : activeApi.api_id}
+        apiName={getCleanApiName(activeApi.name, activeApi.command, activeApi.action)}
+        apiSpec={buildCopilotApiSpec(
+          activeApi,
+          activeService,
+          httpMethod,
+          endpointDisplay.path || activeApi.path_template || activeApi.command || '',
+        )}
+        currentDraft={sanitizeDraftForCopilot(
+          usesPartitionedEditor ? effectiveRequestDraft : null,
+          effectiveFormData,
+          effectiveJsonText,
+          effectiveBodyMode,
+        )}
+        lastResponse={summarizeLastResponseForCopilot(invokeResponse)}
+        onClose={() => setIsCopilotOpen(false)}
+        onApplySingle={(draft, options) => {
+          if (options.applyParams) {
+            if (usesPartitionedEditor) {
+              const base = effectiveRequestDraft || createInitialOpenApiDraft(activeApi)
+              const nextDraft = applySingleCopilotDraftToPartitioned(base, draft, activeApi)
+              handleRequestDraftChange(nextDraft)
+            } else {
+              const nextForm = applySingleCopilotDraftToLegacy(effectiveFormData, draft)
+              handleTreeFormChange(nextForm)
+            }
+          }
+          if (options.applyAssertions && draft.assertions.length > 0) {
+            const nextAssertions = mergeCopilotAssertions(activeAssertions, draft.assertions)
+            updateTab(currentTab.id, { assertions: nextAssertions, isModified: true })
+          }
+          showToast({
+            type: 'success',
+            message: '已回填参数草稿（未发起请求），请核对后发送',
+          })
+        }}
       />
     </div>
   )

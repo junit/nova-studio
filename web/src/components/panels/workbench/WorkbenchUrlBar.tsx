@@ -57,6 +57,7 @@ export interface WorkbenchUrlBarProps {
   onOpenVarsModal: () => void
   onOpenImportCurl: () => void
   onOpenCodegen: () => void
+  onOpenCopilot?: () => void
   onSetBatch: () => void
   getCurrentPresetSnapshot: () => { payload: Record<string, any>; request_options: Record<string, any> }
   onApplyPreset: (preset: WorkbenchPreset) => void
@@ -101,6 +102,7 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
   onOpenVarsModal,
   onOpenImportCurl,
   onOpenCodegen,
+  onOpenCopilot,
   onSetBatch,
   getCurrentPresetSnapshot,
   onApplyPreset,
@@ -187,6 +189,19 @@ export const WorkbenchUrlBar: React.FC<WorkbenchUrlBarProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenCopilot && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onOpenCopilot}
+              className="h-7 gap-1 px-2 text-[11px] font-semibold text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800 bg-violet-50/70 hover:bg-violet-100/80 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 shrink-0 cursor-pointer"
+              title="AI 填参草稿助手（仅生成并回填草稿，绝不自动发起请求）"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>AI 填参</span>
+            </Button>
+          )}
           <PresetsPopover
             serviceId={isAdhocTab ? '__adhoc__' : activeApi.service_type || activeServiceId}
             apiId={isAdhocTab ? 'quick_http' : activeApi.api_id}
