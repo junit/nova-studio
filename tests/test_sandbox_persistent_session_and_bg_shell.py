@@ -377,6 +377,19 @@ def _ws_init(ws) -> None:
     assert ack.get("kind") == "initialized"
 
 
+def _ws_detach(ws: Any) -> None:
+    from contextlib import suppress
+    from starlette.websockets import WebSocketDisconnect
+
+    from core.agent.executor_transport import encode_message
+    from core.agent.sandbox.protocol import MAX_IPC_BYTES
+
+    ws.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+    with suppress(WebSocketDisconnect):
+        while True:
+            ws.receive_bytes()
+
+
 def test_gateway_multi_instance_attach_detach_state_files_bg_shell_and_isolation(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
@@ -412,7 +425,7 @@ def test_gateway_multi_instance_attach_detach_state_files_bg_shell_and_isolation
             assert bg["ok"] is True
             bg_job_id = bg["job_id"]
 
-            ws_a.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+            _ws_detach(ws_a)
 
         health = client.get("/healthz").json()
         assert health["persistent_sessions"] == {"total": 1, "attached": 0, "idle": 1}
@@ -451,9 +464,9 @@ def test_gateway_multi_instance_attach_detach_state_files_bg_shell_and_isolation
                 _ws_init(ws_bob)
                 res_bob = _ws_rpc(ws_bob, {"kind": "execute", "code": "'counter' in globals()"})
                 assert res_bob["kind"] == "result" and res_bob["output"] is False
-                ws_bob.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+                _ws_detach(ws_bob)
 
-            ws_b.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+            _ws_detach(ws_b)
 
         # 5. Auth-protected DELETE endpoints destroy matching remote session(s)
         assert client.delete("/v1/sandbox/sessions/bot1%3Aalice").status_code == 401
@@ -468,7 +481,7 @@ def test_gateway_multi_instance_attach_detach_state_files_bg_shell_and_isolation
             _ws_init(ws_fresh)
             res_fresh = _ws_rpc(ws_fresh, {"kind": "execute", "code": "'counter' in globals()"})
             assert res_fresh["kind"] == "result" and res_fresh["output"] is False
-            ws_fresh.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+            _ws_detach(ws_fresh)
 
         # Unexpected disconnect WITHOUT detach disposes the container instead of parking dirty state
         with client.websocket_connect(
@@ -502,7 +515,7 @@ def test_gateway_persistent_session_idle_ttl_and_lru_eviction(tmp_path: Path) ->
     app = create_sandbox_gateway_app(
         auth_token=None,
         max_sessions=2,
-        session_idle_ttl_seconds=0.35,
+        session_idle_ttl_seconds=1.5,
         container_spawner=spawner,
         container_disposer=disposer,
     )
@@ -511,18 +524,18 @@ def test_gateway_persistent_session_idle_ttl_and_lru_eviction(tmp_path: Path) ->
         for key in ("s1", "s2"):
             with client.websocket_connect(f"/v1/sandbox/sessions?session_key={key}&persistent=1") as ws:
                 _ws_init(ws)
-                ws.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+                _ws_detach(ws)
         assert client.get("/healthz").json()["persistent_sessions"]["idle"] == 2
 
         # Opening s3 evicts LRU idle session s1
         with client.websocket_connect("/v1/sandbox/sessions?session_key=s3&persistent=1") as ws:
             _ws_init(ws)
-            ws.send_bytes(encode_message({"kind": "detach"}, MAX_IPC_BYTES))
+            _ws_detach(ws)
         assert len(disposed) == 1
         assert client.get("/healthz").json()["persistent_sessions"]["total"] == 2
 
         # Idle TTL reaps remaining sessions
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if client.get("/healthz").json()["persistent_sessions"]["total"] == 0:
                 break

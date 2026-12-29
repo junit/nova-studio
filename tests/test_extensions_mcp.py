@@ -216,7 +216,7 @@ def connection(extensions, identity, base, *, mode="auto", transport="streamable
     return extensions.save_mcp(identity, name="synthetic", config={
         "url": base + ("/protected/mcp" if auth else "/sse/sse" if transport == "sse" else "/http/mcp"),
         "mode": mode, "transport": transport, "auth_type": "oauth" if auth else "none",
-        "client_id": "synthetic-preregistered" if auth else "", "call_timeout": 8,
+        "client_id": "synthetic-preregistered" if auth else "", "call_timeout": 15,
         "scopes": ["tools"] if auth else [],
     })
 

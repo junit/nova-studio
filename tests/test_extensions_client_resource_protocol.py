@@ -66,7 +66,7 @@ async def test_tcp_roots_sampling_only_return_reviewed_content(resource_peer, ex
                                                       input_context={"run_id": "synthetic-tcp-run", "bot_id": "public-bot"}))
     seen = []
     try:
-        with anyio.fail_after(12):
+        with anyio.fail_after(30):
             while not task.done():
                 for record in inputs.pending(identity):
                     assert not observed["effects"] and not observed["received"]

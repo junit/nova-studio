@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
 from .docker_backend import (
@@ -1198,7 +1199,8 @@ def create_sandbox_gateway_app(
                 extra_ready={"gateway_id": eff_gateway_id},
             )
         finally:
-            await session_registry.unpin_pty(clean_key)
+            with anyio.CancelScope(shield=True):
+                await session_registry.unpin_pty(clean_key)
             with suppress(Exception):
                 await websocket.close()
 
@@ -1344,13 +1346,14 @@ def create_sandbox_gateway_app(
                 with suppress(asyncio.CancelledError, Exception):
                     await task
         finally:
-            if ephemeral_counted:
-                async with active_lock:
-                    active_ephemeral = max(0, active_ephemeral - 1)
-            if managed_entry is not None:
-                await session_registry.detach_or_dispose(managed_entry, keep_alive=keep_alive)
-            elif container_name is not None:
-                await _default_disposer(container_name, proc)
+            with anyio.CancelScope(shield=True):
+                if ephemeral_counted:
+                    async with active_lock:
+                        active_ephemeral = max(0, active_ephemeral - 1)
+                if managed_entry is not None:
+                    await session_registry.detach_or_dispose(managed_entry, keep_alive=keep_alive)
+                elif container_name is not None:
+                    await _default_disposer(container_name, proc)
             with suppress(Exception):
                 await websocket.close()
 

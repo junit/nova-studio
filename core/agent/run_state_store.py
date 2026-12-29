@@ -534,12 +534,13 @@ class AgentRunStateStore:
         cmd_id = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO agent_run_commands (
                     run_id, bot_id, issuer, tenant_id, user_id,
                     command_type, target_id, payload_json, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                RETURNING id
                 """,
                 (
                     run_id,
@@ -552,10 +553,6 @@ class AgentRunStateStore:
                     json.dumps(payload or {}, ensure_ascii=False),
                     now,
                 ),
-            )
-            row = conn.execute(
-                "SELECT id FROM agent_run_commands WHERE run_id = ? ORDER BY id DESC LIMIT 1",
-                (run_id,),
             ).fetchone()
             if row is not None:
                 cmd_id = int(row["id"])

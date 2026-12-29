@@ -854,6 +854,7 @@ def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
     """Verify pooled concurrent writes across stores under PostgreSQL without errors or tx leakage."""
     from concurrent.futures import ThreadPoolExecutor
     import uuid
+    from core.agent.collab.background import BackgroundSubagentStore
     from core.agent.run_state_store import AgentRunStateStore
     from core.db_backend import close_postgres_pools
     from core.persistence import SqliteOrchestrationStore
@@ -866,6 +867,7 @@ def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
         orch = SqliteOrchestrationStore(dsn)
         uv = UnifiedCredentialVault(db_path=dsn)
         runs = AgentRunStateStore(dsn)
+        bg = BackgroundSubagentStore(dsn)
         run_id = f"stress_run_{tag}"
         runs.register_run(
             run_id=run_id,
@@ -879,8 +881,20 @@ def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
             snapshot={"status": "running", "current_step": 1},
             start_time=10.0,
         )
+        bg_job = bg.create_job(
+            parent_bot_id="default_assistant",
+            target_bot_id="default_assistant",
+            role_name="stress",
+            task="stress",
+            parent_run_id=run_id,
+            worker_id="stress",
+            issuer=scope.issuer,
+            tenant_id=scope.tenant_id,
+            owner_subject=scope.subject,
+        )
+        bg_job_id = str(bg_job["job_id"])
 
-        def _worker(idx: int) -> int:
+        def _worker(idx: int) -> tuple[int, int]:
             settings.set(
                 f"stress.{tag}.{idx}",
                 {"idx": idx},
@@ -904,20 +918,36 @@ def test_optional_live_postgres_concurrent_stress(tmp_path, monkeypatch):
                 auth_secrets={"token": f"tok-{idx}"},
                 scope=scope,
             )
-            return runs.enqueue_command(
+            run_cmd_id = runs.enqueue_command(
                 run_id=run_id,
                 bot_id="default_assistant",
                 command_type="ping",
                 target_id=str(idx),
             )
+            bg_cmd_id = bg.enqueue_command(
+                bg_job_id,
+                command_type="steer",
+                payload={"idx": idx},
+                parent_bot_id="default_assistant",
+                issuer=scope.issuer,
+                tenant_id=scope.tenant_id,
+                owner_subject=scope.subject,
+            )
+            return run_cmd_id, bg_cmd_id
 
         with ThreadPoolExecutor(max_workers=8) as pool:
-            cmd_ids = list(pool.map(_worker, range(24)))
+            pairs = list(pool.map(_worker, range(24)))
 
+        cmd_ids = [r for r, _ in pairs]
+        bg_cmd_ids = [b for _, b in pairs]
         assert len(cmd_ids) == 24
         assert len(set(cmd_ids)) == 24
+        assert len(bg_cmd_ids) == 24
+        assert len(set(bg_cmd_ids)) == 24
         claimed = runs.claim_pending_commands(run_id)
         assert len(claimed) == 24
+        bg_claimed = bg.claim_pending_commands(bg_job_id)
+        assert len(bg_claimed) == 24
     finally:
         close_postgres_pools()
 
@@ -1076,3 +1106,75 @@ def test_postgres_ddl_advisory_locks_serialize_executescript_and_standalone_ddl(
     sqls4 = [sql for sql, _ in raw4.calls]
     assert sqls4.count("SELECT pg_advisory_lock(%s)") == 1
     assert sqls4.count("SELECT pg_advisory_unlock(%s)") == 1
+
+
+def test_enqueue_command_uses_returning_id_and_preserves_distinct_ids(tmp_path):
+    """Ensure command enqueue SQL translates RETURNING id cleanly and never duplicates IDs under threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.agent.collab.background import BackgroundSubagentStore
+    from core.agent.run_state_store import AgentRunStateStore
+    from core.db_backend import translate_sqlite_sql_to_postgres
+
+    translated = translate_sqlite_sql_to_postgres(
+        "INSERT INTO agent_run_commands (run_id, status, created_at) VALUES (?, 'pending', ?) RETURNING id"
+    )
+    assert translated == (
+        "INSERT INTO agent_run_commands (run_id, status, created_at) VALUES (%s, 'pending', %s) RETURNING id"
+    )
+
+    db_file = str(tmp_path / "cmd_returning.db")
+    runs = AgentRunStateStore(db_file)
+    bg = BackgroundSubagentStore(db_file)
+    runs.register_run(
+        run_id="r_ret",
+        bot_id="default_assistant",
+        run_key="sk_ret",
+        issuer="iss",
+        tenant_id="t1",
+        user_id="alice",
+        worker_id="w1",
+        user_message="hi",
+        snapshot={"status": "running", "current_step": 1},
+        start_time=1.0,
+    )
+    bg_job = bg.create_job(
+        parent_bot_id="default_assistant",
+        target_bot_id="default_assistant",
+        role_name="r",
+        task="t",
+        parent_run_id="r_ret",
+        worker_id="w1",
+        issuer="iss",
+        tenant_id="t1",
+        owner_subject="alice",
+    )
+    bg_job_id = str(bg_job["job_id"])
+
+    def _enqueue(idx: int) -> tuple[int, int]:
+        return (
+            runs.enqueue_command(
+                run_id="r_ret",
+                bot_id="default_assistant",
+                command_type="ping",
+                target_id=str(idx),
+            ),
+            bg.enqueue_command(
+                bg_job_id,
+                command_type="steer",
+                payload={"idx": idx},
+                parent_bot_id="default_assistant",
+                issuer="iss",
+                tenant_id="t1",
+                owner_subject="alice",
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_enqueue, range(18)))
+
+    run_ids = [r for r, _ in results]
+    bg_ids = [b for _, b in results]
+    assert len(set(run_ids)) == 18 and sorted(run_ids) == list(range(1, 19))
+    assert len(set(bg_ids)) == 18 and sorted(bg_ids) == list(range(1, 19))
+    assert len(runs.claim_pending_commands("r_ret")) == 18
+    assert len(bg.claim_pending_commands(bg_job_id)) == 18

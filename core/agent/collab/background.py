@@ -633,12 +633,13 @@ class BackgroundSubagentStore:
         cmd_id = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO agent_background_subagent_commands (
                     job_id, parent_bot_id, issuer, tenant_id, owner_subject,
                     command_type, payload_json, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                RETURNING id
                 """,
                 (
                     clean_job,
@@ -650,10 +651,6 @@ class BackgroundSubagentStore:
                     json.dumps(payload or {}, ensure_ascii=False),
                     now,
                 ),
-            )
-            row = conn.execute(
-                "SELECT id FROM agent_background_subagent_commands WHERE job_id = ? ORDER BY id DESC LIMIT 1",
-                (clean_job,),
             ).fetchone()
             if row is not None:
                 cmd_id = int(row["id"])

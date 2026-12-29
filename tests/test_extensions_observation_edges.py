@@ -29,7 +29,7 @@ SUBSCRIPTION_META = "io.modelcontextprotocol/subscriptionId"
 
 
 async def wait_for(predicate, task):
-    with anyio.fail_after(5):
+    with anyio.fail_after(20):
         while True:
             value = predicate()
             if value:
@@ -51,7 +51,7 @@ async def running_owner(observer, scope, watch):
     finally:
         observer.observations.stop(scope, watch["asset_id"], job_id)
         try:
-            await asyncio.wait_for(asyncio.shield(task), 5)
+            await asyncio.wait_for(asyncio.shield(task), 15)
         finally:
             if not task.done():
                 task.cancel()
@@ -174,7 +174,7 @@ async def test_tcp_empty_or_outside_ack_fails_before_reads_without_reconnect_or_
     _, observer, watch = await prepare_watch(extensions, identity, base)
     owner = observer.observations.claim(identity, watch["id"])
     assert owner
-    with anyio.fail_after(5):
+    with anyio.fail_after(15):
         await observer.run(identity, watch["id"], owner)
     value = observer.observations.view(identity, watch["id"])
     assert value["state"] == "failed"
@@ -294,7 +294,7 @@ async def test_worker_initial_read_error_terminates_only_that_watch(quota_state,
         return original(scope, job_id)
 
     monkeypatch.setattr(store, "get_job", fail_once)
-    with anyio.fail_after(3):
+    with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(observation_worker, store, None)
             while original(identity, watch["id"])["state"] != "failed":

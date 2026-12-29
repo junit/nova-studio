@@ -11,6 +11,7 @@ from contextlib import suppress
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import anyio
 import websockets
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -702,7 +703,7 @@ async def sandbox_terminal_websocket(
                 )
         finally:
             if not is_read_only:
-                with suppress(Exception):
+                with anyio.CancelScope(shield=True), suppress(Exception):
                     await asyncio.wait_for(
                         asyncio.to_thread(
                             _auto_sync_standard_work_for_scope,
@@ -767,7 +768,7 @@ async def sandbox_terminal_websocket(
         )
     finally:
         if not is_read_only:
-            with suppress(Exception):
+            with anyio.CancelScope(shield=True), suppress(Exception):
                 await asyncio.wait_for(
                     asyncio.to_thread(
                         _auto_sync_standard_work_for_scope,
