@@ -43,10 +43,11 @@ from .tool_dispatch import (
 from .context_runtime import (
     TokenCalibrator,
     build_native_history_messages,
+    compute_intra_run_fold_char_cap,
     estimate_model_context_window,
     estimate_text_tokens,
     estimate_tools_tokens,
-    fold_native_tool_rounds,
+    fold_native_tool_rounds_with_watermark,
     is_context_overflow_error,
     sanitize_dangling_tool_calls,
 )
@@ -213,6 +214,11 @@ class NativeToolCallingAgent:
         self._tool_clear_watermark: str | None = (
             str(self._initial_checkpoint.get("tool_clear_watermark")).strip() or None
             if self._initial_checkpoint and self._initial_checkpoint.get("tool_clear_watermark")
+            else None
+        )
+        self._fold_watermark: str | None = (
+            str(self._initial_checkpoint.get("fold_watermark")).strip() or None
+            if self._initial_checkpoint and self._initial_checkpoint.get("fold_watermark")
             else None
         )
         self._file_ops_ledger: FileOpsLedger = FileOpsLedger.from_dict(
@@ -529,6 +535,7 @@ class NativeToolCallingAgent:
                                         "summary": checkpoint_summary,
                                         "file_ops": self._file_ops_ledger.to_dict(),
                                         "tool_clear_watermark": self._tool_clear_watermark,
+                                        "fold_watermark": self._fold_watermark,
                                         "degraded": degraded,
                                         "split_turn": bool(turn_prefix or cut.split_turn),
                                         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -649,11 +656,21 @@ class NativeToolCallingAgent:
         )
         if clear_res.watermark_tool_call_id:
             self._tool_clear_watermark = clear_res.watermark_tool_call_id
+        if clear_res.watermark_advanced:
+            self._context_rewrites += 1
 
-        folded_rounds = fold_native_tool_rounds(
+        fold_res = fold_native_tool_rounds_with_watermark(
             clear_res.rounds,
             aggressive=(self._overflow_compaction_level >= 1),
+            max_total_chars=compute_intra_run_fold_char_cap(self.context_window),
+            existing_watermark=self._fold_watermark,
+            min_watermark=self._tool_clear_watermark,
         )
+        if fold_res.watermark:
+            self._fold_watermark = fold_res.watermark
+        if fold_res.watermark_advanced:
+            self._context_rewrites += 1
+        folded_rounds = fold_res.messages
         messages.extend(folded_rounds)
 
         trailing_notices: list[str] = []
@@ -1741,6 +1758,7 @@ class NativeToolCallingAgent:
             self._intra_run_compacted_summary = None
             self._intra_run_compacted_count = 0
             self._compaction_exhausted_at = 0
+            self._fold_watermark = None
             self._current_step_number = 0
             self._auto_resume_attempts = 0
             self._restored_plan = []
@@ -1771,6 +1789,9 @@ class NativeToolCallingAgent:
         wm = state.get("tool_clear_watermark")
         if isinstance(wm, str) and wm.strip():
             self._tool_clear_watermark = wm.strip()
+        fold_wm = state.get("fold_watermark")
+        if isinstance(fold_wm, str) and fold_wm.strip():
+            self._fold_watermark = fold_wm.strip()
         file_ops = state.get("file_ops")
         if isinstance(file_ops, Mapping):
             self._file_ops_ledger = FileOpsLedger.from_dict(file_ops)

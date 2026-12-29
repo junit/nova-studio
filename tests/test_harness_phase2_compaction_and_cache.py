@@ -330,3 +330,194 @@ def test_context_checkpoint_persistence_topic_isolation_and_mid_run_save(tmp_pat
     assert "seed.py" in captured[0]["summary"]
     assert captured[0]["tool_clear_watermark"] == "w0"
     assert any("compacted overview" in str(m.get("content") or "") for m in msgs)
+
+
+def test_fold_watermark_eliminates_sliding_window_prefix_divergence_on_128k_run():
+    from core.agent.context_runtime import compute_intra_run_fold_char_cap
+    from core.agent.prefix_divergence import PrefixDivergenceTracker
+
+    assert compute_intra_run_fold_char_cap(64_000) == 36_000
+    assert compute_intra_run_fold_char_cap(128_000) == 72_000
+    assert compute_intra_run_fold_char_cap(200_000) == 112_500
+    assert compute_intra_run_fold_char_cap(400_000) == 120_000
+
+    agent = NativeToolCallingAgent(
+        tools=[],
+        model=SimpleNamespace(model_id="glm-5.3-flash"),
+        instructions="sys",
+        context_window=128_000,
+    )
+    tracker = PrefixDivergenceTracker()
+    step_timings: list[dict] = []
+
+    # 18 rounds ~67k total chars (matching real browser-snapshot session scale)
+    for step in range(1, 19):
+        content = f"snapshot-{step}:" + ("s" * 3_500)
+        rnd = _round(step, f"call_b_{step}", content, tool_name="browser_snapshot")
+        rnd["assistant_message"]["reasoning_content"] = f"r-{step}-" + ("t" * 200)
+        agent.memory.steps.append(rnd)
+        wire = agent.write_memory_to_messages("收集网页信息")
+        div = tracker.observe("glm-5.3-flash", [], wire)
+        step_timings.append(
+            {
+                "step": step,
+                "prompt_tokens": 5_000 + step * 800,
+                "cached_input_tokens": 0 if step == 1 else 4_500 + (step - 1) * 800,
+                "prefix_diverged_at": div.diverged_at,
+            }
+        )
+
+    assert agent._fold_watermark is None
+    econ = summarize_run_cache_economics(step_timings)
+    assert econ["divergence_count"] == 0
+    assert econ["keep_alive_worthwhile"] is True
+
+
+def test_fold_watermark_advances_in_sparse_batches_and_pins_prefix():
+    from core.agent.prefix_divergence import PrefixDivergenceTracker
+
+    agent = NativeToolCallingAgent(
+        tools=[],
+        model=SimpleNamespace(model_id="dummy"),
+        instructions="sys",
+        context_window=64_000,
+    )
+    tracker = PrefixDivergenceTracker()
+    divergences: list[tuple[int, str]] = []
+    prev_wire: list[dict] | None = None
+    pinned_after_advance: str | None = None
+    stable_append_seen = False
+
+    # 12 rounds x 6,000 chars = 72,000 chars on a 64k window (cap = 36,000).
+    for step in range(1, 13):
+        rnd = _round(step, f"call_w_{step}", f"obs-{step}-" + ("x" * 6_000), tool_name="browser_snapshot")
+        rnd["assistant_message"]["reasoning_content"] = f"reason-{step}"
+        agent.memory.steps.append(rnd)
+        wire = agent.write_memory_to_messages("连续抓取")
+        div = tracker.observe("dummy", [], wire)
+        if div.diverged:
+            divergences.append((step, str(div.diverged_at)))
+            pinned_after_advance = agent._fold_watermark
+        elif pinned_after_advance is not None and prev_wire is not None:
+            assert agent._fold_watermark == pinned_after_advance
+            assert wire[: len(prev_wire)] == prev_wire
+            stable_append_seen = True
+        prev_wire = wire
+
+    # 12 rounds x 6,000 chars on a 36,000-char cap (3-round protected tail ~18,000 chars)
+    # should advance in sparse 3-step batches (6, 9, 12), never on every step.
+    assert divergences == [(6, "messages[1]"), (9, "messages[7]"), (12, "messages[13]")]
+    assert stable_append_seen is True
+
+
+def test_fold_watermark_syncs_with_tool_clear_watermark_and_preserves_media():
+    from core.agent.context_runtime import fold_native_tool_rounds_with_watermark
+
+    media_payload = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + ("A" * 1000)}}]
+    inline_data_uri = "data:image/png;base64," + ("B" * 1000)
+    rounds = [
+        {
+            "step_number": 1,
+            "assistant_message": {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "stale-reason-1",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+            },
+            "tool_messages": [{"role": "tool", "tool_call_id": "c1", "content": "o1-" + ("x" * 900)}],
+        },
+        {
+            "step_number": 2,
+            "assistant_message": {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "stale-reason-2",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+            },
+            "tool_messages": [{"role": "tool", "tool_call_id": "c2", "content": inline_data_uri}],
+        },
+        {
+            "step_number": 3,
+            "assistant_message": {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "keep-3",
+                "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+            },
+            "tool_messages": [{"role": "tool", "tool_call_id": "c3", "content": media_payload}],
+        },
+        _round(4, "c4", "recent-4"),
+        _round(5, "c5", "recent-5"),
+        _round(6, "c6", "recent-6"),
+    ]
+    res = fold_native_tool_rounds_with_watermark(
+        rounds,
+        max_total_chars=100_000,
+        existing_watermark=None,
+        min_watermark="c2",
+    )
+    assert res.watermark == "c2"
+    assert res.watermark_advanced is True
+    assistants = [m for m in res.messages if m.get("role") == "assistant"]
+    assert "reasoning_content" not in assistants[0]
+    assert "reasoning_content" not in assistants[1]
+    assert assistants[2]["reasoning_content"] == "keep-3"
+    tool_msgs = [m for m in res.messages if m.get("role") == "tool"]
+    assert tool_msgs[1]["content"] == inline_data_uri
+    assert tool_msgs[2]["content"] == media_payload
+
+    # Aggressive mode must also preserve data:image/ strings verbatim.
+    aggr = fold_native_tool_rounds_with_watermark(rounds, aggressive=True)
+    aggr_tools = [m for m in aggr.messages if m.get("role") == "tool"]
+    assert aggr_tools[1]["content"] == inline_data_uri
+    assert aggr_tools[2]["content"] == media_payload
+
+
+def test_fold_watermark_persists_in_checkpoint_and_hydrates_on_resume(tmp_path):
+    from core.agent.checkpoint_store import StepCheckpointHook, StepCheckpointStore, reset_checkpoint_schema_cache
+    from core.agent.loop_hooks import LoopHookContext
+
+    db_path = str(tmp_path / "fold_wm.sqlite3")
+    reset_checkpoint_schema_cache()
+    store = StepCheckpointStore(db_path)
+
+    rounds = [
+        _round(step, f"call_r_{step}", f"obs-{step}-" + ("z" * 6_000), tool_name="browser_snapshot")
+        for step in range(1, 9)
+    ]
+    for r in rounds:
+        r["assistant_message"]["reasoning_content"] = f"r-{r['step_number']}"
+
+    agent_1 = NativeToolCallingAgent(
+        tools=[],
+        model=SimpleNamespace(model_id="dummy"),
+        instructions="sys",
+        context_window=64_000,
+    )
+    agent_1.memory.steps.extend(rounds)
+    wire_before = agent_1.write_memory_to_messages("继续任务")
+    assert agent_1._fold_watermark is not None
+
+    hook = StepCheckpointHook(
+        store,
+        run_id="run_fold_wm_1",
+        bot_id="bot_a",
+        agent_getter=lambda: agent_1,
+        owner_subject="alice",
+    )
+    hook.on_step_completed(LoopHookContext(step_number=8, task="继续任务"))
+
+    ckpt = store.get_latest("run_fold_wm_1", owner_subject="alice")
+    assert ckpt is not None
+    assert ckpt["state"]["fold_watermark"] == agent_1._fold_watermark
+
+    agent_2 = NativeToolCallingAgent(
+        tools=[],
+        model=SimpleNamespace(model_id="dummy"),
+        instructions="sys",
+        context_window=64_000,
+    )
+    agent_2.hydrate_from_checkpoint(ckpt["state"])
+    assert agent_2._fold_watermark == agent_1._fold_watermark
+    wire_after = agent_2.write_memory_to_messages("继续任务")
+    assert wire_after == wire_before

@@ -1518,6 +1518,7 @@ class StepCheckpointHook(AgentLoopHook):
             "memory_steps": serializable_steps,
             "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),
             "tool_clear_watermark": getattr(agent, "_tool_clear_watermark", None),
+            "fold_watermark": getattr(agent, "_fold_watermark", None),
             "file_ops": file_ops_ledger.to_dict() if file_ops_ledger is not None else {},
             "handles": handle_reg.to_dict() if handle_reg is not None and hasattr(handle_reg, "to_dict") else {},
             "prefix_diverged_at": ctx.prefix_diverged_at,

@@ -355,15 +355,71 @@ def build_native_history_messages(
     return _merge_adjacent_plain_dicts(raw)
 
 
-def fold_native_tool_rounds(
+@dataclass(frozen=True)
+class FoldToolRoundsResult:
+    """Result of cache-preserving wire-level folding for native tool rounds."""
+
+    messages: list[dict[str, Any]]
+    watermark: str | None
+    watermark_advanced: bool
+    folded_round_count: int
+
+
+def compute_intra_run_fold_char_cap(context_window: int) -> int:
+    """Scale intra-run tool-round folding cap with the model context window."""
+    cw = int(context_window or 0)
+    if cw <= 64_000:
+        return MAX_INTRA_RUN_OBSERVATION_CHARS
+    scaled = int(MAX_INTRA_RUN_OBSERVATION_CHARS * (cw / 64_000))
+    return min(120_000, max(MAX_INTRA_RUN_OBSERVATION_CHARS, scaled))
+
+
+def _round_watermark_key(rnd: Mapping[str, Any], idx: int) -> str:
+    for tmsg in reversed(rnd.get("tool_messages") or []):
+        cid = str(tmsg.get("tool_call_id") or "").strip()
+        if cid:
+            return cid
+    return f"__round_step__:{int(rnd.get('step_number', idx + 1) or (idx + 1))}"
+
+
+def _locate_round_by_watermark(
+    rounds: list[Mapping[str, Any]],
+    tool_round_indices: list[int],
+    watermark: str | None,
+) -> int:
+    wm = str(watermark or "").strip()
+    if not wm:
+        return -1
+    for idx in tool_round_indices:
+        rnd = rounds[idx]
+        if _round_watermark_key(rnd, idx) == wm:
+            return idx
+        for tmsg in rnd.get("tool_messages") or []:
+            if str(tmsg.get("tool_call_id") or "").strip() == wm:
+                return idx
+    return -1
+
+
+def fold_native_tool_rounds_with_watermark(
     rounds: list[Mapping[str, Any]],
     *,
     aggressive: bool = False,
     max_total_chars: int | None = None,
-) -> list[dict[str, Any]]:
-    """Fold older tool-result observations only on wire serialization without mutating stored steps."""
+    existing_watermark: str | None = None,
+    min_watermark: str | None = None,
+) -> FoldToolRoundsResult:
+    """Fold older tool-result observations using a monotonic batch watermark.
+
+    Preserves byte-identical prefixes between sparse watermark advances so
+    provider-side KV prompt caches remain valid across multi-step tool loops.
+    """
     if not rounds:
-        return []
+        return FoldToolRoundsResult(
+            messages=[],
+            watermark=existing_watermark,
+            watermark_advanced=False,
+            folded_round_count=0,
+        )
     tool_round_indices = [
         idx for idx, r in enumerate(rounds) if r.get("tool_messages")
     ]
@@ -372,101 +428,209 @@ def fold_native_tool_rounds(
         fold_threshold = 320
         protected_budget = 1200
         total_cap = min(max_total_chars or 8000, 8000)
-    else:
-        protected_count = RECENT_FULL_OBSERVATION_STEPS
-        fold_threshold = OLD_OBSERVATION_FOLD_THRESHOLD
-        protected_budget = 1600
-        total_cap = max_total_chars if max_total_chars is not None else MAX_INTRA_RUN_OBSERVATION_CHARS
-
-    # Append-only cache-preserving fast path: while total tool observations + reasoning
-    # fit within the intra-run cap, keep every prior round byte-identical on the wire so
-    # provider-side KV Prompt Cache prefixes remain valid across steps.
-    if not aggressive:
-        total_raw_chars = 0
-        for rnd in rounds:
-            assistant_msg = rnd.get("assistant_message")
-            if assistant_msg:
-                reasoning = assistant_msg.get("reasoning_content")
-                if isinstance(reasoning, str):
-                    total_raw_chars += len(reasoning)
+        protected = (
+            set(tool_round_indices[-protected_count:])
+            if protected_count > 0
+            else set()
+        )
+        folded_tool_msgs: dict[int, list[dict[str, Any]]] = {}
+        total_obs_chars = 0
+        for idx in tool_round_indices:
+            rnd = rounds[idx]
+            step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
+            copied_msgs: list[dict[str, Any]] = []
             for tmsg in rnd.get("tool_messages") or []:
                 c = tmsg.get("content")
                 if isinstance(c, str):
-                    total_raw_chars += len(c)
-        if total_raw_chars <= total_cap:
-            wire_messages: list[dict[str, Any]] = []
-            for rnd in rounds:
-                assistant_msg = rnd.get("assistant_message")
-                if assistant_msg:
-                    wire_messages.append(dict(assistant_msg))
-                for tmsg in rnd.get("tool_messages") or []:
-                    wire_messages.append(dict(tmsg))
-                user_msg = rnd.get("user_message")
-                if user_msg:
-                    wire_messages.append(dict(user_msg))
-            return wire_messages
-
-    protected = (
-        set(tool_round_indices[-protected_count:])
-        if protected_count > 0
-        else set()
-    )
-
-    folded_tool_msgs: dict[int, list[dict[str, Any]]] = {}
-    total_obs_chars = 0
-    for idx in tool_round_indices:
-        rnd = rounds[idx]
-        step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
-        copied_msgs: list[dict[str, Any]] = []
-        for tmsg in rnd.get("tool_messages") or []:
-            c = tmsg.get("content")
-            if isinstance(c, str):
-                row_limit = protected_budget if (aggressive and idx in protected) else fold_threshold
-                if (aggressive or idx not in protected) and len(c) > row_limit:
-                    fc = _fold_observation_text(step_num, c, row_limit)
-                    copied_msgs.append({**tmsg, "content": fc})
-                    total_obs_chars += len(fc)
+                    row_limit = protected_budget if idx in protected else fold_threshold
+                    if "data:image/" not in c and len(c) > row_limit:
+                        fc = _fold_observation_text(step_num, c, row_limit)
+                        copied_msgs.append({**tmsg, "content": fc})
+                        total_obs_chars += len(fc)
+                    else:
+                        copied_msgs.append(dict(tmsg))
+                        total_obs_chars += len(c)
                 else:
                     copied_msgs.append(dict(tmsg))
-                    total_obs_chars += len(c)
-            else:
-                copied_msgs.append(dict(tmsg))
-        folded_tool_msgs[idx] = copied_msgs
+            folded_tool_msgs[idx] = copied_msgs
 
-    if total_obs_chars > total_cap:
+        if total_obs_chars > total_cap:
+            for idx in tool_round_indices:
+                if total_obs_chars <= total_cap:
+                    break
+                rnd = rounds[idx]
+                step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
+                target_budget = protected_budget if idx in protected else fold_threshold
+                updated_msgs: list[dict[str, Any]] = []
+                for tmsg in folded_tool_msgs[idx]:
+                    c = tmsg.get("content")
+                    if isinstance(c, str) and "data:image/" not in c and len(c) > target_budget:
+                        fc = _fold_observation_text(step_num, c, target_budget)
+                        total_obs_chars -= len(c) - len(fc)
+                        updated_msgs.append({**tmsg, "content": fc})
+                    else:
+                        updated_msgs.append(tmsg)
+                folded_tool_msgs[idx] = updated_msgs
+
+        wire_messages: list[dict[str, Any]] = []
+        for idx, rnd in enumerate(rounds):
+            assistant_msg = rnd.get("assistant_message")
+            if assistant_msg:
+                copied_assistant = dict(assistant_msg)
+                copied_assistant.pop("reasoning_content", None)
+                copied_assistant.pop("_provider_metadata", None)
+                wire_messages.append(copied_assistant)
+            if idx in folded_tool_msgs:
+                wire_messages.extend(folded_tool_msgs[idx])
+            user_msg = rnd.get("user_message")
+            if user_msg:
+                wire_messages.append(dict(user_msg))
+        return FoldToolRoundsResult(
+            messages=wire_messages,
+            watermark=existing_watermark,
+            watermark_advanced=False,
+            folded_round_count=len(tool_round_indices),
+        )
+
+    protected_count = RECENT_FULL_OBSERVATION_STEPS
+    fold_threshold = OLD_OBSERVATION_FOLD_THRESHOLD
+    protected_budget = 1600
+    total_cap = max_total_chars if max_total_chars is not None else MAX_INTRA_RUN_OBSERVATION_CHARS
+
+    max_foldable_idx = (
+        tool_round_indices[-protected_count - 1]
+        if len(tool_round_indices) > protected_count
+        else -1
+    )
+    existing_wm_idx = _locate_round_by_watermark(rounds, tool_round_indices, existing_watermark)
+    min_wm_idx = _locate_round_by_watermark(rounds, tool_round_indices, min_watermark)
+    base_wm_idx = (
+        min(max(existing_wm_idx, min_wm_idx), max_foldable_idx)
+        if max_foldable_idx >= 0
+        else -1
+    )
+
+    def _render(
+        fold_through_idx: int,
+    ) -> tuple[list[dict[str, Any]], int, int, dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
+        effective_chars = 0
+        folded_count = 0
+        folded_tmsgs_by_idx: dict[int, list[dict[str, Any]]] = {}
+        assistant_by_idx: dict[int, dict[str, Any]] = {}
+        out_messages: list[dict[str, Any]] = []
+        for idx, rnd in enumerate(rounds):
+            is_folded = fold_through_idx >= 0 and idx <= fold_through_idx
+            step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
+            assistant_msg = rnd.get("assistant_message")
+            if assistant_msg:
+                copied_assistant = dict(assistant_msg)
+                if is_folded:
+                    copied_assistant.pop("reasoning_content", None)
+                    copied_assistant.pop("_provider_metadata", None)
+                reasoning = copied_assistant.get("reasoning_content")
+                if isinstance(reasoning, str):
+                    effective_chars += len(reasoning)
+                assistant_by_idx[idx] = copied_assistant
+                out_messages.append(copied_assistant)
+            raw_tmsgs = rnd.get("tool_messages")
+            if raw_tmsgs:
+                if is_folded:
+                    folded_count += 1
+                copied_tmsgs: list[dict[str, Any]] = []
+                for tmsg in raw_tmsgs:
+                    c = tmsg.get("content")
+                    if isinstance(c, str):
+                        if is_folded and "data:image/" not in c and len(c) > fold_threshold:
+                            fc = _fold_observation_text(step_num, c, fold_threshold)
+                            copied_tmsgs.append({**tmsg, "content": fc})
+                            effective_chars += len(fc)
+                        else:
+                            copied_tmsgs.append(dict(tmsg))
+                            effective_chars += len(c)
+                    else:
+                        copied_tmsgs.append(dict(tmsg))
+                folded_tmsgs_by_idx[idx] = copied_tmsgs
+                out_messages.extend(copied_tmsgs)
+            user_msg = rnd.get("user_message")
+            if user_msg:
+                out_messages.append(dict(user_msg))
+        return out_messages, effective_chars, folded_count, folded_tmsgs_by_idx, assistant_by_idx
+
+    wire_messages, effective_chars, folded_count, _tmsgs_by_idx, _asst_by_idx = _render(base_wm_idx)
+    if effective_chars <= total_cap:
+        advanced = base_wm_idx > existing_wm_idx and base_wm_idx >= 0
+        wm_key = (
+            _round_watermark_key(rounds[base_wm_idx], base_wm_idx)
+            if base_wm_idx >= 0
+            else existing_watermark
+        )
+        return FoldToolRoundsResult(
+            messages=wire_messages,
+            watermark=wm_key,
+            watermark_advanced=advanced,
+            folded_round_count=folded_count,
+        )
+
+    new_wm_idx = max(base_wm_idx, max_foldable_idx)
+    wire_messages, effective_chars, folded_count, tmsgs_by_idx, asst_by_idx = _render(new_wm_idx)
+    if effective_chars > total_cap:
         for idx in tool_round_indices:
-            if total_obs_chars <= total_cap:
+            if effective_chars <= total_cap:
                 break
             rnd = rounds[idx]
             step_num = int(rnd.get("step_number", idx + 1) or (idx + 1))
-            target_budget = protected_budget if idx in protected else fold_threshold
+            target_budget = (
+                fold_threshold
+                if (new_wm_idx >= 0 and idx <= new_wm_idx)
+                else protected_budget
+            )
             updated_msgs: list[dict[str, Any]] = []
-            for tmsg in folded_tool_msgs[idx]:
+            for tmsg in tmsgs_by_idx[idx]:
                 c = tmsg.get("content")
-                if isinstance(c, str) and len(c) > target_budget:
+                if isinstance(c, str) and "data:image/" not in c and len(c) > target_budget:
                     fc = _fold_observation_text(step_num, c, target_budget)
-                    total_obs_chars -= len(c) - len(fc)
+                    effective_chars -= len(c) - len(fc)
                     updated_msgs.append({**tmsg, "content": fc})
                 else:
                     updated_msgs.append(tmsg)
-            folded_tool_msgs[idx] = updated_msgs
+            tmsgs_by_idx[idx] = updated_msgs
 
-    wire_messages: list[dict[str, Any]] = []
-    for idx, rnd in enumerate(rounds):
-        assistant_msg = rnd.get("assistant_message")
-        if assistant_msg:
-            copied_assistant = dict(assistant_msg)
-            if aggressive or idx not in protected:
-                # Strip stale reasoning and encrypted protocol blocks from older folded rounds.
-                copied_assistant.pop("reasoning_content", None)
-                copied_assistant.pop("_provider_metadata", None)
-            wire_messages.append(copied_assistant)
-        if idx in folded_tool_msgs:
-            wire_messages.extend(folded_tool_msgs[idx])
-        user_msg = rnd.get("user_message")
-        if user_msg:
-            wire_messages.append(dict(user_msg))
-    return wire_messages
+        wire_messages = []
+        for idx, rnd in enumerate(rounds):
+            if idx in asst_by_idx:
+                wire_messages.append(asst_by_idx[idx])
+            if idx in tmsgs_by_idx:
+                wire_messages.extend(tmsgs_by_idx[idx])
+            user_msg = rnd.get("user_message")
+            if user_msg:
+                wire_messages.append(dict(user_msg))
+
+    advanced = new_wm_idx > existing_wm_idx and new_wm_idx >= 0
+    wm_key = (
+        _round_watermark_key(rounds[new_wm_idx], new_wm_idx)
+        if new_wm_idx >= 0
+        else existing_watermark
+    )
+    return FoldToolRoundsResult(
+        messages=wire_messages,
+        watermark=wm_key,
+        watermark_advanced=advanced,
+        folded_round_count=folded_count,
+    )
+
+
+def fold_native_tool_rounds(
+    rounds: list[Mapping[str, Any]],
+    *,
+    aggressive: bool = False,
+    max_total_chars: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fold older tool-result observations only on wire serialization without mutating stored steps."""
+    return fold_native_tool_rounds_with_watermark(
+        rounds,
+        aggressive=aggressive,
+        max_total_chars=max_total_chars,
+    ).messages
 
 
 def _estimate_var_bytes(value: Any, *, depth: int = 0, _seen: set[int] | None = None) -> int:

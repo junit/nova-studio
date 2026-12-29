@@ -16,7 +16,7 @@
 | `core/agent/capabilities.py` | 能力定义、目录冻结、依赖解析、策略快照、数据库 CAS（SQLite / PostgreSQL）和每次任务的资源会话 |
 | `core/agent/sandbox/` | 统一容器/远程沙箱后端（`docker`/`remote`）、协议通道隔离、生产运行时校验与预热池网关 |
 | `web_policy.py / web_access.py / web_extract.py / web_search.py` | 不可变网页与搜索策略、精确/公网双模校验、固定地址连接、WebXtract 正文抽取与可终止网络进程 |
-| `core/agent/browser/` | 隔离浏览器容器会话、无头与 `Xvfb + x11vnc + noVNC` 实时桌面、`egress_proxy.py` 出口代理与下载隔离扫描 |
+| `core/agent/browser/` | 双模浏览器执行层：隔离浏览器容器会话（无头 / `Xvfb + x11vnc + noVNC` 实时桌面、`egress_proxy.py` 出口代理与下载隔离扫描）及本机 Chrome/Edge MV3 扩展反向连接枢纽（`local_hub.py`、`local_store.py`、`local_session.py`） |
 | `SqliteWebRequestLimiter` | 同一数据库内跨服务进程的并发租约与自然分钟配额 |
 | `core/agent/tools.py:build_bot_tools` | 兼容原有调用者，转交目录工厂组装工具 |
 | `AgentEngine.run_agent_stream / execute_subtask` | 使用同一个会话装配逻辑，持有任务资源生命周期 |
@@ -47,7 +47,7 @@
 | `bot_creation` | 创建 BOT，仍仅内建全能助手可用 | 是 | 是 | 否 |
 | `web_fetch` | 抓取批准域名或公网策略允许的网页、JSON/RSS 与在线 PDF，经 WebXtract 抽取干净 Markdown；默认关闭 | 是 | 是 | 是 |
 | `web_search` | 通过已配置搜索引擎（Tavily / 博查 / Brave / SearXNG）检索公开网页线索；默认关闭 | 是 | 是 | 否 |
-| `browser` | 隔离浏览器容器访问（无头 / noVNC 实时桌面接管、快照、截图与受审批交互）；默认关闭，依赖 `files` | 是 | 是 | 否 |
+| `browser` | 双模浏览器访问：隔离浏览器容器（无头 / noVNC 实时桌面）或本机 Chrome/Edge MV3 扩展（`Nova Browser Bridge` v0.2.0），支持快照、截图、多标签页、借用确认与受审批交互；默认关闭，依赖 `files` | 是 | 是 | 否 |
 
 “是”表示目录支持该执行上下文，不代表授予新的用户权限。operator、所有权、租户范围、
 高风险审批、知识库和文件隔离规则仍在原有业务入口执行。公共 BOT 仍然是共享定义 + 用户独立运行资源。
@@ -456,3 +456,30 @@ PostgreSQL 下默认自动启用 `SharedBlobStore`（也可通过 `NOVA_STUDIO_W
   - `SandboxTerminalDrawer.tsx` 基于 `@xterm/xterm` + `@xterm/addon-fit`，支持明暗双主题自适应、断线重连回放、内联二次确认重置容器、一键同步到工作区 / 从工作区拉入、未同步文件角标与服务端 `read_only` 强制锁定；
   - `AgentExtensionsTab.tsx` 新增 `BotSecretsSection.tsx`，接入既有 `GET/DELETE /api/agent/bots/{bot_id}/secrets`（仅显示字段名与更新时间，不回显明文）。
 - **实机验收（2026-12-29）**：`scripts/acceptance_pg_docker_multinode.py` 在真实 PostgreSQL 16 + 双网关 + 双业务实例 + 真实 Docker 容器上 **10/10 检查全绿**（含扩展后的 `cross_node_pty_terminal_and_workspace_sync`：写入 `/work/scripts/pty_check.py` 与 `/work/root_scratch.txt`、断开前 `GET /workspace/status` 报出 `scripts/pty_check.py` 未同步、重放票据拒绝、断开后 `scripts/pty_check.py` 自动同步至 PG 工作区且 `node_b` 可读而 `drafts/root_scratch.txt` 未被自动拉回返回 `404`、手动 `pull` 拉回 `drafts/root_scratch.txt` 且 `unchanged_count=1` 并生成快照 `snap_5bce556961fb41c4`、`workspace/status` 归零、跨节点只读 PTY 拦截二进制输入并返回 `code="read_only"` 且放行 `ping→pong`、实时 API Key 作用域校验 `bots:read`→`403` / `chat` 对 `workspace/status`→`200` 对 `sandbox/status`→`403`、退出零残留容器）；Chrome DevTools 此前实机走查确认桌面深/浅色（xterm 主题实时切换、真实敲命令输出 `LIVE_PTY_UID=65534` / `18 107` / `/work`）与移动端（`390×844`）布局无溢出且零 Console Error。
+
+## 11. 本机 Chrome/Edge 扩展双模连接（`Nova Browser Bridge` v0.2.0）与可靠性加固
+
+在隔离容器浏览器（Docker / 远程 Playwright 网关 + `noVNC`）之外，新增可选的**本机浏览器双模执行通道**，复用同一套 `browser_*` 工具面、策略审批与统一 HITL 挂起恢复机制：
+
+### 11.1 扩展架构与多节点反向 WS 转发
+
+- **零构建 MV3 扩展**（`extensions/nova-browser-bridge/`，`v0.2.0`）：仅声明 `debugger`、`tabs`、`storage`、`alarms` 权限；通过反向 WebSocket `WS /api/agent/local-browser/ws`（`Sec-WebSocket-Protocol` 携带设备令牌）主动连回业务后端。
+- **配对、租约与多节点转发**（`core/agent/browser/local_store.py`、`local_hub.py`、`apis/agent_local_browser.py`）：
+  - 设备配对信息与在线租约持久化在数据库（SQLite / PostgreSQL）；多节点部署下，未直连扩展的业务实例通过内部端点 `POST /api/agent/local-browser/_internal/forward` 将工具指令转发至持有该 WebSocket 的节点执行。
+  - **重启与断线重连加固**：修复单节点下 `is_owner_connected()` 仅凭过期 DB 租约误判“在线”的问题；服务启动（`app.py`）调用 `LocalBrowserStore.mark_stale_devices_offline()` 清理残留离线态；优雅关闭时通过 `LocalBrowserHub.close_all()` 下发 WS 关闭码 `1012`（`server restart`），扩展端 `lib/ws-client.js` 收到 `1012` 触发 `500ms` 快速重连；后端对近期（120 秒内）活跃设备保留最长 4 秒重连宽限窗口 `_wait_for_reconnect()`。
+
+### 11.2 核心工具直通、V2 多标签页与非破坏性借用边界
+
+- **核心浏览器工具免延迟检索**：将 `browser_open`、`browser_snapshot`、`browser_screenshot`、`browser_click`、`browser_type`、`browser_scroll`、`browser_press`、`browser_hover`、`browser_select`、`browser_navigate`、`browser_tabs`、`browser_request_help`、`browser_console`、`browser_network` 纳入 `_CORE_TOOL_NAMES`（`core/agent/native_tools.py`），避免多步网页任务反复调用 `search_tools`。
+- **V2 交互与穿透能力**：在本地扩展、Docker Playwright worker 与远程网关三端补齐 `browser_hover`、`browser_select`、`browser_navigate`（`back`/`forward`/`reload`）与多标签页管理 `browser_tabs`（`list`/`create`/`select`/`close`/`borrow`/`return`）；快照与点击遍历支持开放 Shadow DOM 与同源 `iframe` 并累加 frame 坐标偏移。
+- **非破坏性 `browser_tab_borrow` 安全边界**：借用用户已有标签页前先核实浏览器实际回报的 URL 与标题，并发起统一 HITL 卡片（`kind="browser_tab_borrow"`）等待用户确认；归还或清理会话时严格执行铁律，**绝不对借用标签页调用 `chrome.tabs.remove`**。
+
+### 11.3 真实会话稳定性与 Prompt Cache 前缀加固
+
+- **纯导航标签页点击分级**（`core/agent/browser/policy.py`）：将不含敏感词的 `action="click"`、`target_role="tab"` 归类为 `"read"`，含敏感词仍保持 `"high_risk"` 审批拦截。
+- **审批恢复免重复截图与内部预览隔离**：`runtime_preapproved_call_id`（`core/runtime_context.py`）在已批准恢复执行时跳过冗余前置截图；`GeneratedFileSession.save_internal_preview()`（`core/agent/generated_files.py`）将审批/求助预览截图单独保存供 `ConsentGateCard` 展示，不污染 `self.files` 与 `workspace/outputs/`。
+- **连续 HITL 恢复提示去重**：避免多次挂起恢复时嵌套包裹多层 `【用户当前需求】` / `【本轮任务边界】`（同时保留命令版本钉选所需的 `capabilities.load_command` 副作用）。
+- **截图字体超时兜底**（`core/agent/browser/worker.py`）：`page.screenshot()` 配置 8 秒快速超时并在超时后自动回退 CDP `Page.captureScreenshot`，防止外网/自定义字体加载阻塞。
+- **单调批量折叠水位线 `fold_watermark` 与窗口缩放上限**（`core/agent/context_runtime.py`、`native_agent.py`、`checkpoint_store.py`、`engine.py`）：
+  - 新增 `compute_intra_run_fold_char_cap(context_window)`：`<= 64k` 保持 `36,000` 字符，`> 64k` 按窗口线性缩放并封顶 `120,000` 字符（`128k` 模型为 `72,000` 字符）；
+  - 用 `fold_native_tool_rounds_with_watermark()` 替代无状态滑窗折叠，按单调批次推进并随 `agent_step_checkpoints` / HITL 恢复持久化，且与 `tool_clear_watermark`（`min_watermark`）联动；在未触发批量推进前历史轮次保持字节级不变，避免每步触发 `prefix_diverged_at` 打穿模型 KV Prompt Cache，同时保留 `data:image/` 媒体内容不被截断。
