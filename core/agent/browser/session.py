@@ -674,7 +674,7 @@ class BrowserSessionManager:
     def _call(self, kind: str, payload: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
         self.touch()
         stop_fn = runtime_capability_cancelled.get()
-        if kind in {"open", "snapshot", "click", "type", "press", "scroll", "download"} and self.live_desktop_ready:
+        if kind in {"open", "snapshot", "click", "type", "press", "scroll", "hover", "select", "navigate_history", "tabs", "download"} and self.live_desktop_ready:
             self._live_registry.wait_if_taken_over(
                 self.session_id,
                 stop_checker=stop_fn if callable(stop_fn) else None,
@@ -831,6 +831,67 @@ class BrowserSessionManager:
             params["ref"] = str(ref).strip()
         data = self._call("scroll", params)
         mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
+
+    def hover(self, ref: str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        data = self._call("hover", {"ref": clean_ref})
+        mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
+
+    def select_option(self, ref: str, values: list[str] | str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        norm_values = [values] if isinstance(values, str) else [str(v) for v in (values or ())]
+        if not norm_values:
+            raise BrowserAccessError("请至少提供一个下拉选项值或标签")
+        data = self._call("select", {"ref": clean_ref, "values": norm_values})
+        mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
+
+    def navigate_history(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in {"back", "forward", "reload"}:
+            raise BrowserAccessError(f"不支持的导航动作: {act}（仅允许 back / forward / reload）")
+        data = self._call("navigate_history", {"action": act})
+        final_url = str(data.get("url") or "")
+        if final_url and not final_url.startswith("about:"):
+            validate_browser_url(final_url, self.policy, is_navigation=True)
+        mark_untrusted_web_tainted()
+        return {**data, **self._live_meta(final_url, str(data.get("title") or ""))}
+
+    def manage_tabs(
+        self,
+        action: str,
+        *,
+        scope: str = "all",
+        tab_id: int | None = None,
+        url: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act in {"borrow", "return"}:
+            raise BrowserAccessError("云端隔离浏览器沙箱仅管理自身标签页，不支持借用或归还本机浏览器标签页")
+        params: dict[str, Any] = {"action": act, "scope": "task"}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        if act == "create":
+            clean_url = str(url or "").strip()
+            if clean_url:
+                normalized, _host, _port = validate_browser_url(clean_url, self.policy, is_navigation=True)
+                with self._lock:
+                    if self._pages_opened >= self.policy.max_pages_per_session:
+                        raise BrowserAccessError(f"已达单会话最大打开页面数上限（{self.policy.max_pages_per_session}）")
+                    self._pages_opened += 1
+                params["url"] = normalized
+        data = self._call("tabs", params)
+        if reason:
+            del reason
+        if act in {"list", "create", "select"}:
+            mark_untrusted_web_tainted()
         return {**data, **self._live_meta(str(data.get("url") or ""), str(data.get("title") or ""))}
 
     def download(self, ref: str) -> dict[str, Any]:

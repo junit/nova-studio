@@ -199,8 +199,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return { ok: true };
     }
 
+    if (action === 'return_task') {
+      await engine.returnBorrowedTab(String(message.sessionKey || ''));
+      updateBadge();
+      return { ok: true };
+    }
+
     if (action === 'stop_task') {
       await engine.stopTask(String(message.sessionKey || ''));
+      updateBadge();
       return { ok: true };
     }
 

@@ -313,6 +313,24 @@ def create_browser_gateway_router(
                     amount=int(params.get("amount") or 600),
                     ref=params.get("ref"),
                 )
+            elif action == "hover":
+                data = session.hover(str(params.get("ref") or ""))
+            elif action == "select":
+                data = session.select_option(
+                    str(params.get("ref") or ""),
+                    params.get("values") or [],
+                )
+            elif action == "navigate_history":
+                data = session.navigate_history(str(params.get("action") or ""))
+            elif action == "tabs":
+                raw_tid = params.get("tab_id")
+                data = session.manage_tabs(
+                    str(params.get("action") or "list"),
+                    scope=str(params.get("scope") or "task"),
+                    tab_id=int(raw_tid) if raw_tid is not None else None,
+                    url=str(params.get("url") or ""),
+                    reason=str(params.get("reason") or ""),
+                )
             elif action == "download_raw":
                 raw = session._call(
                     "download",

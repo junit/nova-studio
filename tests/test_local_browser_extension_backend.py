@@ -525,11 +525,164 @@ def test_extension_zip_download_and_manifest_integrity(tmp_path: Path):
                 assert not any("/tests/" in name for name in names)
                 manifest = json.loads(zf.read("nova-browser-bridge/manifest.json").decode("utf-8"))
                 assert manifest["manifest_version"] == 3
-                assert manifest["version"] == "0.1.0"
+                assert manifest["version"] == "0.2.0"
                 assert "debugger" in manifest["permissions"]
                 popup_html = zf.read("nova-browser-bridge/popup.html").decode("utf-8")
                 assert "onclick=" not in popup_html.lower()
                 assert "<script>" not in popup_html.lower()
+    finally:
+        agent_dependencies.bot_manager = prev_mgr
+        _reset_hub(local_browser_hub)
+        _exit_scope(tokens)
+
+
+def test_v2_tab_borrow_hitl_and_hover_select_navigate_over_reverse_ws(tmp_path: Path):
+    reset_local_browser_schema_cache()
+    _reset_hub(local_browser_hub)
+    tokens = _enter_scope()
+    prev_mgr = agent_dependencies.bot_manager
+    try:
+        mgr = BotManager(data_dir=str(tmp_path / "bots"))
+        bot = mgr.create_bot(
+            bot_id="local_v2_bot",
+            name="LocalV2Bot",
+            description="test v2",
+            base_prompt="sys",
+            owner_id="alice",
+        )
+        user = CurrentUser(
+            subject="alice",
+            roles=frozenset({"operator"}),
+            claims={"iss": "https://idp.test", "tid": "t1"},
+        )
+        app = _build_test_app(mgr, user)
+        seen_rpcs: list[tuple[str, dict]] = []
+
+        with TestClient(app) as client:
+            pair_code = client.post("/api/agent/me/local-browser/pair", json={"label": "Mac V2"}).json()["pairing_code"]
+            dev_token = client.post(
+                "/api/agent/local-browser/pair/exchange",
+                json={"pairing_code": pair_code, "extension_version": "0.2.0", "browser_name": "Chrome 135"},
+            ).json()["device_token"]
+
+            stop_ext = threading.Event()
+            with client.websocket_connect(
+                "/api/agent/local-browser/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"{WS_AUTH_SUBPROTOCOL_PREFIX}{dev_token}"],
+            ) as ws:
+                ws.send_json({"type": "hello", "extension_version": "0.2.0", "browser_name": "Chrome 135"})
+                assert ws.receive_json()["type"] == "hello_ack"
+
+                def _responder():
+                    while not stop_ext.is_set():
+                        try:
+                            msg = ws.receive_json()
+                        except Exception:
+                            break
+                        if msg.get("type") != "rpc_request":
+                            continue
+                        method = msg["method"]
+                        params = dict(msg.get("params") or {})
+                        seen_rpcs.append((method, params))
+                        if method == "tab_list":
+                            data = {
+                                "active_tab_id": 10,
+                                "tabs": [
+                                    {"tab_id": 42, "url": "https://oa.corp.local/orders", "title": "真实工单页", "owned": False, "borrowed": False, "borrowable": True},
+                                    {"tab_id": 43, "url": "chrome://settings", "title": "设置", "owned": False, "borrowed": False, "borrowable": False},
+                                    {"tab_id": 44, "url": "https://blocked.corp.com/admin", "title": "受限域", "owned": False, "borrowed": False, "borrowable": True},
+                                ],
+                            }
+                        elif method == "tab_borrow":
+                            data = {"tab_id": params["tab_id"], "url": "https://oa.corp.local/orders", "title": "真实工单页", "borrowed": True, "owned": False}
+                        elif method == "tab_return":
+                            data = {"returned": True, "has_active_tab": False, "returned_count": 1}
+                        elif method == "hover":
+                            data = {"url": "https://oa.corp.local/orders", "hovered": params["ref"]}
+                        elif method == "inspect_element":
+                            data = {"url": "https://oa.corp.local/orders", "ref": params["ref"], "role": "select", "text": "环境"}
+                        elif method == "select":
+                            data = {"url": "https://oa.corp.local/orders", "ref": params["ref"], "selected": params["values"]}
+                        elif method == "screenshot":
+                            data = {"url": "https://oa.corp.local/orders", "content_b64": base64.b64encode(b"PNG").decode("ascii"), "format": "png"}
+                        elif method == "navigate_history":
+                            data = {"url": "https://oa.corp.local/orders", "action": params["action"]}
+                        else:
+                            data = {"ok": True}
+                        ws.send_json({"type": "rpc_response", "req_id": msg["req_id"], "ok": True, "data": data})
+
+                t = threading.Thread(target=_responder, daemon=True)
+                t.start()
+
+                policy = BrowserPolicy(
+                    mode="all_public",
+                    allow_interactions=True,
+                    require_approval_for_writes=True,
+                    denied_domains=("blocked.corp.com",),
+                )
+                session = LocalExtensionBrowserSession(
+                    policy,
+                    bot_id=bot.id,
+                    owner_subject="alice",
+                    issuer="https://idp.test",
+                    tenant_id="t1",
+                    db_path=mgr.database_path,
+                )
+                approvals: list[dict] = []
+                tools_reject = {
+                    tl.name: tl
+                    for tl in build_browser_tools(
+                        session,
+                        approval_requester=lambda req: (approvals.append(req) or {"approved": False}),
+                    )
+                }
+                tools_approve = {
+                    tl.name: tl
+                    for tl in build_browser_tools(
+                        session,
+                        approval_requester=lambda req: (approvals.append(req) or {"approved": True}),
+                    )
+                }
+
+                # Dangerous scheme & denied domain MUST be rejected BEFORE calling approval_requester
+                r_chrome = tools_approve["browser_tabs"].forward(action="borrow", tab_id=43, reason="test")
+                assert r_chrome["ok"] is False and r_chrome["blocked"] is True
+                r_denied = tools_approve["browser_tabs"].forward(action="borrow", tab_id=44, reason="test")
+                assert r_denied["ok"] is False and r_denied["blocked"] is True
+                assert approvals == []
+
+                # Reject borrow -> RPC tab_borrow NOT invoked
+                r_rej = tools_reject["browser_tabs"].forward(action="borrow", tab_id=42, reason="查看工单")
+                assert r_rej["ok"] is False and r_rej["blocked"] is True
+                assert approvals[-1]["kind"] == "browser_tab_borrow"
+                assert approvals[-1]["api_path"] == "browser:tab_borrow"
+                assert approvals[-1]["payload"]["url"] == "https://oa.corp.local/orders"
+                assert approvals[-1]["payload"]["title"] == "真实工单页"
+                assert not any(m == "tab_borrow" for m, _ in seen_rpcs)
+
+                # Approve borrow -> status reflects borrowed=True, borrowed_tab_id=42
+                r_ok = tools_approve["browser_tabs"].forward(action="borrow", tab_id=42, reason="查看工单")
+                assert r_ok["ok"] is True and r_ok["borrowed"] is True
+                st = client.get(f"/api/agent/bots/{bot.id}/local-browser/status").json()
+                assert st["borrowed"] is True
+                assert st["borrowed_tab_id"] == 42
+
+                # V2 interaction tools over reverse WS
+                assert tools_approve["browser_hover"].forward(ref="e1")["hovered"] == "e1"
+                assert tools_approve["browser_select"].forward(ref="e2", values=["prod"])["selected"] == ["prod"]
+                assert tools_approve["browser_navigate"].forward(action="back")["action"] == "back"
+
+                # return_tab HTTP control action clears borrowed status
+                ret_st = client.post(
+                    f"/api/agent/bots/{bot.id}/local-browser/action",
+                    json={"action": "return_tab"},
+                ).json()
+                assert ret_st["borrowed"] is False
+                assert ret_st["borrowed_tab_id"] is None
+                assert ret_st["active"] is False
+
+                stop_ext.set()
+                t.join(timeout=2.0)
     finally:
         agent_dependencies.bot_manager = prev_mgr
         _reset_hub(local_browser_hub)

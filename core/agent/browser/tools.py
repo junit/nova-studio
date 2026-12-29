@@ -9,7 +9,11 @@ from core.agent.permission_policy import is_approval_granted
 from core.agent.tool_base import BaseTool as Tool
 from core.agent.tool_runtime import _get_tool_dep, _register_tool_deps
 from core.runtime_context import is_read_only_mode, is_untrusted_web_tainted
-from .policy import classify_browser_action_risk
+from .policy import (
+    BrowserAccessError,
+    classify_browser_action_risk,
+    validate_local_browser_url,
+)
 from .session import BrowserSessionManager
 
 
@@ -357,6 +361,239 @@ class BrowserScrollTool(Tool):
         }
 
 
+class BrowserHoverTool(Tool):
+    name = "browser_hover"
+    concurrent_safe = False
+    mutates_state = False
+    description = (
+        "将鼠标悬停在 browser_snapshot 列出的元素引用（如 e4）上，"
+        "用于展开下拉菜单、Tooltip 或触发悬停态（只读浏览操作）。"
+    )
+    inputs = {
+        "ref": {"type": "string", "description": "元素引用 ID（如 e1, e2）"},
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session)
+
+    def forward(self, ref: str) -> dict[str, Any]:
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        return {"ok": True, **session.hover(str(ref or "").strip())}
+
+
+class BrowserSelectTool(Tool):
+    name = "browser_select"
+    concurrent_safe = False
+    mutates_state = True
+    description = (
+        "在原生 <select> 下拉框中选择一个或多个选项（按 value 或可见文本匹配）。"
+        "受只读安全模式和交互策略保护，命中敏感操作词时先高亮截图审批。"
+    )
+    inputs = {
+        "ref": {"type": "string", "description": "下拉框元素引用 ID"},
+        "values": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "要选中的选项 value 或可见文本列表（如 ['prod']）",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager, approval_requester: Any | None = None) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session, approval_requester=approval_requester)
+
+    def forward(self, ref: str, values: list[str] | str) -> dict[str, Any]:
+        if is_read_only_mode():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "当前会话处于「只读安全模式」，仅允许浏览、悬停、滚动、导航与截图，已拦截下拉选项修改。",
+            }
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        if not session.policy.allow_interactions:
+            return {"ok": False, "error": "当前浏览器策略未开启页面交互（allow_interactions=false）"}
+        clean_ref = str(ref or "").strip()
+        norm_values = [values] if isinstance(values, str) else [str(v) for v in (values or ())]
+        if not norm_values:
+            return {"ok": False, "error": "请至少提供一个下拉选项值或标签"}
+        target = session.inspect_element(clean_ref)
+        denied = _check_browser_approval(
+            self,
+            action="select",
+            session=session,
+            ref=clean_ref,
+            target_info=target,
+            text_preview=", ".join(norm_values),
+        )
+        if denied is not None:
+            return denied
+        return {"ok": True, **session.select_option(clean_ref, norm_values)}
+
+
+class BrowserNavigateTool(Tool):
+    name = "browser_navigate"
+    concurrent_safe = False
+    mutates_state = False
+    description = "控制当前标签页的历史导航：后退（back）、前进（forward）或刷新（reload）。"
+    inputs = {
+        "action": {
+            "type": "string",
+            "description": "导航动作：back / forward / reload",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session)
+
+    def forward(self, action: str) -> dict[str, Any]:
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        return {"ok": True, **session.navigate_history(str(action or "").strip().lower())}
+
+
+class BrowserTabsTool(Tool):
+    name = "browser_tabs"
+    concurrent_safe = False
+    description = (
+        "管理浏览器标签页：list（列出标签页）、create（新建 AI 任务标签页）、"
+        "select（切换任务内标签页）、close（关闭 AI 自建标签页，绝不能关闭借用的用户标签页）、"
+        "borrow（本机模式专用：经人工审批后临时借用用户已打开的标签页）、"
+        "return（本机模式专用：归还已借用标签页并保留原页面）。"
+    )
+    inputs = {
+        "action": {
+            "type": "string",
+            "description": "操作类型：list / create / select / close / borrow / return",
+        },
+        "scope": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：list 时指定范围（all / task），默认 all",
+        },
+        "tab_id": {
+            "type": "integer",
+            "nullable": True,
+            "description": "可选：select / close / borrow / return 目标标签页 ID",
+        },
+        "url": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：create 时要打开的 URL",
+        },
+        "reason": {
+            "type": "string",
+            "nullable": True,
+            "description": "可选：borrow 时向用户展示的借用原因",
+        },
+    }
+    output_type = "object"
+
+    def __init__(self, session: BrowserSessionManager, approval_requester: Any | None = None) -> None:
+        super().__init__()
+        _register_tool_deps(self, browser_session=session, approval_requester=approval_requester)
+
+    def forward(
+        self,
+        action: str,
+        scope: str | None = "all",
+        tab_id: int | None = None,
+        url: str | None = "",
+        reason: str | None = "",
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        session: BrowserSessionManager = _get_tool_dep(self, "browser_session")
+        if act == "close" and is_read_only_mode():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "当前会话处于「只读安全模式」，已拦截关闭标签页操作。",
+            }
+        if act == "borrow":
+            if str(getattr(session, "backend_kind", "sandbox")) != "local":
+                return {
+                    "ok": False,
+                    "error": "仅本机 Chrome 扩展模式支持借用用户已打开的标签页；云端隔离浏览器沙箱仅管理自身标签页。",
+                }
+            if tab_id is None:
+                return {"ok": False, "error": "借用标签页必须指定 tab_id（请先调用 action='list' 获取）"}
+            target_id = int(tab_id)
+            listed = session.manage_tabs("list", scope="all")
+            tabs = listed.get("tabs") or []
+            target_tab = next(
+                (t for t in tabs if isinstance(t, dict) and int(t.get("tab_id", -1)) == target_id),
+                None,
+            )
+            if target_tab is None:
+                return {
+                    "ok": False,
+                    "error": f"未找到标签页 ID #{target_id}，请先调用 browser_tabs(action='list') 确认最新列表",
+                }
+            real_url = str(target_tab.get("url") or "").strip()
+            real_title = str(target_tab.get("title") or "").strip()
+            try:
+                normalized_url, _host, _port = validate_local_browser_url(
+                    real_url,
+                    session.policy,
+                    is_navigation=True,
+                )
+            except BrowserAccessError as exc:
+                return {"ok": False, "blocked": True, "error": str(exc)}
+            approval_requester = _get_tool_dep(self, "approval_requester")
+            if not callable(approval_requester):
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": "借用用户已打开的标签页需要人工审批，但当前上下文未提供审批通道",
+                }
+            clean_reason = str(reason or "需要读取或协助操作该标签页").strip()[:300]
+            decision = approval_requester(
+                {
+                    "approval_id": f"appr_{uuid.uuid4().hex}",
+                    "kind": "browser_tab_borrow",
+                    "api_path": "browser:tab_borrow",
+                    "target_summary": f"{real_title or normalized_url} (Tab #{target_id})",
+                    "warning": "AI 申请临时借用你本机 Chrome 中已打开的该标签页；归还或停止任务时绝不会关闭原页面，仅解除控制。",
+                    "action": "browser_tab_borrow",
+                    "risk_level": "high_risk",
+                    "reason": clean_reason,
+                    "payload": {
+                        "tab_id": target_id,
+                        "url": normalized_url,
+                        "title": real_title,
+                        "reason": clean_reason,
+                        "browser_backend": "local",
+                    },
+                }
+            )
+            if not is_approval_granted(decision):
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": str(
+                        (decision.get("reason") if isinstance(decision, dict) else "")
+                        or "用户拒绝借用该标签页"
+                    ),
+                }
+            return {
+                "ok": True,
+                **session.manage_tabs("borrow", tab_id=target_id, reason=clean_reason),
+            }
+        return {
+            "ok": True,
+            **session.manage_tabs(
+                act,
+                scope=str(scope or "all"),
+                tab_id=int(tab_id) if tab_id is not None else None,
+                url=str(url or ""),
+                reason=str(reason or ""),
+            ),
+        }
+
+
 class BrowserDownloadTool(Tool):
     name = "browser_download"
     concurrent_safe = False
@@ -670,6 +907,10 @@ def build_browser_tools(
         BrowserTypeTool(session, approval_requester=approval_requester),
         BrowserPressTool(session, approval_requester=approval_requester),
         BrowserScrollTool(session),
+        BrowserHoverTool(session),
+        BrowserSelectTool(session, approval_requester=approval_requester),
+        BrowserNavigateTool(session),
+        BrowserTabsTool(session, approval_requester=approval_requester),
         BrowserDownloadTool(session, approval_requester=approval_requester),
         BrowserRequestHelpTool(session, approval_requester=approval_requester),
         BrowserConsoleTool(session),
@@ -683,13 +924,17 @@ __all__ = [
     "BrowserCloseTool",
     "BrowserConsoleTool",
     "BrowserDownloadTool",
+    "BrowserHoverTool",
+    "BrowserNavigateTool",
     "BrowserNetworkTool",
     "BrowserOpenTool",
     "BrowserPressTool",
     "BrowserRequestHelpTool",
     "BrowserScreenshotTool",
     "BrowserScrollTool",
+    "BrowserSelectTool",
     "BrowserSnapshotTool",
+    "BrowserTabsTool",
     "BrowserTypeTool",
     "build_browser_tools",
 ]

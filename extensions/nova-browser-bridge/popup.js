@@ -72,11 +72,22 @@ function renderTasks(tasks) {
     host.textContent = extractDisplayHost(task.url) || task.title || 'AI 任务标签页';
     host.title = task.url || task.title || '';
     meta.appendChild(host);
-    if (task.paused) {
-      const badge = document.createElement('span');
-      badge.className = 'task-badge';
-      badge.textContent = '已暂停';
-      meta.appendChild(badge);
+    if (task.borrowed || task.paused) {
+      const badges = document.createElement('div');
+      badges.className = 'task-badges';
+      if (task.borrowed) {
+        const borrowedBadge = document.createElement('span');
+        borrowedBadge.className = 'task-badge task-badge-borrowed';
+        borrowedBadge.textContent = '借用中';
+        badges.appendChild(borrowedBadge);
+      }
+      if (task.paused) {
+        const pausedBadge = document.createElement('span');
+        pausedBadge.className = 'task-badge';
+        pausedBadge.textContent = '已暂停';
+        badges.appendChild(pausedBadge);
+      }
+      meta.appendChild(badges);
     }
 
     const actions = document.createElement('div');
@@ -105,17 +116,34 @@ function renderTasks(tasks) {
       await refresh();
     });
 
+    actions.append(focusBtn, toggleBtn);
+
+    if (task.borrowed) {
+      const returnBtn = document.createElement('button');
+      returnBtn.type = 'button';
+      returnBtn.className = 'btn btn-outline btn-sm';
+      returnBtn.textContent = '归还';
+      returnBtn.title = '仅解除控制并保留你原本打开的标签页';
+      returnBtn.addEventListener('click', async () => {
+        const res = await send({ action: 'return_task', sessionKey: task.session_key });
+        if (!res.ok) showError(res.error);
+        await refresh();
+      });
+      actions.appendChild(returnBtn);
+    }
+
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
     stopBtn.className = 'btn btn-danger-ghost btn-sm';
     stopBtn.textContent = '停止';
+    stopBtn.title = task.borrowed ? '停止任务（借用的标签页会被保留，不会关闭）' : '停止并关闭 AI 标签页';
     stopBtn.addEventListener('click', async () => {
       const res = await send({ action: 'stop_task', sessionKey: task.session_key });
       if (!res.ok) showError(res.error);
       await refresh();
     });
 
-    actions.append(focusBtn, toggleBtn, stopBtn);
+    actions.appendChild(stopBtn);
     li.append(meta, actions);
     tasksList.appendChild(li);
   }

@@ -135,6 +135,8 @@ class _BrowserWorkerSession:
         self._console_logs: deque[dict[str, Any]] = deque(maxlen=200)
         self._network_logs: deque[dict[str, Any]] = deque(maxlen=200)
         self._attached_page_ids: set[int] = set()
+        self._page_tab_ids: dict[int, int] = {}
+        self._next_tab_id: int = 1
         self._desktop_procs: list[subprocess.Popen[Any]] = []
         self._live_desktop_ready: bool = False
         self._proxy_url: str = ""
@@ -400,6 +402,24 @@ class _BrowserWorkerSession:
         self._console_logs.clear()
         self._network_logs.clear()
         self._attached_page_ids.clear()
+        self._page_tab_ids.clear()
+
+    def _tab_id_for_page(self, page: Any) -> int:
+        pid = id(page)
+        tid = self._page_tab_ids.get(pid)
+        if tid is None:
+            tid = self._next_tab_id
+            self._next_tab_id += 1
+            self._page_tab_ids[pid] = tid
+        return tid
+
+    def _open_pages(self) -> list[Any]:
+        if self._context is None:
+            return []
+        pages: list[Any] = []
+        with suppress(Exception):
+            pages = [p for p in (self._context.pages or []) if not p.is_closed()]
+        return pages
 
     def _launch_browser_window(self) -> None:
         if self._pw is None:
@@ -763,6 +783,158 @@ class _BrowserWorkerSession:
             **(info if isinstance(info, dict) else {}),
         }
 
+    def hover(self, ref: str) -> dict[str, Any]:
+        clean_ref = _validate_ref(ref)
+        page = self._require_page()
+        loc = page.locator(f'[data-nova-ref="{clean_ref}"]')
+        if loc.count() == 0:
+            raise ValueError(f"未找到元素引用 '{clean_ref}'，请先刷新 browser_snapshot")
+        loc.first.hover(timeout=15000)
+        with suppress(Exception):
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+        final_url = page.url
+        if final_url and not final_url.startswith("about:") and not self._host_allowed(final_url, is_navigation=True):
+            page.goto("about:blank")
+            raise ValueError(f"悬停后页面跳转到未批准域名，已阻断: {final_url}")
+        return {"url": final_url, "title": page.title() or "", "hovered": clean_ref}
+
+    def select_option(self, ref: str, values: list[str] | str) -> dict[str, Any]:
+        clean_ref = _validate_ref(ref)
+        if isinstance(values, str):
+            norm_values = [values]
+        else:
+            norm_values = [str(v) for v in (values or ())]
+        if not norm_values:
+            raise ValueError("请至少提供一个下拉选项值或标签")
+        page = self._require_page()
+        loc = page.locator(f'[data-nova-ref="{clean_ref}"]')
+        if loc.count() == 0:
+            raise ValueError(f"未找到元素引用 '{clean_ref}'，请先刷新 browser_snapshot")
+        selected = loc.first.select_option(norm_values, timeout=15000)
+        with suppress(Exception):
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+        final_url = page.url
+        if final_url and not final_url.startswith("about:") and not self._host_allowed(final_url, is_navigation=True):
+            page.goto("about:blank")
+            raise ValueError(f"选择选项后页面跳转到未批准域名，已阻断: {final_url}")
+        return {
+            "url": final_url,
+            "title": page.title() or "",
+            "ref": clean_ref,
+            "selected": list(selected) if isinstance(selected, list) else norm_values,
+        }
+
+    def navigate_history(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in {"back", "forward", "reload"}:
+            raise ValueError(f"不支持的导航动作: {act}（仅允许 back / forward / reload）")
+        page = self._require_page()
+        if act == "back":
+            page.go_back(wait_until="domcontentloaded", timeout=20000)
+        elif act == "forward":
+            page.go_forward(wait_until="domcontentloaded", timeout=20000)
+        else:
+            page.reload(wait_until="domcontentloaded", timeout=20000)
+        final_url = page.url
+        if final_url and not final_url.startswith("about:") and not self._host_allowed(final_url, is_navigation=True):
+            page.goto("about:blank")
+            raise ValueError(f"导航后页面跳转到未批准域名，已阻断: {final_url}")
+        return {"url": final_url, "title": page.title() or "", "action": act}
+
+    def manage_tabs(
+        self,
+        action: str,
+        *,
+        scope: str = "all",
+        tab_id: int | None = None,
+        url: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        del scope, reason
+        act = str(action or "").strip().lower()
+        if act in {"borrow", "return"}:
+            raise ValueError("云端隔离浏览器沙箱仅管理自身创建的标签页，不支持借用或归还本机浏览器标签页")
+        self._require_page()
+        pages = self._open_pages()
+        if act == "list":
+            tabs = []
+            active_tab_id = None
+            for p in pages:
+                tid = self._tab_id_for_page(p)
+                is_active = p is self._page
+                if is_active:
+                    active_tab_id = tid
+                p_url = ""
+                p_title = ""
+                with suppress(Exception):
+                    p_url = str(p.url or "")
+                with suppress(Exception):
+                    p_title = str(p.title() or "")
+                tabs.append(
+                    {
+                        "tab_id": tid,
+                        "url": p_url,
+                        "title": p_title,
+                        "active": is_active,
+                        "owned": True,
+                        "borrowed": False,
+                    }
+                )
+            return {"tabs": tabs, "active_tab_id": active_tab_id, "scope": "task"}
+        if act == "create":
+            clean_url = str(url or "").strip()
+            if clean_url and not self._host_allowed(clean_url, is_navigation=True):
+                raise ValueError(f"域名未获浏览器白名单批准: {clean_url}")
+            new_page = self._context.new_page()
+            new_page.set_default_timeout(20000)
+            self._attach_page_observers(new_page)
+            self._page = new_page
+            tid = self._tab_id_for_page(new_page)
+            if clean_url:
+                new_page.goto(clean_url, wait_until="domcontentloaded", timeout=25000)
+                final_url = new_page.url
+                if final_url and not final_url.startswith("about:") and not self._host_allowed(final_url, is_navigation=True):
+                    new_page.goto("about:blank")
+                    raise ValueError(f"新标签页跳转到未批准域名，已阻断: {final_url}")
+            return {
+                "tab_id": tid,
+                "url": new_page.url,
+                "title": new_page.title() or "",
+                "created": True,
+            }
+        if act == "select":
+            if tab_id is None:
+                raise ValueError("切换标签页必须指定 tab_id")
+            target = next((p for p in pages if self._tab_id_for_page(p) == int(tab_id)), None)
+            if target is None:
+                raise ValueError(f"未找到标签页 ID: {tab_id}")
+            self._page = target
+            with suppress(Exception):
+                target.bring_to_front()
+            return {
+                "tab_id": int(tab_id),
+                "url": target.url,
+                "title": target.title() or "",
+                "selected": True,
+            }
+        if act == "close":
+            if tab_id is None:
+                raise ValueError("关闭标签页必须指定 tab_id")
+            target = next((p for p in pages if self._tab_id_for_page(p) == int(tab_id)), None)
+            if target is None:
+                raise ValueError(f"未找到标签页 ID: {tab_id}")
+            self._page_tab_ids.pop(id(target), None)
+            target.close()
+            remaining = self._open_pages()
+            if self._page is target:
+                self._page = remaining[-1] if remaining else None
+            return {
+                "closed": True,
+                "tab_id": int(tab_id),
+                "has_active_tab": bool(remaining),
+            }
+        raise ValueError(f"不支持的标签页操作: {act}")
+
     def download(self, ref: str, *, max_bytes: int = 10 * 1024 * 1024) -> dict[str, Any]:
         clean_ref = _validate_ref(ref)
         page = self._require_page()
@@ -872,6 +1044,7 @@ class _BrowserWorkerSession:
         self._console_logs.clear()
         self._network_logs.clear()
         self._attached_page_ids.clear()
+        self._page_tab_ids.clear()
         self._stop_live_desktop()
 
 
@@ -948,6 +1121,28 @@ def main() -> None:
                         direction=str(msg.get("direction") or "down"),
                         amount=int(msg.get("amount") or 600),
                         ref=msg.get("ref"),
+                    )
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "hover":
+                    data = session.hover(str(msg.get("ref") or ""))
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "select":
+                    data = session.select_option(
+                        str(msg.get("ref") or ""),
+                        msg.get("values") or [],
+                    )
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "navigate_history":
+                    data = session.navigate_history(str(msg.get("action") or ""))
+                    channel.send({"kind": "result", "ok": True, "data": data})
+                elif kind == "tabs":
+                    raw_tid = msg.get("tab_id")
+                    data = session.manage_tabs(
+                        str(msg.get("action") or "list"),
+                        scope=str(msg.get("scope") or "all"),
+                        tab_id=int(raw_tid) if raw_tid is not None else None,
+                        url=str(msg.get("url") or ""),
+                        reason=str(msg.get("reason") or ""),
                     )
                     channel.send({"kind": "result", "ok": True, "data": data})
                 elif kind == "download":

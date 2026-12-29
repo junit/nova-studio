@@ -72,6 +72,8 @@ class _LocalTaskState:
     url: str = ""
     title: str = ""
     paused: bool = False
+    borrowed: bool = False
+    borrowed_tab_id: int | None = None
     waiting_for_help: bool = False
     current_action: str = ""
     action_started_at: float = 0.0
@@ -469,12 +471,47 @@ class LocalBrowserHub:
             elif event == "resumed":
                 state.paused = False
                 state._resume_event.set()
-            elif event in {"stopped", "tab_closed"}:
+            elif event == "tab_borrowed":
+                state.borrowed = True
+                raw_tid = payload.get("tab_id")
+                if raw_tid is not None:
+                    with suppress(TypeError, ValueError):
+                        state.borrowed_tab_id = int(raw_tid)
+                if payload.get("url"):
+                    state.url = str(payload["url"])
+                if payload.get("title"):
+                    state.title = str(payload["title"])
+                state.active = True
+            elif event == "tab_returned":
+                state.borrowed = False
+                state.borrowed_tab_id = None
+                has_active = bool(payload.get("has_active_tab", False))
+                state.active = has_active
+                if not has_active:
+                    state.paused = False
+                    state.current_action = ""
+                    state.action_started_at = 0.0
+                    state._resume_event.set()
+            elif event == "stopped":
                 state.active = False
                 state.paused = False
+                state.borrowed = False
+                state.borrowed_tab_id = None
                 state.current_action = ""
                 state.action_started_at = 0.0
                 state._resume_event.set()
+            elif event == "tab_closed":
+                raw_tid = payload.get("tab_id")
+                if raw_tid is None or state.borrowed_tab_id == raw_tid or not payload.get("has_borrowed_tab", False):
+                    state.borrowed = False
+                    state.borrowed_tab_id = None
+                has_active = bool(payload.get("has_active_tab", False))
+                state.active = has_active
+                if not has_active:
+                    state.paused = False
+                    state.current_action = ""
+                    state.action_started_at = 0.0
+                    state._resume_event.set()
             elif event == "page_updated":
                 if payload.get("url"):
                     state.url = str(payload["url"])
@@ -578,7 +615,14 @@ class LocalBrowserHub:
             owner_subject=conn.owner_subject,
             bot_id=bot_id,
         )
-        track_action = method not in {"screenshot", "focus", "console_logs", "network_logs", "inspect_element"}
+        track_action = method not in {
+            "screenshot",
+            "focus",
+            "console_logs",
+            "network_logs",
+            "inspect_element",
+            "tab_list",
+        }
         with self._lock:
             if track_action:
                 state.current_action = method
@@ -611,8 +655,28 @@ class LocalBrowserHub:
                 if method == "close_task":
                     state.active = False
                     state.paused = False
+                    state.borrowed = False
+                    state.borrowed_tab_id = None
                     state._resume_event.set()
-                elif method != "focus":
+                elif method == "tab_borrow":
+                    state.borrowed = True
+                    raw_tid = data.get("tab_id")
+                    if raw_tid is not None:
+                        with suppress(TypeError, ValueError):
+                            state.borrowed_tab_id = int(raw_tid)
+                    state.active = True
+                    state.last_error = ""
+                elif method == "tab_return":
+                    state.borrowed = False
+                    state.borrowed_tab_id = None
+                    state.active = bool(data.get("has_active_tab", False))
+                    if not state.active:
+                        state.paused = False
+                        state.last_preview_b64 = ""
+                        state.last_preview_at = 0.0
+                        state._resume_event.set()
+                    state.last_error = ""
+                elif method not in {"focus", "tab_list"}:
                     state.active = True
                     state.last_error = ""
                 state.updated_at = time.time()
@@ -713,6 +777,8 @@ class LocalBrowserHub:
                 "title": state.title,
                 "paused": bool(state.paused),
                 "takeover_active": bool(state.paused),
+                "borrowed": bool(state.borrowed),
+                "borrowed_tab_id": state.borrowed_tab_id,
                 "waiting_for_help": bool(state.waiting_for_help),
                 "action": state.current_action,
                 "action_elapsed_ms": elapsed_ms,
@@ -803,7 +869,7 @@ class LocalBrowserHub:
         db_path: str | None = None,
     ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
-        if act not in {"start", "preview", "focus", "pause", "resume", "stop"}:
+        if act not in {"start", "preview", "focus", "pause", "resume", "stop", "return_tab"}:
             raise BrowserAccessError(f"不支持的本机浏览器控制操作: {act}")
         conn = self._get_local_conn(issuer=issuer, tenant_id=tenant_id, owner_subject=owner_subject)
         if conn is None:
@@ -948,12 +1014,36 @@ class LocalBrowserHub:
                 "title": str(data.get("title") or state.title),
             }
 
+        if act == "return_tab":
+            data = self._call_rpc_local(conn, bot_id=bot_id, method="tab_return", params={}, timeout=10.0)
+            with self._lock:
+                state.borrowed = False
+                state.borrowed_tab_id = None
+                state.active = bool(data.get("has_active_tab", False))
+                if not state.active:
+                    state.paused = False
+                    state.current_action = ""
+                    state.action_started_at = 0.0
+                    state.last_preview_b64 = ""
+                    state.last_preview_at = 0.0
+                    state._resume_event.set()
+                state.updated_at = time.time()
+            return self.get_task_status(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                bot_id=bot_id,
+                db_path=db_path,
+            )
+
         # stop
         with suppress(Exception):
             self._call_rpc_local(conn, bot_id=bot_id, method="close_task", params={}, timeout=10.0)
         with self._lock:
             state.active = False
             state.paused = False
+            state.borrowed = False
+            state.borrowed_tab_id = None
             state.current_action = ""
             state.action_started_at = 0.0
             state.last_preview_b64 = ""

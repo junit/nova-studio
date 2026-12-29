@@ -606,7 +606,8 @@ class CapabilitySession:
                 "当前已连接用户本机 Chrome/Edge 扩展，运行在 AI 专属任务标签页中（共享用户已有登录态与内网访问能力；严禁访问 chrome://、file:// 等危险协议，且遵守管理员拒绝黑名单）。\n"
                 f"页面交互（点击/填表/按键）：{interaction_desc}；自动隔离下载：本机模式暂不支持（请引导用户在 Chrome 下载列表查看）。\n"
                 "静态公开文档仍可优先用 web_fetch；需要复用登录态、内网页面、JS 渲染、截图或交互时使用浏览器工具组："
-                "browser_open(url) → browser_snapshot() → 按需 browser_scroll() / browser_screenshot() / browser_click() / browser_type() / browser_press()；"
+                "browser_open(url) → browser_snapshot() → 按需 browser_scroll() / browser_hover() / browser_navigate(back|forward|reload) / browser_screenshot() / browser_click() / browser_type() / browser_select() / browser_press()；"
+                "支持多标签页与经用户审批后临时借用已打开标签页：browser_tabs(list|create|select|close|borrow|return)（归还或停止绝不会关闭借用页）；"
                 "遇到登录、扫码、验证码或需要用户亲自确认的步骤，调用 browser_request_help(reason, instructions) 暂停并提示用户去本机 Chrome 窗口操作，切勿在聊天中索要账号密码；"
                 "排查前端报错或页面接口失败时可调用 browser_console() 与 browser_network(status='failed')；"
                 "提交/删除/支付/回车确认等写操作会自动触发高亮截图审批。\n"
@@ -637,8 +638,9 @@ class CapabilitySession:
                 f"当前访问范围：{scope_desc}；页面交互（点击/填表）：{interaction_desc}；文件下载：{download_desc}。\n"
                 "静态文档/文章精读优先用 web_fetch；动态 JS 渲染页、页面截图、表单交互与文件下载使用隔离浏览器工具组："
                 "browser_open(url) → browser_snapshot()（获取带 [e1]/[e2] 索引的可交互元素与文本）"
-                "→ 按需 browser_scroll() / browser_screenshot()（生成 PNG 产物供用户查看或用 inspect_image 读图）"
-                "→ 交互/下载（如需 browser_click / browser_type / browser_press / browser_download，先经 search_tools 激活）"
+                "→ 按需 browser_scroll() / browser_hover() / browser_navigate(back|forward|reload) / browser_screenshot()（生成 PNG 产物供用户查看或用 inspect_image 读图）"
+                "→ 多标签页 browser_tabs(list|create|select|close)"
+                "→ 交互/下载（如需 browser_click / browser_type / browser_select / browser_press / browser_download，先经 search_tools 激活）"
                 "；遇到登录、扫码、短信/二次验证、滑块验证码或必须由用户亲自确认的步骤，立即调用 browser_request_help(reason, instructions) 暂停并唤起实时桌面请用户操作，切勿在聊天中索要账号密码；"
                 "排查前端报错或页面接口失败时，可调用 browser_console() 与 browser_network(status='failed')；"
                 "默认会短暂保活当前浏览器会话供用户查看「实时桌面」或后续继续操作，除非用户明确要求关闭浏览器，否则无需主动调用 browser_close()。\n"
@@ -1273,7 +1275,7 @@ def _builtin_catalog():
             "browser",
             "隔离浏览器沙箱",
             "在独立受控浏览器容器中访问批准 HTTPS 域名，支持无障碍树快照、截图与受审批交互（默认关闭；与无网 Python 沙箱完全隔离）。",
-            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_press", "browser_scroll", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
+            ("browser_open", "browser_snapshot", "browser_screenshot", "browser_click", "browser_type", "browser_select", "browser_press", "browser_hover", "browser_scroll", "browser_navigate", "browser_tabs", "browser_download", "browser_request_help", "browser_console", "browser_network", "browser_close"),
             contexts=("agent", "delegate"),
             requires=("files",),
             default_enabled=False,

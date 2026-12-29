@@ -217,6 +217,98 @@ class LocalExtensionBrowserSession:
         mark_untrusted_web_tainted()
         return {**data, **self._meta()}
 
+    def hover(self, ref: str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        data = self._rpc("hover", {"ref": clean_ref})
+        if data.get("url"):
+            data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+        mark_untrusted_web_tainted()
+        return {**data, **self._meta()}
+
+    def select_option(self, ref: str, values: list[str] | str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        if isinstance(values, str):
+            norm_values = [values]
+        else:
+            norm_values = [str(v) for v in (values or ())]
+        if not norm_values:
+            raise BrowserAccessError("请至少提供一个下拉选项值或标签")
+        data = self._rpc("select", {"ref": clean_ref, "values": norm_values})
+        if data.get("url"):
+            data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+        mark_untrusted_web_tainted()
+        return {**data, **self._meta()}
+
+    def navigate_history(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in {"back", "forward", "reload"}:
+            raise BrowserAccessError(f"不支持的导航动作: {act}（仅允许 back / forward / reload）")
+        data = self._rpc("navigate_history", {"action": act})
+        if data.get("url"):
+            data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+        mark_untrusted_web_tainted()
+        return {**data, **self._meta()}
+
+    def manage_tabs(
+        self,
+        action: str,
+        *,
+        scope: str = "all",
+        tab_id: int | None = None,
+        url: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act == "list":
+            clean_scope = "task" if str(scope or "all").strip().lower() == "task" else "all"
+            data = self._rpc("tab_list", {"scope": clean_scope}, respect_pause=False)
+            mark_untrusted_web_tainted()
+            return {**data, **self._meta()}
+        if act == "create":
+            clean_url = str(url or "").strip()
+            params: dict[str, Any] = {}
+            if clean_url:
+                normalized, _host, _port = validate_local_browser_url(clean_url, self.policy, is_navigation=True)
+                params["url"] = normalized
+            data = self._rpc("tab_create", params)
+            if data.get("url"):
+                data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+            mark_untrusted_web_tainted()
+            return {**data, **self._meta()}
+        if act == "select":
+            if tab_id is None:
+                raise BrowserAccessError("切换标签页必须指定 tab_id")
+            data = self._rpc("tab_select", {"tab_id": int(tab_id)})
+            if data.get("url"):
+                data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+            mark_untrusted_web_tainted()
+            return {**data, **self._meta()}
+        if act == "close":
+            if tab_id is None:
+                raise BrowserAccessError("关闭标签页必须指定 tab_id")
+            data = self._rpc("tab_close", {"tab_id": int(tab_id)})
+            return {**data, **self._meta()}
+        if act == "borrow":
+            if tab_id is None:
+                raise BrowserAccessError("借用标签页必须指定 tab_id")
+            data = self._rpc(
+                "tab_borrow",
+                {"tab_id": int(tab_id), "reason": str(reason or "").strip()[:300]},
+            )
+            if data.get("url"):
+                data = {**data, "url": self._validate_post_action_url(str(data["url"]))}
+            mark_untrusted_web_tainted()
+            return {**data, **self._meta()}
+        if act == "return":
+            params = {"tab_id": int(tab_id)} if tab_id is not None else {}
+            data = self._rpc("tab_return", params, respect_pause=False)
+            return {**data, **self._meta()}
+        raise BrowserAccessError(f"不支持的标签页操作: {act}")
+
     def download(self, ref: str) -> dict[str, Any]:
         del ref
         raise BrowserAccessError(

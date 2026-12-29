@@ -315,6 +315,14 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
                     "viewport_height": 800,
                 },
             }
+        if kind == "hover":
+            return {"ok": True, "data": {"url": "https://console.example.com", "hovered": payload["ref"]}}
+        if kind == "select":
+            return {"ok": True, "data": {"url": "https://console.example.com", "ref": payload["ref"], "selected": payload["values"]}}
+        if kind == "navigate_history":
+            return {"ok": True, "data": {"url": "https://console.example.com", "action": payload["action"]}}
+        if kind == "tabs":
+            return {"ok": True, "data": {"tabs": [{"tab_id": 1, "url": "https://console.example.com", "active": True, "owned": True, "borrowed": False}], "active_tab_id": 1, "scope": "task"}}
         if kind == "download":
             return {"ok": True, "data": {"filename": "export.csv", "source_url": "https://console.example.com/dl", "content_b64": fake_csv, "size": 8}}
         return {"ok": False, "error": f"unknown {kind}"}
@@ -349,8 +357,12 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
         "browser_screenshot",
         "browser_click",
         "browser_type",
+        "browser_select",
         "browser_press",
+        "browser_hover",
         "browser_scroll",
+        "browser_navigate",
+        "browser_tabs",
         "browser_download",
         "browser_request_help",
         "browser_console",
@@ -397,6 +409,12 @@ def test_browser_session_tools_and_screenshot_approval(tmp_path: Path):
         scroll_ro = tools_ok["browser_scroll"].forward(direction="down", amount=400)
         assert scroll_ro["ok"] is True
         assert scroll_ro["direction"] == "down"
+        assert tools_ok["browser_hover"].forward("e1")["ok"] is True
+        assert tools_ok["browser_navigate"].forward("reload")["ok"] is True
+        select_ro = tools_ok["browser_select"].forward("e1", ["prod"])
+        assert select_ro["ok"] is False and select_ro["blocked"] is True
+        close_tab_ro = tools_ok["browser_tabs"].forward(action="close", tab_id=1)
+        assert close_tab_ro["ok"] is False and close_tab_ro["blocked"] is True
         press_ro = tools_ok["browser_press"].forward("Enter")
         assert press_ro["ok"] is False
         assert press_ro["blocked"] is True

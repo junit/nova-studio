@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nova Browser Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "将本机 Chrome/Edge 安全连接至 Nova Studio，在 AI 专属任务标签页中执行网页浏览与自动化协作。",
   "permissions": [
     "debugger",

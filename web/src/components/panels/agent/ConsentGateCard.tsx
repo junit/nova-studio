@@ -15,6 +15,7 @@ import {
   Users,
   Lock,
   ExternalLink,
+  Layers,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -43,7 +44,7 @@ export interface ApprovalData {
   durable?: boolean
   expires_at?: number | null
   execution_result?: { ok?: boolean; error?: string } | null
-  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'batch_delegation' | 'permission_rule'
+  kind?: 'mcp_oauth' | 'extension_script' | 'cloud_api' | 'browser_action' | 'browser_help' | 'browser_tab_borrow' | 'batch_delegation' | 'permission_rule'
   allow_always?: boolean
   connection_id?: string
   screenshot_file?: string
@@ -270,7 +271,7 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
                 className="h-7 gap-1.5 text-xs bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
               >
                 <Monitor className="h-3.5 w-3.5" />
-                打开实时桌面并操作
+                {p.browser_backend === 'local' ? '打开本机预览并切到 Chrome' : '打开实时桌面并操作'}
               </Button>
             )}
             <Button
@@ -291,6 +292,82 @@ export const ConsentGateCard: React.FC<ConsentGateCardProps> = ({
               取消协助
             </Button>
           </div>
+        )}
+      </div>
+    )
+  }
+
+  if (approval.kind === 'browser_tab_borrow') {
+    const p = approval.payload && typeof approval.payload === 'object' ? approval.payload : {}
+    const tabId = p.tab_id !== undefined && p.tab_id !== null ? String(p.tab_id) : ''
+    const realTitle = String(p.title || approval.target_summary || '').trim()
+    const realUrl = String(p.url || '').trim()
+    const reason = String(p.reason || '').trim()
+    const isApproved = isApprovedDecision
+    const isRejected = Boolean(!isPendingDecision && !isApproved)
+    return (
+      <div className="my-3 space-y-3 rounded-xl border border-violet-300 dark:border-violet-800 bg-violet-50/55 dark:bg-violet-950/25 p-4 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-violet-900 dark:text-violet-200">
+            <Layers className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+            <span>
+              {isApproved
+                ? '已允许借用本机 Chrome 标签页'
+                : isRejected
+                  ? '已拒绝借用本机 Chrome 标签页'
+                  : '申请临时借用本机 Chrome 标签页'}
+            </span>
+          </div>
+          {tabId && (
+            <Badge variant="outline" className="font-mono text-[10px] border-violet-200 text-violet-700 bg-white/80 dark:border-violet-800 dark:text-violet-300 dark:bg-violet-950/50">
+              Tab #{tabId}
+            </Badge>
+          )}
+        </div>
+
+        <div className="space-y-1.5 rounded-lg border border-violet-200/70 bg-white/85 px-3 py-2 text-[11px] dark:border-violet-900/60 dark:bg-slate-900/60">
+          {realTitle && (
+            <div className="font-medium text-slate-900 dark:text-slate-100 break-all">
+              {realTitle}
+            </div>
+          )}
+          {realUrl && (
+            <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
+              {realUrl}
+            </div>
+          )}
+          {reason && (
+            <div className="text-slate-600 dark:text-slate-400 break-all">
+              借用原因：{reason}
+            </div>
+          )}
+        </div>
+
+        {isPendingDecision && (
+          <>
+            <p className="text-[11px] text-violet-800/90 dark:text-violet-300/90">
+              安全承诺：AI 仅临时接入该标签页协助当前任务；点击「归还」、停止任务或断开连接时绝不会关闭你的原标签页，仅解除控制。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                disabled={isResolving}
+                onClick={() => onDecide('approve')}
+                className="h-7 text-xs bg-violet-600 hover:bg-violet-500 text-white cursor-pointer"
+              >
+                允许借用该标签页
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isResolving}
+                onClick={() => onDecide('reject')}
+                className="h-7 text-xs cursor-pointer"
+              >
+                拒绝
+              </Button>
+            </div>
+          </>
         )}
       </div>
     )

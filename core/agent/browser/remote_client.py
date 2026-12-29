@@ -931,6 +931,61 @@ class RemoteBrowserSessionProxy:
         mark_untrusted_web_tainted()
         return data
 
+    def hover(self, ref: str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        data = self._rpc("hover", {"ref": clean_ref})
+        mark_untrusted_web_tainted()
+        return data
+
+    def select_option(self, ref: str, values: list[str] | str) -> dict[str, Any]:
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            raise BrowserAccessError("元素引用 ID 不能为空")
+        norm_values = [values] if isinstance(values, str) else [str(v) for v in (values or ())]
+        if not norm_values:
+            raise BrowserAccessError("请至少提供一个下拉选项值或标签")
+        data = self._rpc("select", {"ref": clean_ref, "values": norm_values})
+        mark_untrusted_web_tainted()
+        return data
+
+    def navigate_history(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in {"back", "forward", "reload"}:
+            raise BrowserAccessError(f"不支持的导航动作: {act}（仅允许 back / forward / reload）")
+        data = self._rpc("navigate_history", {"action": act})
+        final_url = str(data.get("url") or "")
+        if final_url and not final_url.startswith("about:"):
+            validate_browser_url(final_url, self.policy, is_navigation=True)
+        mark_untrusted_web_tainted()
+        return data
+
+    def manage_tabs(
+        self,
+        action: str,
+        *,
+        scope: str = "all",
+        tab_id: int | None = None,
+        url: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act in {"borrow", "return"}:
+            raise BrowserAccessError("云端隔离浏览器沙箱仅管理自身标签页，不支持借用或归还本机浏览器标签页")
+        params: dict[str, Any] = {"action": act, "scope": str(scope or "task")}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        if act == "create" and str(url or "").strip():
+            normalized, _host, _port = validate_browser_url(str(url).strip(), self.policy, is_navigation=True)
+            params["url"] = normalized
+        if reason:
+            params["reason"] = str(reason)[:300]
+        data = self._rpc("tabs", params)
+        if act in {"list", "create", "select"}:
+            mark_untrusted_web_tainted()
+        return data
+
     def download(self, ref: str) -> dict[str, Any]:
         data = self._rpc("download_raw", {"ref": str(ref or "").strip()})
         raw_b64 = str(data.get("content_b64") or "")

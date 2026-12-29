@@ -59,7 +59,7 @@ class PreferencePayload(BaseModel):
 
 
 class LocalBrowserActionPayload(BaseModel):
-    action: Literal["start", "preview", "focus", "pause", "resume", "stop"]
+    action: Literal["start", "preview", "focus", "pause", "resume", "stop", "return_tab"]
     url: str = Field(default="", max_length=4096)
 
 
@@ -459,7 +459,7 @@ def control_bot_local_browser(
     response: Response,
     user: CurrentUser = Depends(current_user),
 ):
-    """对指定智能体下的本机 Chrome 任务执行控制（start / preview / focus / pause / resume / stop）。"""
+    """对指定智能体下的本机 Chrome 任务执行控制（start / preview / focus / pause / resume / stop / return_tab）。"""
     response.headers["Cache-Control"] = "no-store"
     try:
         return local_browser_hub.control_task(

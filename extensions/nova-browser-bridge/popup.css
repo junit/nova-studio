@@ -276,6 +276,18 @@ input:focus {
   flex-shrink: 0;
 }
 
+.task-badge-borrowed {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.task-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .task-actions {
   display: flex;
   align-items: center;

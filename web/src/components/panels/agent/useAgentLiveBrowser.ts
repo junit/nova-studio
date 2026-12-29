@@ -36,6 +36,8 @@ export interface LocalBrowserTaskStatus {
   title: string
   paused: boolean
   takeover_active: boolean
+  borrowed?: boolean
+  borrowed_tab_id?: number | null
   waiting_for_help: boolean
   action: string
   action_elapsed_ms: number
@@ -416,6 +418,8 @@ export function useAgentLiveBrowser({
           title: String(next.title || ''),
           paused: Boolean(next.paused),
           takeover_active: Boolean(next.takeover_active ?? next.paused),
+          borrowed: Boolean(next.borrowed),
+          borrowed_tab_id: next.borrowed_tab_id ?? null,
           waiting_for_help: Boolean(next.waiting_for_help),
           action: String(next.action || ''),
           action_elapsed_ms: Number(next.action_elapsed_ms || 0),

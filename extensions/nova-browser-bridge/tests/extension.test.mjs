@@ -14,6 +14,14 @@ import {
   sanitizeLogUrl,
   validateExtensionUrl,
 } from '../lib/protocol.js';
+import {
+  buildFocusAndSetValueExpression,
+  buildHighlightExpression,
+  buildLocateRefExpression,
+  buildScrollExpression,
+  buildSelectOptionExpression,
+  buildSnapshotExpression,
+} from '../lib/dom-scripts.js';
 import { CdpTaskEngine } from '../lib/cdp-engine.js';
 import { BridgeWsClient } from '../lib/ws-client.js';
 
@@ -78,22 +86,43 @@ test('protocol helpers validate pairing bundles, URLs, keys, and backoff', () =>
 
 function createMockChrome() {
   let nextTabId = 10;
-  const tabs = new Map([[1, { id: 1, windowId: 100, url: 'https://user-private.example/', title: 'Private', status: 'complete' }]]);
+  const tabs = new Map([
+    [1, { id: 1, windowId: 100, url: 'https://user-private.example/', title: 'Private', status: 'complete', active: true }],
+    [2, { id: 2, windowId: 100, url: 'chrome://extensions', title: 'Extensions', status: 'complete', active: false }],
+  ]);
   const cdpCalls = [];
   const events = [];
   const evalResults = new Map();
+  const removedTabs = [];
+  const detachedTabs = [];
+  const allowAttachIds = new Set();
+  const historyState = {
+    currentIndex: 1,
+    entries: [
+      { id: 101, url: 'https://example.com/page-1', title: 'Page 1' },
+      { id: 102, url: 'https://example.com/page-2', title: 'Page 2' },
+      { id: 103, url: 'https://example.com/page-3', title: 'Page 3' },
+    ],
+  };
   const mock = {
     cdpCalls,
     events,
     tabs,
+    removedTabs,
+    detachedTabs,
+    allowAttachIds,
+    historyState,
     setEvalResult(match, val) {
       evalResults.set(match, val);
     },
     chromeApi: {
       tabs: {
+        async query() {
+          return [...tabs.values()].map((t) => ({ ...t }));
+        },
         async create({ url }) {
           const id = nextTabId++;
-          const tab = { id, windowId: 101, url, title: 'Task Page', status: 'complete' };
+          const tab = { id, windowId: 101, url, title: 'Task Page', status: 'complete', active: false };
           tabs.set(id, tab);
           return tab;
         },
@@ -108,6 +137,7 @@ function createMockChrome() {
           return { ...t };
         },
         async remove(tabId) {
+          removedTabs.push(tabId);
           tabs.delete(tabId);
         },
       },
@@ -119,14 +149,32 @@ function createMockChrome() {
       },
       debugger: {
         async attach(target, version) {
-          assert.notEqual(target.tabId, 1, 'must never attach to pre-existing user tab');
+          if (target.tabId === 1 && !allowAttachIds.has(1)) {
+            assert.fail('must never attach to pre-existing user tab without explicit borrow test');
+          }
           cdpCalls.push({ method: 'debugger.attach', tabId: target.tabId, version });
         },
         async detach(target) {
+          detachedTabs.push(target.tabId);
           cdpCalls.push({ method: 'debugger.detach', tabId: target.tabId });
         },
         async sendCommand(target, method, params = {}) {
           cdpCalls.push({ tabId: target.tabId, method, params });
+          if (method === 'Page.getNavigationHistory') {
+            return { ...historyState, entries: historyState.entries.map((e) => ({ ...e })) };
+          }
+          if (method === 'Page.navigateToHistoryEntry') {
+            const idx = historyState.entries.findIndex((e) => e.id === params.entryId);
+            if (idx >= 0) {
+              historyState.currentIndex = idx;
+              const t = tabs.get(target.tabId);
+              if (t) {
+                t.url = historyState.entries[idx].url;
+                t.title = historyState.entries[idx].title;
+              }
+            }
+            return {};
+          }
           if (method === 'Runtime.evaluate') {
             const expr = String(params.expression || '');
             for (const [needle, value] of evalResults.entries()) {
@@ -135,7 +183,7 @@ function createMockChrome() {
               }
             }
             if (expr.includes('location.href')) {
-              return { result: { value: { url: tabs.get(target.tabId)?.url || '', title: 'Mock Title' } } };
+              return { result: { value: { url: tabs.get(target.tabId)?.url || '', title: tabs.get(target.tabId)?.title || 'Mock Title' } } };
             }
             return { result: { value: true } };
           }
@@ -319,4 +367,113 @@ test('BridgeWsClient handles handshake, RPC, control, revoked 4401, and backoff 
   assert.equal(client.state, 'revoked');
   assert.equal(revokedCalled, true);
   assert.equal(client.reconnectTimer, null);
+});
+
+test('V2 multi-tab management, ironclad non-destructive borrow, hover/select/navigate, and iframe/shadowDOM scripts', async () => {
+  assert.equal(EXTENSION_VERSION, '0.2.0');
+
+  // Script syntax & deep traversal checks
+  const snapExpr = buildSnapshotExpression(6000);
+  const locExpr = buildLocateRefExpression('e2');
+  const hlExpr = buildHighlightExpression('e2', true);
+  const focusExpr = buildFocusAndSetValueExpression('e2', 'abc');
+  const scrollExpr = buildScrollExpression('down', 300, 'e2');
+  const selectExpr = buildSelectOptionExpression('e2', ['prod']);
+  for (const expr of [snapExpr, locExpr, hlExpr, focusExpr, scrollExpr, selectExpr]) {
+    assert.doesNotThrow(() => new Function(`return (${expr})`), 'expression must be valid JS');
+  }
+  assert.ok(snapExpr.includes('shadowRoot') && snapExpr.includes('contentDocument'));
+  assert.ok(locExpr.includes('findDeepWithChain') && locExpr.includes('offsetX += fRect.left'));
+  assert.ok(selectExpr.includes('contentDocument') && selectExpr.includes("new Ev('change'"));
+
+  const mock = createMockChrome();
+  const engine = new CdpTaskEngine({
+    chromeApi: mock.chromeApi,
+    settleMs: 0,
+    onTaskEvent: (sk, ev, extra) => mock.events.push({ sk, ev, extra }),
+  });
+
+  mock.setEvalResult('rect.left + rect.width / 2', {
+    ref: 'e1',
+    tag: 'select',
+    role: 'select',
+    text: '环境',
+    href: '',
+    x: 200,
+    y: 300,
+    width: 120,
+    height: 36,
+    in_iframe: true,
+    url: 'https://example.com/page-2',
+    title: 'Page 2',
+  });
+  mock.setEvalResult('目标元素不是下拉框', {
+    ok: true,
+    selected: ['prod'],
+    url: 'https://example.com/page-2',
+    title: 'Page 2',
+  });
+
+  // Create task A owned tab and task B owned tab
+  const createdA = await engine.dispatchRpc('bot_a', 'tab_create', { url: 'https://example.com/page-2' });
+  const createdB = await engine.dispatchRpc('bot_b', 'tab_create', { url: 'https://other.example/' });
+  assert.equal(createdA.owned, true);
+  assert.equal(createdA.borrowed, false);
+
+  // tab_list filters out task B's tab and classifies borrowability accurately
+  const listed = await engine.dispatchRpc('bot_a', 'tab_list', { scope: 'all' });
+  const byId = new Map(listed.tabs.map((t) => [t.tab_id, t]));
+  assert.equal(byId.has(createdB.tab_id), false, 'must hide other task tabs');
+  assert.equal(byId.get(1).borrowable, true);
+  assert.equal(byId.get(2).borrowable, false, 'chrome:// tab must not be borrowable');
+  assert.equal(byId.get(createdA.tab_id).owned, true);
+
+  // tab_select rejects unborrowed user tab
+  await assert.rejects(
+    () => engine.dispatchRpc('bot_a', 'tab_select', { tab_id: 1 }),
+    /不属于当前 AI 任务/,
+  );
+
+  // Cannot borrow chrome:// tab
+  await assert.rejects(
+    () => engine.dispatchRpc('bot_a', 'tab_borrow', { tab_id: 2 }),
+    /禁止访问非 HTTP\/HTTPS/,
+  );
+
+  // hover / select / navigate_history work on owned tab
+  assert.equal((await engine.dispatchRpc('bot_a', 'hover', { ref: 'e1' })).hovered, 'e1');
+  assert.deepEqual((await engine.dispatchRpc('bot_a', 'select', { ref: 'e1', values: ['prod'] })).selected, ['prod']);
+  assert.equal((await engine.dispatchRpc('bot_a', 'navigate_history', { action: 'back' })).url, 'https://example.com/page-1');
+  assert.equal((await engine.dispatchRpc('bot_a', 'navigate_history', { action: 'forward' })).url, 'https://example.com/page-2');
+  assert.equal((await engine.dispatchRpc('bot_a', 'navigate_history', { action: 'reload' })).action, 'reload');
+
+  // Borrow user tab 1 -> tab_close MUST refuse -> tab_return detaches ONLY (never removes tab 1)
+  mock.allowAttachIds.add(1);
+  const borrowed = await engine.dispatchRpc('bot_a', 'tab_borrow', { tab_id: 1 });
+  assert.equal(borrowed.borrowed, true);
+  assert.equal(borrowed.owned, false);
+  assert.equal(engine.listTasks().find((t) => t.session_key === 'bot_a').borrowed, true);
+  assert.equal(engine.listTasks().find((t) => t.session_key === 'bot_a').tab_count, 2);
+
+  await assert.rejects(
+    () => engine.dispatchRpc('bot_a', 'tab_close', { tab_id: 1 }),
+    /禁止直接关闭/,
+  );
+  assert.ok(mock.tabs.has(1), 'borrowed tab must never be removed by tab_close');
+
+  const ret = await engine.dispatchRpc('bot_a', 'tab_return', { tab_id: 1 });
+  assert.equal(ret.returned, true);
+  assert.equal(ret.has_active_tab, true);
+  assert.ok(mock.tabs.has(1), 'borrowed tab must remain open after tab_return');
+  assert.ok(mock.detachedTabs.includes(1));
+  assert.equal(mock.removedTabs.includes(1), false);
+
+  // Borrow again then stopTask -> owned tab removed, borrowed tab PRESERVED!
+  await engine.dispatchRpc('bot_a', 'tab_borrow', { tab_id: 1 });
+  await engine.stopTask('bot_a');
+  assert.ok(mock.tabs.has(1), 'borrowed tab must NEVER be closed on stopTask');
+  assert.equal(mock.removedTabs.includes(1), false);
+  assert.equal(mock.removedTabs.includes(createdA.tab_id), true, 'owned tab should be closed on stopTask');
+  assert.ok(mock.events.some((e) => e.ev === 'tab_borrowed'));
+  assert.ok(mock.events.some((e) => e.ev === 'tab_returned'));
 });

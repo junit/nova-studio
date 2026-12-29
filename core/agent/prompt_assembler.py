@@ -220,7 +220,7 @@ def assemble_system_prompt(
             )
     if browser_rule_enabled:
         sandbox_rules.append(
-            "   - 访问需要 JavaScript 渲染、页面截图或交互操作的网页，请调用浏览器工具组（`browser_open` → `browser_snapshot` → 按需 `browser_scroll` / `browser_screenshot` / `browser_click` / `browser_type` / `browser_press` / `browser_download`；遇到登录/验证码调用 `browser_request_help` 请用户协助；排查页面报错或接口失败调用 `browser_console` / `browser_network`）；会话默认会短暂保活供用户查看或接管操作，除非用户明确要求关闭，否则无需主动调用 `browser_close`；"
+            "   - 访问需要 JavaScript 渲染、页面截图或交互操作的网页，请调用浏览器工具组（`browser_open` → `browser_snapshot` → 按需 `browser_scroll` / `browser_hover` / `browser_navigate` / `browser_tabs` / `browser_screenshot` / `browser_click` / `browser_type` / `browser_select` / `browser_press` / `browser_download`；遇到登录/验证码调用 `browser_request_help` 请用户协助；排查页面报错或接口失败调用 `browser_console` / `browser_network`）；会话默认会短暂保活供用户查看或接管操作，除非用户明确要求关闭，否则无需主动调用 `browser_close`；"
         )
     if enabled("mcp"):
         sandbox_rules.append(

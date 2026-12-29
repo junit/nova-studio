@@ -321,7 +321,7 @@ export const LocalBrowserBridgeCard: React.FC<LocalBrowserBridgeCardProps> = ({ 
                 本机 Chrome 扩展
               </h4>
               <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                v{status?.device?.extension_version || status?.min_extension_version || '0.1.0'}
+                v{status?.device?.extension_version || status?.min_extension_version || '0.2.0'}
               </span>
               <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusMeta.cls}`}>
                 <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
@@ -329,7 +329,7 @@ export const LocalBrowserBridgeCard: React.FC<LocalBrowserBridgeCardProps> = ({ 
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              将本机 Chrome/Edge 安全接入 Nova Studio，复用已有登录态与内网访问；AI 仅在专属任务标签页中操作，不碰日常标签页。
+              将本机 Chrome/Edge 安全接入 Nova Studio，复用已有登录态与内网访问；默认运行在专属任务标签页中，仅在你审批通过后才临时借用已有标签页（归还或停止绝不会关闭原页）。
             </p>
           </div>
         </div>

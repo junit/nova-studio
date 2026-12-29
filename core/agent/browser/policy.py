@@ -234,7 +234,7 @@ def classify_browser_action_risk(
     act = str(action or "").strip().lower()
     if act == "scroll":
         return "read", "页面滚动浏览"
-    if act in {"open", "snapshot", "screenshot", "close", "inspect_element"}:
+    if act in {"open", "snapshot", "screenshot", "close", "inspect_element", "hover", "navigate", "tab_list", "tab_select", "tab_return"}:
         return "read", "只读浏览操作"
     text = f"{target_text or ''} {target_role or ''}".strip()
     if act == "press":
@@ -256,6 +256,8 @@ def classify_browser_action_risk(
         return "high_risk", f"目标元素包含敏感写操作词「{match.group(0)}」"
     if act == "type":
         return "write", "向页面输入框键入文本"
+    if act == "select":
+        return "write", "选择页面下拉选项"
     if act == "download":
         return "write", "从页面下载文件至隔离区"
     return "write", "页面点击交互"

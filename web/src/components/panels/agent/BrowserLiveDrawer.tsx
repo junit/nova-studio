@@ -17,6 +17,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Square,
+  Undo2,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -124,6 +125,8 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
   const effectiveTitle = isLocal ? String(localTask?.title || currentTitle || '') : currentTitle
   const localActive = Boolean(localTask?.active)
   const localPaused = Boolean(localTask?.paused)
+  const localBorrowed = Boolean(localTask?.borrowed)
+  const localBorrowedTabId = localTask?.borrowed_tab_id ?? null
   const localWaitingForHelp = Boolean(localTask?.waiting_for_help)
   const localAction = String(localTask?.action || '')
   const localActionElapsedMs = Number(localTask?.action_elapsed_ms || 0)
@@ -567,7 +570,7 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
     onClose()
   }
 
-  const runLocalAction = async (action: 'focus' | 'pause' | 'resume' | 'stop') => {
+  const runLocalAction = async (action: 'focus' | 'pause' | 'resume' | 'stop' | 'return_tab') => {
     if (!botId || toggling) return
     setToggling(true)
     setError('')
@@ -587,8 +590,11 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
         throw new Error(await extractApiError(res, '本机浏览器操作失败'))
       }
       const data = await res.json()
-      if (action === 'pause' || action === 'resume' || action === 'stop') {
+      if (action === 'pause' || action === 'resume' || action === 'stop' || action === 'return_tab') {
         onLocalTaskSyncRef.current?.(data)
+      }
+      if (action === 'return_tab' && !data?.active) {
+        setPreviewSrc('')
       }
       if (action === 'stop') {
         setPreviewSrc('')
@@ -783,6 +789,14 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
             {isLocal && (
               <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                 本机
+              </span>
+            )}
+            {isLocal && localBorrowed && (
+              <span
+                className="shrink-0 rounded bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-950/60 dark:text-violet-300"
+                title={localBorrowedTabId !== null ? `正在借用用户标签页 #${localBorrowedTabId}（停止/归还绝不会关闭原页）` : '正在借用用户标签页'}
+              >
+                借用中
               </span>
             )}
             {canSwitchBackend && onSwitchBackend && !compactToolbar && (
@@ -1042,6 +1056,21 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
                 )}
                 <span>{localPaused ? '继续' : '暂停'}</span>
               </Button>
+              {localBorrowed && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!localConnected || toggling}
+                  onClick={() => void runLocalAction('return_tab')}
+                  className="h-7 border-violet-200 px-2 text-[11px] text-violet-700 hover:bg-violet-50 dark:border-violet-800/70 dark:text-violet-300 dark:hover:bg-violet-950/40 cursor-pointer"
+                  title="仅解除控制并保留你原本打开的标签页"
+                  aria-label="归还借用的标签页"
+                >
+                  <Undo2 className="mr-1 h-3 w-3" />
+                  <span>归还</span>
+                </Button>
+              )}
               {confirmDestroy ? (
                 <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-1.5 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
                   <span className="text-[10px] text-rose-700 dark:text-rose-300">确认停止？</span>
@@ -1066,10 +1095,14 @@ export const BrowserLiveDrawer: React.FC<BrowserLiveDrawerProps> = ({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={toggling || (!localActive && !localPaused)}
+                  disabled={toggling || (!localActive && !localPaused && !localBorrowed)}
                   onClick={() => void handleDestroySession()}
                   className="h-7 border-rose-200 px-2 text-[11px] text-rose-600 hover:bg-rose-50 dark:border-rose-900/70 dark:text-rose-400 dark:hover:bg-rose-950/40 cursor-pointer"
-                  title="停止任务并关闭 AI 专属标签页"
+                  title={
+                    localBorrowed
+                      ? '停止任务（关闭 AI 自建标签页，借用的用户标签页仅解除控制且不会被关闭）'
+                      : '停止任务并关闭 AI 专属标签页'
+                  }
                   aria-label="停止本机浏览器任务"
                 >
                   <Square className="mr-1 h-3 w-3" />
