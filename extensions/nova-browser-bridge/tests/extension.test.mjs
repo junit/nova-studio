@@ -359,9 +359,21 @@ test('BridgeWsClient handles handshake, RPC, control, revoked 4401, and backoff 
   clearTimeout(client.reconnectTimer);
   client.reconnectTimer = null;
 
+  // Server restart close(1012) resets backoff and reconnects fast without incrementing attempt
+  await client.connect();
+  const wsRestart = instances[1];
+  wsRestart.open();
+  client.attempt = 4;
+  wsRestart.close(1012, 'server restart');
+  assert.equal(client.state, 'reconnecting');
+  assert.equal(client.attempt, 0);
+  assert.ok(client.reconnectTimer !== null);
+  clearTimeout(client.reconnectTimer);
+  client.reconnectTimer = null;
+
   // Fatal 4401 stops retries and invokes onRevoked
   await client.connect();
-  const ws2 = instances[1];
+  const ws2 = instances[2];
   ws2.open();
   ws2.close(4401, 'revoked');
   assert.equal(client.state, 'revoked');

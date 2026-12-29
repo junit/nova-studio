@@ -1203,3 +1203,111 @@ def test_browser_request_help_and_diagnostics_tools(tmp_path: Path) -> None:
     assert c_res["ok"] is True and c_res["error_count"] == 1
     assert n_res["ok"] is True and n_res["failed_count"] == 1
     session.close()
+
+
+def test_session_regressions_core_tools_tab_risk_preview_dedup_and_font_fallback(tmp_path: Path):
+    import base64
+    from unittest.mock import patch as _patch
+    from core.agent.browser.worker import _BrowserWorkerSession
+    from core.agent.generated_files import GeneratedFileSession
+    from core.agent.native_tools import _CORE_TOOL_NAMES
+    from core.runtime_context import runtime_preapproved_call_id, runtime_tool_call_id
+
+    # 1. Interactive browser tools promoted to core tools (no search_tools loop)
+    for name in (
+        "browser_click",
+        "browser_type",
+        "browser_scroll",
+        "browser_press",
+        "browser_hover",
+        "browser_select",
+        "browser_navigate",
+        "browser_tabs",
+    ):
+        assert name in _CORE_TOOL_NAMES
+
+    # 2. Pure navigation <tab> click is read-only; sensitive <tab> still high_risk
+    assert classify_browser_action_risk("click", target_role="tab", target_text="正在关注")[0] == "read"
+    assert classify_browser_action_risk("click", target_role="tab", target_text="删除记录")[0] == "high_risk"
+
+    # 3. Worker screenshot falls back to CDP Page.captureScreenshot when Playwright times out waiting for fonts
+    worker = _BrowserWorkerSession()
+    fake_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    class _FakeCdp:
+        def __init__(self):
+            self.detached = False
+            self.calls = []
+
+        def send(self, method, params=None):
+            self.calls.append((method, params))
+            return {"data": base64.b64encode(fake_png).decode("ascii")}
+
+        def detach(self):
+            self.detached = True
+
+    fake_cdp = _FakeCdp()
+
+    class _TimeoutPage:
+        url = "https://www.baidu.com/s?wd=weather"
+
+        def title(self):
+            return "weather"
+
+        def is_closed(self):
+            return False
+
+        def screenshot(self, **kwargs):
+            raise TimeoutError("Page.screenshot: Timeout 8000ms exceeded. waiting for fonts to load...")
+
+    class _FakeContext:
+        def new_cdp_session(self, _page):
+            return fake_cdp
+
+    worker._page = _TimeoutPage()
+    worker._context = _FakeContext()
+    shot_res = worker.screenshot(full_page=False)
+    assert base64.b64decode(shot_res["content_b64"]) == fake_png
+    assert fake_cdp.detached is True
+    assert fake_cdp.calls[0][0] == "Page.captureScreenshot"
+
+    # 4. GeneratedFileSession.save_internal_preview registers file for card UI without polluting session.files
+    tokens = _enter_scope()
+    try:
+        from core.agent.file_workspace import _confined_open, _save_generated_file
+
+        mgr = BotManager(data_dir=str(tmp_path / "bots"))
+        bot = mgr.create_bot(name="PreviewBot", bot_id="bot_preview_test")
+        gen = GeneratedFileSession(mgr, bot.id, _save_generated_file, _confined_open)
+        try:
+            meta = gen.save_internal_preview("browser_shot_internal.png", fake_png)
+            assert meta["published"] is False
+            assert meta["saved_name"].endswith(".png")
+            assert gen.files == []
+            found = mgr.metadata_store.find_file(bot.id, meta["saved_name"], **mgr._metadata_scope(bot.id))
+            assert found is not None
+        finally:
+            gen.close()
+    finally:
+        _exit_scope(tokens)
+
+    # 5. Pre-approved resumed calls skip redundant screenshot in both _check_browser_approval and BrowserRequestHelpTool
+    fake_session = MagicMock()
+    fake_session.policy = BrowserPolicy(mode="all_public", allow_interactions=True, require_approval_for_writes=True)
+    fake_session.session_id = "bsess_pre"
+    fake_session.live_desktop_ready = False
+    fake_session.inspect_element.return_value = {"url": "https://x.com/home", "role": "button", "text": "提交"}
+    fake_session.click.return_value = {"url": "https://x.com/home", "clicked": "e1"}
+    fake_session.snapshot.return_value = {"url": "https://x.com/home", "title": "X", "content": "ok", "refs_count": 1}
+    tools = {t.name: t for t in build_browser_tools(fake_session, approval_requester=lambda _r: "approve")}
+    tok_cid = runtime_tool_call_id.set("call_pre_1")
+    tok_pre = runtime_preapproved_call_id.set("call_pre_1")
+    try:
+        assert tools["browser_click"].forward("e1")["ok"] is True
+        assert tools["browser_request_help"].forward("login")["ok"] is True
+        fake_session.screenshot.assert_not_called()
+    finally:
+        runtime_preapproved_call_id.reset(tok_pre)
+        runtime_tool_call_id.reset(tok_cid)

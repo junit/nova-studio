@@ -640,7 +640,7 @@ class CapabilitySession:
                 "browser_open(url) → browser_snapshot()（获取带 [e1]/[e2] 索引的可交互元素与文本）"
                 "→ 按需 browser_scroll() / browser_hover() / browser_navigate(back|forward|reload) / browser_screenshot()（生成 PNG 产物供用户查看或用 inspect_image 读图）"
                 "→ 多标签页 browser_tabs(list|create|select|close)"
-                "→ 交互/下载（如需 browser_click / browser_type / browser_select / browser_press / browser_download，先经 search_tools 激活）"
+                "→ 交互（browser_click / browser_type / browser_select / browser_press 可直接调用；如需 browser_download / browser_close 可经 search_tools 激活）"
                 "；遇到登录、扫码、短信/二次验证、滑块验证码或必须由用户亲自确认的步骤，立即调用 browser_request_help(reason, instructions) 暂停并唤起实时桌面请用户操作，切勿在聊天中索要账号密码；"
                 "排查前端报错或页面接口失败时，可调用 browser_console() 与 browser_network(status='failed')；"
                 "默认会短暂保活当前浏览器会话供用户查看「实时桌面」或后续继续操作，除非用户明确要求关闭浏览器，否则无需主动调用 browser_close()。\n"

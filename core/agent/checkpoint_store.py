@@ -1458,6 +1458,7 @@ class StepCheckpointHook(AgentLoopHook):
         issuer: str = "",
         tenant_id: str = "",
         owner_subject: str = "local",
+        original_user_message: str = "",
     ) -> None:
         self._store = store
         self._run_id = run_id
@@ -1467,6 +1468,7 @@ class StepCheckpointHook(AgentLoopHook):
         self._issuer = issuer
         self._tenant_id = tenant_id
         self._owner_subject = owner_subject
+        self._original_user_message = str(original_user_message or "")
 
     def mark_in_flight_mutation(self, step_number: int, tool_name: str) -> dict[str, Any]:
         return self._store.save_checkpoint(
@@ -1511,6 +1513,7 @@ class StepCheckpointHook(AgentLoopHook):
         handle_reg = getattr(agent, "_handle_registry", None)
         state = {
             "task": ctx.task,
+            **({"original_user_message": self._original_user_message} if self._original_user_message else {}),
             "step_number": int(ctx.step_number),
             "memory_steps": serializable_steps,
             "activated_tool_order": list(getattr(agent, "_activated_tool_order", None) or []),

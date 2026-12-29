@@ -143,7 +143,13 @@ class LocalExtensionBrowserSession:
     def inspect_element(self, ref: str) -> dict[str, Any]:
         return self._rpc("inspect_element", {"ref": str(ref or "").strip()}, respect_pause=False)
 
-    def screenshot(self, *, full_page: bool = False, highlight_ref: str | None = None) -> dict[str, Any]:
+    def screenshot(
+        self,
+        *,
+        full_page: bool = False,
+        highlight_ref: str | None = None,
+        internal_preview: bool = False,
+    ) -> dict[str, Any]:
         data = self._rpc(
             "screenshot",
             {
@@ -157,8 +163,11 @@ class LocalExtensionBrowserSession:
         png_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
         filename = f"browser_shot_{uuid.uuid4().hex[:8]}.png"
         saved_meta: dict[str, Any] = {}
-        if png_bytes and self.generated_files is not None and hasattr(self.generated_files, "save_file"):
-            saved_meta = dict(self.generated_files.save_file(filename, png_bytes, publish=True) or {})
+        if png_bytes and self.generated_files is not None:
+            if internal_preview and callable(getattr(type(self.generated_files), "save_internal_preview", None)):
+                saved_meta = dict(self.generated_files.save_internal_preview(filename, png_bytes) or {})
+            elif hasattr(self.generated_files, "save_file"):
+                saved_meta = dict(self.generated_files.save_file(filename, png_bytes, publish=True) or {})
         return {
             "url": str(data.get("url") or ""),
             "title": str(data.get("title") or ""),

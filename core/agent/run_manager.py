@@ -872,7 +872,11 @@ class AgentRunManager:
             else {}
         )
         bot_id = str(claimed_checkpoint["bot_id"])
-        resume_task = str(state.get("task") or "").strip() or "继续完成上次挂起的任务"
+        resume_task = (
+            str(state.get("original_user_message") or "").strip()
+            or str(state.get("task") or "").strip()
+            or "继续完成上次挂起的任务"
+        )
         return self.start_run(
             bot_id,
             resume_task,

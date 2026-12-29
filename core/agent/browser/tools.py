@@ -8,13 +8,45 @@ from typing import Any
 from core.agent.permission_policy import is_approval_granted
 from core.agent.tool_base import BaseTool as Tool
 from core.agent.tool_runtime import _get_tool_dep, _register_tool_deps
-from core.runtime_context import is_read_only_mode, is_untrusted_web_tainted
+from core.runtime_context import (
+    is_read_only_mode,
+    is_untrusted_web_tainted,
+    runtime_preapproved_call_id,
+    runtime_tool_call_id,
+)
 from .policy import (
     BrowserAccessError,
     classify_browser_action_risk,
     validate_local_browser_url,
 )
 from .session import BrowserSessionManager
+
+
+def _is_current_call_preapproved() -> bool:
+    cid = runtime_tool_call_id.get()
+    return bool(cid and cid == runtime_preapproved_call_id.get())
+
+
+def _take_internal_screenshot(
+    session: BrowserSessionManager,
+    *,
+    highlight_ref: str | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"internal_preview": True}
+    if highlight_ref is not None:
+        kwargs["highlight_ref"] = highlight_ref
+    try:
+        return dict(session.screenshot(**kwargs) or {})
+    except TypeError:
+        try:
+            fallback_kwargs: dict[str, Any] = {}
+            if highlight_ref is not None:
+                fallback_kwargs["highlight_ref"] = highlight_ref
+            return dict(session.screenshot(**fallback_kwargs) or {})
+        except Exception:
+            return {}
+    except Exception:
+        return {}
 
 
 def _check_browser_approval(
@@ -60,10 +92,8 @@ def _check_browser_approval(
         }
 
     shot: dict[str, Any] = {}
-    try:
-        shot = session.screenshot(highlight_ref=ref)
-    except Exception:
-        shot = {}
+    if not _is_current_call_preapproved():
+        shot = _take_internal_screenshot(session, highlight_ref=ref)
 
     shot_file = str(shot.get("saved_name") or shot.get("filename") or "")
     decision = approval_requester(
@@ -687,10 +717,8 @@ class BrowserRequestHelpTool(Tool):
         timeout_sec = max(30, min(600, int(timeout_seconds if timeout_seconds is not None else 300)))
 
         shot: dict[str, Any] = {}
-        try:
-            shot = session.screenshot()
-        except Exception:
-            shot = {}
+        if not _is_current_call_preapproved():
+            shot = _take_internal_screenshot(session)
         shot_file = str(shot.get("saved_name") or shot.get("filename") or "")
         current_url = str(shot.get("url") or "")
         current_title = str(shot.get("title") or "")

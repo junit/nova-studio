@@ -877,3 +877,105 @@ def test_run_python_suspend_payload_includes_rerun_warning() -> None:
     assert "高危调用" in warning
     assert "Python 脚本块内部" in warning
     assert "重新执行当前脚本块" in warning
+
+
+def test_consecutive_hitl_resumes_do_not_double_wrap_task_prompt(tmp_path: Path, monkeypatch) -> None:
+    import core.agent.engine as engine_mod
+    from core.agent.bot_manager import BotManager
+    from core.agent.memory import memory_manager
+    from core.agent.run_manager import AgentRunManager
+
+    manager = BotManager(data_dir=str(tmp_path / "data"))
+    db_path = manager.metadata_store.path
+    reset_checkpoint_schema_cache()
+    bot = manager.create_bot(name="WrapBot", bot_id="wrap_bot", base_prompt="sys", owner_id="local")
+    engine = engine_mod.AgentEngine(manager)
+    monkeypatch.setattr(engine, "create_model", lambda _cfg: object())
+    monkeypatch.setattr(memory_manager, "on_turn_completed", lambda **_kwargs: None)
+
+    seen_tasks: list[str] = []
+
+    class _TwoSuspendAgent:
+        def __init__(self, **kwargs):
+            self.python_executor = kwargs["executor"]
+            self.state = {}
+            self.memory = SimpleNamespace(steps=[], reset=lambda: None)
+            self._activated_tool_order = []
+            self._tool_clear_watermark = None
+            self._auto_resume_attempts = 0
+            self._question_count = 0
+            self._secure_form_count = 0
+            self._hydrated_step = 0
+
+        def hydrate_from_checkpoint(self, state):
+            self._hydrated_step = int(state.get("step_number") or 0)
+
+        def run(self, task, stream=True):
+            seen_tasks.append(str(task))
+            if self._hydrated_step == 0:
+                yield engine_mod.RunSuspendedEvent(
+                    step_number=1,
+                    boundary_kind="waiting_approval",
+                    blocked_index=0,
+                    assistant_message={"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_click", "arguments": '{"ref":"e1"}'}}]},
+                    completed_tool_messages=[],
+                    blocked_call_id="c1",
+                    blocked_tool_name="browser_click",
+                    blocked_args={"ref": "e1"},
+                    request={"approval_id": "appr_wrap_1", "kind": "browser_action", "api_path": "browser:click"},
+                )
+            elif self._hydrated_step == 1:
+                yield engine_mod.RunSuspendedEvent(
+                    step_number=2,
+                    boundary_kind="waiting_approval",
+                    blocked_index=0,
+                    assistant_message={"role": "assistant", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_click", "arguments": '{"ref":"e2"}'}}]},
+                    completed_tool_messages=[],
+                    blocked_call_id="c2",
+                    blocked_tool_name="browser_click",
+                    blocked_args={"ref": "e2"},
+                    request={"approval_id": "appr_wrap_2", "kind": "browser_action", "api_path": "browser:click"},
+                )
+            else:
+                yield engine_mod.FinalAnswerEvent(content="done")
+
+    monkeypatch.setattr(engine_mod, "NativeToolCallingAgent", _TwoSuspendAgent)
+    rm = AgentRunManager(db_path=db_path)
+    store = StepCheckpointStore(db_path)
+
+    # First run -> suspend 1
+    r1 = rm.start_run(bot.id, "推荐时间线", engine, manager, user_id="local")
+    deadline = time.monotonic() + 10.0
+    while r1.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert r1.stream_status == "waiting_approval"
+
+    out1, claimed1 = store.resolve_hitl_atomic("appr_wrap_1", bot_id=bot.id, decision="approve", owner_subject="local")
+    assert out1 == "decided" and claimed1 is not None
+    assert claimed1["state"]["original_user_message"] == "推荐时间线"
+
+    # Second run -> suspend 2
+    r2 = rm.resume_checkpoint_run(claimed1, engine, manager, user_id="local")
+    assert r2.user_message == "推荐时间线"
+    deadline = time.monotonic() + 10.0
+    while r2.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert r2.stream_status == "waiting_approval"
+
+    out2, claimed2 = store.resolve_hitl_atomic("appr_wrap_2", bot_id=bot.id, decision="approve", owner_subject="local")
+    assert out2 == "decided" and claimed2 is not None
+    assert claimed2["state"]["original_user_message"] == "推荐时间线"
+    assert claimed2["state"]["task"].count("【用户当前需求】") == 1
+    assert claimed2["state"]["task"].count("【本轮任务边界】") == 1
+
+    # Third run -> finishes cleanly with unwrapped user_message and single-wrapped task
+    r3 = rm.resume_checkpoint_run(claimed2, engine, manager, user_id="local")
+    assert r3.user_message == "推荐时间线"
+    deadline = time.monotonic() + 10.0
+    while r3.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert r3.status == "done"
+    assert len(seen_tasks) == 3
+    for t in seen_tasks:
+        assert t.count("【用户当前需求】") == 1
+        assert t.count("【本轮任务边界】") == 1

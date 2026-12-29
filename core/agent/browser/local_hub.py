@@ -20,6 +20,7 @@ from typing import Any, Callable
 import httpx2
 
 from core.namespace import get_env
+from core.runtime_context import runtime_capability_cancelled
 
 from .local_store import DEFAULT_LEASE_TTL_SECONDS, LocalBrowserStore
 from .policy import BrowserAccessError, validate_local_browser_url
@@ -265,6 +266,7 @@ class LocalBrowserHub:
         cluster_secret: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._conn_cond = threading.Condition(self._lock)
         self._conns_by_device: dict[str, _ExtensionConnection] = {}
         self._device_by_owner: dict[tuple[str, str, str], str] = {}
         self._tasks: dict[tuple[str, str, str, str], _LocalTaskState] = {}
@@ -364,6 +366,7 @@ class LocalBrowserHub:
                 to_replace.append(prev_same)
             self._conns_by_device[device_id] = conn
             self._device_by_owner[okey] = device_id
+            self._conn_cond.notify_all()
         for old in to_replace:
             self._schedule_close(old, code=4409, reason="replaced by new connection")
         return conn
@@ -580,12 +583,72 @@ class LocalBrowserHub:
     ) -> bool:
         if self._get_local_conn(issuer=issuer, tenant_id=tenant_id, owner_subject=owner_subject) is not None:
             return True
+        return (
+            self._resolve_peer_device(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                db_path=db_path,
+            )
+            is not None
+        )
+
+    def _wait_for_reconnect(
+        self,
+        *,
+        issuer: str,
+        tenant_id: str,
+        owner_subject: str,
+        wait_seconds: float = 4.0,
+        db_path: str | None = None,
+    ) -> tuple[_ExtensionConnection | None, dict[str, Any] | None]:
+        if wait_seconds <= 0:
+            return None, None
         dev = LocalBrowserStore(db_path).get_active_device(
             issuer=issuer,
             tenant_id=tenant_id,
             owner_subject=owner_subject,
         )
-        return bool(dev and dev.get("connected"))
+        if not dev:
+            return None, None
+        last_seen = float(dev.get("last_seen_at") or 0.0)
+        if last_seen <= 0.0 or (time.time() - last_seen) > 120.0:
+            return None, None
+        stop_fn = runtime_capability_cancelled.get()
+        deadline = time.monotonic() + float(wait_seconds)
+        with self._conn_cond:
+            while True:
+                conn = self._get_local_conn(issuer=issuer, tenant_id=tenant_id, owner_subject=owner_subject)
+                if conn is not None:
+                    return conn, None
+                peer = self._resolve_peer_device(
+                    issuer=issuer,
+                    tenant_id=tenant_id,
+                    owner_subject=owner_subject,
+                    db_path=db_path,
+                )
+                if peer is not None:
+                    return None, peer
+                if callable(stop_fn) and stop_fn():
+                    return None, None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, None
+                self._conn_cond.wait(timeout=min(0.4, remaining))
+
+    def close_all(self, *, db_path: str | None = None) -> None:
+        with self._lock:
+            conns = list(self._conns_by_device.values())
+            self._conns_by_device.clear()
+            self._device_by_owner.clear()
+            self._conn_cond.notify_all()
+        for conn in conns:
+            self._schedule_close(conn, code=1012, reason="server restart")
+        with suppress(Exception):
+            LocalBrowserStore(db_path).mark_stale_devices_offline(
+                node_id=self.node_id,
+                include_unadvertised=not bool(self.internal_url),
+            )
 
     def _send_task_control_best_effort(
         self,
@@ -698,16 +761,27 @@ class LocalBrowserHub:
         params: dict[str, Any] | None = None,
         timeout: float = 30.0,
         db_path: str | None = None,
+        reconnect_wait_seconds: float = 4.0,
     ) -> dict[str, Any]:
         conn = self._get_local_conn(issuer=issuer, tenant_id=tenant_id, owner_subject=owner_subject)
+        peer = None
+        if conn is None:
+            peer = self._resolve_peer_device(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                db_path=db_path,
+            )
+        if conn is None and peer is None:
+            conn, peer = self._wait_for_reconnect(
+                issuer=issuer,
+                tenant_id=tenant_id,
+                owner_subject=owner_subject,
+                wait_seconds=reconnect_wait_seconds,
+                db_path=db_path,
+            )
         if conn is not None:
             return self._call_rpc_local(conn, bot_id=bot_id, method=method, params=params, timeout=timeout)
-        peer = self._resolve_peer_device(
-            issuer=issuer,
-            tenant_id=tenant_id,
-            owner_subject=owner_subject,
-            db_path=db_path,
-        )
         if peer is not None:
             res = self._forward_to_node(
                 peer["node_url"],

@@ -16,7 +16,11 @@ import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from ..runtime_context import is_read_only_mode, runtime_tool_call_id
+from ..runtime_context import (
+    is_read_only_mode,
+    runtime_preapproved_call_id,
+    runtime_tool_call_id,
+)
 from .model_streaming import NativeToolCall, check_model_cancellation
 from .native_events import (
     HITLSuspendException,
@@ -590,6 +594,7 @@ def execute_tool_batches(
                     continue
                 assert tool is not None and coerced is not None and approved_dec is not None
                 _call_id_token = runtime_tool_call_id.set(str(tc.id or ""))
+                _preapproved_token = runtime_preapproved_call_id.set(str(tc.id or ""))
                 approved_decisions[tc.id] = approved_dec
                 if resume_boundary_kind == "waiting_oauth":
                     oauth_resumed_ids.add(tc.id)
@@ -652,6 +657,7 @@ def execute_tool_batches(
                     output_text = f"工具执行异常 ({type(exc).__name__}): {exc}"
                 finally:
                     approved_decisions.pop(tc.id, None)
+                    runtime_preapproved_call_id.reset(_preapproved_token)
                     runtime_tool_call_id.reset(_call_id_token)
                 yield from _emit_tool_result(tc, output_text, is_error, local_err)
                 continue

@@ -260,6 +260,8 @@ def classify_browser_action_risk(
         return "write", "选择页面下拉选项"
     if act == "download":
         return "write", "从页面下载文件至隔离区"
+    if act == "click" and str(target_role or "").strip().lower() == "tab":
+        return "read", "页面标签页视图切换"
     return "write", "页面点击交互"
 
 

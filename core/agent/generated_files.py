@@ -213,14 +213,15 @@ class GeneratedFileSession:
             owner_subject=user_id,
         )
 
-    def save_file(self, filename: str, data: Any, publish: bool = False) -> dict[str, Any]:
+    def _persist_registered_file(
+        self,
+        filename: str,
+        data: Any,
+        *,
+        mirror_output: bool,
+        track_attachment: bool,
+    ) -> dict[str, Any]:
         name = safe_generated_name(filename)
-        if not isinstance(publish, bool):
-            raise ValueError("publish 必须是布尔值")
-        if not publish:
-            path = self.writer(self.work_dir, name, data, self.manager._lock, unique=False, validate=False)
-            return {"filename": name, "path": path, "size": os.path.getsize(path), "published": False,
-                    "message": "已保存到临时工作区；正式交付请调用 publish_file(filename)，会话结束后临时文件会删除"}
         scope = self.manager._metadata_scope(self.bot_id)
         file_id = uuid.uuid4().hex
         path = None
@@ -250,23 +251,49 @@ class GeneratedFileSession:
         result = {"id": file_id, "filename": name, "name": name, "saved_name": stored_name,
             "size": size, "size_formatted": format_file_size(size), "path": path,
             "category": category, "type": file_type, "url": url, "download_url": url + "?download=true",
-            "created_at": datetime.now(UTC).isoformat(), "published": True,
+            "created_at": datetime.now(UTC).isoformat(), "published": bool(track_attachment),
             "message": f"文件「{name}」已发布到当前用户的文件中心；请使用返回的 download_url"}
-        ws_svc = None
-        with suppress(Exception):
-            ws_svc = self._workspace_service()
-        if ws_svc is not None:
-            from .agent_workspace import MAX_WORKSPACE_FILE_BYTES
+        if mirror_output:
+            ws_svc = None
+            with suppress(Exception):
+                ws_svc = self._workspace_service()
+            if ws_svc is not None:
+                from .agent_workspace import MAX_WORKSPACE_FILE_BYTES
 
-            if size <= MAX_WORKSPACE_FILE_BYTES:
-                with suppress(Exception):
-                    with open(path, "rb") as stream:
-                        ws_meta = ws_svc.mirror_output_file(name, stream.read())
-                    if ws_meta:
-                        result["workspace_path"] = ws_meta["path"]
-                        result["workspace_uri"] = ws_meta["uri"]
-        self.files.append(result)
+                if size <= MAX_WORKSPACE_FILE_BYTES:
+                    with suppress(Exception):
+                        with open(path, "rb") as stream:
+                            ws_meta = ws_svc.mirror_output_file(name, stream.read())
+                        if ws_meta:
+                            result["workspace_path"] = ws_meta["path"]
+                            result["workspace_uri"] = ws_meta["uri"]
+        if track_attachment:
+            self.files.append(result)
         return dict(result)
+
+    def save_internal_preview(self, filename: str, data: Any) -> dict[str, Any]:
+        """Persist an internal preview image for approval/help cards without publishing it as a deliverable attachment."""
+        return self._persist_registered_file(
+            filename,
+            data,
+            mirror_output=False,
+            track_attachment=False,
+        )
+
+    def save_file(self, filename: str, data: Any, publish: bool = False) -> dict[str, Any]:
+        name = safe_generated_name(filename)
+        if not isinstance(publish, bool):
+            raise ValueError("publish 必须是布尔值")
+        if not publish:
+            path = self.writer(self.work_dir, name, data, self.manager._lock, unique=False, validate=False)
+            return {"filename": name, "path": path, "size": os.path.getsize(path), "published": False,
+                    "message": "已保存到临时工作区；正式交付请调用 publish_file(filename)，会话结束后临时文件会删除"}
+        return self._persist_registered_file(
+            name,
+            data,
+            mirror_output=True,
+            track_attachment=True,
+        )
 
     def publish_file(self, filename: str) -> dict[str, Any]:
         name = safe_generated_name(filename)

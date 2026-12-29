@@ -48,6 +48,14 @@ _CORE_TOOL_NAMES = frozenset(
         "browser_open",
         "browser_snapshot",
         "browser_screenshot",
+        "browser_click",
+        "browser_type",
+        "browser_scroll",
+        "browser_press",
+        "browser_hover",
+        "browser_select",
+        "browser_navigate",
+        "browser_tabs",
         "browser_request_help",
         "browser_console",
         "browser_network",
@@ -336,7 +344,7 @@ class SearchToolsTool:
     concurrent_safe = True
     description = (
         "按关键词检索并激活当前会话中暂未展开的扩展工具（如记忆读写、自进化准则、脚本技能、MCP 扩展、协同调度、"
-        "浏览器交互 browser_click/browser_type/browser_download/browser_close 等）。"
+        "浏览器下载与关闭 browser_download/browser_close 等）。"
         "命中后下一轮即可直接按完整参数规范调用；传空或 'all' 可查看全部延迟工具。"
     )
     inputs = {

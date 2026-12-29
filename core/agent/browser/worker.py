@@ -651,7 +651,40 @@ class _BrowserWorkerSession:
                     )
                 )
         try:
-            raw = page.screenshot(type="png", full_page=bool(full_page))
+            try:
+                raw = page.screenshot(
+                    type="png",
+                    full_page=bool(full_page),
+                    animations="disabled",
+                    timeout=8000,
+                )
+            except TypeError:
+                raw = page.screenshot(type="png", full_page=bool(full_page))
+            except Exception as exc:
+                is_timeout = (
+                    isinstance(exc, TimeoutError)
+                    or "Timeout" in type(exc).__name__
+                    or "Timeout" in str(exc)
+                )
+                if not is_timeout or self._context is None or not hasattr(self._context, "new_cdp_session"):
+                    raise
+                cdp = None
+                try:
+                    cdp = self._context.new_cdp_session(page)
+                    res = cdp.send(
+                        "Page.captureScreenshot",
+                        {"format": "png", "captureBeyondViewport": bool(full_page)},
+                    )
+                    b64_data = str((res or {}).get("data") or "")
+                    if not b64_data:
+                        raise exc
+                    raw = base64.b64decode(b64_data)
+                except Exception:
+                    raise exc
+                finally:
+                    if cdp is not None:
+                        with suppress(Exception):
+                            cdp.detach()
         finally:
             if highlighted and clean_highlight:
                 with suppress(Exception):

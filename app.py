@@ -329,6 +329,8 @@ async def lifespan(_app: FastAPI):
     from core.agent.run_manager import agent_run_manager
     from core.agent.run_state_store import RUN_HEARTBEAT_TTL_SECONDS, AgentRunStateStore
     from core.db_backend import is_postgres_url
+    from core.agent.browser.local_hub import local_browser_hub
+    from core.agent.browser.local_store import LocalBrowserStore
     from core.agent.sandbox import persistent_sandbox_pool, sandbox_pty_manager
     from core.db_pubsub import close_all_notification_hubs
     from core.persistence import (
@@ -389,12 +391,17 @@ async def lifespan(_app: FastAPI):
                 _startup_db_path,
                 _startup_retention_policy["memory_tombstone_retention_days"],
             ),
+            LocalBrowserStore(_startup_db_path).mark_stale_devices_offline(
+                node_id=local_browser_hub.node_id,
+                include_unadvertised=not bool(local_browser_hub.internal_url),
+            ),
         )
     )
 
     async with AsyncExitStack() as stack:
         stack.callback(persistent_sandbox_pool.close_all)
         stack.callback(sandbox_pty_manager.close_all)
+        stack.callback(lambda: local_browser_hub.close_all(db_path=_startup_db_path))
         stack.callback(close_postgres_pools)
         stack.callback(close_all_notification_hubs)
         stack.push_async_exit(lambda *_exc: _mounted_mcp_pool.aclose())

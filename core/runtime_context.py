@@ -40,6 +40,9 @@ runtime_openapi_env_pins: ContextVar[dict[str, str] | None] = ContextVar(
 runtime_tool_call_id: ContextVar[str] = ContextVar(
     "runtime_tool_call_id", default="",
 )
+runtime_preapproved_call_id: ContextVar[str] = ContextVar(
+    "runtime_preapproved_call_id", default="",
+)
 runtime_handle_registry: ContextVar[Any | None] = ContextVar(
     "runtime_handle_registry", default=None,
 )

@@ -438,6 +438,40 @@ class LocalBrowserStore:
         finally:
             conn.close()
 
+    def mark_stale_devices_offline(
+        self,
+        *,
+        node_id: str = "",
+        include_unadvertised: bool = False,
+    ) -> int:
+        now = time.time()
+        clauses = ["lease_expires_at <= ?"]
+        params: list[Any] = [now]
+        clean_node = str(node_id or "").strip()
+        if clean_node:
+            clauses.append("node_id = ?")
+            params.append(clean_node)
+        if include_unadvertised:
+            clauses.append("COALESCE(node_url, '') = ''")
+        where_stale = " OR ".join(clauses)
+        conn = _ensure_schema(self.db_path)
+        try:
+            cur = conn.execute(
+                f"""
+                UPDATE local_browser_devices
+                SET connected = 0, lease_expires_at = 0
+                WHERE connected = 1 AND ({where_stale})
+                """,
+                tuple(params),
+            )
+            commit_if_needed(conn)
+            return int(cur.rowcount or 0)
+        except Exception:
+            rollback_if_needed(conn)
+            raise
+        finally:
+            conn.close()
+
     def get_active_device(
         self,
         *,

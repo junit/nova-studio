@@ -164,6 +164,11 @@ export class BridgeWsClient {
           }
           return;
         }
+        if (code === 1012) {
+          this.attempt = 0;
+          this._scheduleReconnect(event?.reason || '服务正在重启，正在快速重连', 500);
+          return;
+        }
         this._scheduleReconnect(event?.reason || '连接已断开，正在重连');
       };
     } catch (err) {
@@ -173,11 +178,14 @@ export class BridgeWsClient {
     }
   }
 
-  _scheduleReconnect(reason = '') {
+  _scheduleReconnect(reason = '', overrideDelayMs = null) {
     if (this.manualDisconnect || this.state === 'revoked') return;
     if (this.reconnectTimer !== null) return;
-    const delay = computeReconnectDelayMs(this.attempt);
-    this.attempt += 1;
+    const hasOverride = typeof overrideDelayMs === 'number' && Number.isFinite(overrideDelayMs) && overrideDelayMs >= 0;
+    const delay = hasOverride ? Math.round(overrideDelayMs) : computeReconnectDelayMs(this.attempt);
+    if (!hasOverride) {
+      this.attempt += 1;
+    }
     this._setState('reconnecting', reason);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;

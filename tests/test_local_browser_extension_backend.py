@@ -687,3 +687,96 @@ def test_v2_tab_borrow_hitl_and_hover_select_navigate_over_reverse_ws(tmp_path: 
         agent_dependencies.bot_manager = prev_mgr
         _reset_hub(local_browser_hub)
         _exit_scope(tokens)
+
+
+def test_stale_single_node_lease_not_false_online_and_reconnect_grace_wait(tmp_path: Path):
+    import asyncio
+
+    reset_local_browser_schema_cache()
+    db_file = str(tmp_path / "stale_lease.db")
+    store = LocalBrowserStore(db_file)
+    issued = store.create_pairing_code(issuer="iss", tenant_id="t1", owner_subject="u1")
+    ex = store.exchange_pairing_code(issued["pairing_code"])
+    assert ex is not None
+    dev_id = ex["device_id"]
+
+    # Simulate dead single-node process leaving connected=1 with empty node_url
+    store.set_device_online(dev_id, node_id="dead-node", node_url="", lease_ttl_seconds=45.0)
+    hub = LocalBrowserHub(node_id="new-node", internal_url="")
+    assert hub.is_owner_connected(issuer="iss", tenant_id="t1", owner_subject="u1", db_path=db_file) is False
+
+    # Reap stale unadvertised lease on startup
+    cleaned = store.mark_stale_devices_offline(node_id="new-node", include_unadvertised=True)
+    assert cleaned == 1
+    active = store.get_active_device(issuer="iss", tenant_id="t1", owner_subject="u1")
+    assert active is not None and active["connected"] is False
+
+    # Recently-seen device gets reconnect grace wait and succeeds transparently when WS returns
+    store.set_device_online(dev_id, node_id="new-node", node_url="", lease_ttl_seconds=45.0)
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    try:
+        class _FakeWs:
+            def __init__(self):
+                self.conn = None
+
+            async def send_json(self, payload):
+                if payload.get("type") == "rpc_request":
+                    await self.conn.handle_message(
+                        {"type": "rpc_response", "req_id": payload["req_id"], "ok": True, "data": {"ok": True, "echo": payload["method"]}}
+                    )
+
+            async def close(self, code=1000, reason=""):
+                return None
+
+        fake_ws = _FakeWs()
+
+        def _reconnect_later():
+            time.sleep(0.25)
+            conn = hub.register_connection(
+                device_id=dev_id,
+                issuer="iss",
+                tenant_id="t1",
+                owner_subject="u1",
+                websocket=fake_ws,
+                loop=loop,
+                db_path=db_file,
+            )
+            fake_ws.conn = conn
+
+        threading.Thread(target=_reconnect_later, daemon=True).start()
+        res = hub.call_rpc_sync(
+            issuer="iss",
+            tenant_id="t1",
+            owner_subject="u1",
+            bot_id="bot1",
+            method="snapshot",
+            db_path=db_file,
+            reconnect_wait_seconds=2.0,
+        )
+        assert res["echo"] == "snapshot"
+
+        # close_all clears live connections and marks device offline in DB
+        hub.close_all(db_path=db_file)
+        assert hub.is_owner_connected(issuer="iss", tenant_id="t1", owner_subject="u1", db_path=db_file) is False
+        after_close = store.get_active_device(issuer="iss", tenant_id="t1", owner_subject="u1")
+        assert after_close is not None and after_close["connected"] is False
+
+        # Never-paired owner fails immediately without waiting
+        t0 = time.monotonic()
+        with pytest.raises(BrowserAccessError, match="未连接或已离线"):
+            hub.call_rpc_sync(
+                issuer="iss",
+                tenant_id="t1",
+                owner_subject="nobody",
+                bot_id="bot1",
+                method="snapshot",
+                db_path=db_file,
+                reconnect_wait_seconds=2.0,
+            )
+        assert (time.monotonic() - t0) < 0.5
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=2.0)
+        loop.close()
