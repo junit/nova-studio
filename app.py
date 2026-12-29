@@ -39,7 +39,12 @@ from apis.workbench_routes import router as workbench_router
 from core.cloud_policy import redact_cloud_preview
 from core.db_backend import DbError, close_postgres_pools
 from core.extensions.bundles import resolve_extension_blob_root
-from core.mcp_server.policy import MCP_POLICY_SETTINGS_KEY, load_policy
+from core.mcp_server.endpoints import (
+    McpEndpointStore,
+    check_endpoint_caller_access,
+    validate_endpoint_slug,
+)
+from core.mcp_server.policy import CloudMcpPolicy, MCP_POLICY_SETTINGS_KEY, load_policy
 from core.mcp_server.server import build_mcp_server
 from core.protocols import ExecutionContext, protocol_id_for_api
 from core.runtime_context import runtime_auth_scope, runtime_is_operator
@@ -115,16 +120,34 @@ _MAX_MOUNTED_MCP_SCOPES = 64
 
 
 class _MountedMcpEntry:
-    def __init__(self, scope_key: tuple[str, str]) -> None:
-        scope_issuer, scope_tenant = scope_key
+    def __init__(self, scope_key: tuple[str, str, str]) -> None:
+        scope_issuer, scope_tenant, scope_slug = scope_key
         self.scope_key = scope_key
+
+        def _policy_loader() -> CloudMcpPolicy:
+            if not scope_slug:
+                return load_policy(
+                    use_store=True,
+                    issuer=scope_issuer,
+                    tenant_id=scope_tenant,
+                )
+            try:
+                ep = McpEndpointStore().get_endpoint(
+                    scope_slug, issuer=scope_issuer, tenant_id=scope_tenant
+                )
+                if ep and ep.get("enabled") and isinstance(ep.get("policy"), dict):
+                    return CloudMcpPolicy.model_validate(ep["policy"])
+            except Exception:
+                pass
+            return CloudMcpPolicy(enabled=False)
+
         self.server, self.sync, self.gateway = build_mcp_server(
-            lambda: load_policy(
-                use_store=True,
-                issuer=scope_issuer,
-                tenant_id=scope_tenant,
+            _policy_loader,
+            name=(
+                f"Nova Studio Cloud Gateway ({scope_slug})"
+                if scope_slug
+                else "Nova Studio Cloud Gateway (Mounted)"
             ),
-            name="Nova Studio Cloud Gateway (Mounted)",
             enforce_operator_role=True,
         )
         # FastAPI CORS/Auth middleware and reverse proxies own host validation for /mcp.
@@ -208,7 +231,7 @@ class _MountedMcpEntry:
 
 class _MountedMcpPool:
     def __init__(self) -> None:
-        self._entries: OrderedDict[tuple[str, str], _MountedMcpEntry] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, str], _MountedMcpEntry] = OrderedDict()
         self._entries_lock = threading.Lock()
         self._async_lock: asyncio.Lock | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
@@ -220,8 +243,10 @@ class _MountedMcpPool:
             self._async_lock = asyncio.Lock()
         return self._async_lock
 
-    async def get_or_create(self, issuer: str, tenant_id: str) -> _MountedMcpEntry:
-        key = (str(issuer or ""), str(tenant_id or ""))
+    async def get_or_create(
+        self, issuer: str, tenant_id: str, slug: str = ""
+    ) -> _MountedMcpEntry:
+        key = (str(issuer or ""), str(tenant_id or ""), str(slug or "").strip().lower())
         async with self._get_async_lock():
             with self._entries_lock:
                 existing = self._entries.get(key)
@@ -250,8 +275,8 @@ class _MountedMcpPool:
                 await evicted.request_close()
             return existing
 
-    def refresh_scope(self, issuer: str = "", tenant_id: str = "") -> None:
-        key = (str(issuer or ""), str(tenant_id or ""))
+    def refresh_scope(self, issuer: str = "", tenant_id: str = "", slug: str = "") -> None:
+        key = (str(issuer or ""), str(tenant_id or ""), str(slug or "").strip().lower())
         with self._entries_lock:
             entry = self._entries.get(key)
         if entry is not None:
@@ -269,8 +294,12 @@ class _MountedMcpPool:
 _mounted_mcp_pool = _MountedMcpPool()
 
 
-def _read_mcp_policy_version(issuer: str, tenant_id: str) -> int:
+def _read_mcp_policy_version(issuer: str, tenant_id: str, slug: str = "") -> int:
     try:
+        if slug:
+            return McpEndpointStore().get_endpoint_version(
+                slug, issuer=issuer, tenant_id=tenant_id
+            )
         row = SqliteAppSettingsStore().get(
             MCP_POLICY_SETTINGS_KEY,
             issuer=issuer,
@@ -290,20 +319,59 @@ async def _mounted_mcp_asgi(scope: dict[str, Any], receive: Any, send: Any) -> N
         await response(scope, receive, send)
         return
     auth_scope = runtime_auth_scope.get()
-    entry = await _mounted_mcp_pool.get_or_create(
-        auth_scope.issuer, auth_scope.tenant_id
-    )
-    entry.begin_request()
-    try:
+    full_path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "").rstrip("/")
+    if root_path and (full_path == root_path or full_path.startswith(f"{root_path}/")):
+        raw_path = full_path[len(root_path):]
+    else:
+        raw_path = full_path
+    slug = ""
+    if raw_path not in {"", "/"}:
+        parts = [p for p in raw_path.strip("/").split("/") if p]
+        if len(parts) != 1:
+            response = JSONResponse(status_code=404, content={"detail": "MCP 端点不存在"})
+            await response(scope, receive, send)
+            return
+        try:
+            slug = validate_endpoint_slug(parts[0])
+        except ValueError:
+            response = JSONResponse(status_code=404, content={"detail": "MCP 端点不存在"})
+            await response(scope, receive, send)
+            return
+        endpoint = await run_in_threadpool(
+            McpEndpointStore().get_endpoint,
+            slug,
+            issuer=auth_scope.issuer,
+            tenant_id=auth_scope.tenant_id,
+        )
+        if endpoint is None:
+            response = JSONResponse(status_code=404, content={"detail": "MCP 端点不存在"})
+            await response(scope, receive, send)
+            return
+        caller = (scope.get("state") or {}).get("current_user")
+        allowed, deny_reason = check_endpoint_caller_access(endpoint, caller)
+        if not allowed:
+            response = JSONResponse(status_code=403, content={"detail": deny_reason})
+            await response(scope, receive, send)
+            return
+        version = int(endpoint.get("version") or 1)
+    else:
         version = await run_in_threadpool(
             _read_mcp_policy_version,
             auth_scope.issuer,
             auth_scope.tenant_id,
+            "",
         )
+
+    entry = await _mounted_mcp_pool.get_or_create(
+        auth_scope.issuer, auth_scope.tenant_id, slug
+    )
+    entry.begin_request()
+    try:
         if version >= 0:
             await run_in_threadpool(entry.sync_if_stale, version)
-        if scope.get("type") == "http" and scope.get("path", "") == "":
-            scope = {**scope, "path": "/"}
+        if scope.get("type") == "http":
+            scope = {**scope, "path": "/", "root_path": ""}
         await entry.http_app(scope, receive, send)
     finally:
         await entry.end_request()

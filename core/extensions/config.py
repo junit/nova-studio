@@ -8,6 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .network import NetworkPolicy
 
 RESERVED_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "upgrade", "cookie", "set-cookie", "proxy-authorization", "accept", "accept-encoding", "content-encoding", "content-type", "mcp-protocol-version", "mcp-session-id", "mcp-client-info", "last-event-id"}
+FORBIDDEN_DYNAMIC_HEADERS = RESERVED_HEADERS | {"authorization"}
+DYNAMIC_HEADER_PLACEHOLDERS = frozenset({
+    "principal.subject",
+    "principal.tenant_id",
+    "principal.issuer",
+    "context.bot_id",
+    "context.delegation_id",
+    "context.run_mode",
+})
+DYNAMIC_HEADER_PLACEHOLDER_RE = re.compile(r"\{\{([^{}]+)\}\}")
 OAUTH_TYPES = frozenset({"oauth", "client-credentials", "private-key-jwt", "enterprise"})
 MACHINE_AUTH_TYPES = OAUTH_TYPES - {"oauth"}
 PERSONAL_CLIENT_FIELDS = frozenset({"roots_enabled", "roots", "sampling_enabled", "sampling_max_tokens"})
@@ -45,6 +55,7 @@ class McpConfig(BaseModel):
     auth_type: Literal["none", "bearer", "api-key", "headers", "oauth", "client-credentials", "private-key-jwt", "enterprise"] = "none"
     api_key_header: str = "X-API-Key"
     secret_header_names: list[str] = Field(default_factory=list, max_length=16)
+    dynamic_headers: dict[str, str] = Field(default_factory=dict, max_length=16)
     client_id: str = Field(default="", max_length=2048)
     client_metadata_url: str = Field(default="", max_length=2048)
     scopes: list[str] = Field(default_factory=list, max_length=32)
@@ -86,6 +97,35 @@ class McpConfig(BaseModel):
             raise ValueError("扩展请求头不能重复")
         return value
 
+    @field_validator("dynamic_headers")
+    @classmethod
+    def validate_dynamic_headers(cls, value):
+        if not value:
+            return {}
+        seen_lower: set[str] = set()
+        cleaned: dict[str, str] = {}
+        for raw_name, raw_tmpl in value.items():
+            name = str(raw_name or "").strip()
+            if (
+                not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,63}", name)
+                or name.lower() in FORBIDDEN_DYNAMIC_HEADERS
+                or name.lower().startswith("mcp-")
+            ):
+                raise ValueError(f"动态请求头名称 `{name}` 无效或被禁止")
+            low = name.lower()
+            if low in seen_lower:
+                raise ValueError("动态请求头名称不能重复")
+            seen_lower.add(low)
+            tmpl = str(raw_tmpl or "")
+            if not tmpl or len(tmpl) > 256 or any(ch in tmpl for ch in ("\r", "\n", "\0")):
+                raise ValueError(f"动态请求头 `{name}` 模板无效或超长")
+            for match in DYNAMIC_HEADER_PLACEHOLDER_RE.finditer(tmpl):
+                expr = match.group(1).strip()
+                if expr not in DYNAMIC_HEADER_PLACEHOLDERS:
+                    raise ValueError(f"不支持的动态请求头占位符: {{{{{expr}}}}}")
+            cleaned[name] = tmpl
+        return cleaned
+
     @field_validator("scopes")
     @classmethod
     def valid_scopes(cls, value):
@@ -98,11 +138,20 @@ class McpConfig(BaseModel):
         if len({root.uri for root in self.roots}) != len(self.roots):
             raise ValueError("工作区 URI 不能重复")
         if self.transport == "stdio":
+            if self.dynamic_headers:
+                raise ValueError("stdio 连接不支持动态 HTTP 请求头")
             if bool(self.stdio_template_id) == bool(self.build_artifact_id) or self.url or self.auth_type not in {"none", "headers"}:
                 raise ValueError("stdio 必须选择批准模板或已安装的构建产物，通过个人凭据字段授权")
             if self.build_artifact_id and self.stdio_template_version:
                 raise ValueError("自动构建产物不能同时指定模板版本")
         else:
+            if self.dynamic_headers:
+                reserved_static = {h.lower() for h in self.secret_header_names}
+                if self.auth_type == "api-key":
+                    reserved_static.add(self.api_key_header.lower())
+                for dyn_name in self.dynamic_headers:
+                    if dyn_name.lower() in reserved_static:
+                        raise ValueError(f"动态请求头 `{dyn_name}` 不能与静态凭据请求头重名")
             if self.build_artifact_id or self.stdio_template_id or self.stdio_template_version:
                 raise ValueError("HTTP 连接不能引用 stdio 模板或容器构建产物")
             NetworkPolicy().validate_url(self.url)

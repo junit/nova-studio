@@ -91,6 +91,7 @@ const CREDENTIAL_WIPING_FIELDS = [
   'subject_token_type',
   'secret_header_names',
   'api_key_header',
+  'dynamic_headers',
 ] as const
 
 const isNetworkPolicyErrorMsg = (message: string) =>
@@ -150,6 +151,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
   const [apiKeyHeader, setApiKeyHeader] = useState('X-API-Key')
   const [secretValue, setSecretValue] = useState('')
   const [customHeaders, setCustomHeaders] = useState<CustomHeaderRow[]>([])
+  const [dynamicHeaders, setDynamicHeaders] = useState<CustomHeaderRow[]>([])
   const [oauthScopes, setOauthScopes] = useState('')
   const [oauthClientId, setOauthClientId] = useState('')
   const [oauthClientSecret, setOauthClientSecret] = useState('')
@@ -434,6 +436,9 @@ export const ExtensionDrawer: React.FC<Props> = ({
           configured: Boolean(asset.credentials?.[`header.${h}`]?.configured),
         })),
       )
+      const dynRaw = cfg.dynamic_headers && typeof cfg.dynamic_headers === 'object' ? cfg.dynamic_headers : {}
+      const dynEntries = Object.entries(dynRaw).map(([k, v]) => ({ key: String(k), value: String(v ?? '') }))
+      setDynamicHeaders(dynEntries)
       setOauthScopes(nextScopes)
       setOauthClientId(String(cfg.client_id || ''))
       setOauthIssuer(String(cfg.oauth_issuer || ''))
@@ -460,6 +465,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
           nextAuth,
           String(cfg.api_key_header || 'X-API-Key'),
           hNames,
+          dynEntries.map((d) => [d.key, d.value]),
           nextScopes,
           String(cfg.client_id || ''),
           String(cfg.oauth_issuer || ''),
@@ -491,6 +497,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
       setAuthType('none')
       setApiKeyHeader('X-API-Key')
       setCustomHeaders([])
+      setDynamicHeaders([])
       setOauthScopes('')
       setOauthClientId('')
       setOauthIssuer('')
@@ -728,6 +735,7 @@ export const ExtensionDrawer: React.FC<Props> = ({
           authType,
           apiKeyHeader,
           customHeaders.map((h) => h.key.trim()).filter(Boolean),
+          dynamicHeaders.map((d) => [d.key.trim(), d.value]),
           oauthScopes,
           oauthClientId,
           oauthIssuer,
@@ -843,6 +851,12 @@ export const ExtensionDrawer: React.FC<Props> = ({
       // Reset stale auth fields from previously selected auth types
       baseConfig.api_key_header = 'X-API-Key'
       baseConfig.secret_header_names = []
+      const dynMap: Record<string, string> = {}
+      for (const row of dynamicHeaders) {
+        const k = row.key.trim()
+        if (k && row.value) dynMap[k] = row.value
+      }
+      baseConfig.dynamic_headers = dynMap
       baseConfig.scopes = []
       baseConfig.client_id = ''
       baseConfig.oauth_issuer = ''
@@ -1939,6 +1953,8 @@ export const ExtensionDrawer: React.FC<Props> = ({
                     onChangeSecretValue={setSecretValue}
                     customHeaders={customHeaders}
                     onChangeCustomHeaders={setCustomHeaders}
+                    dynamicHeaders={dynamicHeaders}
+                    onChangeDynamicHeaders={setDynamicHeaders}
                     oauthScopes={oauthScopes}
                     onChangeOauthScopes={setOauthScopes}
                     oauthClientId={oauthClientId}

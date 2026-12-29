@@ -21,8 +21,15 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.uri_template import UriTemplate
 
 from core.agent.permission_policy import is_always_approval, is_approval_granted
-from core.runtime_context import AuthScope, is_untrusted_web_tainted
-from .config import McpConfig, OAUTH_TYPES
+from core.runtime_context import (
+    AuthScope,
+    is_read_only_mode,
+    is_untrusted_web_tainted,
+    runtime_agent_invocation,
+    runtime_delegation_id,
+    runtime_root_bot_id,
+)
+from .config import DYNAMIC_HEADER_PLACEHOLDER_RE, McpConfig, OAUTH_TYPES
 from .admission import McpAdmission
 from .contracts import validate_arguments, validate_schema
 from .inputs import McpInputs
@@ -157,6 +164,37 @@ class _OAuthLogFilter(logging.Filter):
         record.msg, record.args, record.exc_info, record.exc_text = f"MCP OAuth {event}; details withheld", (), None, None
         record.stack_info = None
         return True
+
+
+def _clean_dynamic_header_value(raw: Any) -> str:
+    text = str(raw or "").replace("\r", "").replace("\n", "").replace("\0", "")
+    return text.strip()[:512]
+
+
+def render_dynamic_headers(scope: AuthScope, config: McpConfig) -> dict[str, str]:
+    """Render allowlisted dynamic context headers for outbound HTTP/SSE MCP calls."""
+    if not config.dynamic_headers:
+        return {}
+    inv = runtime_agent_invocation.get()
+    bot_id = str(runtime_root_bot_id.get() or (inv[0] if isinstance(inv, tuple) and inv else "") or "")
+    context_map = {
+        "principal.subject": _clean_dynamic_header_value(scope.subject),
+        "principal.tenant_id": _clean_dynamic_header_value(scope.tenant_id),
+        "principal.issuer": _clean_dynamic_header_value(scope.issuer),
+        "context.bot_id": _clean_dynamic_header_value(bot_id),
+        "context.delegation_id": _clean_dynamic_header_value(runtime_delegation_id.get() or ""),
+        "context.run_mode": "readonly" if is_read_only_mode() else "readwrite",
+    }
+    rendered: dict[str, str] = {}
+    for name, template in config.dynamic_headers.items():
+        val = DYNAMIC_HEADER_PLACEHOLDER_RE.sub(
+            lambda m: context_map.get(m.group(1).strip(), ""),
+            str(template or ""),
+        )
+        cleaned = _clean_dynamic_header_value(val)
+        if cleaned:
+            rendered[name] = cleaned
+    return rendered
 
 
 def definition_digest(definition: dict[str, Any]) -> str:
@@ -347,7 +385,10 @@ class McpRuntime:
                                                    artifact_id=config.build_artifact_id, operation_timeout=budget)
                             http, storage = None, None
                         else:
-                            headers = self._static_headers(scope, asset_id, config)
+                            dyn_headers = render_dynamic_headers(scope, config)
+                            cred_headers = self._static_headers(scope, asset_id, config)
+                            # Static credential headers always take precedence over dynamic context headers.
+                            headers = {**dyn_headers, **cred_headers}
                             auth, storage = None, None
                             if config.auth_type in OAUTH_TYPES:
                                 if not self.vault or asset["visibility"] != "personal":

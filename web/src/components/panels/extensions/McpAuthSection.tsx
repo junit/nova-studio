@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, KeyRound, Lock, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { DYNAMIC_HEADER_VARIABLES } from '@/lib/mcp-endpoints'
 import type { ExtAsset } from './types'
 
 export type McpAuthType =
@@ -100,6 +101,8 @@ interface Props {
   onChangeSecretValue: (val: string) => void
   customHeaders: CustomHeaderRow[]
   onChangeCustomHeaders: (rows: CustomHeaderRow[]) => void
+  dynamicHeaders?: CustomHeaderRow[]
+  onChangeDynamicHeaders?: (rows: CustomHeaderRow[]) => void
   oauthScopes: string
   onChangeOauthScopes: (val: string) => void
   oauthClientId: string
@@ -150,6 +153,122 @@ interface Props {
   onSaveCredentials?: (values: Record<string, string | null>) => Promise<void> | void
 }
 
+function DynamicHeadersSection({
+  rows,
+  disabled,
+  onChange,
+}: {
+  rows: CustomHeaderRow[]
+  disabled?: boolean
+  onChange: (next: CustomHeaderRow[]) => void
+}) {
+  const [expanded, setExpanded] = useState(rows.length > 0)
+  return (
+    <div className="rounded-lg border border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-900/40">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs cursor-pointer"
+      >
+        <div className="flex items-center gap-1.5">
+          {expanded ? <ChevronDown className="h-3.5 w-3.5 text-slate-400" /> : <ChevronRight className="h-3.5 w-3.5 text-slate-400" />}
+          <span className="font-medium text-slate-700 dark:text-slate-200">动态上下文请求头（可选）</span>
+          {rows.length > 0 && (
+            <span className="rounded bg-indigo-100 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+              {rows.length} 项
+            </span>
+          )}
+        </div>
+        <span className="text-[10px] text-slate-400">按白名单变量透传调用方身份</span>
+      </button>
+      {expanded && (
+        <div className="space-y-2 border-t border-slate-200/80 p-3 dark:border-slate-800">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            每次请求下游 MCP 时实时渲染，仅支持以下白名单变量且不会覆盖静态凭据或 Authorization 头。
+          </p>
+          <div className="flex flex-wrap gap-1">
+            {DYNAMIC_HEADER_VARIABLES.map((v) => (
+              <button
+                key={v.token}
+                type="button"
+                disabled={disabled}
+                title={v.description}
+                onClick={() => {
+                  const targetIdx = rows.findIndex((r) => !r.value.trim())
+                  if (targetIdx >= 0) {
+                    const next = rows.map((r, i) => (i === targetIdx ? { ...r, value: `${r.value}${v.token}` } : r))
+                    onChange(next)
+                  } else {
+                    const defaultKey =
+                      v.token.includes('subject') ? 'X-Nova-User'
+                      : v.token.includes('tenant') ? 'X-Nova-Tenant'
+                      : v.token.includes('issuer') ? 'X-Nova-Issuer'
+                      : v.token.includes('bot_id') ? 'X-Nova-Bot'
+                      : v.token.includes('delegation') ? 'X-Nova-Delegation'
+                      : 'X-Nova-Mode'
+                    onChange([...rows, { key: defaultKey, value: v.token }])
+                  }
+                }}
+                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 cursor-pointer"
+              >
+                {v.token}
+              </button>
+            ))}
+          </div>
+          <div className="space-y-1.5">
+            {rows.map((row, idx) => (
+              <div key={idx} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  disabled={disabled}
+                  placeholder="X-Nova-User"
+                  value={row.key}
+                  onChange={(e) => {
+                    const next = rows.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r))
+                    onChange(next)
+                  }}
+                  className="h-8 w-36 shrink-0 rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <input
+                  type="text"
+                  disabled={disabled}
+                  placeholder="{{principal.subject}}"
+                  value={row.value}
+                  onChange={(e) => {
+                    const next = rows.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r))
+                    onChange(next)
+                  }}
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onChange(rows.filter((_, i) => i !== idx))}
+                  className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                  aria-label="删除动态请求头"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={disabled || rows.length >= 16}
+            onClick={() => onChange([...rows, { key: '', value: '' }])}
+            className="h-7 px-2 text-[11px] gap-1 cursor-pointer"
+          >
+            <Plus className="h-3 w-3" />
+            <span>添加动态请求头</span>
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ConfiguredBadge({ configured }: { configured?: boolean }) {
   if (!configured) return null
   return (
@@ -169,6 +288,8 @@ export const McpAuthSection: React.FC<Props> = ({
   onChangeSecretValue,
   customHeaders,
   onChangeCustomHeaders,
+  dynamicHeaders,
+  onChangeDynamicHeaders,
   oauthScopes,
   onChangeOauthScopes,
   oauthClientId,
@@ -980,6 +1101,13 @@ export const McpAuthSection: React.FC<Props> = ({
             )}
           </div>
         </div>
+      )}
+      {onChangeDynamicHeaders && (
+        <DynamicHeadersSection
+          rows={dynamicHeaders || []}
+          disabled={disabled}
+          onChange={onChangeDynamicHeaders}
+        />
       )}
     </div>
   )

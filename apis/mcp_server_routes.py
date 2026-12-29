@@ -6,9 +6,15 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from core.auth import CurrentUser, current_user, require_admin
+from core.mcp_server.endpoints import (
+    McpEndpointConflictError,
+    McpEndpointStore,
+    PublishedMcpEndpointConfig,
+    validate_endpoint_slug,
+)
 from core.persistence import SqliteAuditStore
 from core.mcp_server.policy import (
     CloudMcpPolicy,
@@ -104,6 +110,87 @@ def get_mcp_server_policy(
     }
 
 
+def _notify_refresh(issuer: str, tenant_id: str, slug: str = "") -> None:
+    if _policy_refresh_hook is None:
+        return
+    try:
+        _policy_refresh_hook(issuer, tenant_id, slug)
+    except TypeError:
+        try:
+            _policy_refresh_hook(issuer, tenant_id)
+        except TypeError:
+            _policy_refresh_hook()
+
+
+def build_endpoint_client_configs(
+    endpoint: dict[str, Any],
+    *,
+    base_url: str = "http://127.0.0.1:8000",
+) -> dict[str, Any]:
+    """Generate client snippets pointing at a published /mcp/{slug} endpoint."""
+    slug = str(endpoint.get("slug") or "").strip()
+    clean_base = base_url.rstrip("/")
+    http_entry: dict[str, Any] = {
+        "type": "streamable-http",
+        "url": f"{clean_base}/mcp/{slug}",
+    }
+    if endpoint.get("require_api_key") or (endpoint.get("allowed_api_key_ids") or []):
+        http_entry["headers"] = {"X-API-Key": "<YOUR_API_KEY>"}
+    policy = CloudMcpPolicy.model_validate(endpoint.get("policy") or {})
+    stdio_cfg = build_client_configs(policy, base_url=clean_base)["stdio"]
+    return {
+        "stdio": stdio_cfg,
+        "streamable_http": {
+            "mcpServers": {
+                f"nova-{slug}": http_entry,
+            }
+        },
+    }
+
+
+def _endpoint_public_view(
+    endpoint: dict[str, Any],
+    *,
+    base_url: str,
+    is_admin: bool,
+) -> dict[str, Any]:
+    policy = CloudMcpPolicy.model_validate(endpoint.get("policy") or {})
+    return {
+        **endpoint,
+        "coverage": summarize_policy_coverage(policy),
+        "client_configs": (
+            build_endpoint_client_configs(endpoint, base_url=base_url)
+            if is_admin
+            else {}
+        ),
+    }
+
+
+def _write_mcp_audit(
+    user: CurrentUser,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    metadata: dict[str, Any],
+) -> None:
+    try:
+        _audit_store.append(
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            outcome="SUCCESS",
+            metadata=metadata,
+        )
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("tim.mcp_server_routes").warning("Failed to record MCP audit: %s", exc)
+
+
 @router.put("/policy")
 def update_mcp_server_policy(
     payload: CloudMcpPolicy,
@@ -117,36 +204,24 @@ def update_mcp_server_policy(
         issuer=user.issuer,
         tenant_id=user.tenant_id,
     )
-    if _policy_refresh_hook is not None:
-        try:
-            _policy_refresh_hook(user.issuer, user.tenant_id)
-        except TypeError:
-            _policy_refresh_hook()
+    _notify_refresh(user.issuer, user.tenant_id, "")
 
     coverage = summarize_policy_coverage(payload)
-    try:
-        _audit_store.append(
-            actor_subject=user.subject,
-            issuer=user.issuer,
-            tenant_id=user.tenant_id,
-            action="mcp_server.policy.update",
-            resource_type="mcp_server_policy",
-            resource_id="default",
-            outcome="SUCCESS",
-            metadata={
-                "enabled": payload.enabled,
-                "mode": payload.mode,
-                "allowed_services": payload.allowed_services,
-                "allow_count": len(payload.allow_apis),
-                "deny_count": len(payload.deny_apis),
-                "dry_run_only": payload.dry_run_only,
-                "expose_direct_tools": payload.expose_direct_tools,
-            },
-        )
-    except Exception as exc:
-        import logging
-
-        logging.getLogger("tim.mcp_server_routes").warning("Failed to record MCP policy audit: %s", exc)
+    _write_mcp_audit(
+        user,
+        action="mcp_server.policy.update",
+        resource_type="mcp_server_policy",
+        resource_id="default",
+        metadata={
+            "enabled": payload.enabled,
+            "mode": payload.mode,
+            "allowed_services": payload.allowed_services,
+            "allow_count": len(payload.allow_apis),
+            "deny_count": len(payload.deny_apis),
+            "dry_run_only": payload.dry_run_only,
+            "expose_direct_tools": payload.expose_direct_tools,
+        },
+    )
 
     return {
         "status": "success",
@@ -156,6 +231,130 @@ def update_mcp_server_policy(
             payload, base_url=_request_base_url(request)
         ),
     }
+
+
+@router.get("/endpoints")
+def list_published_mcp_endpoints(
+    request: Request,
+    user: CurrentUser = Depends(current_user),
+):
+    base_url = _request_base_url(request)
+    rows = McpEndpointStore().list_endpoints(issuer=user.issuer, tenant_id=user.tenant_id)
+    return {
+        "status": "success",
+        "endpoints": [
+            _endpoint_public_view(row, base_url=base_url, is_admin=user.is_admin)
+            for row in rows
+        ],
+    }
+
+
+@router.post("/endpoints")
+def create_published_mcp_endpoint(
+    payload: PublishedMcpEndpointConfig,
+    request: Request,
+    user: CurrentUser = Depends(require_admin),
+):
+    try:
+        created = McpEndpointStore().create_endpoint(
+            payload,
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except McpEndpointConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _notify_refresh(user.issuer, user.tenant_id, created["slug"])
+    _write_mcp_audit(
+        user,
+        action="mcp_server.endpoint.create",
+        resource_type="mcp_server_endpoint",
+        resource_id=created["slug"],
+        metadata={
+            "name": created["name"],
+            "enabled": created["enabled"],
+            "mode": created["policy"].get("mode"),
+            "require_api_key": created["require_api_key"],
+            "allowed_api_key_count": len(created["allowed_api_key_ids"]),
+            "allowed_subject_count": len(created["allowed_subjects"]),
+        },
+    )
+    return {
+        "status": "success",
+        "endpoint": _endpoint_public_view(
+            created, base_url=_request_base_url(request), is_admin=True
+        ),
+    }
+
+
+@router.put("/endpoints/{slug}")
+def update_published_mcp_endpoint(
+    slug: str,
+    payload: PublishedMcpEndpointConfig,
+    request: Request,
+    user: CurrentUser = Depends(require_admin),
+):
+    try:
+        updated = McpEndpointStore().update_endpoint(
+            slug,
+            payload,
+            actor_subject=user.subject,
+            issuer=user.issuer,
+            tenant_id=user.tenant_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="未找到指定的 MCP 端点")
+    _notify_refresh(user.issuer, user.tenant_id, updated["slug"])
+    _write_mcp_audit(
+        user,
+        action="mcp_server.endpoint.update",
+        resource_type="mcp_server_endpoint",
+        resource_id=updated["slug"],
+        metadata={
+            "name": updated["name"],
+            "enabled": updated["enabled"],
+            "mode": updated["policy"].get("mode"),
+            "require_api_key": updated["require_api_key"],
+            "allowed_api_key_count": len(updated["allowed_api_key_ids"]),
+            "allowed_subject_count": len(updated["allowed_subjects"]),
+            "version": updated["version"],
+        },
+    )
+    return {
+        "status": "success",
+        "endpoint": _endpoint_public_view(
+            updated, base_url=_request_base_url(request), is_admin=True
+        ),
+    }
+
+
+@router.delete("/endpoints/{slug}")
+def delete_published_mcp_endpoint(
+    slug: str,
+    user: CurrentUser = Depends(require_admin),
+):
+    try:
+        clean_slug = validate_endpoint_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    deleted = McpEndpointStore().delete_endpoint(
+        clean_slug, issuer=user.issuer, tenant_id=user.tenant_id
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到指定的 MCP 端点")
+    _notify_refresh(user.issuer, user.tenant_id, clean_slug)
+    _write_mcp_audit(
+        user,
+        action="mcp_server.endpoint.delete",
+        resource_type="mcp_server_endpoint",
+        resource_id=clean_slug,
+        metadata={"slug": clean_slug},
+    )
+    return {"status": "success", "deleted": True, "slug": clean_slug}
 
 
 @router.post("/policy/preview")

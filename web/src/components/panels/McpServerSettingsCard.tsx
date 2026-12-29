@@ -26,6 +26,7 @@ import { DEFAULT_CLOUD_SERVICES, useApiStore } from '@/stores/apiStore'
 import { copyText } from '@/lib/clipboard'
 import { extractApiError } from '@/lib/http'
 import { McpApiPolicyTree, type McpApiRuleState } from './McpApiPolicyTree'
+import { McpPublishedEndpointsSection } from './McpPublishedEndpointsSection'
 import { FilterSegmentedBar, SettingsPageShell, SettingsStickyFooter } from './settings/SettingsPageShell'
 import { SETTINGS_SECTION_META } from './settings/settingsNavMeta'
 
@@ -905,6 +906,7 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
         )}
       </Card>
       )}
+      <McpPublishedEndpointsSection showToast={showToast} />
       </div>
     </SettingsPageShell>
   )
