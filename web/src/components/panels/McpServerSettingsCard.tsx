@@ -617,7 +617,7 @@ export const McpServerSettingsCard: React.FC<McpServerSettingsCardProps> = ({
                   <span>展开白名单为独立工具 (≤20)</span>
                 </div>
                 <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
-                  当白名单精确命中 ≤ 20 项时，额外暴露 tc_&lt;api_id&gt; 独立工具。
+                  当白名单精确命中 ≤ 20 项时，额外暴露 nova_&lt;api_id&gt; 独立工具。
                   {policy.expose_direct_tools && coverage && (
                     <span className="block font-mono text-blue-600 dark:text-blue-400 mt-0.5">
                       当前命中：{coverage.direct_tools_count} 项
